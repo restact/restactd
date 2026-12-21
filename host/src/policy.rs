@@ -801,7 +801,6 @@ impl PreDeleteRead {
         })
     }
     /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
-    #[cfg(any(feature = "postgres", test))]
     pub(crate) fn decode(s: &str) -> Option<Self> {
         let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
         Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))

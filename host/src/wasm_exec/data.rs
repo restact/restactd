@@ -4455,24 +4455,33 @@ impl ExecCtx {
         self.stamp_replay_floor(object_path, fresh)
     }
 
-    /// Replace a worker's `pending` mark on `object_path` with a real one, once the run is over (ADR-0158
-    /// D11). The swap is a compare-and-set under the object's lock: a value that is no longer `pending` (a
-    /// newer authorization change recorded its own mark) is left alone.
+    /// Replace a worker's `pending` mark on `object_path`, and on its tombstone, with a real one once the run
+    /// is over (ADR-0158 D4, D11). Each swap is a compare-and-set under the object's lock: a value that is no
+    /// longer `pending` (a newer authorization change recorded its own mark) is left alone.
     pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) {
         if !is_addressable_object_path(object_path) {
             return;
         }
         let r = self.coordinator.with_locks(&[object_path], &mut || {
+            let pending = |a: &crate::store::Attrs| {
+                a.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).is_some_and(crate::replay_floor::is_pending)
+            };
             let mut attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-            if !attrs
-                .get(crate::replay_floor::ATTR)
-                .and_then(|v| v.as_str())
-                .is_some_and(crate::replay_floor::is_pending)
-            {
-                return Ok(());
+            if pending(&attrs) {
+                self.stamp_replay_floor(object_path, &mut attrs)?;
+                self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))?;
             }
-            self.stamp_replay_floor(object_path, &mut attrs)?;
-            self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))
+            let key = crate::replay_floor::tombstone_key(object_path);
+            let tomb = self.store.get_attrs(&key).map_err(|e| store_fault(object_path, "read", &e))?;
+            if pending(&tomb) {
+                let mut fresh = crate::store::Attrs::new();
+                self.stamp_replay_floor(object_path, &mut fresh)?;
+                // No mark to give leaves `pending` in place.
+                if !fresh.is_empty() {
+                    self.store.put_attrs(&key, &fresh).map_err(|e| store_fault(object_path, "write", &e))?;
+                }
+            }
+            Ok(())
         });
         // A fault leaves `pending`, which withholds everything until the next authorization change.
         if let Err(e) = r {
@@ -4495,8 +4504,9 @@ impl ExecCtx {
             return Ok(());
         }
         let mut t = crate::store::Attrs::new();
-        self.stamp_replay_floor(object_path, &mut t)?;
-        // No mark means a capturing bus, whose deletes run in the parent; refuse rather than delete unmarked.
+        // A worker's bus cannot read the counter, so its tombstone is `pending` and the parent dates it
+        // after the run (ADR-0158 D11); one the worker never reports stays `pending`, which withholds all.
+        self.stamp_prop_replay_floor(object_path, &mut t)?;
         if t.is_empty() {
             return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
         }

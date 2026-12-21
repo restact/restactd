@@ -404,10 +404,11 @@ pub struct WireResponse {
     pub consumed_fuel: u64,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
-    /// ADR-0030). Each is `(topic, name, data, by_verb)`; the parent assigns the seq. `by_verb` is set by
-    /// the worker's own host code for events a verb published, never read from the guest.
+    /// ADR-0030). Each is `(topic, name, data, by_verb, read_set)`; the parent assigns the seq. `by_verb` is set by
+    /// the worker's own host code for events a verb published, never read from the guest; `read_set` is a
+    /// delete's encoded pre-delete read set.
     #[serde(default)]
-    pub events: Vec<(String, String, String, bool)>,
+    pub events: Vec<crate::events::CapturedEvent>,
     /// The objects the worker's commit stamped `pending` (ADR-0158 D11), at most `MAX_PENDING_MARKS`, for the
     /// parent to replace by compare-and-set. Built by the worker's host code, never from the guest or events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1593,7 +1594,7 @@ impl ProcessExecutor {
                 }
             }
         }
-        let worker_events: &[(String, String, String, bool)] = if events_allowed { &resp.events } else { &[] };
+        let worker_events: &[crate::events::CapturedEvent] = if events_allowed { &resp.events } else { &[] };
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
@@ -1608,7 +1609,17 @@ impl ProcessExecutor {
         };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (topic, name, data, by_verb) in worker_events {
+        // Per topic, the seq of the `onDelete` this reply recorded: a later event of the run is measured against
+        // it, not the spawn mark, so an object the verb deleted and re-created keeps its `onCreate`.
+        let mut own_delete: std::collections::HashMap<&str, Option<u64>> = std::collections::HashMap::new();
+        for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
+            let mark = match own_delete.get(topic.as_str()).copied() {
+                Some(Some(seq)) => seq,
+                // The run's own boundary on this topic went unrecorded (a transport append that failed), so
+                // nothing after it is published.
+                Some(None) => continue,
+                None => spawn_mark,
+            };
             match verdicts.get(topic) {
                 // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
                 Some(crate::replay_floor::LateVerdict::Deleted) => {
@@ -1644,10 +1655,12 @@ impl ProcessExecutor {
             // by the worker's host code from the call that published, so a guest cannot claim it.
             if !*by_verb {
                 // The only unmarked publishes a worker makes are the object write's `onCreate` and
-                // `onChange`, built by the host: the payload carries the path once, and a reply's
-                // lifecycle events together stay within the across-topic budget.
-                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len());
-                let ok = matches!(name.as_str(), "onCreate" | "onChange")
+                // `onChange` and a delete's `onDelete`, built by the host: the payload carries the path once,
+                // and a reply's lifecycle events together stay within the across-topic budget.
+                let set_len = read_set.as_deref().map_or(0, str::len);
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
+                let delete = name == "onDelete" && crate::is_addressable_object_path(topic);
+                let ok = (delete || matches!(name.as_str(), "onCreate" | "onChange"))
                     && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 if !ok {
@@ -1658,7 +1671,18 @@ impl ProcessExecutor {
                     );
                     continue;
                 }
-                if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                if delete {
+                    // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is
+                    // not trusted to have bounded or encoded it.
+                    let set = read_set
+                        .as_deref()
+                        .filter(|s| s.len() <= crate::events::max_event_data_bytes())
+                        .and_then(crate::policy::PreDeleteRead::decode)
+                        .unwrap_or_else(crate::policy::PreDeleteRead::deny_all);
+                    // The delete is done, so its boundary is recorded whatever else was deleted meanwhile.
+                    let seq = bus.publish_worker_delete(topic, data, std::sync::Arc::new(set));
+                    own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
+                } else if !bus.publish_unless_deleted_since(topic, name, data, mark) {
                     dropped_deleted += 1;
                 }
                 continue;
@@ -1699,7 +1723,7 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+            if !bus.publish_unless_deleted_since(topic, name, data, mark) {
                 dropped_deleted += 1;
             }
         }
@@ -6274,7 +6298,43 @@ mod tests {
                 "the parent replaced the worker's pending tombstone: {mark}"
             );
         }
+        /// odi_unreported_pending_tombstone_withholds_and_is_not_swept: a worker killed before it reports leaves its
+        /// pending tombstone, which withholds every descendant event of the parent's epoch and no sweep removes
+        /// (ADR-0158 D4, D11); the parent's replacement then dates it.
+        fn odi_unreported_pending_tombstone_withholds_and_is_not_swept() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.set_policy_inheritance(true);
+            let bus = exec.event_bus();
+            bus.publish("wk/anc/child", "onChange", "{}");
+            let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+            let key = crate::replay_floor::tombstone_key("wk/anc");
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
+            );
+            store.put_attrs(&key, &attrs).unwrap();
+            assert_eq!(
+                exec.replay_floor("wk/anc/child").unwrap(),
+                u64::MAX,
+                "a pending tombstone withholds everything"
+            );
+            let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).unwrap();
+            crate::replay_floor::sweep_once(&*store, &bus, &coord);
+            assert!(
+                store.get_attrs(&key).unwrap().contains_key(crate::replay_floor::ATTR),
+                "the sweep must not remove a pending tombstone"
+            );
+            exec.replace_pending_replay_floor("wk/anc");
+            assert!(
+                exec.replay_floor("wk/anc/child").unwrap() < u64::MAX,
+                "the parent's replacement dates the tombstone"
+            );
+        }
         crate::tests::test_support::run_cases!(
+            odi_unreported_pending_tombstone_withholds_and_is_not_swept,
             odi_captured_ondelete_carries_read_set_roundtrip,
             odi_parent_accepts_unmarked_worker_ondelete,
             odi_parent_still_refuses_other_unmarked_events,

@@ -837,8 +837,11 @@ struct PendingMarks {
     paths: Vec<String>,
 }
 
-/// A captured publish: `(topic, name, data, by_verb)`.
-pub type CapturedEvent = (String, String, String, bool);
+/// A captured publish: `(topic, name, data, by_verb, read_set)`. `read_set` is the encoded pre-delete read set
+/// of an `onDelete` (ADR-0159) and absent for every other event; a four-element record, from a worker that
+/// predates it, reads as absent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapturedEvent(pub String, pub String, pub String, pub bool, #[serde(default)] pub Option<String>);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
@@ -1112,6 +1115,18 @@ impl EventBus {
         Ok(ev)
     }
 
+    /// Republish an `onDelete` a worker captured, with the read set it carried, and return its seq (`0` when a
+    /// transport did not record it). The worker already removed the object, so the append is not checked: there is
+    /// no delete left to refuse (ADR-0156 D8).
+    pub fn publish_worker_delete(
+        &self,
+        topic: &str,
+        data: &str,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
+    ) -> u64 {
+        self.publish_inner(topic, "onDelete", data, Some(pre_delete_read), false, false).0.seq
+    }
+
     /// Whether this bus keeps history past the process (the durable log or a cross-node transport); the
     /// deletion boundary is then recorded even with events disabled (ADR-0156).
     pub fn persists_history(&self) -> bool {
@@ -1127,16 +1142,14 @@ impl EventBus {
         by_verb: bool,
         checked: bool,
     ) -> (Event, bool) {
-        // Capture (worker): record the raw triple; the parent assigns the real seq
+        // Capture (worker): record the event and a delete's read set; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
-        // (the parent persists on republish). NOTE: the read set does NOT
-        // survive a worker round-trip (the capture protocol forwards only
-        // `(topic, name, data)` triples) — harmless today because `object_delete`
-        // always runs in the parent process (never delegated to a worker; see
-        // `process_exec.rs`'s `object_delete`), so `publish_delete_checked` is never called
-        // from inside capture mode.
+        // (the parent persists on republish). The boundary therefore reaches the bus only after the
+        // worker's store delete, so a worker killed in between loses the event; replay stays safe (the
+        // pending tombstone fails closed) and a synchronous boundary frame is out of scope (ADR-0180).
         if let Some(cap) = self.capture.lock_safe().as_mut() {
-            cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
+            let read_set = pre_delete_read.as_deref().map(|s| s.encode().to_string());
+            cap.push(CapturedEvent(topic.to_string(), name.to_string(), data.to_string(), by_verb, read_set));
             return (
                 Event {
                     seq: 0,
@@ -1911,7 +1924,7 @@ mod tests {
         assert!(cbus.subscribe("rooms/1", 0).0.is_empty(), "capture mode must not populate ring");
         let drained = cbus.drain_captured();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], ("rooms/1".into(), "say".into(), "hi".into(), false));
+        assert_eq!(drained[0], CapturedEvent("rooms/1".into(), "say".into(), "hi".into(), false, None));
         cbus.start_capture();
         cbus.publish_by_verb("rooms/4", "say", "v");
         assert!(cbus.drain_captured()[0].3, "verb publish recorded as verb's");
