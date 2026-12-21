@@ -234,5 +234,4 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - restactd#2234.
 - ADR-0030, ADR-0046, ADR-0127, ADR-0157, ADR-0158, ADR-0199 (amended); ADR-0023, ADR-0116, ADR-0147, ADR-0161,
   ADR-0187 (related).
-- Plan: `.superpowers/sdd/2234-object-delete/plan.md` (not committed).
 - restactd#2278 (object-binding 422 vs 409), restactd#2262.
