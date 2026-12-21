@@ -28,6 +28,8 @@
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
+//!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
+//!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -1011,6 +1013,18 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "remove_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
         }
+        // obj.delete() / obj.delete_at(path): delete the object (feature object-delete); obj.remove_bytes() /
+        // obj.remove_bytes_at(path): remove its binary value only.
+        "delete" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| unit_result(object::delete())),
+        "delete_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::delete_at(&p)))
+        }
+        "remove_bytes" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| unit_result(object::remove_bytes()))
+        }
+        "remove_bytes_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::remove_bytes_at(&p)))
+        }
         // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
         "set_subject" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n)))
@@ -1854,6 +1868,8 @@ mod tests {
             "actor",
             "claim",
             "complete",
+            "delete",
+            "delete_at",
             "get",
             "get_at",
             "get_bytes",
@@ -1867,6 +1883,8 @@ mod tests {
             "query",
             "remove",
             "remove_at",
+            "remove_bytes",
+            "remove_bytes_at",
             "roles",
             "scopes",
             "set",
@@ -1908,6 +1926,8 @@ mod tests {
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
+            ("delete", "on(OBJ_INSTANCE)"),
+            ("delete_at", "on(OBJ_INSTANCE)"),
             ("get", "on(OBJ_INSTANCE)"),
             ("get_at", "on(OBJ_INSTANCE)"),
             ("get_bytes", "on(OBJ_INSTANCE)"),
@@ -1923,6 +1943,8 @@ mod tests {
             ("query", "on(OBJ_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_bytes", "on(OBJ_INSTANCE)"),
+            ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),

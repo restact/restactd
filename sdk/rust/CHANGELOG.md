@@ -12,6 +12,7 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 - `object::set_bytes` and `object::set_bytes_at` wrap the `object` interface's `set-bytes` and `set-bytes-at`, so a compiled verb can write an object's binary value under the authority a binary `PUT` of it would need. The JavaScript and Python tiers read binary values but do not write them.
 - Typed property values (ADR-0136): `object::PropertyValue` (`Text`/`Json`), and an optional `json` Cargo feature with `TryFrom` conversions to and from `serde_json::Value`. `json` takes effect with `object`; the SDK does not validate a `Json` payload, and the host refuses a bad one with `invalid-input`.
 - `object::remove` and `object::remove_at` wrap the `object` interface's `remove` and `remove-at`, which remove a property under the authority that sets it.
+- `object::delete`, `object::delete_at`, `object::remove_bytes` and `object::remove_bytes_at` (feature `object-binary-write`) wrap the `object` interface's functions of the same names; `delete` and `delete_at` (feature `object-delete`) delete an object under the authority a data-plane `DELETE` needs, and the `remove_bytes` pair removes only its binary value.
 - Package metadata (`description`, `repository`, `readme`, `documentation`, `keywords`, `categories`), a README with an example verb, crate-level docs and `[package.metadata.docs.rs]` settings so the crate can be published and documented on docs.rs (#497).
 
 ### Changed

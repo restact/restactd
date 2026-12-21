@@ -23,7 +23,8 @@
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
 //! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
@@ -965,6 +966,37 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
             live(&ctx)?;
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
+    // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
+    // value only. Same errors as remove.
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), |ctx: Ctx| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "deleteAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::delete_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytes",
+        Function::new(ctx.clone(), |ctx: Ctx| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::remove_bytes_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
