@@ -76,7 +76,8 @@ A verb's return value becomes the tool result:
 - **`null`/`undefined`** (or no return at all) produces an empty body.
 - An **uncaught error**'s message becomes the RFC 9457 problem `detail` your MCP tool
   call sees as a tool error — treat a verb's thrown error text as caller-visible, never
-  a place to put secrets.
+  a place to put secrets. A secret value on the secrets mount is not written by a tool: a
+  person sets it with `restact call <path>:seal -` (stdin) or over HTTP, outside your context.
 
 ## HTTP verbs: your own status, `Location` and header fields
 
@@ -127,7 +128,8 @@ child it created in `Location`.
 
 A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
 (`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
-the secrets mount whose `verifiers` member lists this route and owner), plus `http: true`,
+the secrets mount whose `verifiers` member lists this route and owner; a tool can write that
+member but not the value, which a person sets with `restact call <path>:seal -` or over HTTP), plus `http: true`,
 an action, a concrete route and `exec: public`. A receiver may not hold `llm`: a new verb
 does not hold it unless deployed with `llm: "allow"`, but a redeploy keeps a stored grant, so
 pass `llm: "deny"` when you turn a verb that holds it into a receiver. Only on a host

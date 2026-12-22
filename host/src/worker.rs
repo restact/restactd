@@ -401,6 +401,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
         builder.apply(&exec);
+        exec.pin_configured_secret_seal();
         // Capture events the verb publishes (guest event.publish or host
         // auto-publish during the invoke) so they can be forwarded to the parent's
         // SSE bus — the worker's own bus is ephemeral (ADR-0039).

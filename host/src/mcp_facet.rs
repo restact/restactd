@@ -1404,6 +1404,19 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn tools_call_arguments_may_be_omitted_but_not_null() {
+        let state = with_mcp_enabled(fresh_state());
+        let (_, body) = mcp_call(&state, None, tools_call_body(1, "list_verbs", Value::Null)).await;
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+        assert!(body["error"]["data"]["detail"].as_str().is_some_and(|d| d.contains("`arguments`")), "{body}");
+
+        let omitted = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_verbs"}});
+        let (status, body) = mcp_call(&state, None, omitted).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["isError"], false, "{body}");
+    }
+
     fn discovery_features(doc: &Value) -> Vec<String> {
         doc["service"]["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect()
     }

@@ -375,6 +375,19 @@ fn flatten_query(declared: Option<&[String]>, raw: &Value) -> Result<Vec<(String
     Ok(out)
 }
 
+/// The host feature that provides the secrets mount and its `seal` action.
+const SECRETS_FEATURE: &str = "secrets-management";
+
+/// The mount's own `seal`: server code, unlike an uploaded verb that happens to share the name.
+fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
+    verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
+}
+
+/// The answer to a refused seal. Fixed text: nothing of the call is repeated.
+const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
+     not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
+     \"restact call <path>:seal -\" (the input on stdin) or over HTTP.";
+
 /// What `reachable` says of a verify-gated verb (ADR-0161 D22).
 pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
 
@@ -387,6 +400,8 @@ pub struct Catalog {
     verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
     /// Whose each listed route is, for the foreign-action gate (ADR-0190).
     pub foreign: crate::mcp::foreign::ForeignIndex,
+    /// The hosts that advertise the secrets mount.
+    secrets_hosts: Vec<usize>,
 }
 
 impl Catalog {
@@ -411,6 +426,29 @@ impl Catalog {
             route,
         )
         .filter(|v| v.http_verb.is_some())
+    }
+
+    /// The one rule every verb call passes before anything is sent: the refusal when `route` may
+    /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
+    /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
+    pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
+        let (object, verb) = route.rsplit_once(':')?;
+        if verb.split('/').next().map(str::trim) != Some("seal") || !self.secrets_hosts.contains(&host) {
+            return None;
+        }
+        let route = format!("{}:seal", restact::route::drop_empty_segments(object));
+        let listed = || self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v));
+        // Any matching mount entry wins: an upload that outranks it in the listing does not change
+        // which verb the host runs on a mount path.
+        let on_mount = restact::http_verb::find_in(listed().filter(|(_, v)| is_mount_seal(v)), &route).is_some();
+        if !on_mount && restact::http_verb::find_in(listed(), &route).is_some() {
+            return None;
+        }
+        let mut result = CallToolResult::structured_error(
+            serde_json::json!({"title": "seal is not a tool", "detail": SEAL_REFUSAL}),
+        );
+        result.content = vec![rmcp::model::ContentBlock::text(SEAL_REFUSAL)];
+        Some(result)
     }
 
     /// Resolve a route to its verb kind on the given host, the generic invokers' kind lookup (M8). The
@@ -677,9 +715,14 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
 
     let query_hosts: std::collections::HashSet<usize> =
         docs.iter().filter(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY)).map(|hd| hd.host).collect();
+    let secrets_hosts: Vec<usize> =
+        docs.iter().filter(|hd| hd.doc.service.has_feature(SECRETS_FEATURE)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
+        .map(|e| {
+            let hidden = e.verb.is_verify_gated() || (secrets_hosts.contains(&e.host) && is_mount_seal(e.verb));
+            NameEntry { host_name: e.host_name, route: e.route, listed: !hidden }
+        })
         .collect();
     let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
@@ -849,7 +892,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     tools.extend(crate::mcp::admin_tools::tools_for(gates, &doc_refs, multi_host, &host_names));
 
     let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign }
+    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -1614,7 +1657,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
              and any `final` declaration — properties already stored but absent from \
              `value` are left untouched. A field whose value is JSON null REMOVES that \
              property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
-             doesn't exist yet. The object's expected fields, when documented, are in the \
+             doesn't exist yet. A secret value on the secrets mount is not written by this or any tool: a \
+             person sets it with \"restact call <path>:seal -\" or over HTTP. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."
         ),
@@ -1743,11 +1787,26 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
             None,
         ));
     }
+    // The route is judged first, and a wrong `input` is answered here: serde's message would quote
+    // it, and it may be a secret sent to a misspelled `seal` route.
+    let member = |name: &str| arguments.as_ref().and_then(|args| args.get(name));
+    let route = match member("route").and_then(Value::as_str) {
+        Some(route) => {
+            require_non_empty("route", route)?;
+            // The one safe route builder (D24): a facet suffix is refused naming the dedicated
+            // tools, an unaddressable route is refused, and empty object segments are dropped.
+            Some(crate::mcp::route::invoke_route(route)?)
+        }
+        None => None,
+    };
+    if member("input").is_some_and(|input| !input.is_object() && !input.is_null()) {
+        return Err(McpError::invalid_params(
+            format!("invalid {tool_name} arguments: 'input' must be a JSON object; nothing was sent"),
+            None,
+        ));
+    }
     let mut args: CallVerbArgs = deserialize_args(arguments, tool_name)?;
-    require_non_empty("route", &args.route)?;
-    // The one safe route builder (D24): a facet suffix is refused naming the dedicated
-    // tools, an unaddressable route is refused, and empty object segments are dropped.
-    args.route = crate::mcp::route::invoke_route(&args.route)?;
+    args.route = route.unwrap_or(args.route);
     Ok(args)
 }
 

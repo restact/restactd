@@ -401,11 +401,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JSG-ERR-MALFORMED-CODE" Core "Errors";
     "OPT/JSG-ERR-OWN-CODE" Core "Errors";
     "OPT/JSG-ERR-RETHROW" Core "Errors";
+    "OPT/JSG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/JSG-ERR-SERVER-CODE" Core "Errors";
     "OPT/JSG-ERR-THROW" Core "Errors";
     "OPT/JSG-HANDLE-ABSENT" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-APPLY" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-REFUSED" HttpVerbs "The guest contract";
+    "OPT/JSG-HANDLE-SYMBOL-KEY" HttpVerbs "The guest contract";
     "OPT/JSG-HTTP-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-HTTP-INVOKE" HttpVerbs "The guest contract";
     "OPT/JSG-INPUT-EMPTY" Core "Verb code: source and executable";
@@ -422,6 +424,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PYG-ERR-MALFORMED-CODE" Core "Errors";
     "OPT/PYG-ERR-OWN-CODE" Core "Errors";
     "OPT/PYG-ERR-RETHROW" Core "Errors";
+    "OPT/PYG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/PYG-ERR-SERVER-CODE" Core "Errors";
     "OPT/PYG-ERR-THROW" Core "Errors";
     "OPT/PYG-HANDLE-ABSENT" HttpVerbs "The guest contract";
@@ -515,6 +518,15 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
     "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-DEPLOY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-DISCOVERY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-FACET" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-IFVERSION" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-OFF-MOUNT" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
+    "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";

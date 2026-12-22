@@ -45,6 +45,7 @@ use crate::store::{
 use crate::tests::anchored_definitions_tests::have_runner;
 use crate::tests::grants_tests::{token, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
+use crate::tests::test_support::seal_request;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
@@ -241,10 +242,11 @@ async fn call(
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(st)
-        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
-        .await
-        .expect("response");
+    respond(st, b.body(Body::from(body.to_string())).expect("request")).await
+}
+
+async fn respond(st: &Arc<AppState>, req: Request<Body>) -> R {
+    let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -268,7 +270,7 @@ async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    req(st, "PUT", &format!("/act/{path}"), Some(who), Some("application/json"), r#"{"value":"s3cret"}"#).await
+    respond(st, seal_request(Some(&token(who)), path, "s3cret")).await
 }
 
 async fn delete(st: &Arc<AppState>, who: &str, path: &str) -> R {
@@ -412,7 +414,8 @@ async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret()
 
         // Controls: below the cap the same writes go through and the sink is live (the check above is not vacuous).
         assert_created(&put_blob(&st, &bob, &format!("{t}/bb")).await, &format!("[{n}] control blob"));
-        assert_created(&put_secret(&st, &bob, &format!("ws/{t}/secrets/s2")).await, &format!("[{n}] control secret"));
+        let r = put_secret(&st, &bob, &format!("ws/{t}/secrets/s2")).await;
+        assert!(r.status.is_success(), "[{n}] control secret: {} {}", r.status, r.text);
         assert_eq!(sink.0.load(Ordering::SeqCst), 1, "[{n}] control: an in-cap secret write reaches the backend");
         assert_eq!(count(&st, &alice), 2, "[{n}] alice's count is unchanged by all of it");
     }

@@ -70,6 +70,8 @@ pub struct ExactRegistration {
     /// The registration's authorization policy — `write` gates the replacement
     /// (D1); a non-owner replacement preserves this verbatim (D2).
     pub policy: Policy,
+    /// The hash `:code`'s ETag names: the source's for a source-language verb, else the component's.
+    pub code_sha: String,
     /// Whether the registration executes with its OWNER's authority (ADR-0044).
     /// A non-owner may never replace a runs-as-owner registration's code, and
     /// may never set `runs_as=owner` on a replacement (D2).
@@ -714,38 +716,18 @@ pub(crate) trait Executor: Send + Sync {
     /// against `tenant`. Default no-op; the in-process executor tallies it.
     fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
 
-    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
-    /// is `If-None-Match: *` (restact#182): an existing slot is refused
-    /// `PreconditionFailed` before the backend is touched. `value`
-    /// forwards to the configured backend and is zeroized; the persisted
-    /// object write carries metadata only. Callers (`data_plane.rs`) invoke
-    /// this ONLY when the request path matches the configured mount
-    /// (`AppState::secrets_mount`) — both implementors always resolve to the
-    /// parent's single configured backend (or fail with `InvokeError::Trap` if
-    /// somehow called with none configured, which the caller's own mount check
-    /// makes unreachable in practice).
-    fn secret_mount_put(
+    /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend and
+    /// is zeroized; the persisted object write carries metadata only. `if_version` is compared with the reference's
+    /// version under the object's write lock. The caller (`server::seal`) invokes this only for a path on the
+    /// configured mount. Required, with no default, so no implementor drops `if_version` or `origin`.
+    fn secret_seal(
         &self,
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`Self::secret_mount_put`] with the request's operator-exemption status.
-    fn secret_mount_put_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
+        if_version: Option<&str>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.secret_mount_put(object_path, principal, value, other, pre)
-    }
+    ) -> Result<crate::wasm_exec::Sealed, InvokeError>;
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
     /// backend before removing the reference.

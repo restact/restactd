@@ -11,6 +11,7 @@
 use super::keys::{wrap_for_boot, KeyCache, KeyRefusal, OwnerTag, RefreshOutcome, ResolvedKey};
 use crate::quota::{ManualClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretMeta, SecretsBackend};
+use crate::tests::test_support::seal;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -741,27 +742,23 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     let st = crate::tests::http_tests::with_secrets(st, MOUNT, wired);
     let tok = token("alice");
 
-    let send = |method: &'static str, body: Option<&'static str>| {
+    let delete = || {
         let st = st.clone();
         let tok = tok.clone();
         async move {
-            let mut b = Request::builder()
-                .method(method)
+            let req = Request::builder()
+                .method("DELETE")
                 .uri(format!("/act/{REF}"))
                 .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, format!("Bearer {tok}"));
-            if body.is_some() {
-                b = b.header(header::CONTENT_TYPE, "application/json");
-            }
-            let resp = crate::build_router(st, Vec::new())
-                .oneshot(b.body(Body::from(body.unwrap_or(""))).expect("request"))
-                .await
-                .expect("response");
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .expect("request");
+            let resp = crate::build_router(st, Vec::new()).oneshot(req).await.expect("response");
             resp.status()
         }
     };
 
-    let put1 = send("PUT", Some(r#"{"value":"first-key-0123456789abcdef"}"#)).await;
+    let put1 = seal(&st, Some(&tok), REF, "first-key-0123456789abcdef").await.0;
     assert!(put1.is_success(), "setup: the mount accepted the write: {put1}");
     let k1 = cache.lookup(A, REF).await.expect("resolved");
     assert_eq!(bytes(&k1), b"first-key-0123456789abcdef");
@@ -769,13 +766,13 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
     let after_fill = counting.resolves.load(Ordering::SeqCst);
     assert_eq!(after_fill, 1, "the second lookup was served from the cache");
 
-    let put2 = send("PUT", Some(r#"{"value":"second-key-0123456789abcdef"}"#)).await;
+    let put2 = seal(&st, Some(&tok), REF, "second-key-0123456789abcdef").await.0;
     assert!(put2.is_success(), "setup: the rotation was accepted: {put2}");
     let k2 = cache.lookup(A, REF).await.expect("resolved");
-    assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's PUT dropped the entry");
+    assert_eq!(counting.resolves.load(Ordering::SeqCst), 2, "the mount's value write dropped the entry");
     assert_eq!(bytes(&k2), b"second-key-0123456789abcdef");
 
-    let del = send("DELETE", None).await;
+    let del = delete().await;
     assert!(del.is_success(), "setup: the mount accepted the delete: {del}");
     assert_eq!(cache.lookup(A, REF).await.expect_err("purged"), KeyRefusal::SecretUnavailable);
     assert_eq!(counting.resolves.load(Ordering::SeqCst), 3, "the mount's DELETE dropped the entry");

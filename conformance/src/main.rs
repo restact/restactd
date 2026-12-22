@@ -6885,18 +6885,20 @@ fn webhook_receiver(
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let WebhookReceiver { mount, name, route, value, verifiers, deploy_params } = rx;
-    let put = c.send(
-        "PUT",
-        &format!("/act/{mount}/{name}"),
-        &[("content-type", "application/json")],
-        Some(serde_json::json!({"value": value, "verifiers": verifiers}).to_string().as_bytes()),
-    )?;
+    let json = [("content-type", "application/json")];
+    let meta = serde_json::json!({"verifiers": verifiers}).to_string();
+    let put = c.send("PUT", &format!("/act/{mount}/{name}"), &json, Some(meta.as_bytes()))?;
+    let refused = |r: &Resp| {
+        format!("{UNAVAILABLE}the secrets mount refused the key (status {}): {}", r.status, truncate(&r.body))
+    };
     if !(200..300).contains(&put.status) {
-        return Err(format!(
-            "{UNAVAILABLE}the secrets mount refused the key (status {}): {}",
-            put.status,
-            truncate(&put.body)
-        ));
+        return Err(refused(&put));
+    }
+    let key = serde_json::json!({"value": value}).to_string();
+    let sealed = c.send("POST", &format!("/act/{mount}/{name}:seal"), &json, Some(key.as_bytes()))?;
+    if !(200..300).contains(&sealed.status) {
+        let _ = webhook_teardown(c, mount, name, route);
+        return Err(refused(&sealed));
     }
     // The receiver needs only its own body output, so object data and composition are withheld.
     let outcome =
@@ -11103,6 +11105,7 @@ fn authz_checks(
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     secrets_birth_checks(r, &ah, &bh);
+    secrets_seal_checks(r, &ah, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -12677,8 +12680,379 @@ fn own_owner_auth(env: &str, shared: &str) -> String {
     }
 }
 
+// ---- The secrets mount's `seal` verb (feature `secrets-management`) --------
+
+const SEAL_VALUE: &str = "sk-test-conformance-0000";
+const SEAL_VALUE_2: &str = "sk-test-conformance-1111";
+
+fn seal(c: &Client, auth: &str, path: &str, body: &serde_json::Value, extra: &[(&str, &str)]) -> Result<Resp, String> {
+    let mut h = vec![("authorization", auth), ("content-type", "application/json")];
+    h.extend_from_slice(extra);
+    c.send("POST", &format!("/act/{path}:seal"), &h, Some(body.to_string().as_bytes()))
+}
+
+/// The version a successful `seal` answers.
+fn seal_version(r: &Resp) -> Result<String, String> {
+    status(r, 200)?;
+    match serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["version"].as_str().map(String::from))
+    {
+        Some(v) if !v.is_empty() => Ok(v),
+        _ => Err(format!("a successful seal answers {{\"version\":\"...\"}}: {}", truncate(&r.body))),
+    }
+}
+
+fn client_error(r: &Resp, what: &str) -> Result<(), String> {
+    if (400..500).contains(&r.status) {
+        Ok(())
+    } else {
+        Err(format!("{what} is not refused with a 4xx: {} {}", r.status, truncate(&r.body)))
+    }
+}
+
+/// A discovery entry for `seal` whose route pattern covers `path`.
+fn is_seal_entry(e: &serde_json::Value, path: &str) -> bool {
+    let route = e["route"].as_str().unwrap_or("").trim_start_matches('/');
+    let Some((pattern, "seal")) = route.rsplit_once(':') else {
+        return false;
+    };
+    let (pat, got): (Vec<_>, Vec<_>) = (pattern.split('/').collect(), path.split('/').collect());
+    pat.len() == got.len() && pat.iter().zip(&got).all(|(p, g)| (p.starts_with('{') && p.ends_with('}')) || p == g)
+}
+
+/// Whether an MCP tool name is the `seal` of the mount that holds `path`: bare, or beside the mount's collection segment.
+fn names_seal_tool(name: &str, path: &str) -> bool {
+    let collection = path.rsplit('/').nth(1).unwrap_or_default();
+    let tokens: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    tokens.contains(&"seal")
+        && (tokens.len() == 1 || tokens.iter().any(|t| *t == collection || *t == collection.trim_end_matches('s')))
+}
+
+/// Runs `check` with a fresh name under the mount, then deletes every reference it named.
+fn with_references<T>(c: &Client, ah: &str, check: impl FnOnce(&mut dyn FnMut(&str) -> String) -> T) -> T {
+    let mut made: Vec<String> = Vec::new();
+    let base = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").unwrap_or_default();
+    let res = check(&mut |tag| {
+        let p = format!("{base}-{}", httpv_fresh_key(tag));
+        made.push(p.clone());
+        p
+    });
+    for p in &made {
+        let _ = c.send("DELETE", &format!("/act/{p}"), &[("authorization", ah)], None);
+    }
+    res
+}
+
+/// A registration of `target` is refused; the control registers `control` first, so the refusal is about the target.
+fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, target: &str) -> Result<(), String> {
+    let h = [("authorization", ah), ("content-type", "application/json")];
+    for (body, refused) in [(control, false), (target, true)] {
+        let r = c.send("POST", list, &h, Some(body.as_bytes()))?;
+        if let Some(id) =
+            serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["id"].as_str().map(String::from))
+        {
+            let _ = c.send("DELETE", &format!("{list}/{id}"), &[("authorization", ah)], None);
+        }
+        if refused {
+            status(&r, 403).map_err(|e| format!("a registration at {list} targeting `seal`: {e}"))?;
+        } else {
+            status(&r, 201).map_err(|e| format!("control: an ordinary registration at {list}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The facet names no `seal` of the mount and calls none, so no secret reaches it through a model.
+fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
+    if !gate(r, "OPT/SECRETS-SEAL-FACET", "mcp-facet") {
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-FACET", Level::Optional("secrets-management"), |c| {
+        let list = mcp_request(c, Some(ah), "tools/list", serde_json::json!({}))?;
+        let tools = list["tools"].as_array().ok_or_else(|| format!("no tools: {list}"))?;
+        if tools.iter().any(|t| t["name"].as_str().is_none_or(|n| names_seal_tool(n, path))) {
+            return Err(format!("tools/list names a `seal` tool: {list}"));
+        }
+        let listed = mcp_tool_result(&mcp_tool_call(c, ah, "list_verbs", serde_json::json!({}))?)?;
+        let verbs = listed["structuredContent"]["verbs"]
+            .as_array()
+            .ok_or_else(|| format!("list_verbs has no verbs array: {listed}"))?;
+        if verbs.iter().any(|e| is_seal_entry(e, path)) {
+            return Err(format!("list_verbs names the mount's `seal` for {path}"));
+        }
+        with_references(c, ah, |fresh| {
+            let p = fresh("facet");
+            let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
+            for tool in ["call_function", "call_action"] {
+                let got = mcp_tool_result(&mcp_tool_call(c, ah, tool, args.clone())?)?;
+                if !mcp_is_error(&got) {
+                    return Err(format!("{tool} of the mount's `seal` is not refused: {got}"));
+                }
+                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
+            }
+            // Control: the same path is sealable over HTTP, so the refusal is the facet's.
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+                .map(|_| ())
+                .map_err(|e| format!("control: seal over HTTP: {e}"))
+        })
+    });
+}
+
+/// The Events draft only asks (SHOULD) that a target no firing could run is refused at registration;
+/// refusing the firing itself is the MUST.
+fn secrets_seal_registration_check(r: &mut Runner, ah: &str, has_js: bool) {
+    let (has_sched, has_subs) = (r.features.contains("schedules"), r.features.contains("verb-subscriptions"));
+    if !has_js || !(has_sched || has_subs) {
+        r.skip("OPT/SECRETS-SEAL-REGISTRATION", "needs a JavaScript source tier and schedules or verb-subscriptions");
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-REGISTRATION", Level::Should, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("reg");
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
+            let run = format!("{}:run", httpv_fresh_key("sealreg"));
+            status(&deploy_kind(c, ah, &run, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+            let res = (|| {
+                if has_sched {
+                    let body = |t: &str| format!(r#"{{"target":"{t}","intervalSeconds":3600}}"#);
+                    seal_registration_refused(c, ah, "/act/schedules", &body(&run), &body(&format!("{p}:seal")))?;
+                }
+                if has_subs {
+                    let topic = format!("{}/t", httpv_fresh_key("sealtopic"));
+                    put_obj_as(c, ah, &topic, r#"{"s":"v"}"#)?;
+                    let body = |t: &str| format!(r#"{{"topic":"{topic}","target":"{t}"}}"#);
+                    let res = seal_registration_refused(
+                        c,
+                        ah,
+                        "/act/subscriptions",
+                        &body(&run),
+                        &body(&format!("{p}:seal")),
+                    );
+                    let _ = c.send("DELETE", &format!("/act/{topic}"), &[("authorization", ah)], None);
+                    res?;
+                }
+                Ok::<(), String>(())
+            })();
+            let _ = c.send("DELETE", &format!("/act/{run}/code"), &[("authorization", ah)], None);
+            res
+        })
+    });
+}
+
+fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
+    const IDS: [&str; 9] = [
+        "OPT/SECRETS-SEAL-FACET",
+        "OPT/SECRETS-SEAL-REGISTRATION",
+        "OPT/SECRETS-SEAL",
+        "OPT/SECRETS-SEAL-IFVERSION",
+        "OPT/SECRETS-SEAL-REFUSALS",
+        "OPT/SECRETS-SEAL-DISCOVERY",
+        "OPT/SECRETS-SEAL-OFF-MOUNT",
+        "OPT/SECRETS-SEAL-DEPLOY",
+        "OPT/SECRETS-PUT-VALUE",
+    ];
+    let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
+        for id in IDS {
+            r.skip(id, "needs RESTACT_CONFORMANCE_SECRETS_PATH");
+        }
+        return;
+    };
+    secrets_seal_facet_check(r, ah, &path);
+    let opt = Level::Optional("secrets-management");
+    secrets_seal_registration_check(r, ah, has_js);
+    let value = serde_json::json!({"value": SEAL_VALUE});
+
+    r.run("OPT/SECRETS-SEAL", opt, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("seal");
+            let mut last = String::new();
+            for (step, v) in [("create", SEAL_VALUE), ("rotate", SEAL_VALUE_2)] {
+                let version = seal_version(&seal(c, ah, &p, &serde_json::json!({"value": v}), &[])?)
+                    .map_err(|e| format!("{step}: {e}"))?;
+                if version == last {
+                    return Err(format!("{step}: the version did not change from {last}"));
+                }
+                last = version;
+                let g = c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?;
+                status(&g, 200).map_err(|e| format!("GET after {step}: {e}"))?;
+                if g.body.contains(SEAL_VALUE) || g.body.contains(SEAL_VALUE_2) {
+                    return Err(format!("GET after {step} returns the secret value"));
+                }
+            }
+            Ok(())
+        })
+    });
+
+    r.run("OPT/SECRETS-SEAL-IFVERSION", opt, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("ifv");
+            let at =
+                |path: &str, v: &str| seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": v}), &[]);
+            let mismatch = |r: Resp, what: &str| -> Result<(), String> {
+                status(&r, 412).map_err(|e| format!("{what}: {e}"))?;
+                if problem_code(&r) != "precondition-failed" {
+                    return Err(format!("{what}: the 412 is not precondition-failed: {}", truncate(&r.body)));
+                }
+                Ok(())
+            };
+            let v1 = seal_version(&at(&p, "0")?).map_err(|e| format!("\"0\" on an absent path: {e}"))?;
+            let v2 = seal_version(&at(&p, &v1)?).map_err(|e| format!("a matching ifVersion: {e}"))?;
+            mismatch(at(&p, &v1)?, "a stale ifVersion")?;
+            mismatch(at(&p, "0")?, "\"0\" on a reference that has a value")?;
+            seal_version(&at(&p, &v2)?)
+                .map_err(|e| format!("after two mismatches the version must be unchanged: {e}"))?;
+
+            let meta = fresh("ifm");
+            stored(&c.send(
+                "PUT",
+                &format!("/act/{meta}"),
+                &[("authorization", ah), ("content-type", "application/json")],
+                Some(br#"{"label":"x"}"#),
+            )?)?;
+            seal_version(&at(&meta, "0")?).map_err(|e| format!("\"0\" on a reference with no value: {e}"))?;
+
+            let absent = fresh("ifa");
+            mismatch(at(&absent, "1")?, "a version on an absent path")?;
+            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("the refused seal created the reference: {e}"))
+        })
+    });
+
+    r.run("OPT/SECRETS-SEAL-REFUSALS", opt, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("ref");
+            let version = seal_version(&seal(c, ah, &p, &value, &[])?)?;
+            let key = httpv_fresh_key("sealkey");
+            for (what, header) in [
+                ("Prefer: respond-async", ("prefer", "respond-async")),
+                ("Idempotency-Key", ("idempotency-key", key.as_str())),
+                ("If-Match", ("if-match", "*")),
+            ] {
+                let next = serde_json::json!({"value": SEAL_VALUE_2});
+                client_error(&seal(c, ah, &p, &next, &[header])?, &format!("a seal with {what}"))?;
+            }
+            let absent = fresh("refa");
+            for (what, body) in [
+                ("an unknown member", serde_json::json!({"value": SEAL_VALUE_2, "ifversion": version})),
+                ("a number as value", serde_json::json!({"value": 1})),
+                ("a null value", serde_json::json!({"value": null})),
+            ] {
+                for path in [&p, &absent] {
+                    let got = seal(c, ah, path, &body, &[])?;
+                    status(&got, 400).map_err(|e| format!("a seal with {what}: {e}"))?;
+                    if problem_code(&got) != "invalid-input" {
+                        return Err(format!("a seal with {what} is not invalid-input: {}", truncate(&got.body)));
+                    }
+                }
+            }
+            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("a refused seal created the reference: {e}"))?;
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
+                .map_err(|e| format!("a refused seal changed the version: {e}"))?;
+            Ok(())
+        })
+    });
+
+    if r.anonymous {
+        r.skip("OPT/SECRETS-SEAL-DISCOVERY", "needs RESTACT_CONFORMANCE_TOKEN");
+    } else {
+        r.run("OPT/SECRETS-SEAL-DISCOVERY", opt, |c| {
+            let entries = |resp: &Resp| -> Result<Vec<serde_json::Value>, String> {
+                status(resp, 200)?;
+                Ok(json_of(resp)["verbs"]
+                    .as_array()
+                    .ok_or("discovery has no verbs array")?
+                    .iter()
+                    .filter(|e| is_seal_entry(e, &path))
+                    .cloned()
+                    .collect())
+            };
+            let own = entries(&c.send("GET", "/.well-known/restact", &[("authorization", ah)], None)?)?;
+            if !own.iter().any(|e| e["verb"]["kind"] == "action") {
+                return Err(format!("discovery lists no `seal` action whose route covers {path}"));
+            }
+            let anon = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+            if anon.status != 401 && !entries(&anon)?.is_empty() {
+                return Err("discovery lists `seal` to the anonymous principal".into());
+            }
+            Ok(())
+        });
+    }
+
+    r.run("OPT/SECRETS-SEAL-OFF-MOUNT", opt, |c| {
+        let p = format!("{}/o", httpv_fresh_key("sealoff"));
+        status(&seal(c, ah, &p, &value, &[])?, 404).map_err(|e| format!("seal off the mount: {e}"))?;
+        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+            .map_err(|e| format!("seal off the mount stored something: {e}"))
+    });
+
+    if has_js {
+        r.run("OPT/SECRETS-SEAL-DEPLOY", opt, |c| {
+            let at = format!("{path}-{}", httpv_fresh_key("dep"));
+            let drop_verb = |verb: &str| {
+                let _ = c.send("DELETE", &format!("/act/{at}:{verb}/code"), &[("authorization", ah)], None);
+            };
+            let seal_dep = deploy_kind(c, ah, &format!("{at}:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
+            if (200..300).contains(&seal_dep.status) {
+                drop_verb("seal");
+            }
+            client_error(&seal_dep, "a deployment at the mount path's `seal`")?;
+            // Control: another verb name deploys at the same path, so the refusal is about the server's route.
+            let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
+            drop_verb("rotate");
+            status(&other, 201).map_err(|e| format!("control: an ordinary verb on a mount path: {e}"))
+        });
+    } else {
+        r.skip("OPT/SECRETS-SEAL-DEPLOY", "needs a JavaScript source tier to author the probe verb");
+    }
+
+    r.run("OPT/SECRETS-PUT-VALUE", opt, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("put");
+            let hj = [("authorization", ah), ("content-type", "application/json")];
+            let refused = |body: String| -> Result<(), String> {
+                let r = c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?;
+                status(&r, 400).map_err(|e| format!("PUT of value: {e}"))?;
+                let detail = json_of(&r)["detail"].as_str().unwrap_or("").to_string();
+                if problem_code(&r) != "invalid-input" || !detail.contains("seal") {
+                    return Err(format!("the refusal is not invalid-input naming `seal`: {}", truncate(&r.body)));
+                }
+                Ok(())
+            };
+            refused(format!(r#"{{"value":"{SEAL_VALUE}"}}"#))?;
+            status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("the refused PUT created the reference: {e}"))?;
+            stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(br#"{"label":"x"}"#))?)
+                .map_err(|e| format!("control: a metadata PUT on a mount path: {e}"))?;
+            refused(format!(r#"{{"value":"{SEAL_VALUE}","label":"y"}}"#))?;
+            refused(r#"{"value":null}"#.to_string())?;
+            let version = seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
+            let absent = fresh("putv");
+            for body in [r#"{"version":"9"}"#, r#"{"version":null,"label":"z"}"#] {
+                for path in [&p, &absent] {
+                    let got = c.send("PUT", &format!("/act/{path}"), &hj, Some(body.as_bytes()))?;
+                    status(&got, 400).map_err(|e| format!("PUT of version: {e}"))?;
+                    if problem_code(&got) != "invalid-input" {
+                        return Err(format!("the PUT of version is not invalid-input: {}", truncate(&got.body)));
+                    }
+                }
+            }
+            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("the refused PUT of version created the reference: {e}"))?;
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
+                .map_err(|e| format!("a refused PUT changed the version: {e}"))?;
+            let g = c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?;
+            status(&g, 200)?;
+            if g.body.contains(SEAL_VALUE) || json_of(&g)["label"] != "x" {
+                return Err(format!("a refused PUT changed the reference: {}", truncate(&g.body)));
+            }
+            Ok(())
+        })
+    });
+}
+
 // A reference born at the secrets mount is owner-only: a creating write whose own `$policy` is broader is
-// refused, with or without `value`, and creates nothing. The harness names a path under the mount in
+// refused and creates nothing, and the reference `seal` creates is owner-only. The harness names a path under the mount in
 // RESTACT_CONFORMANCE_SECRETS_PATH (discovery does not advertise it).
 fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
     let Some(path) = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) else {
@@ -12696,25 +13070,27 @@ fn secrets_birth_checks(r: &mut Runner, ah: &str, bh: &str) {
         let mut made = Vec::new();
         let res = (|| {
             for (i, (label, policy)) in broader.iter().enumerate() {
-                for (with_value, body) in [
-                    (false, format!(r#"{{"$policy":{policy}}}"#)),
-                    (true, format!(r#"{{"value":"conformance-secret","$policy":{policy}}}"#)),
-                ] {
-                    let p = format!("{path}-bp{i}{}", if with_value { "v" } else { "n" });
-                    made.push(p.clone());
-                    let put = c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?;
-                    let what = format!("{label}, {}", if with_value { "with value" } else { "without value" });
-                    if put.status != 400 || problem_code(&put) != "invalid-input" {
-                        return Err(format!(
-                            "a creating write with a broader $policy ({what}) is not 400 invalid-input: {} {}",
-                            put.status,
-                            truncate(&put.body)
-                        ));
-                    }
-                    status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                        .map_err(|e| format!("the refused creating write ({what}) created the reference: {e}"))?;
+                let p = format!("{path}-bp{i}");
+                made.push(p.clone());
+                let body = format!(r#"{{"$policy":{policy}}}"#);
+                let put = c.send("PUT", &format!("/act/{p}"), &hj, Some(body.as_bytes()))?;
+                if put.status != 400 || problem_code(&put) != "invalid-input" {
+                    return Err(format!(
+                        "a creating write with a broader $policy ({label}) is not 400 invalid-input: {} {}",
+                        put.status,
+                        truncate(&put.body)
+                    ));
                 }
+                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("the refused creating write ({label}) created the reference: {e}"))?;
             }
+            // `seal` takes no policy, so the reference it creates is owner-only too.
+            let sealed = format!("{path}-bps");
+            made.push(sealed.clone());
+            seal_version(&seal(c, ah, &sealed, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+                .map_err(|e| format!("control: seal does not create the reference: {e}"))?;
+            status(&c.send("GET", &format!("/act/{sealed}"), &[("authorization", bh)], None)?, 404)
+                .map_err(|e| format!("the reference seal created is not owner-only, another caller finds it: {e}"))?;
             // Controls: an owner-only policy stands, and a policy-less create is born owner-only.
             for (i, body) in
                 [r#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#, r#"{"label":"x"}"#]
@@ -12963,14 +13339,20 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let res = (|| {
                     let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
                     let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
-                    is_delegation_bound(&any(c).send(
-                        "PUT",
-                        &format!("/act/{path}"),
-                        &hj,
-                        Some(br#"{"value":"s3cret"}"#),
-                    )?)?;
-                    // A metadata-only create is allowed.
-                    stored(&any(c).send("PUT", &format!("/act/{path}-meta"), &hj, Some(br#"{"label":"x"}"#))?)
+                    let p = format!("{path}-{}", httpv_fresh_key("deleg"));
+                    let value = serde_json::json!({"value": SEAL_VALUE});
+                    let res = (|| {
+                        is_delegation_bound(&seal(&any(c), &dt, &p, &value, &[])?)?;
+                        status(&any(c).send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)?;
+                        // Control: the subject's own bearer seals the same path.
+                        seal_version(&seal(&any(c), ah, &p, &value, &[])?)?;
+                        // A metadata-only create is allowed.
+                        stored(&any(c).send("PUT", &format!("/act/{p}-meta"), &hj, Some(br#"{"label":"x"}"#))?)
+                    })();
+                    for made in [p.clone(), format!("{p}-meta")] {
+                        let _ = any(c).send("DELETE", &format!("/act/{made}"), &[("authorization", ah)], None);
+                    }
+                    res
                 })();
                 reap.reap(c);
                 res
@@ -14935,5 +15317,16 @@ mod tests {
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/b/{id}:other")));
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/c/{id}:probe")));
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/act/a/{id}/b/{id}:probe");
+    }
+
+    #[test]
+    fn a_tool_name_is_the_mounts_seal_only_if_it_names_it() {
+        let path = "ws/1/secrets/conf-birth";
+        for name in ["seal", "secrets_seal", "seal-secret", "ws/{ws}/secrets/{name}:seal"] {
+            assert!(super::names_seal_tool(name, path), "{name}");
+        }
+        for name in ["unseal", "sealed_secrets", "seal_envelope", "call_action", "list_objects"] {
+            assert!(!super::names_seal_tool(name, path), "{name}");
+        }
     }
 }

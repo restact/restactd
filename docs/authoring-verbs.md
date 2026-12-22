@@ -507,7 +507,8 @@ script that builds its tag by hand is answered `invalid-input`:
   still receive a real refusal from a callee, so treat a reserved code from a composed call as a
   refusal like any other code.
 - The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit` and
-  `internal`, which only the runner or the host raises.
+  `internal`, which only the runner or the host raises, and for `script-error`, the code of an
+  uncaught exception.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
@@ -773,7 +774,7 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 | `headers` | An object of header names to strings. `content-type` goes to the content-type setter, every other name to the header setter, so each passes the same rules. |
 | `body` | What `invoke` may return: a string, an object (sent as JSON) or bytes. |
 
-Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
+Any other key (for example `statusCode`, or a JavaScript symbol key) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll`, `request.apiRoot()` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), `request.apiRoot()` (Python `api_root()`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:

@@ -44,6 +44,7 @@ impl WasmtimeExecutor {
         let (op, v) = split_route(route);
         self.ctx.registry.resolve_exact(op, v).map(|dv| crate::executors::ExactRegistration {
             policy: dv.policy.clone(),
+            code_sha: dv.source_sha256.as_ref().unwrap_or(&dv.sha256).clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
             http: dv.http.clone(),

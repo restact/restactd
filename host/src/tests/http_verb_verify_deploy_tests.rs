@@ -26,6 +26,7 @@ use crate::http_verb::HttpVerbsConfig;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::Store;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::test_support::seal;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const NOT_BOUND_PREFIX: &str = "secret-not-bound";
@@ -195,18 +196,17 @@ fn entry(route: &str, owner: &str) -> String {
     format!(r#"{{"route":"{route}","owner":"{owner}"}}"#)
 }
 
-/// A secret reference under the mount, written by `who` through the data plane. `verifiers` is the
-/// member's text as stored.
+/// A secret reference under the mount, written by `who`. `verifiers` is the member's text as stored.
 async fn put_ref(st: &Arc<AppState>, who: Option<&str>, value: &str, verifiers: Option<&str>) -> String {
     let path = format!("ws/1/secrets/{}", uniq("k"));
-    let mut body = json!({ "value": value });
-    if let Some(v) = verifiers {
-        body["verifiers"] = Value::String(v.to_string());
-    }
     let tok = who.map(token);
-    let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body.to_string().into_bytes())
-        .await;
-    assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+    if let Some(v) = verifiers {
+        let body = json!({ "verifiers": v }).to_string().into_bytes();
+        let r = send(st, "PUT", &format!("/act/{path}"), tok.as_deref(), "application/json", body).await;
+        assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
+    }
+    let (status, text) = seal(st, tok.as_deref(), &path, value).await;
+    assert!(status.is_success(), "setup: the value is written: {status} {text}");
     path
 }
 
@@ -789,7 +789,7 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
             &format!("/act/{reference}"),
             Some(&token("alice")),
             "application/json",
-            json!({ "value": GOOD_VALUE, "verifiers": "[]" }).to_string().into_bytes(),
+            json!({ "verifiers": "[]" }).to_string().into_bytes(),
         )
         .await;
         assert!(unbound.status.is_success(), "setup: {}", unbound.text);

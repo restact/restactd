@@ -219,7 +219,7 @@ Boundaries:
     `$owner`, answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /act/<obj>` and keep its `ETag`, then `GET /act/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
-    A creating write at a secrets-mount path, with or without `value`, may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write.
+    A creating `PUT` at a secrets-mount path may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged): otherwise `400` `invalid-input`, and nothing is created. Without a `$policy` it is born owner-only; the owner widens it afterwards with an ordinary `$policy` write. The value itself is written by [`seal`](#the-secrets-mounts-seal-verb).
   - `GET /act/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
@@ -364,6 +364,75 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
   - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
     the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
   - A `function` verb that calls either gets `forbidden-side-effect`.
+
+### The secrets mount's `seal` verb
+
+A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-management`) keeps one value per reference in a
+separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
+request reads it back.
+
+**Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
+other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
+secret to that verb's author. Find the route that discovery lists for the mount (for the mount `ws/{ws}/secrets/{name}`
+it is `ws/{id}/secrets/{id}:seal`), check that its `verb.sourceMediaType` is `application/x-native`, and check that your
+path matches it. `restact call` does not make this check for you. A proxy that logs request bodies sees the value.
+
+```sh
+restact discover --raw |
+  jq '.verbs[] | select(.route | endswith(":seal")) | {route, type: .verb.sourceMediaType}'
+# {"route":"ws/{id}/secrets/{id}:seal","type":"application/x-native"}
+
+# the secret is in secret.txt; it reaches the request on stdin, never as an argument
+jq -Rs '{value: rtrimstr("\n")}' < secret.txt | restact call ws/1/secrets/key:seal -
+# {"version":"1"}
+```
+
+The request is `POST /act/<path>:seal` with the body `{"value": "<string>", "ifVersion": "<version>"}`. `ifVersion` is
+optional and no other member is allowed. The answer is `200` with `{"version":"<version>"}`, when the reference is
+created too, with no `ETag` and no `Location`.
+
+**Who may call it.** Whoever may write the reference with a `PUT`, with their own full credential; the `execute` policy
+is never consulted. A new reference is born owner-only, with the creation rules a `PUT` meets. A reference that has no
+`$policy` of its own can be sealed only by its `$owner`, and that `seal` gives it the owner-only policy. A delegated
+token and a path-scoped sub-token are refused, and `Restact-Write-Scope` applies as it does to a `PUT`. A write fires
+`onCreate` or `onChange` and publishes the object's event, neither of which carries the value. Discovery and
+`/openapi.json` list `seal` to an authenticated caller whose token is neither delegated nor path-scoped, whether or not
+that caller may write any particular reference. A host without authentication
+[lists it to nobody](configuration.md#secrets-mount) although it answers.
+
+**`ifVersion`.** The value is compared as an exact string with the reference's `version`; `"0"` means there is no value
+yet, so it creates a reference or fills one that has none. A mismatch is `412`, and so is any `ifVersion` from a caller
+who may write the reference but not read it. The comparison, the backend write and the new `version` happen under one
+lock, so of two calls with the same `ifVersion` at most one gets `200`.
+
+**After an error.** The backend and the object store are written one after the other. After a `5xx`, or no answer, on a
+rotation the new value may already be in use: retry, with `ifVersion` if the retry must not overwrite a later rotation.
+A retry that answers `412` means the reference has moved on, so read its `version` first.
+
+| Status, `restact_code` | When |
+|---|---|
+| `400` `invalid-input` | a query parameter; `If-Match` or `If-None-Match` (use `ifVersion`); `Idempotency-Key`; `Prefer: respond-async`; a path that is not printable ASCII, holds a space or any of `:?#%\`, or has an empty, `.` or `..` segment, or one the backend refuses; a body that is not the object above |
+| `401` `unauthorized` | a bad credential, or an anonymous caller on a host with authentication |
+| `403` `delegation-bound` | a delegated token |
+| `403` `forbidden` | a path-scoped sub-token, a `Restact-Write-Scope` that does not hold the path, a write the policy refuses, or a reference without a `$policy` that another subject owns |
+| `404` `not-found` | the write is refused and the caller may not read the reference |
+| `405` `method-not-allowed` | any method but `POST` and `OPTIONS` |
+| `409` `ancestor-claim`, `429` `quota` | the creation rules, or a tenant or per-principal quota |
+| `412` `precondition-failed` | `ifVersion` does not match, or was sent by a caller who may not read the reference |
+| `413` | the body or the reference is over its size limit |
+| `503` `unavailable` | the backend or the store is unreachable, or the reference's policy cannot be resolved |
+| `504` `timeout` | the request deadline passed; the value may or may not have been stored, as above |
+
+A `PUT` with a `value` member on a mount path is `400` `invalid-input` naming `seal`. The
+reference's other members (`connectors`, `verifiers`, `$policy`, labels) are written with an ordinary `PUT`, and
+`version` is never writable.
+
+**Nothing else reaches it.** A composed call, a lifecycle hook, a schedule, a subscription and an HTTP or webhook verb
+cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment at the
+mount's `seal`, or at a route that would win over it on a mount path, is refused `403` as for any
+[verb the server provides](#deploy-a-verb). Deeper and shallower `seal` routes are ordinary verbs. The `/mcp` facet
+neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool for it and refuses the call before
+sending anything, wherever [discovery shows it the mount](../cli/docs/mcp/README.md).
 
 ### Object collection (`GET /act`) and queries
 
@@ -860,7 +929,7 @@ the anonymous caller, even on an open host. For a delegated token it is the gran
 entry, not inside `verb`, so `:verb/meta` (whose `route` and `verb` equal the entry's), `/openapi.json` and `$verbs` do not carry it. It names no principal
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
 for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
-dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
+dormant upload is not listed. A host with a secrets mount also lists its [`seal`](#the-secrets-mounts-seal-verb), to an authenticated caller whose token is neither delegated nor path-scoped. The `/mcp` facet's `list_verbs` returns
 the same entries, except that it leaves out a `seal` verb on the secrets mount.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
@@ -1047,7 +1116,7 @@ accessor-mediated data-plane `PUT` is checked the same way), verb policy, props 
 sub-token mint, grants (create and patch; redeem is unauthenticated and answers `400` to everyone),
 schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
 parse error). A disabled schedule or subscription surface still answers `501`. A string or member name holding U+0000 in those same bodies is refused `400 invalid-input` the same way,
-before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
+before any lookup (the detail never echoes the value); a `$policy` matcher
 holding it is refused too. The member name `$serde_json::private::RawValue` (serde_json's raw-value marker) is refused
 the same way at any depth in each of those bodies, including `POST /mcp`, and wherever the host parses JSON it stores: a property name, a verb schema (an upload parameter), a declared default; the verb tier refuses it too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
@@ -1086,21 +1155,18 @@ is `412`, and a matching `If-None-Match` (including `*` on an existing object) i
 absent or not readable by the caller is the plain `404` whatever the headers say, and a malformed header
 is `400` only for a caller who may read the object. `If-Match` is evaluated first.
 
-On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
+On a `PUT` the same rule applies to JSON values (a secrets-mount reference's members included) and binary values, evaluated inside the
 write lock after the write-authority check (RFC 9110 section 13.2.1). A caller who may read an object but
 not write it gets `403`, never a `412` that shows whether its state matched, and never a `400` for a malformed
-header or for a precondition the secrets mount does not support. A caller who may not read an existing object
+header. A caller who may not read an existing object
 is answered as the same request is at an absent path, where a write that would create is still refused the same way: the precondition's outcome (`412` for an `If-Match`
-that nothing can satisfy, `400` for a malformed header or a secrets-mount precondition) is part of that
+that nothing can satisfy, `400` for a malformed header) is part of that
 answer, and `404` comes only after it. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
 matches. For a binary value the `ETag` is the opaque tag that `GET` serves (not the content hash). With both headers, `If-Match`
-is evaluated first. A secrets-mount value is never readable and has no `ETag`, so there only
-`If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); a malformed header,
-`If-Match` or any other `If-None-Match` is `400 invalid-input`, answered after the authority check.
-
+is evaluated first.
 A caller who may write an object but not read it is sent no `ETag`, so `If-Match` (a list or `*`) is
 always `412` for them and an `If-None-Match` list never matches; `If-None-Match: *` still refuses an
 existing object.
@@ -1111,9 +1177,10 @@ value compares against the tag `GET` serves, repeated `If-Match` lines combine, 
 `If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
-verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's rule: the precondition
-is checked after the authority gates and before the backend is purged, and the purge and the reference
-removal run in the same critical section, so a refused request leaves the secret in place.
+verb bound to it gets `403`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a
+malformed header, `If-Match` or any other `If-None-Match` is `400 invalid-input`. The precondition is checked after
+the authority gates and before the backend is purged, and the purge and the reference removal run in the same
+critical section, so a refused request leaves the secret in place.
 
 Where a verb makes the write, the host has no stored tag to compare. A `PUT`, `PATCH`, `POST` or `DELETE`
 that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a verb-route action

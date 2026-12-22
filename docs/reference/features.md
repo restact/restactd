@@ -117,7 +117,7 @@ for the feature registry.
 
 | Token | What it enables | When it is on | Guide |
 |---|---|---|---|
-| `secrets-management` | Objects under a configured mount hold secret values that are sent to a backend and never stored, logged or returned. | opt-in: `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT`, both set | [Outbound calls and secrets](../guides/egress.md) |
+| `secrets-management` | Objects under a configured mount hold secret values that are sent to a backend and never stored, logged or returned. A value is written only by the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb). | opt-in: `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT`, both set | [Outbound calls and secrets](../guides/egress.md) |
 | `mediated-egress` | The host makes a bounded outbound HTTP call through a governed connector object. | opt-in: `RESTACT_EGRESS_ALLOW` and `RESTACT_EGRESS_CONNECTOR_PREFIX`, which need the secrets mount | [Outbound calls and secrets](../guides/egress.md) |
 | `llm-connector` | A verb that imports the `llm` interface can request a bounded text completion through a connector. | with `mediated-egress` | [Outbound calls and secrets](../guides/egress.md) |
 

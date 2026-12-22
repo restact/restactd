@@ -10,7 +10,7 @@ use crate::wasm_exec::VerbKind;
 pub(crate) const PRE_DISPATCH_NAMES: [&str; 4] = ["meta", "raw", "scope", "after"];
 
 /// The most characters of a parameter name a refusal repeats, so a megabyte name cannot echo back.
-const NAME_ECHO_CHARS: usize = 64;
+pub(crate) const NAME_ECHO_CHARS: usize = 64;
 
 /// One decoded query parameter, in request order.
 #[derive(Clone, Debug, PartialEq, Eq)]

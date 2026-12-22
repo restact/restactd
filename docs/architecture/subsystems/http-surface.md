@@ -18,6 +18,7 @@ sources:
   - path: host/src/cron.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/ureq_tls.rs
   - path: host/src/events.rs
   - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs

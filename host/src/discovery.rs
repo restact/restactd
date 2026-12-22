@@ -25,10 +25,11 @@ pub(crate) fn is_presentation_type(ct: &str) -> bool {
 pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // ADR-0139 D2: the same identity chain as every other request. No credential is the anonymous
     // caller; a credential that fails is the helper's `401`, never a downgrade to anonymous.
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
-        Ok((p, _delegation)) => p,
+    let (principal, delegation) = match crate::authenticate_in_span(&state, &headers).await {
+        Ok(v) => v,
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
+    let delegated = delegation.is_some();
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
     // ADR-0175: the read permit is taken here and moves into the blocking task.
@@ -38,7 +39,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: Heade
     };
     let (st, pr) = (state.clone(), principal.clone());
     let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
-        visible_descriptors(&st, &pr).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
+        listed_descriptors(&st, &pr, delegated).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
     })
     .await
     {
@@ -156,6 +157,24 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
         .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
         .filter(|vi| vi.policy.visible_to(principal, &readers))
         .collect()
+}
+
+/// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
+/// refuse outright: authenticated, with a credential that is neither path-scoped nor delegated (ADR-0087). The entry
+/// is a pattern, so no slot's own policy can be asked.
+pub(crate) fn listed_descriptors(
+    state: &AppState,
+    principal: &Principal,
+    delegated: bool,
+) -> Vec<crate::registry::VerbInfo> {
+    let mut list = visible_descriptors(state, principal);
+    let may_seal =
+        principal.subject.as_deref().is_some_and(|s| s != "anonymous") && principal.sub_scope.is_none() && !delegated;
+    if let Some(mount) = state.secrets_mount.as_deref().filter(|_| may_seal) {
+        list.extend(state.exec.verb_info(&format!("{mount}:seal")));
+        list.sort_by(|a, b| a.route.cmp(&b.route));
+    }
+    list
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
