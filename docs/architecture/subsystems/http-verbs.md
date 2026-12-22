@@ -207,9 +207,11 @@ means the verb never ran; an error return releases the edge's claim). The worker
 response its frame assembled as `WireResponse.http` (status, header pairs, content type, and
 `WireHttp.location`, the verb's own `Location` text). The parent
 never reads the status or an account from the reply: it checks `http` with `check_response` against
-the rules of the record it pinned, resolves `location` itself against the same target (`HttpRun.target`,
-`HttpEntry::frame_target`) and serves its own result, never the worker's resolved header, serves the checked fields, serves the pinned record's `produces`
-when the verb set no type, and publishes the worker's events only when that status is below 400. A
+the rules of the record it pinned, resolves `location` itself against the unmasked form of the
+worker's target (`HttpRun.target`, `HttpEntry::frame_target`; the worker holds the query masked,
+`masked_query`) and serves its own result, never the worker's resolved header, serves the checked
+fields, serves the pinned record's `produces` when the verb set no type, and publishes the worker's
+events only when that status is below 400. A
 breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
 drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
 accepts the claim with the unknown marker instead of releasing it, because the worker may have

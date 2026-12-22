@@ -159,7 +159,8 @@ pub struct WireHttpEntry {
     /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_origins: Vec<String>,
-    /// The request's path and query for a route entry, which a relative `Location` resolves against in the worker.
+    /// The request's path and query for a route entry, with its query masked: a relative `Location` resolves against
+    /// it in the worker.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
     /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
@@ -263,7 +264,7 @@ pub(crate) struct HttpRun {
     pub produces: Option<String>,
     /// The `400` or `501` extraction refused with, answered once the quota check has passed.
     refusal: Option<InvokeError>,
-    /// The path and query a relative `Location` resolves against, the one the worker's root frame holds.
+    /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
     target: String,
     pub answer: Option<WireHttp>,
 }

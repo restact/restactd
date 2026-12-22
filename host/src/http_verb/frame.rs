@@ -90,7 +90,8 @@ impl HttpEntry {
     }
 
     /// The path and query a relative `Location` resolves against in the entry's root frame: the request's own for a
-    /// route entry, else the URL a request to `route` would have. The isolation parent resolves with the same value.
+    /// route entry, else the URL a request to `route` would have. The isolation parent resolves with this value, the
+    /// unmasked form of its worker's.
     pub(crate) fn frame_target(&self, route: &str) -> String {
         if self.kind == EntryKind::Route {
             self.target.clone()
