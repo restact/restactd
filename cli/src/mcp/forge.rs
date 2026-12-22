@@ -373,10 +373,9 @@ pub async fn deploy_impl(
         } else {
             host.post_module_params(&params, &args.language_or_default(), &args.source).await
         };
-        // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (the D12 criterion is structural, not a source scan).
         let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
-        // A new verb holds `llm` only when the deployment names it (ADR-0205).
+        // A new verb holds `llm` only when the deployment allows it (ADR-0205), and the host never
+        // grants a function `llm` (the D12 criterion is structural, not a source scan).
         let llm = kind == "action" && args.llm.as_deref() == Some("allow") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
