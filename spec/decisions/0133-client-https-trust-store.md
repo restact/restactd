@@ -70,5 +70,7 @@ SDK's own. An embedding app may therefore install any provider, before or after 
 `CryptoProvider::get_default()` stays unset unless it does. No `main` installs one either: nothing the binaries
 link needs a process default.
 
+## Amendment (2026-12-22): `ureq` agents
+
 The host's and the conformance runner's `ureq` agents are also given `ring` explicitly. `ureq` is built without a
 provider of its own, so that `aws-lc-rs` stays out of the build.
