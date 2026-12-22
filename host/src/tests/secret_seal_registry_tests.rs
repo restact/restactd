@@ -500,16 +500,17 @@ async fn discovery_lists_seal_to_an_authenticated_caller_only() {
     let (doc, oas) = documents(&r, Some(&alice)).await;
     let e = seal_entry(&doc).unwrap_or_else(|| panic!("an authenticated caller sees seal: {}", doc["verbs"]));
     assert_eq!(e["route"], ROUTE, "{e}");
-    assert_eq!(e["kind"], "action", "{e}");
-    assert_eq!(e["sourceMediaType"], "application/x-native", "{e}");
+    let v = &e["verb"];
+    assert_eq!(v["kind"], "action", "{e}");
+    assert_eq!(v["sourceMediaType"], "application/x-native", "{e}");
     assert_eq!(e["ownedByCaller"], false, "{e}");
-    assert!(e["description"].as_str().is_some_and(|d| !d.contains('\n')), "{e}");
-    assert!(e["limits"]["maxDurationSeconds"].as_f64().is_some_and(|s| s > 0.0), "{e}");
-    assert_eq!(e["inputSchema"]["required"], json!(["value"]), "{e}");
+    assert!(v["description"].as_str().is_some_and(|d| !d.contains('\n')), "{e}");
+    assert!(v["capabilities"]["maxDurationSeconds"].as_f64().is_some_and(|s| s > 0.0), "{e}");
+    assert_eq!(v["inputSchema"]["required"], json!(["value"]), "{e}");
     for member in ["value", "ifVersion"] {
-        assert_eq!(e["inputSchema"]["properties"][member]["type"], "string", "{e}");
+        assert_eq!(v["inputSchema"]["properties"][member]["type"], "string", "{e}");
     }
-    assert!(e["outputSchema"]["properties"]["version"].is_object(), "{e}");
+    assert!(v["outputSchema"]["properties"]["version"].is_object(), "{e}");
     let service = doc["service"].to_string();
     assert!(!service.contains("secrets/{"), "no service member names the mount: {service}");
     let paths = seal_paths(&oas);
