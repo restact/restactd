@@ -459,7 +459,7 @@ jp_cells() {
 
 # ---- only the host attests host codes ---------------------------------------------------------------
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid"
+RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid trap"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.
@@ -483,7 +483,8 @@ att_wasm_cells() {
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$ATT_PROBE" \
     "$B/act/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL" && ok "[$p] deploy the probe" || { bad "[$p] probe deploy failed"; return; }
   curl -gsf -o /dev/null -H "$AH" -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$p/o" || bad "[$p] seed object"
-  for c in $RESERVED; do
+  # script-error is a script runner's own report, so only a compiled verb can forge it.
+  for c in $RESERVED script-error; do
     call_raise "[$p]" "$B/act/$p/o:wrun" "raise $c forged by the verb" "$c"
     case "$BODY" in
       *'"restact_code":"invalid-input"'*"$c"*|*"$c"*'"restact_code":"invalid-input"'*) ok "[$p] $c: invalid-input, detail names the attempted code" ;;

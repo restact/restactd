@@ -2077,7 +2077,7 @@ print($2)" 2>/dev/null; }
       && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
   done
   code=$(tjson "$A/act/schedules/$tsch" "v['lastError']['code']")
-  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  case "$code" in script-error) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
   f1=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']")
   d=$((f2 - f1))
   [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \

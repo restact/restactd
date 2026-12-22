@@ -84,6 +84,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     demo = component "demo" "Example and demo content wired at startup." "Rust module" "Component"
+                    failure = component "failure" "What a failed verb's runtime said, and the fixed words every caller gets instead." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /act/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
                     http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
@@ -454,6 +455,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
+        r_wasm_exec_failure = restactd.host.wasm_exec -> restactd.host.failure "uses" "" "Minor"
         r_wasm_exec_frames = restactd.host.wasm_exec -> restactd.host.frames "uses" "" "Minor"
         r_wasm_exec_http_verb = restactd.host.wasm_exec -> restactd.host.http_verb "uses"
         r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
@@ -847,6 +849,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
+            include restactd.host.failure
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.http_verb
@@ -855,7 +858,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
-            include restactd.host.oidc
             include restactd.host.quota
             include restactd.host.secrets
             include restactd.host.store
@@ -866,10 +868,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
+            exclude r_wasm_exec_failure
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
             include restactd.host.http_verb
+            include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
@@ -879,7 +883,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.request
             include restactd.host.runner_pin
             include restactd.host.secrets
-            include restactd.host.secrets_openbao
             include restactd.host.wasm_exec
             exclude r_http_verb_request
             exclude r_quota_http_verb
@@ -894,6 +897,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.boot_error
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.secrets_openbao
             include restactd.host.seed
             include restactd.host.server
             include restactd.host.strict_json
