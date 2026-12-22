@@ -1657,15 +1657,11 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
     );
 }
 
-/// A source-shape pin, alongside the literal scan
-/// above, for the "by construction" claim — `authenticate_in_span`'s own
-/// doc comment used to say a new call site gets a `restact.auth` span "by
-/// construction", which was false (`crate::authenticate_request` is still
-/// callable directly, and MCP does exactly that). This is what actually
-/// makes that claim true going forward: the allowlist below is the CLOSED
-/// set of enclosing functions a direct `authenticate_request(` call may
-/// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
-/// that predate the helper and mint their own `restact.auth` span by hand
+/// A source-shape pin, alongside the literal scan above: `crate::authenticate_request` is
+/// callable directly, so nothing but this gives every call site a `restact.auth` span.
+/// The allowlist below is the CLOSED set of enclosing functions a direct
+/// `authenticate_request(` call may appear in — the helper's own body and the six
+/// ad-hoc wrappers that mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_act_inner`, `upload_module`,
 /// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
 /// The MCP facet authenticates through the helper like every other surface
