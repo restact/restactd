@@ -7,7 +7,7 @@ use crate::auth::Principal;
 use crate::telemetry::facade::TARGET_ANCESTRY;
 use serde_json::Value;
 
-/// What a write that lost the anchor answers. It names no object.
+/// What a write that lost its anchor or a parent to another write answers. It names no object.
 pub(super) const MOVED_DETAIL: &str = "the policy that governs this object changed while the write was in progress";
 
 /// The deepest parent a creation locks by name. Every deeper one is held as the path's prefix of

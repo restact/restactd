@@ -52,6 +52,8 @@ enum By {
     },
     /// `secret_seal` on the secrets mount.
     Seal,
+    /// An atomic write set that deletes the parent and creates the child.
+    Swap,
 }
 
 impl By {
@@ -65,7 +67,7 @@ impl By {
     /// The write commits after the verb has returned, where a refusal is dropped and the call
     /// still answers success.
     fn commits_after_answering(self) -> bool {
-        matches!(self, By::Set(_) | By::Verb(Kind::Bound | Kind::AtomicSetAt | Kind::AtomicBound))
+        matches!(self, By::Set(_) | By::Swap | By::Verb(Kind::Bound | Kind::AtomicSetAt | Kind::AtomicBound))
     }
 
     /// Whether anything the creation writes beside the child is stored.
@@ -89,6 +91,10 @@ impl By {
                     r#"{{"k":"v","$policy":{{"inherit":{marked},"read":["owner"],"write":["owner"],"delete":["owner"]}}}}"#
                 );
                 fx.answer(fx.http("PUT", path, Some(&token(&bob(fx))), "application/json", &body))
+            }
+            By::Swap => {
+                let parent = path.rsplit_once('/').expect("a parent").0;
+                invoke_as(fx, &bob(fx), &fx.p("drv"), &format!("delat {parent}\nsetat {path} k v"))
             }
             By::Seal => {
                 let r = fx.exec.secret_seal(
@@ -145,6 +151,7 @@ fn invoke_as(fx: &Fx, subject: &str, path: &str, ops: &str) -> Out {
             })
         }
         Err(InvokeError::Refused { code, detail }) => Out::Refused { code: code.to_string(), detail },
+        Err(InvokeError::Guest { code, message }) => Out::Refused { code, detail: message },
         Err(InvokeError::Unavailable(d)) => Out::Refused { code: "unavailable".into(), detail: d },
         Err(e) => Out::Refused { code: format!("{e:?}"), detail: String::new() },
     }
@@ -174,20 +181,24 @@ fn keeps_out(parked: &Fx, key: &str) -> bool {
 
 /// The child is parked at its store write; then alice's creation of `x` starts.
 fn child_first(cf: &Arc<Fx>, pf: &Arc<Fx>, x: &str, row: &str, by: By) -> Raced {
-    let key = contested(x);
+    child_first_meeting(cf, pf, &contested(x), x, row, by)
+}
+
+/// As `child_first`, naming the key the two writes meet on.
+fn child_first_meeting(cf: &Arc<Fx>, pf: &Arc<Fx>, key: &str, x: &str, row: &str, by: By) -> Raced {
     cf.tap.clear();
     pf.tap.clear();
     let park = cf.fault.park_next_put_attrs(row);
     let target = row.to_string();
     let c = spawn("child", cf, move |fx| by.create(fx, &target));
     assert!(park.wait_reached(STEP), "the creation of {row} never reached the store");
-    let held = cf.tap.holds(&key);
+    let held = cf.tap.holds(key);
     cf.chan.drain();
     let target = x.to_string();
     let p = spawn("parent", pf, move |fx| alice_takes(fx, &target));
     // Without the lock nothing holds the parent back: let it finish, so the end state is stable.
     pf.chan.until("the parent's lock request, or its end", |e| match e {
-        Ev::Asked(k) => held && k.contains(&key) && (pf.tap.exclusive_asked(&key) || !pf.tap.spans_nodes()),
+        Ev::Asked(k) => held && k.iter().any(|k| k == key) && (pf.tap.exclusive_asked(key) || !pf.tap.spans_nodes()),
         Ev::Done(who) => *who == "parent",
     });
     park.release();
@@ -573,6 +584,27 @@ fn control_an_atomic_set_that_creates_the_parent_takes_one_pass() {
     report(failures);
 }
 
+/// Guard: with the ancestor-creation guard off, a creation below missing parents with no anchor above
+/// holds none of them and takes one pass.
+#[test]
+fn control_a_creation_with_no_anchor_above_takes_one_pass() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for kind in KINDS {
+            let fx = Fx::new(&node, cfg_for(kind, Cfg { guard: AncestryGuard::Off, ..GUARDED }), &tag);
+            let row = fx.p("m1/m2/d");
+            fx.tap.clear();
+            let out = bob_creates(&fx, kind, &row);
+            let asked = fx.tap.asked();
+            if out != Out::Stored || asked != vec![vec![row.clone()]] {
+                failures.push(format!("[{}/{kind:?}] {out:?}; lock requests: {asked:?}", node.name));
+            }
+        }
+    }
+    report(failures);
+}
+
 // ---- which paths a creation holds ------------------------------------------
 
 /// While its row is being stored, a creation holds each parent that is not stored, shared.
@@ -926,6 +958,90 @@ fn a_deep_child_being_created_refuses_a_private_parent_at_either_end() {
     report(failures);
 }
 
+// ---- a set that deletes the parent it creates below ------------------------
+
+/// Segments of the contested parent, the root counted: a key of its own, and past the folded prefix.
+const SWAP_SEGMENTS: [usize; 2] = [2, 5];
+
+#[derive(Clone, Copy, Debug)]
+enum Swapped {
+    /// The set is storing when alice's creation starts.
+    SetFirst,
+    /// Alice writes the parent before the set takes its locks, while it is still bob's.
+    AliceEarly,
+    /// The parent is deleted and alice creates it before the set takes its locks.
+    AliceCreates,
+}
+
+const SWAPPED: [Swapped; 3] = [Swapped::SetFirst, Swapped::AliceEarly, Swapped::AliceCreates];
+
+/// Bob owns an unmarked parent; his set replaces it with a child while alice takes it, marked.
+fn swap_case(cf: &Arc<Fx>, pf: &Arc<Fx>, segments: usize, order: Swapped) -> Result<(), String> {
+    let x = pf.p(&format!("{}x", "s/".repeat(segments - 2)));
+    let row = format!("{x}/d");
+    let owner = token(&bob(pf));
+    assert_eq!(pf.answer(pf.http("PUT", &x, Some(&owner), "application/json", r#"{"k":"v"}"#)), Out::Stored);
+    if let Swapped::SetFirst = order {
+        // Alice finds the parent stored, so she meets the set on the parent itself at any depth.
+        let r = child_first_meeting(cf, pf, &x, &x, &row, By::Swap);
+        // Alice's refusal must come from the child, so she waited for the set to land.
+        return match r.held {
+            true => check_child_first(pf, &x, &row, &r),
+            false => Err(state(pf, &x, &row, &r)),
+        };
+    }
+    let freed = matches!(order, Swapped::AliceCreates);
+    let alice = Arc::new(std::sync::Mutex::new(None));
+    let (other, answer, target) = (pf.clone(), alice.clone(), x.clone());
+    cf.tap.between(
+        &[&row, &x],
+        Box::new(move || {
+            std::thread::spawn(move || {
+                if freed {
+                    let gone = other.answer(other.http("DELETE", &target, Some(&owner), "application/json", ""));
+                    assert_eq!(gone, Out::Stored, "delete the parent");
+                }
+                *answer.lock().unwrap() = Some(alice_takes(&other, &target));
+            })
+            .join()
+            .expect("the between hook");
+        }),
+    );
+    let child = By::Swap.create(cf, &row);
+    cf.tap.forget_between();
+    let parent = alice.lock().unwrap().take().ok_or("the between hook did not run")?;
+    let seen = format!(
+        "parent: {parent:?}; child: {child:?}; parent stored: {}; child stored: {}",
+        pf.exists(&x),
+        pf.exists(&row)
+    );
+    let legal = if freed {
+        // A discarded set that held a delete answers 409; alice's parent stays and nothing is below it.
+        let marked = pf.anon(&x) == axum::http::StatusCode::NOT_FOUND;
+        parent == Out::Stored && child.code() == "conflict" && pf.exists(&x) && marked && !pf.exists(&row)
+    } else {
+        matches!(parent.code(), "forbidden" | "not-found") && child == Out::Stored && !pf.exists(&x) && pf.exists(&row)
+    };
+    legal.then_some(()).ok_or(seen)
+}
+
+#[test]
+fn a_set_deleting_the_parent_it_creates_below_and_the_private_parent_take_turns() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for segments in SWAP_SEGMENTS {
+            for order in SWAPPED {
+                let fx = Fx::new(&node, Cfg { guard: GUARDED.guard, ..ATOMIC }, &tag);
+                if let Err(e) = swap_case(&fx, &fx, segments, order) {
+                    failures.push(format!("[{}/{segments} segments/{order:?}] {e}", node.name));
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
 // ---- no deadlock ---------------------------------------------------------------
 
 /// Guard: creations over crossing paths by several principals, and atomic write sets naming them in
@@ -993,7 +1109,15 @@ mod two_nodes {
     use axum::http::StatusCode;
 
     /// Two nodes on one database, under `case` with a fresh root; `None` without one.
-    fn on_two_nodes(mut case: impl FnMut(&Arc<Fx>, &Arc<Fx>, usize) -> Result<(), String>, cases: usize) {
+    fn on_two_nodes(case: impl FnMut(&Arc<Fx>, &Arc<Fx>, usize) -> Result<(), String>, cases: usize) {
+        on_two_nodes_under(GUARDED, case, cases);
+    }
+
+    fn on_two_nodes_under(
+        cfg: Cfg,
+        mut case: impl FnMut(&Arc<Fx>, &Arc<Fx>, usize) -> Result<(), String>,
+        cases: usize,
+    ) {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
             assert!(
                 std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
@@ -1010,8 +1134,8 @@ mod two_nodes {
         let mut failures = Vec::new();
         for i in 0..cases {
             let (chan, root) = (Chan::new(), format!("{prefix}x{i}"));
-            let first = Fx::on(one.store.clone(), one.coordinator.clone(), GUARDED, root.clone(), chan.clone(), true);
-            let second = Fx::on(two.store.clone(), two.coordinator.clone(), GUARDED, root, chan, false);
+            let first = Fx::on(one.store.clone(), one.coordinator.clone(), cfg, root.clone(), chan.clone(), true);
+            let second = Fx::on(two.store.clone(), two.coordinator.clone(), cfg, root, chan, false);
             if let Err(e) = case(&first, &second, i) {
                 failures.push(format!("[two nodes/{i}] {e}"));
             }
@@ -1047,6 +1171,19 @@ mod two_nodes {
         on_two_nodes(
             |child, parent, i| {
                 cases[i].run(child, parent, By::Verb(Kind::Json)).map_err(|e| format!("{:?}: {e}", cases[i]))
+            },
+            cases.len(),
+        );
+    }
+
+    #[test]
+    fn a_set_on_one_node_deleting_the_parent_it_creates_below_and_a_private_parent_on_another_take_turns() {
+        let cases: Vec<(usize, Swapped)> = SWAP_SEGMENTS.into_iter().flat_map(|s| SWAPPED.map(|o| (s, o))).collect();
+        on_two_nodes_under(
+            Cfg { guard: GUARDED.guard, ..ATOMIC },
+            |set, alice, i| {
+                let (segments, order) = cases[i];
+                swap_case(set, alice, segments, order).map_err(|e| format!("{segments} segments, {order:?}: {e}"))
             },
             cases.len(),
         );

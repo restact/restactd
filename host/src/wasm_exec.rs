@@ -3112,7 +3112,7 @@ fn persist_atomic(
     }
     match committed {
         Err(e) if delete_failed.get() => Err(e),
-        // The ancestor claim and the lost anchor (ADR-0209); a delete's own refusals are the arm above.
+        // The ancestor claim and a lost anchor or parent (ADR-0209); a delete's own refusals are the arm above.
         Err(e @ InvokeError::Refused { .. }) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),

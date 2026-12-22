@@ -2991,7 +2991,7 @@ impl ExecCtx {
             Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
             Err(e) if current.is_empty() || policy.allows_read(principal) => Err(e),
             Err(_) => Err(remove_bytes_absent_object()),
-            // The anchor is unused: a removal creates nothing, so it holds none (ADR-0209).
+            // The gate's anchor and parents are unused: a removal creates nothing, so it holds none (ADR-0209).
             Ok(_) => Ok(()),
         }
     }
