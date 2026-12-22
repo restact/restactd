@@ -181,6 +181,26 @@ matrix() {
   source_matrix "$p"
 }
 
+# preflight_host <desc> <status> <Host> <path>: the status of a CORS preflight sent with that Host, and whether CORS
+# answered it (a refused one carries the guard's answer, with no preflight fields).
+preflight_host() {
+  local d="$1" want="$2" host="$3" path="$4" out st methods=no
+  out="$(curl -gs -o /dev/null -D - -X OPTIONS -H 'Origin: http://a.example' -H 'Access-Control-Request-Method: PUT' -H "Host: $host" "$B$path" | tr -d '\r')"
+  st="$(printf '%s\n' "$out" | head -1 | awk '{print $2}')"
+  printf '%s\n' "$out" | grep -qi '^access-control-allow-methods:' && methods=yes
+  local answered=no; [ "$want" = 200 ] && answered=yes
+  if [ "$st" = "$want" ] && [ "$methods" = "$answered" ]; then ok "$d (HTTP $st)"; else bad "$d — wanted $want, answered by CORS: $answered; got $st, $methods"; fi
+}
+preflight_host_matrix() {
+  local p="$1"
+  say "[$p] CORS preflight under the Host guard"
+  preflight_host "[$p] preflight, forged Host -> 403" 403 evil.example /act
+  preflight_host "[$p] preflight, forged Host, missing path -> 403" 403 evil.example /act/no/such/object
+  preflight_host "[$p] preflight, forged Host, /mcp -> 403" 403 evil.example /mcp
+  preflight_host "[$p] preflight, malformed Host -> 400" 400 a@evil.example /act
+  preflight_host "[$p] preflight, allowed Host -> 200" 200 localhost /act
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is unavailable ($JS_RUNNER)"; exit 2; }; echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
@@ -208,6 +228,13 @@ case "$h" in *"access-control-allow-origin"*) ok "[inproc] the control preflight
 case "$h" in *"connection: close"*) bad "[inproc] a bodiless preflight carries Connection: close" ;; *) ok "[inproc] a bodiless preflight keeps its connection" ;; esac
 h="$(preflight 7 evil.example)"
 case "$h" in "http/1.1 403"*"connection: close"*) ok "[inproc] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[inproc] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
+stop_host
+
+start_host RESTACT_MCP=1 RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1
+preflight_host_matrix inproc
+stop_host
+start_host RESTACT_MCP=1 RESTACT_CORS_ALLOW_ORIGIN=http://a.example RESTACT_ISOLATION=process || exit 1
+preflight_host_matrix isolation
 stop_host
 
 say "[inproc] /mcp (RESTACT_MCP=1)"

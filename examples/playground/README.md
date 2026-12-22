@@ -42,8 +42,7 @@ RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160
 
 which admits the page at either loopback spelling of port 9160 and nothing else. If you override `PLAYGROUND_PORT`, set
 `RESTACT_CORS_ALLOW_ORIGIN` to the matching origins yourself (`make run` still presets 9160). Browse the origin you listed. For a host started
-another way, set the variable to the origin the page is served from (see `docs/configuration.md`). The host
-does not expose `Allow` to cross-origin pages, so the page never reads it.
+another way, set the variable to the origin the page is served from (see `docs/configuration.md`).
 
 `scripts/verb-contract-test.sh` pins this preset: a preflight, a deploy and an invoke from the page's origin
 succeed, and an unlisted origin is refused.

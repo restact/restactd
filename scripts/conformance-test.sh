@@ -129,10 +129,14 @@ HV_DEFAULT=; http_verbs_on && HV_DEFAULT=verb-http-handler,mcp-facet
 # The MCP facet rides along with the switch, so the facet's HTTP-verb checks run rather than skip (ADR-0161 D15).
 MCP_ON=; http_verbs_on && MCP_ON=RESTACT_MCP=1
 
+# Every host this script starts allows this origin, so CORE/CORS-01 runs on each backend instead of skipping.
+CORS_ORIGIN=http://conformance.example
+export RESTACT_CORS_ALLOW_ORIGIN="$CORS_ORIGIN"
+
 # One conformance run against the host `run_against` started: every fixture and token the suite
 # takes, plus any arguments (e.g. `--profile core`).
 conf() {
-  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+  RESTACT_CONFORMANCE_CORS_ORIGIN="$CORS_ORIGIN" RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
@@ -207,18 +211,25 @@ run_against() {
   local label="$1"; shift
   say "Backend: $label"
   start_host "$label" "$@"
-  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && [ -n "$FIX_COUNTER" ]; then
-    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
-    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && { [ -n "$FIX_COUNTER" ] || [ -f "$PYRUNNER" ]; }; then
     local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-full.XXXXXX")"
     conf >"$out" 2>&1
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     cat "$out"
     # restactd refuses a repeated single-value field; the check also accepts a combined read, so only this pins the host's 400.
-    if http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
+    if [ -n "$FIX_COUNTER" ] && http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
     fi
-    grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
+    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+    [ -z "$FIX_COUNTER" ] || grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # A Python guest row skips when the server's subset refuses its script; on this host that would hide a regression.
+    if [ -f "$PYRUNNER" ]; then
+      local skipped; skipped="$(grep -E '^ +SKIP OPT/PYG-' "$out")"
+      http_verbs_on || skipped="$(printf '%s' "$skipped" | grep -v "feature 'verb-http-handler' not advertised")"
+      [ -z "$skipped" ] || { echo "FAIL ($label): every OPT/PYG-* check must run with the Python runner present:"; echo "$skipped"; RC=1; }
+      grep -qE '^ +PASS OPT/PYG-' "$out" || { echo "FAIL ($label): no OPT/PYG-* check passed with the Python runner present"; RC=1; }
+    fi
     rm -f "$out"
   else
     conf
