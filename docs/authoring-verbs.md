@@ -246,7 +246,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
   an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
-  puts is discarded silently). See [ADR-0208](../spec/decisions/0208-verb-side-object-delete.md).
+  puts is discarded silently).
 - `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
   They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
@@ -722,7 +722,7 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   `input` is not a declared name: a function reads it as its input, an action's input is the body.
 - `request.apiRoot()` (Python `request.api_root()`, Rust `http::request::api_root()`) is the path of the API root as
   a client reaches it: the base URL's path prefix, then `/act`. It is `/act` on restactd, whose base URL has no
-  prefix (ADR-0163), and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
+  prefix, and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
   link that does not hard-code the root. The host offers it when discovery lists `request-api-root`, which it does
   with `verb-http-handler`.
 

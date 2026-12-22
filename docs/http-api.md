@@ -92,7 +92,7 @@ so larger input goes in the body. See [Request line and header limits](#request-
 A verb call takes `input` and nothing else unless the verb declared more. Any other name is refused `400`
 `invalid-input` before the verb runs, with `errors[0].source.parameter` naming the offender (the first of the
 request-only refusals, `access_token` and `_` names, else the first undeclared name in request order). This is a rule of the core, on every host, with no
-feature token and no switch ([ADR-0207](../spec/decisions/0207-declared-query-parameters.md)).
+feature token and no switch.
 
 | Name | Answer |
 |---|---|
@@ -109,7 +109,7 @@ request is authenticated; every other refusal comes after the execute, kind and 
 caller who may not run the verb gets the `403`, `404`, `405` or `429` it would get without the parameter, and learns
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
 delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. The bare
-object path (`GET /act/<obj>`) still drops an unlisted name until restactd#2255; a dispatched HTTP accessor reads
+object path (`GET /act/<obj>`) still drops an unlisted name; a dispatched HTTP accessor reads
 the names it declared.
 
 ### Run an action
