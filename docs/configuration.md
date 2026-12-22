@@ -318,6 +318,8 @@ and are announced on the next flush of **any** tenant, not only the one that dro
 - `restact.invoke`, `restact.worker` and `restact.auth` each name both an event target and a span.
   A directive selects the event target only, so `RESTACT_LOG=restact.invoke=debug` does not affect the
   span, and `RESTACT_LOG=restact.auth=off` silences the OIDC-rejection event but not the span.
+- The server never writes `rmcp`'s `trace` lines, even under `RESTACT_LOG=trace`. They print each `/mcp` message
+  whole, tool answers included, which can hold a failed verb's runtime text.
 - An explicit `RESTACT_LOG=info` also admits third-party session logs such as `rmcp`'s, and the level
   gates the `restact.sse` event (`debug`) and the `restact.worker` event (`warn`) as well as the
   `access` line.

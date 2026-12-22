@@ -109,8 +109,16 @@ operation never needs the test.
 
 ## Channel reach (consumer ADR-0052)
 
-HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line shows the message. MCP facet
-(`/mcp`): a separate change; until then it sends the fixed sentence only. `plugins/`: cheat-sheets updated.
+HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line shows the message. `plugins/`:
+cheat-sheets updated.
+
+MCP facet (`/mcp`): yes. A tool error is the HTTP problem object, in the structured content and repeated in the text
+item (the MCP draft, "Parity"), so D6 to D9 apply unchanged to the credential that authenticated the `POST`,
+delegation included. Every answer to a `POST` that authentication admits is `no-store`, member or not. A tool error has no place
+for `Retry-After`, so the `503` of D9 arrives without it. The MCP library (`rmcp`) prints each message at `trace`,
+answers included, so the host's stderr layer drops its `trace` lines whatever `RESTACT_LOG` says: a narrower rule
+than ADR-0100 D3's verbatim filter, for this one dependency. An embedder that installs its own subscriber filters
+those lines itself.
 
 ## Residual risk
 
