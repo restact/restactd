@@ -194,9 +194,18 @@ pub(crate) fn host_fault_detail(text: &str) -> &str {
     }
 }
 
-/// Logs a host fault's text.
+/// `text` as an operator's log line holds it: cut, with control and format characters escaped.
+pub(crate) fn log_safe(text: &str) -> String {
+    crate::egress::escape_for_audit(&bounded(text, TEXT_MAX_BYTES)).into_owned()
+}
+
+/// Logs a host fault's text. The ceiling refusal is left out: it is logged once per component where the
+/// component is refused, and would otherwise repeat on every call.
 pub(crate) fn log_host_fault(text: &str) {
-    let text = crate::egress::escape_for_audit(text);
+    if crate::wasm_exec::component_charge::is_ceiling_detail(text) {
+        return;
+    }
+    let text = log_safe(text);
     tracing::error!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "the host could not run a verb: {text}");
 }
 

@@ -246,6 +246,10 @@ const HOST_SIDE_CODES: &[&str] = &["route-error"];
 /// `application-error`. Only these fixed strings are ever returned,
 /// so no guest-chosen text can reach a stored record.
 pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
+    // The firing already logged it; mapping a host fault through the HTTP table would log it again.
+    if matches!(e, InvokeError::Trap(_)) {
+        return "trap";
+    }
     let (_, code, _detail) = invoke_error_parts(e);
     if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
         c
