@@ -10,6 +10,7 @@ use super::*;
 use crate::discovery::verb_meta_json;
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
+use crate::wasm_exec::Retry;
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
     check_produces_media, effective_produces, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
@@ -776,11 +777,10 @@ fn object_binding_gate_decide(
     }
 }
 
-/// A `503` a retry can clear. Lost or unloadable stored data needs an operator, so it gets no `Retry-After`.
-fn unavailable_problem(detail: String, route: &str) -> Response {
-    let lasting = detail == crate::wasm_exec::BLOB_MISSING_DETAIL || detail == crate::wasm_exec::UNLOADABLE_DETAIL;
+/// A `503`, with `Retry-After` when `retry` invites the caller to send the request again.
+fn unavailable_problem(detail: String, retry: Retry, route: &str) -> Response {
     let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, route);
-    if !lasting {
+    if retry == Retry::Invited {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     resp
@@ -789,7 +789,7 @@ fn unavailable_problem(detail: String, route: &str) -> Response {
 /// A gate's refusal; its `503` is a store or lock fault.
 fn refusal(status: StatusCode, code: &'static str, detail: String, route: &str) -> Response {
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        unavailable_problem(detail, route)
+        unavailable_problem(detail, Retry::Invited, route)
     } else {
         problem(status, code, detail, route)
     }
@@ -804,7 +804,7 @@ fn read_fault_problem(detail: &str, e: &std::io::Error, route: &str) -> Response
         target: crate::telemetry::facade::TARGET_MGMT,
         "a management request could not read '{route_esc}' from the store: {detail_esc}"
     );
-    unavailable_problem(detail.to_string(), route)
+    unavailable_problem(detail.to_string(), Retry::Invited, route)
 }
 
 /// The scheduler's refusals as HTTP answers: busy or a raced write is a retryable 503, a full per-caller queue
@@ -834,7 +834,7 @@ enum GateOrDeploy {
     Deploy(DeployError),
     /// The host is busy compiling: 503 with `Retry-After`.
     Busy(String),
-    /// A refusal by the engine, rendered by its own code.
+    /// A refusal by the engine or the verb section, rendered by its own code.
     Invoke(InvokeError),
     /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
     CountFailed(String),
@@ -897,7 +897,7 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
 /// (the coupled anchor, and `props:<pattern>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
 /// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
-/// `InvokeError::Unavailable` (callers answer 503, nothing written).
+/// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
 pub(crate) fn verb_section<R>(
     coord: &dyn crate::coordinator::Coordinator,
@@ -917,7 +917,7 @@ pub(crate) fn verb_section<R>(
             if let Some(e) = refresh {
                 e.refresh_held(route).map_err(|e| {
                     tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the route could not be re-read from the store: {e}");
-                    InvokeError::Unavailable(crate::wasm_exec::refresh_failure_detail(&e))
+                    crate::wasm_exec::refresh_failure(&e)
                 })?;
             }
         }
@@ -933,17 +933,10 @@ pub(crate) fn verb_section<R>(
         })
         .map_err(|e| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the verb section's lock could not be taken: {e:?}");
-            InvokeError::Unavailable("the verb section lock is unavailable; retry".to_string())
+            InvokeError::Busy { detail: "the verb section lock is unavailable; retry".to_string(), retry_after_secs: 1 }
         })?;
-    out.unwrap_or_else(|| Err(InvokeError::Unavailable("the verb section did not run".to_string())))
-}
-
-/// The 503 detail of a failed [`verb_section`].
-fn section_detail(e: InvokeError) -> String {
-    match e {
-        InvokeError::Unavailable(d) => d,
-        other => format!("the verb section failed: {other:?}"),
-    }
+    let did_not_run = || InvokeError::Busy { detail: "the verb section did not run".to_string(), retry_after_secs: 1 };
+    out.unwrap_or_else(|| Err(did_not_run()))
 }
 
 /// A strong comparison of an `If-Match` value against the current validator
@@ -1743,7 +1736,7 @@ async fn upload_module_inner(
         };
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
         let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
-            .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
+            .map_err(GateOrDeploy::Invoke)?;
         let (info, extras) = deployed?;
         // Advisory only, after the write committed and every lock is released.
         let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
@@ -1751,7 +1744,7 @@ async fn upload_module_inner(
         })
     })
     .await
-    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string()))));
+    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string(), Retry::Invited))));
     match result {
         Ok((info, advisory, extras)) => {
             // `imports` lists what the verb holds: its declared imports less each gated interface this
@@ -1809,8 +1802,10 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Gate { status, code, detail }) => refusal(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
-        Err(GateOrDeploy::Busy(m)) => unavailable_problem(m, &p.verb),
-        Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
+        Err(GateOrDeploy::Busy(m)) => unavailable_problem(m, Retry::Invited, &p.verb),
+        Err(GateOrDeploy::CountFailed(d)) => {
+            store_error_problem("count the owner's verbs", &d, Retry::Invited, &p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
@@ -1823,7 +1818,9 @@ async fn upload_module_inner(
             crate::wasm_exec::forbidden_interface_detail(&bad),
             &p.verb,
         ),
-        Err(GateOrDeploy::Deploy(DeployError::Io(e))) => store_error_problem("persist the module", &e, &p.verb),
+        Err(GateOrDeploy::Deploy(DeployError::Io(e, retry))) => {
+            store_error_problem("persist the module", &e, retry, &p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -1834,7 +1831,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
             crate::http_util::validation_timeout_problem(&p.verb)
         }
-        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => unavailable_problem(m, &p.verb),
+        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, &p.verb),
         Err(GateOrDeploy::Deploy(
             e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)),
         )) => scheduler_refusal(e, &p.verb),
@@ -2134,7 +2131,7 @@ fn property_op_inner(
     if state.coordinator.spans_nodes() {
         let unavailable = |e: std::io::Error| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
-            unavailable_problem(crate::wasm_exec::refresh_failure_detail(&e), route)
+            invoke_error_to_problem(route, crate::wasm_exec::refresh_failure(&e))
         };
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(e) => return unavailable(e),
@@ -2158,7 +2155,7 @@ fn property_op_inner(
         // (an ancestor or wildcard) was not re-read under the lock, so deciding on it could use a stale
         // copy: fail closed with a 503 rather than answer as for an absent verb.
         if exact_stored && state.exec.verb_registration_at(route).is_none() {
-            return unavailable_problem("the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), route);
+            return unavailable_problem("the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), Retry::Invited, route);
         }
         property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
     };
@@ -2171,7 +2168,7 @@ fn property_op_inner(
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
-        Err(e) => unavailable_problem(section_detail(e), route),
+        Err(e) => invoke_error_to_problem(route, e),
     }
 }
 
@@ -2408,7 +2405,9 @@ fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Opti
         Err(crate::quota::VerbCapRefusal::AtCap) => {
             Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
         }
-        Err(crate::quota::VerbCapRefusal::Store(d)) => Some(store_error_problem("count the owner's verbs", &d, route)),
+        Err(crate::quota::VerbCapRefusal::Store(d)) => {
+            Some(store_error_problem("count the owner's verbs", &d, Retry::Invited, route))
+        }
     }
 }
 
@@ -2718,7 +2717,7 @@ fn property_op_locked(
                     crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
-                Some(Err(DeployError::Io(e))) => store_error_problem("persist the module", &e, route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("persist the module", &e, retry, route),
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -2727,7 +2726,7 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
+                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -2780,7 +2779,8 @@ fn property_op_locked(
             }
             match state.exec.remove(route) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
-                Some(Err(e)) => store_error_problem("remove the verb", &e.to_string(), route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("remove the verb", &e, retry, route),
+                Some(Err(e)) => store_error_problem("remove the verb", &e.to_string(), Retry::Withheld, route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2845,7 +2845,7 @@ fn property_op_locked(
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::InvalidInput(m))) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
+                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -2857,13 +2857,9 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::Io(e))) => store_error_problem("update the policy", &e, route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("update the policy", &e, retry, route),
                 // Any other refusal is of the stored code itself, which a retry does not change.
-                Some(Err(e)) => {
-                    let mut resp = store_error_problem("update the policy", &e.to_string(), route);
-                    resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
-                    resp
-                }
+                Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), Retry::Withheld, route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2929,8 +2925,10 @@ fn property_op_locked(
                     no_content_with_etag(&tag)
                 }
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
-                Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), route),
+                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("update the properties", &e, retry, route),
+                // Any other refusal is of the stored record itself, which a retry does not change.
+                Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), Retry::Withheld, route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -3047,7 +3045,7 @@ fn property_op_locked(
                     crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
-                Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),
+                Some(Err(DeployError::Io(e, retry))) => store_error_problem("roll back", &e, retry, route),
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -3056,7 +3054,7 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
+                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -3113,14 +3111,14 @@ fn property_op_locked(
 /// verb", …) for that log line only — the caller-facing body is the SAME
 /// fixed string on every call site, so no context text can leak into it by
 /// accident.
-pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> Response {
+pub(crate) fn store_error_problem(context: &str, detail: &str, retry: Retry, route: &str) -> Response {
     let route_esc = crate::egress::escape_field(route);
     let detail_esc = crate::egress::escape_for_audit(detail);
     tracing::error!(
         target: crate::telemetry::facade::TARGET_MGMT,
         "the durable store refused to {context} for '{route_esc}': {detail_esc}"
     );
-    unavailable_problem("the durable store refused the write (see server log)".into(), route)
+    unavailable_problem("the durable store refused the write (see server log)".into(), retry, route)
 }
 
 /// Policy gate: None to proceed, or a ready 401/403 response.

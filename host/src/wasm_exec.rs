@@ -72,7 +72,7 @@ mod lifecycle;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::parse_max_component_functions;
 pub use lifecycle::StoreRole;
-pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail, UNLOADABLE_DETAIL};
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
 mod pre_cache;

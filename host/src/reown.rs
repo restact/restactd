@@ -16,7 +16,7 @@ use crate::coordinator::Coordinator;
 use crate::executors::ReownVerbOutcome;
 use crate::replay_floor::MarkSource;
 use crate::store::{DeploymentRecord, Store};
-use crate::wasm_exec::DeployError;
+use crate::wasm_exec::{DeployError, Retry};
 
 /// ADR-0111 D3's rule for `from` and `to`: no leading or trailing whitespace, not empty, no ASCII
 /// control character. `key` names the member in the reason text.
@@ -122,7 +122,12 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     let mut rec = match store.deployment(route) {
         Ok(Some(r)) => r,
         Ok(None) => return RecordMove::NotSelected,
-        Err(e) => return RecordMove::Refused(DeployError::Io(format!("could not read the deployment record: {e}"))),
+        Err(e) => {
+            return RecordMove::Refused(DeployError::Io(
+                format!("could not read the deployment record: {e}"),
+                Retry::of(&e),
+            ))
+        }
     };
     if rec.owner != from {
         return RecordMove::NotSelected;
@@ -131,8 +136,10 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     // leave the store and a registry disagreeing.
     let blob = match crate::store::read_blob(store, &rec.sha256, crate::store::BlobClass::Component) {
         Ok(Some(b)) => b,
-        Ok(None) => return RecordMove::Refused(DeployError::Io("code blob missing".into())),
-        Err(e) => return RecordMove::Refused(DeployError::Io(format!("could not read the code blob: {e}"))),
+        Ok(None) => return RecordMove::Refused(DeployError::Io("code blob missing".into(), Retry::Withheld)),
+        Err(e) => {
+            return RecordMove::Refused(DeployError::Io(format!("could not read the code blob: {e}"), Retry::of(&e)))
+        }
     };
     let outcome = ReownVerbOutcome::for_record(&rec);
     rec.owner = to.to_string();
@@ -147,7 +154,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
     // commit and then error, e.g. a lost COMMIT ack).
     if let Err(e) = store.put_deployment(&rec) {
-        return RecordMove::Uncertain(DeployError::Io(e.to_string()));
+        return RecordMove::Uncertain(DeployError::store(&e));
     }
     RecordMove::Moved { record: Box::new(rec), blob, outcome }
 }
@@ -319,7 +326,7 @@ pub(crate) fn run(
                 &rec.route,
                 || env.verbs.move_verb(&rec.route, &req.from, &req.to),
             )
-            .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
+            .map_err(|e| format!("verb '{}' lock unavailable: {e}", escape_field(&rec.route)))?;
             match moved {
                 None => continue,
                 Some(Ok(o)) => o,

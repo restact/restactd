@@ -243,24 +243,22 @@ pub(crate) trait Executor: Send + Sync {
     /// and the registry only. Required, so an executor cannot skip the check by omission.
     fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
-    /// The resolved verb's component bytes + content hash (`code` property).
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;
+    /// The resolved verb's component bytes + content hash (`code` property). `Err` is a store fault a retry
+    /// can clear; this and its two siblings have no default, so no executor reports a fault as absent.
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>>;
 
     /// The resolved verb's SOURCE representation — bytes, source hash, media
     /// type — for a source-language verb (ADR-0024); `None` for a wasm verb.
     /// Backs `GET …:verb/code` content negotiation on `Accept`.
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)>;
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>>;
 
-    /// [`Self::verb_code`] and its two siblings below, with `Err` for a store fault a retry can clear. An
-    /// executor over a fallible store overrides them.
-    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
-        Ok(self.verb_code(route))
+    #[cfg(test)]
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.try_verb_code(route).ok().flatten()
     }
-    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
-        Ok(self.verb_source(route))
-    }
-    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
-        Ok(self.verb_history(route))
+    #[cfg(test)]
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.try_verb_source(route).ok().flatten()
     }
 
     /// The resolved verb's descriptor (`meta` property).
@@ -382,7 +380,11 @@ pub(crate) trait Executor: Send + Sync {
     /// The full deployment record at EXACT `route` — current triple, owner,
     /// attribution, and the bounded history ring (ADR-0089 D3). Never blob
     /// bytes.
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord>;
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>>;
+    #[cfg(test)]
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        self.try_verb_history(route).ok().flatten()
+    }
 
     /// Roll `route` back to a prior deployment named by its full hash triple,
     /// which must currently appear in its history ring (ADR-0089 D4). See

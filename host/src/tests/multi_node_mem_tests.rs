@@ -1247,6 +1247,13 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
     assert_eq!(row_json(&a, route), before, "the refused write changed the row");
     assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
+
+    // A redeploy takes the same section: the same lasting refusal.
+    let uri = format!("/act/modules?verb={route}");
+    let (s, h, body) = send_full(&b.st, "bob", "POST", &uri, Some("application/wasm"), &[], comp(2));
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's redeploy against a row that cannot load: {body}");
+    assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
 }
 
 /// Capture every tracing event on this thread until the guard drops.

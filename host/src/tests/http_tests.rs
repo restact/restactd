@@ -32021,6 +32021,23 @@ async fn management_write_retry_after_cases() {
         assert_retryable("props lock", &put().await);
     }
 
+    async fn an_upload_whose_anchor_lock_cannot_be_taken_says_retry() {
+        let (_fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Strict);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let inner = InProcessCoordinator::new(st.store.clone()).expect("coordinator");
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.coordinator = Arc::new(crate::tests::dropped_write_tests::LockFailCoordinator(inner, mode.clone()));
+        let st = Arc::new(st);
+        let (s, _, b) = call(&st, "PUT", "/act/f/up", &alice, &[("content-type", "application/json")], b"{}").await;
+        assert!(s.is_success(), "{b}");
+        let ct = [("content-type", "application/wasm")];
+        let (wasm_1, wasm_2) = (version(1), version(2));
+        let upload = |v| call(&st, "POST", "/act/modules?verb=f/up:v", &alice, &ct, v);
+        assert_eq!(upload(&wasm_1).await.0, StatusCode::CREATED, "healthy control");
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_retryable("upload lock", &upload(&wasm_2).await);
+    }
+
     async fn a_policy_write_refused_for_the_stored_code_says_no_retry() {
         let (_fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
         // The function's declared callee becomes an action afterwards, so rebuilding the function is refused.
@@ -32030,8 +32047,77 @@ async fn management_write_retry_after_cases() {
         assert_lasting("call graph", StatusCode::SERVICE_UNAVAILABLE, &r);
     }
 
+    async fn a_props_write_over_code_that_cannot_be_indexed_says_no_retry() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f/o:core", &alice, &version(1)).await;
+        let put = || call(&st, "PUT", "/act/f/o:core/props", &alice, &[], br#"{"dataProperties":[]}"#);
+        let r = put().await;
+        assert!(r.0.is_success(), "healthy control: {}", r.2);
+        fs.fail_put_deployment();
+        assert_retryable("props store write", &put().await);
+        fs.heal();
+        // The record now names a retired core module: it reads back and can never be indexed.
+        let core = b"\0asm\x01\0\0\0".to_vec();
+        let sha = crate::store::sha256_hex(&core);
+        fs.put_blob(&sha, &core).expect("put blob");
+        let mut rec = fs.deployment("f/o:core").expect("read").expect("stored");
+        rec.sha256 = sha;
+        fs.put_deployment(&rec).expect("put record");
+        assert_lasting("unindexable code", StatusCode::SERVICE_UNAVAILABLE, &put().await);
+    }
+
+    async fn a_write_refused_for_a_damaged_manifest_says_no_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+        let st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        stub_runner(&exec);
+        deploy_demo_as(&st, "verb=f/o:dmg", &alice, &version(1)).await;
+        assert_eq!(put_code_as(&st, "/act/f/o:dmg/code", &alice, &version(2)).await, StatusCode::NO_CONTENT);
+        let back = serde_json::json!({ "sha256": crate::store::sha256_hex(&version(1)) }).to_string();
+        let wasm: &[(&str, &str)] = &[("content-type", "application/wasm")];
+        let js: &[(&str, &str)] = &[("content-type", "text/javascript")];
+        let (v2, v3) = (version(2), version(3));
+        type Write<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
+        let writes: [Write; 7] = [
+            ("upload", "POST", "/act/modules?verb=f:dmgnew", wasm, &v3),
+            ("source upload", "POST", "/act/modules?verb=f:dmgjs&kind=action&lang=text/javascript", js, b"// one"),
+            ("code replace", "PUT", "/act/f/o:dmg/code", wasm, &v3),
+            ("policy write", "PUT", "/act/f/o:dmg/policy", &[], br#"{"execute":"public"}"#),
+            ("rollback", "POST", "/act/f/o:dmg/rollback", &[], back.as_bytes()),
+            ("props write", "PUT", "/act/f/o:dmg/props", &[], br#"{"dataProperties":[]}"#),
+            ("delete", "DELETE", "/act/f/o:dmg/code", &[], &v2),
+        ];
+        let manifest = dir.path().join("deployments.json");
+        let healthy = std::fs::read(&manifest).expect("manifest");
+        std::fs::write(&manifest, b"not json at all").expect("damage the manifest");
+        let mut wrong = Vec::new();
+        for (what, method, uri, headers, body) in writes {
+            let (s, h, detail) = call(&st, method, uri, &alice, headers, body).await;
+            let retry = h.get("retry-after");
+            if s != StatusCode::SERVICE_UNAVAILABLE
+                || retry.is_some()
+                || !detail.contains("the durable store refused the write")
+            {
+                wrong.push(format!("{what}: {s} {retry:?} {detail}"));
+            }
+        }
+        assert!(wrong.is_empty(), "every write is a lasting 503: {wrong:#?}");
+        assert_eq!(std::fs::read(&manifest).expect("manifest"), b"not json at all", "nothing was overwritten");
+        // Control: the same writes land once the manifest is restored.
+        std::fs::write(&manifest, healthy).expect("restore the manifest");
+        for (what, method, uri, headers, body) in writes {
+            let r = call(&st, method, uri, &alice, headers, body).await;
+            assert!(r.0.is_success(), "{what} on the restored manifest: {} {}", r.0, r.2);
+        }
+    }
+
     crate::tests::test_support::run_async_cases!(
+        a_props_write_over_code_that_cannot_be_indexed_says_no_retry,
+        a_write_refused_for_a_damaged_manifest_says_no_retry,
         a_lock_that_cannot_be_taken_says_retry,
+        an_upload_whose_anchor_lock_cannot_be_taken_says_retry,
         a_policy_write_refused_for_the_stored_code_says_no_retry,
         a_record_read_fault_on_a_write_says_retry,
         a_policy_write_tells_a_read_fault_from_lost_source,

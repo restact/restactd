@@ -769,6 +769,7 @@ impl WasmtimeExecutor {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
                 return Err(DeployError::Unavailable(
                     "the verb's record could not be read from the store; retry".into(),
+                    Retry::Invited,
                 ));
             }
         };
@@ -849,10 +850,10 @@ impl WasmtimeExecutor {
         }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
-            self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+            self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
         }
         crate::http_verb::stamp_record(&mut rec);
-        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_deployment(&rec).map_err(|e| DeployError::store(&e))?;
 
         // We linked the component to validate it; warm the lazy pre-cache with the result so
         // the first invocation after deploy doesn't recompile (PERF-C2).
@@ -1156,7 +1157,7 @@ impl WasmtimeExecutor {
         // Store the source (content-addressed) only once the record is accepted; the
         // executable is the shared runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::store(&e))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -1172,6 +1173,7 @@ impl WasmtimeExecutor {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
                 return Err(DeployError::Unavailable(
                     "the verb's record could not be read from the store; retry".into(),
+                    Retry::Invited,
                 ));
             }
         };
@@ -1251,7 +1253,7 @@ impl WasmtimeExecutor {
         }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         crate::http_verb::stamp_record(&mut rec);
-        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_deployment(&rec).map_err(|e| DeployError::store(&e))?;
 
         let (object_path, verb) = split_route(route);
         let gone = self.ctx.registry.insert(
@@ -1341,7 +1343,7 @@ impl WasmtimeExecutor {
         let imports = match known {
             Some(imports) => {
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
-                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
                 // Already pinned (a reset keeps pins): the pin gains this language.
                 if let Some(pre) = self.ctx.cached(&sha256) {
                     self.ctx.pin_loaded(&sha256, pre, 0, media_type);
@@ -1355,7 +1357,7 @@ impl WasmtimeExecutor {
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.
                 let pre = self.link_check(&component, &imports)?;
-                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
                 if let Some(pre) = pre {
                     self.ctx.pin_loaded(&sha256, pre, charge, media_type);
                 }
