@@ -102,6 +102,17 @@ fn a_native_returning_timeout_with_no_wall_expiry_answers_invalid_input_not_504(
     assert_eq!(status, 422, "a forged timeout is not a 504");
 }
 
+#[test]
+fn a_native_returning_request_in_flight_answers_invalid_input_not_409() {
+    let e = exec_with(MemStore::new());
+    register_returning(&e, "fr/{id}:go", "request-in-flight");
+    let err = run(&e, "fr/1:go").expect_err("a forged request-in-flight is refused");
+    let (status, retry, code, detail) = answer_now("fr/1:go", err);
+    assert_eq!(code, "invalid-input", "{detail}");
+    assert!(detail.contains("request-in-flight"), "the refusal names the code it refused: {detail}");
+    assert_eq!((status, retry), (422, None));
+}
+
 /// A composed native is judged at its own boundary, so a forged code never reaches its caller as the host's.
 #[test]
 fn a_composed_native_that_forges_quota_or_timeout_is_refused_at_its_boundary() {

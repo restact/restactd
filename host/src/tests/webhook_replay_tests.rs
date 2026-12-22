@@ -779,7 +779,7 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
     assert!(state.webhook_accept(&id(1), &t), "the identity is accepted in memory");
     assert_eq!(
         state.webhook_claim(&id(3), &owner(0), ret),
-        WebhookClaim::Full(FullScope::Host),
+        WebhookClaim::Unavailable,
         "a new identity is refused while the log is unwritable"
     );
     assert_eq!(
@@ -798,6 +798,17 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
         WebhookClaim::Accepted,
         "the recovered log holds the identity accepted during the fault"
     );
+}
+
+/// With no random bytes there is no holder token, so the claim is refused as unavailable and records nothing.
+fn a_failed_random_source_refuses_the_claim_as_unavailable() {
+    let g = InProcessSharedState::with_replay(cfg(100, None), ManualClock::new());
+    let ret = Retention::Until(T0 + 600);
+    crate::webhook_replay::RANDOM_DOWN.set(true);
+    let refused = g.webhook_claim(&id(1), &owner(0), ret);
+    crate::webhook_replay::RANDOM_DOWN.set(false);
+    assert_eq!(refused, WebhookClaim::Unavailable);
+    token_of(g.webhook_claim(&id(1), &owner(0), ret), "nothing was recorded");
 }
 
 /// An identity accepted while `state/` is being copied is in the snapshot's log, because the log is
@@ -845,6 +856,7 @@ fn fs_replay_guard_recovery_and_checkpoint_cases() {
         fs_wipe_all_leaves_the_log_in_place_and_appendable,
         fs_opening_the_store_leaves_the_log_and_a_tmp_alone,
         fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds,
+        a_failed_random_source_refuses_the_claim_as_unavailable,
         fs_a_live_checkpoint_copies_the_log_after_state,
     );
 }

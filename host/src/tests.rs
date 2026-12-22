@@ -379,6 +379,7 @@ pub(crate) mod declared_grants_1947_tests;
 // An omitted grant flag: what it grants, what a replacement keeps, what the deploy answer says (ADR-0205).
 #[cfg(test)]
 mod explicit_allow_2252_tests;
+mod request_in_flight_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
