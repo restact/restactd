@@ -563,3 +563,65 @@ fn a_runtime_failure_prints_no_runtime_text() {
         }
     }
 }
+
+/// The line an operator reads for `needle`: it holds the runtime's text, on one line, cut, with no
+/// character that could reorder or split it.
+#[track_caller]
+fn assert_operator_line(logs: &CaptureLayer, needle: &str) {
+    let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    let failed: Vec<&String> = lines.iter().filter(|l| l.contains(needle)).collect();
+    assert_eq!(failed.len(), 1, "one line for one failure: {lines:?}");
+    let line = failed[0];
+    assert!(line.contains(MARK) && line.contains("forged-second-line"), "the runtime's text is missing: {line}");
+    assert!(!line.contains('\n') && !line.contains('\u{202e}'), "unescaped: {line:?}");
+    assert!(line.len() <= 4096 + 512, "an unbounded log line of {} bytes", line.len());
+}
+
+/// A script that throws a long text with a line break and a reordering character in it.
+fn throwing_hostile_text() -> String {
+    format!("function invoke(i){{ throw new Error('{MARK}\\nforged-second-line\\u{{202e}}' + 'x'.repeat(20000)); }}")
+}
+
+/// A firing's verb runs in a worker, so the parent writes its line from what the reply carries.
+#[tokio::test]
+async fn an_isolating_host_logs_a_failed_firings_runtime_text() {
+    use tracing_subscriber::layer::SubscriberExt;
+    if js_runner().is_none() {
+        return;
+    }
+    let Some((st, _dir)) = isolated_state() else { return };
+    let alice = token("alice");
+    let route = format!("{}:run", ns());
+    deploy_js(&st, &alice, &route, "", &throwing_hostile_text()).await;
+    let body = json!({"target": route, "intervalSeconds": 10});
+    let made = stock(&st, "POST", "/act/schedules", Some(&alice), &[], Some(body)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "setup: {}", made.text);
+
+    let logs = CaptureLayer::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs();
+    assert_eq!(crate::registrations::fire_due_schedules(&st, now + 3600).await, 1, "setup: it fired");
+    st.regs.firings_idle().await;
+    assert_operator_line(&logs, "firing failed");
+}
+
+/// A data-plane write's hook runs in the parent, which writes the line itself.
+#[tokio::test]
+async fn an_isolating_host_logs_a_failed_hooks_runtime_text() {
+    use tracing_subscriber::layer::SubscriberExt;
+    if js_runner().is_none() {
+        return;
+    }
+    let Some((st, _dir)) = isolated_state() else { return };
+    let alice = token("alice");
+    let n = ns();
+    deploy_js(&st, &alice, &format!("{n}/{{id}}:onCreate"), "", &throwing_hostile_text()).await;
+
+    let logs = CaptureLayer::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let put = stock(&st, "PUT", &format!("/act/{n}/1"), Some(&alice), &[], Some(json!({"k": 1}))).await;
+    assert!(put.status.is_success(), "setup: {}", put.text);
+    assert_operator_line(&logs, "[hook ");
+}
