@@ -9,17 +9,21 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::grants_tests::{backends, call, code, uniq};
 use crate::tests::secret_seal_tests::who;
 use crate::wasm_exec::WasmtimeExecutor;
 
+/// A token holding U+0000 as a JSON escape, which the text's own bytes do not show.
+const ESCAPED_NUL: &str = r#"{"read":["sub:a\u0000"]}"#;
+
 /// The refused policy texts, each with the part of the data plane's detail that names the fault.
-const REFUSED: [(&str, &str, &str); 7] = [
+const REFUSED: [(&str, &str, &str); 8] = [
+    ("escaped NUL", ESCAPED_NUL, "U+0000"),
     ("unknown member", r#"{"read":["owner"],"deny":["sub:x"]}"#, "unknown member 'deny'"),
     ("bad shape", r#"{"read":"public"}"#, "read/write/delete arrays"),
     ("not an object", r#""public""#, "read/write/delete arrays"),
     ("unknown matcher", r#"{"read":["everybody"]}"#, "unrecognized subject matcher"),
-    ("repeated member", r#"{"read":["owner"],"read":["public"]}"#, "read/write/delete arrays"),
+    ("repeated member", r#"{"read":["owner"],"read":["public"]}"#, "duplicate member name"),
     ("not JSON", "{not json", "read/write/delete arrays"),
     ("empty", "", "read/write/delete arrays"),
 ];
@@ -29,6 +33,7 @@ struct Rig {
     name: String,
     store: Arc<FaultStore>,
     exec: Arc<dyn Executor>,
+    state: Arc<crate::AppState>,
     route: crate::RouteExecutor,
     tag: String,
 }
@@ -49,7 +54,7 @@ fn each_rig(run: impl Fn(&Rig)) {
             };
             let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
             let route = crate::RouteExecutor::new(&state, Principal::anonymous());
-            run(&Rig { name: format!("{} process={process}", b.name), store, exec, route, tag });
+            run(&Rig { name: format!("{} process={process}", b.name), store, exec, state, route, tag });
         }
     }
 }
@@ -146,13 +151,29 @@ fn an_invalid_policy_is_refused_on_the_origin_and_conditional_writes() {
         let stale = crate::Preconditions::if_match_value("\"stale\"");
         let conditional = r.exec.object_put(&existing, &alice, bad(), Some(stale));
         let removals = BTreeSet::from(["note".to_string()]);
-        let mut set = bad();
-        set.remove("note");
-        let origin = r.exec.object_put_origin(&existing, &alice, set, removals, None, CreateOrigin::REQUEST);
+        let origin = r.exec.object_put_origin(&existing, &alice, bad(), removals, None, CreateOrigin::REQUEST);
         for (what, got) in [("If-Match", conditional), ("origin", origin)] {
             let e = got.expect_err(what);
             assert!(e.to_string().starts_with("invalid-input: "), "[{}] {what}: {e}", r.name);
         }
         assert_eq!(r.stored(&existing), before, "[{}]", r.name);
+    });
+}
+
+#[test]
+fn an_escaped_nul_is_refused_as_the_data_plane_refuses_it() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    each_rig(|r| {
+        let path = format!("{}/nul", r.tag);
+        let body =
+            serde_json::json!({ "$policy": serde_json::from_str::<serde_json::Value>(ESCAPED_NUL).expect("json") });
+        let put = rt.block_on(call(&r.state, "PUT", &format!("/act/{path}"), None, Some(body)));
+        assert_eq!((put.status.as_u16(), code(&put)), (400, "invalid-input"), "[{}] {}", r.name, put.text);
+        let route = r.route.object_put(&path, &who("alice"), policy(ESCAPED_NUL)).expect_err("the route");
+        assert_eq!(route.code, code(&put), "[{}] {route:?}", r.name);
+        for detail in [put.text.as_str(), route.message.as_str()] {
+            assert!(detail.contains("U+0000 is not allowed"), "[{}] {detail}", r.name);
+        }
+        assert!(r.stored(&path).is_empty(), "[{}]", r.name);
     });
 }

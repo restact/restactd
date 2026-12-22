@@ -1,9 +1,11 @@
 //! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
+//! The write core shares the `$policy` rule, so every writer through it meets it.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
 //! quotas, preconditions and the binding gate's HTTP mapping. The constructor reads the environment (the
-//! per-verb ceilings), so this file is server-only (`SERVER_ONLY_SOURCES`).
+//! per-verb ceilings), so this file is in `SERVER_ONLY_SOURCES`: a worker reaches only the `$policy` text
+//! check, through its write core, and that reads no variable.
 
 use crate::*;
 
@@ -272,12 +274,10 @@ fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
     Ok(serde_json::to_string(&rec).unwrap_or_default())
 }
 
-/// [`canonical_policy`] for the write core, which is handed JSON text.
+/// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a
+/// repeated member or a U+0000 is refused as on the data plane.
 pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
-    let canonical = canonical_policy(&serde_json::from_str(text).map_err(policy_shape_refusal)?)?;
-    // A repeated member folds away in a `Value` but not on the read side, so parse the record from the text too.
-    serde_json::from_str::<store::ObjectPolicyRecord>(text).map_err(policy_shape_refusal)?;
-    Ok(canonical)
+    canonical_policy(&crate::strict_json::from_slice(text.as_bytes()).map_err(policy_shape_refusal)?)
 }
 
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
