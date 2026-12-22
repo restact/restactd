@@ -114,6 +114,16 @@ impl Coordinator for Tap {
         self.inner.spans_nodes()
     }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        self.with_locks_shared(keys, &[], body)
+    }
+    fn with_locks_shared(
+        &self,
+        exclusive: &[&str],
+        shared: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        let keys: Vec<&str> = exclusive.iter().chain(shared).copied().collect();
+        let keys = keys.as_slice();
         let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         self.log.lock().unwrap().push(owned.clone());
         self.chan.send(Ev::Asked(owned.clone()));
@@ -132,7 +142,7 @@ impl Coordinator for Tap {
             self.failed.fetch_add(1, Ordering::SeqCst);
             return Err(InvokeError::Trap("injected lock failure".into()));
         }
-        self.inner.with_locks(keys, &mut || {
+        self.inner.with_locks_shared(exclusive, shared, &mut || {
             self.held.lock().unwrap().extend(owned.iter().cloned());
             let r = body();
             let mut held = self.held.lock().unwrap();
@@ -443,6 +453,26 @@ impl Fx {
         }
     }
 
+    /// The wasm probe at `<root>/{id}:bin`, which calls `set-bytes-at` on the path its input names.
+    fn deploy_probe(&self, wasm: &[u8]) {
+        let q = format!("verb={}/{{id}}:bin&kind=action&exec=public&wall_ms=60000&object=allow", self.root);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/act/modules?{q}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(wasm.to_vec()))
+            .expect("request");
+        let status = run_async(async { crate::grants::test_router(&self.st).oneshot(req).await }).expect("response");
+        assert_eq!(status.status(), StatusCode::CREATED, "deploy obj-probe");
+    }
+
+    fn probe_set_bytes_at(&self, path: &str) -> Out {
+        let route = format!("{}:bin", self.p("drv"));
+        let input = format!("setbytesat {path} application/octet-stream bytes");
+        self.answer(self.http("POST", &route, Some(&self.alice), "text/plain", &input))
+    }
+
     fn created_events(&self, path: &str) -> usize {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         replay.iter().filter(|e| e.name == "onCreate").count()
@@ -611,6 +641,44 @@ fn a_creation_holding_the_anchor_refuses_its_delete() {
 #[test]
 fn a_creation_behind_the_anchors_delete_is_refused_and_stores_nothing() {
     matrix(delete_holds_first);
+}
+
+/// The one binary write a guest makes on its own path: a conditional-level `set-bytes-at`.
+#[test]
+fn a_verbs_set_bytes_at_takes_turns_with_the_anchors_delete() {
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+    let Ok(wasm) = std::fs::read(probe) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+        return;
+    };
+    let tag = tag();
+    let mut failures = Vec::new();
+    for node in nodes(&tag) {
+        for write_holds in [true, false] {
+            let fx = Fx::new(&node, CFG, &tag);
+            fx.deploy_probe(&wasm);
+            let (a, c) = (fx.p("a"), fx.p("a/kid"));
+            fx.anchor(&a);
+            let target = c.clone();
+            let write = move |fx: &Fx| fx.probe_set_bytes_at(&target);
+            let outcome = if write_holds {
+                let r = write_first(&fx, &fx, &c, &a, write);
+                check_write_first(&fx, &r, &a, &c)
+            } else {
+                let r = delete_first(&fx, &fx, &a, write);
+                if r.delete != Out::Stored || fx.exists(&c) {
+                    Err(format!("delete: {:?}; child stored: {}", r.delete, fx.exists(&c)))
+                } else {
+                    lost(&r.write, &fx.root)
+                }
+            };
+            if let Err(e) = outcome {
+                failures.push(format!("[{}/write holds {write_holds}] {e}", node.name));
+            }
+        }
+    }
+    report(failures);
 }
 
 // ---- clearing a $policy and un-marking a nested anchor ------------------------

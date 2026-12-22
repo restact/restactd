@@ -2109,7 +2109,7 @@ impl ExecCtx {
     /// takes it) and fires the lifecycle hooks after releasing it. Returns whether the
     /// write created the object (no stored data before it).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn write_object_props_held(
+    fn write_object_props_held(
         &self,
         object_path: &str,
         principal: &Principal,
@@ -2121,6 +2121,7 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
         check_only: bool,
+        hold: &mut GovernorHold<'_>,
     ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
@@ -2189,7 +2190,8 @@ impl ExecCtx {
         // (self-anchoring). No-op when governed-tree-admitted / gate off /
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
-        self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
+        let gate_anchor =
+            self.creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
         // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
         // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
@@ -2334,6 +2336,14 @@ impl ExecCtx {
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string().into());
         }
         check_object_size(&fresh)?;
+        // ADR-0209: after every authorization and size check, and before the admission, the stamps and
+        // the store write, so a pass that stops here leaves nothing behind.
+        if !check_only && self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy")) {
+            let anchor = if was_created { gate_anchor } else { self.marked_anchor_path(object_path)? };
+            if !hold.admit(object_path, anchor.as_deref(), caller)? {
+                return Ok((was_created, false));
+            }
+        }
         // The ancestor-creation guard: after every authorization and size check, before commit.
         self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
         // ADR-0173 D7: the anonymous `set-subject` stops after the last check, before anything is staged.
@@ -2494,7 +2504,7 @@ impl ExecCtx {
         // PostgreSQL backend — so two nodes incrementing one object can't lose an
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
-        self.coordinator.with_locks(&[object_path], &mut || {
+        self.with_governed_locks(&[object_path], &mut |hold| {
             (was_created, wrote) = self.write_object_props_held(
                 object_path,
                 principal,
@@ -2506,13 +2516,14 @@ impl ExecCtx {
                 origin,
                 pending,
                 check_only,
+                hold,
             )?;
             if wrote {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
             Ok(())
         })?;
-        // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
+        // The lock is released (with_governor_hold returned) BEFORE firing hooks: a hook may
         // write this same object via `object.set`/`set-at`, which re-acquires the
         // lock (a non-reentrant std mutex) — holding it across the synchronous hook
         // would self-deadlock.
@@ -2613,14 +2624,14 @@ impl ExecCtx {
         pending: u64,
         blob_len: u64,
         inflight: InflightOf<'_>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<Option<String>, InvokeError> {
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
         // ADR-0085): a first write under a marked anchor needs the anchor's
         // `write` policy. A binary write can never carry `$policy` (it has no
         // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
         // branch is structurally unavailable here. No-op when governed-tree-
         // admitted / gate off / already owned.
-        self.check_creation_gate(path, current, principal, false)?;
+        let anchor = self.creation_gate_anchor(path, current, principal, false)?;
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
@@ -2676,7 +2687,8 @@ impl ExecCtx {
         // `$policy` at all, so an object born under the declared connector
         // prefix this way can never be born governed and is refused. After
         // the two gates above, for the same reasons as the JSON path.
-        self.connector_birth_check(path, current.is_empty())
+        self.connector_birth_check(path, current.is_empty())?;
+        Ok(anchor)
     }
 
     /// The advisory storage check (ADR-0152 D4) for a binary write of `len` bytes over `current`: refuse
@@ -2764,15 +2776,20 @@ impl ExecCtx {
         let mut created = false;
         let actor = crate::delegation::request_actor();
         let pin = crate::store::BlobPin::new_tree();
-        let written = self.coordinator.with_locks(&[path], &mut || {
+        let written = self.with_governed_locks(&[path], &mut |hold| {
             let mut attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
-            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, bytes.len() as u64, inflight)?;
+            let len = bytes.len() as u64;
+            let anchor = self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, len, inflight)?;
+            // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
+            if self.newly_governed(created, None, None) && !hold.admit(path, anchor.as_deref(), principal.label())? {
+                return Ok(());
+            }
             // The ancestor-creation guard, before the blob lands.
             self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
             // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
-            self.check_blob_storage(path, principal, &attrs, bytes.len() as u64, inflight)?;
+            self.check_blob_storage(path, principal, &attrs, len, inflight)?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -4135,8 +4152,8 @@ impl ExecCtx {
     /// Returns `None` — never walks — when the feature is disabled, so the whole
     /// resolver collapses to today's per-object behavior. `get_attrs` reads are
     /// lock-free point-in-time snapshots (no store lock is held across the walk),
-    /// preserving the deadlock-safety rule; an anchor changing concurrently is a
-    /// benign TOCTOU, identical in kind to a single-object `$policy` read today.
+    /// preserving the deadlock-safety rule. A read decides on what was stored when it
+    /// looked; a write that makes an object newly governed also holds the anchor (ADR-0209).
     ///
     /// **Fails closed (restact#205).** A store error reading ANY ancestor record,
     /// or an ancestor `$policy` that is present but malformed, is surfaced as `Err`,
@@ -4330,7 +4347,7 @@ impl ExecCtx {
     /// The refusal a gate returns when [`nearest_marked_anchor`](Self::nearest_marked_anchor)
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
-    fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
+    pub(super) fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
         emit_fault_record(format!(
             "policy anchor walk failed closed for '{}': {e}",
             crate::egress::escape_field(object_path)
@@ -4774,10 +4791,22 @@ impl ExecCtx {
         principal: &Principal,
         incoming_has_policy: bool,
     ) -> std::result::Result<(), InvokeError> {
+        self.creation_gate_anchor(object_path, current, principal, incoming_has_policy).map(drop)
+    }
+
+    /// [`check_creation_gate`](Self::check_creation_gate), answering the marked anchor it decided
+    /// against: `None` for an owned object, which it does not walk, and where no anchor governs.
+    pub(crate) fn creation_gate_anchor(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        incoming_has_policy: bool,
+    ) -> std::result::Result<Option<String>, InvokeError> {
         // Only a genuine first write (no owner yet) is creation; an owned object's
         // writes are gated by the ordinary write path. `$owner` present ⇒ exists.
         if current.contains_key("$owner") {
-            return Ok(());
+            return Ok(None);
         }
         let anchor = self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
         let Some((anchor, a_attrs)) = anchor else {
@@ -4789,13 +4818,13 @@ impl ExecCtx {
                      '$policy' in the creating write"
                 )));
             }
-            return Ok(());
+            return Ok(None);
         };
         // ADR-0136 D6: a non-string anchor `$owner` matches no caller (never "anonymous").
         let owner = acl_owner_of(&a_attrs, None);
         let policy = crate::store::object_policy_from_attrs(&a_attrs);
         if policy.allows_write_ctx(principal, &owner, Some(&a_attrs)) {
-            return Ok(());
+            return Ok(Some(anchor));
         }
         // Denied. Mirror the read gate's oracle-avoidance: if the writer also may
         // not READ under the anchor, return NotFound (indistinguishable from an
