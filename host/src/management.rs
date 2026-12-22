@@ -2014,13 +2014,29 @@ pub(crate) fn may_replace_code(
     code_sha: &str,
     lent: bool,
 ) -> bool {
+    may_replace_code_in(state, principal, delegation, route, code_sha, lent, &mut Default::default())
+}
+
+/// [`may_replace_code`] for one of several failures read together: `refreshed` holds the routes whose
+/// definitions this read has already re-read, with whether that worked, so each is re-read at most once.
+pub(crate) fn may_replace_code_in(
+    state: &AppState,
+    principal: &Principal,
+    delegation: &Option<crate::delegation::Delegation>,
+    route: &str,
+    code_sha: &str,
+    lent: bool,
+    refreshed: &mut std::collections::HashMap<String, bool>,
+) -> bool {
     // A longer route does not cross from a worker, so it is withheld in-process too.
     if route.is_empty() || route.len() > crate::failure::ROUTE_MAX_BYTES || code_sha.is_empty() {
         return false;
     }
-    // What a `PUT :verb/code` from this credential meets before it reaches the verb.
+    // What a `PUT :verb/code` from this credential meets before it reaches the verb, and the lent rule's
+    // refusal of a delegate: none of it reads the store.
     let delegated = delegation.is_some();
-    if crate::sub_tokens::deny_unscoped(principal, route).is_some()
+    if (lent && delegated)
+        || crate::sub_tokens::deny_unscoped(principal, route).is_some()
         || crate::delegation::deny_change(delegation, &Method::PUT, route).is_some()
         || state.is_anonymous_under_auth(principal)
         || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
@@ -2028,15 +2044,28 @@ pub(crate) fn may_replace_code(
     {
         return false;
     }
+    // Replaced code may have another writer. Read first: a deleted or replaced verb costs no refresh.
+    let same_code = || {
+        matches!(
+            state.store.deployment(route),
+            Ok(Some(record)) if record.source_sha256.as_deref().unwrap_or(&record.sha256) == code_sha
+        )
+    };
+    if !same_code() {
+        return false;
+    }
+    let spans = state.coordinator.spans_nodes();
+    let mut refresh =
+        || *refreshed.entry(route.to_string()).or_insert_with(|| state.exec.refresh_definitions(route).is_ok());
     // A node that never loaded the verb reads it from the store, as a write there would.
-    let unloaded = state.coordinator.spans_nodes() && state.exec.verb_registration_at(route).is_none();
-    if unloaded && state.exec.refresh_definitions(route).is_err() {
+    let unloaded = spans && state.exec.verb_registration_at(route).is_none();
+    if unloaded && !refresh() {
         return false;
     }
     let admitted = || {
         let Some(policy) = state.exec.verb_policy(route) else { return false };
         // Lent authority read what its owner may read, which a `write` grant does not give (ADR-0196).
-        if lent && (delegated || !crate::policy::Subject::Owner.matches(principal, &policy.owner)) {
+        if lent && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
             return false;
         }
         state.exec.verb_info(route).is_some()
@@ -2050,15 +2079,11 @@ pub(crate) fn may_replace_code(
     if !admitted() {
         return false;
     }
-    // Another node may have narrowed the policy; only an admitted caller costs that read.
-    if state.coordinator.spans_nodes() && !unloaded && (state.exec.refresh_definitions(route).is_err() || !admitted()) {
-        return false;
+    if !spans {
+        return true;
     }
-    // Replaced code may have another writer.
-    matches!(
-        state.store.deployment(route),
-        Ok(Some(record)) if record.source_sha256.as_deref().unwrap_or(&record.sha256) == code_sha
-    )
+    // Another node may have narrowed the policy or replaced the code; only an admitted caller costs these reads.
+    refresh() && admitted() && same_code()
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),

@@ -14,7 +14,7 @@ use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
 use crate::failure::Failure;
 use crate::http_util::failed_verb_problem;
-use crate::management::may_replace_code;
+use crate::management::{may_replace_code, may_replace_code_in};
 use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
@@ -1788,14 +1788,16 @@ async fn operations_as_read(
     let permit = state.acquire_read(principal, instance).await?;
     let (st, principal) = (state.clone(), principal.clone());
     let admitted = run_blocking_read(permit, move || {
-        // Operations that failed in the same code on the same authority are tested once.
+        // Operations that failed in the same code on the same authority are tested once, and one route's
+        // definitions are re-read once however many of its versions are listed.
         let mut answers: std::collections::HashMap<(String, String, bool), bool> = Default::default();
+        let mut refreshed = Default::default();
         let mut admitted = untested;
         admitted.retain(|(_, failure, _)| {
             let (route, code_sha, lent) = failure.placed();
-            *answers
-                .entry((route.to_string(), code_sha.to_string(), lent))
-                .or_insert_with(|| may_replace_code(&st, &principal, &delegation, route, code_sha, lent))
+            *answers.entry((route.to_string(), code_sha.to_string(), lent)).or_insert_with(|| {
+                may_replace_code_in(&st, &principal, &delegation, route, code_sha, lent, &mut refreshed)
+            })
         });
         admitted
     })
@@ -1804,10 +1806,12 @@ async fn operations_as_read(
         tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, "operation read task failed: {join}");
         problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the operation read failed".to_string(), instance)
     })?;
-    let any = !admitted.is_empty();
+    let mut any = false;
     for (at, _, member) in admitted {
-        if let Some(operation) = read.get_mut(at) {
-            operation["error"]["restact_failure"] = member;
+        // A stored error that is not an object was not written by the host, so it takes no member.
+        if let Some(error) = read.get_mut(at).and_then(|op| op.get_mut("error")?.as_object_mut()) {
+            error.insert("restact_failure".into(), member);
+            any = true;
         }
     }
     Ok((read, any))
