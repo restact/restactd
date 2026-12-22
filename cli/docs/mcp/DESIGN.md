@@ -314,7 +314,7 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
 - **No `resources/subscribe`.** The host's `event-subscriptions` feature (SSE on a bare-object
   `GET` with `Accept: text/event-stream`) would map naturally onto MCP resource subscriptions, but
   that's deferred — M1 only wires the request/response half of the resources capability.
-- **`read_mask`/`filter` on `GET /act` (the `object-query` feature) aren't exposed.** MCP's
+- **`readMask`/`filter` on `GET /act` (the `object-query` feature) aren't exposed.** MCP's
   `resources/list` has no room for arbitrary query parameters either, so there's no obvious MCP
   surface to put them on yet; every listed resource is the bare `{uri, name, mimeType}` shape today.
 
