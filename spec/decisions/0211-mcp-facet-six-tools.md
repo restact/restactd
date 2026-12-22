@@ -55,7 +55,9 @@ asynchronous execution on its own, or if the facet starts to pass the field on. 
 **D6. The seal guard.** The facet neither lists nor calls `seal` at the mediated secrets mount, so a secret never
 travels as a tool argument. The guard is keyed on the configured mount and the verb name: `list_verbs` omits such
 entries, and either call tool refuses a resolved `<path>:seal` on the mount with a `403` `forbidden` tool error,
-before the wrong-kind answer and before the verb runs. Without a mount, and for `seal` elsewhere, nothing changes.
+before the wrong-kind answer and before the verb runs. It covers the mount's own depth only
+(`ws/{ws}/secrets/{name}:seal`). Without a mount, for a path below a mount object and for `seal` elsewhere, the call is
+an ordinary invocation.
 HTTP discovery is unchanged.
 
 **D7. Write scope and read-only grants.** `Restact-Write-Scope` is read on `call_function` and `call_action`; on any
