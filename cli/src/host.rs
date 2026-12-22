@@ -186,8 +186,8 @@ impl std::error::Error for RequestTimedOut {}
 /// balloon an error.
 pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
 
-/// The read bound where the answer may be a host problem with `restact_failure` (a verb call or an
-/// object read); a default host's largest is 84,907 bytes.
+/// The read bound of every JSON call on the shared path: a verb call or an object read may answer a
+/// host problem with `restact_failure`, and a default host's largest is 84,907 bytes.
 pub const FAILURE_BODY_CAP: usize = 128 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
