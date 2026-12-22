@@ -77,7 +77,8 @@ pub(crate) fn data_plane_op(
     body: Bytes,
     pre: Preconditions,
     content_type: Option<String>,
-    delegated: bool,
+    // No arm reads it: a delegated token's secret write is refused at `seal`.
+    _delegated: bool,
     origin: crate::ancestry_guard::CreateOrigin,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
@@ -300,7 +301,7 @@ pub(crate) fn data_plane_op(
                 );
             };
             // ADR-0087 D4/R1: on a mount path, `version` is mediation-owned and
-            // NEVER caller-writable — on every PUT, value-bearing or not.
+            // NEVER caller-writable — on every PUT, whatever else its body carries.
             // Checked before ANYTHING else on a mount path so a client can never
             // observe a partial merge of it.
             if mount_match && obj.contains_key("version") {
@@ -311,84 +312,17 @@ pub(crate) fn data_plane_op(
                     object_path,
                 );
             }
-            // ADR-0087 D4/R1: a body carrying `value` on a mount path is the
-            // mediated create/rotate — `value` forwards to the backend and is
-            // zeroized; it is NEVER merged into the ordinary per-key loop below
-            // (which would otherwise silently persist it as a plain string
-            // property, exactly the exposure this feature exists to remove). A
-            // body WITHOUT `value` on a mount path is an ordinary object write
-            // of non-reserved members (R1 — load-bearing: the grant flow's
-            // `$policy` PUT must keep working unchanged) and falls through to
-            // the loop below untouched.
-            if mount_match {
-                if let Some(value_v) = obj.get("value") {
-                    // ADR-0109 D13: a secret's value stays the user's to
-                    // type. A delegated PUT carrying a `value` on a mount path is
-                    // refused before anything reaches the backend; creating the
-                    // reference (metadata, no value) is allowed.
-                    if delegated {
-                        return crate::delegation::bound(object_path, "a delegated token may not write a secret value");
-                    }
-                    // R2/D6.3: the mediation never accepts caller-supplied
-                    // `$`-members alongside `value` — refused outright rather
-                    // than silently stripped, so a confused/malicious client
-                    // never sees a PARTIAL success (e.g. `value` rotated but
-                    // `$policy` silently dropped).
-                    if obj.keys().any(|k| crate::wasm_exec::props::is_reserved_property(k)) {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            "'$'- and '@'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
-                            object_path,
-                        );
-                    }
-                    let Some(value_str) = value_v.as_str() else {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            "'value' must be a string".into(),
-                            object_path,
-                        );
-                    };
-                    let mut other = std::collections::BTreeMap::new();
-                    for (k, v) in obj {
-                        if k == "value" {
-                            continue;
-                        }
-                        match v.as_str() {
-                            Some(s) => {
-                                other.insert(k.clone(), s.into());
-                            }
-                            None => {
-                                return problem(
-                                    StatusCode::BAD_REQUEST,
-                                    "invalid-input",
-                                    format!("property '{k}' must be a string value"),
-                                    object_path,
-                                )
-                            }
-                        }
-                    }
-                    let tenant = principal.label();
-                    if let Some(hit) = state.exec.quota_exceeded(tenant) {
-                        return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
-                    }
-                    let value_bytes = zeroize::Zeroizing::new(value_str.as_bytes().to_vec());
-                    return match state.exec.secret_mount_put_origin(
-                        object_path,
-                        principal,
-                        value_bytes,
-                        other,
-                        &pre,
-                        origin,
-                    ) {
-                        Ok(was_created) => {
-                            state.exec.quota_debit(tenant, 0);
-                            put_success(was_created)
-                        }
-                        Err(e) => write_error_to_problem(object_path, e),
-                    };
-                }
+            // ADR-0087 R1: a value enters a secrets mount through `seal` alone. Every other member is an ordinary object
+            // write (a grant's `$policy` among them).
+            if mount_match && obj.contains_key("value") {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!(
+                        "a secret value is not written with PUT on a secrets mount; send it to the 'seal' verb: POST /act/{object_path}:seal"
+                    ),
+                    object_path,
+                );
             }
             // Shared with every other write door (ADR-0193 D15).
             let Members { incoming, removals } = match check_members(obj, object_path) {

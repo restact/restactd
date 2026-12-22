@@ -3,6 +3,7 @@
 //! error statuses).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
@@ -325,11 +326,21 @@ impl Resp {
     }
 }
 
+/// `ureq::Agent::config_builder()` with the `ring` provider named: ureq is built without one (ADR-0133,
+/// no aws-lc-rs) and panics on `https` without it. Roots and verification stay at ureq's defaults.
+fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();
+    ureq::Agent::config_builder().tls_config(tls)
+}
+
 impl Client {
     pub fn new(base: String, token: Option<String>) -> Self {
         // 4xx/5xx are returned as a normal response, not an error. ureq 3 reads proxy
         // variables by default; ureq 2 never did.
-        let config = ureq::Agent::config_builder()
+        let config = agent_config()
             .http_status_as_error(false)
             // A redirect is handed back as sent: checks judge the status and Location a server answered with.
             .max_redirects(0)
@@ -552,12 +563,8 @@ impl Client {
         stop: impl Fn(&[SseFrame]) -> bool,
     ) -> Result<Vec<SseFrame>, String> {
         use std::io::Read;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .proxy(None)
-            .timeout_global(Some(deadline))
-            .build()
-            .into();
+        let agent: ureq::Agent =
+            agent_config().http_status_as_error(false).proxy(None).timeout_global(Some(deadline)).build().into();
         let mut all = vec![("accept", "text/event-stream")];
         all.extend_from_slice(headers);
         let req = self.request("GET", path, &all).body(()).map_err(|e| format!("transport: {e}"))?;
@@ -648,6 +655,50 @@ pub(crate) mod tests {
             }
         });
         (addr, seen)
+    }
+
+    /// A loopback TLS server whose certificate no root vouches for.
+    fn untrusted_tls() -> String {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("certificate");
+        // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
+            )
+            .expect("server config");
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { return };
+                let Ok(mut tls) = rustls::ServerConnection::new(config.clone()) else { return };
+                let _ = tls.complete_io(&mut sock);
+            }
+        });
+        format!("https://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn https_request_to_an_untrusted_certificate_is_a_certificate_error() {
+        let err = Client::new(untrusted_tls(), None)
+            .send("GET", "/.well-known/restact", &[], None)
+            .map(|r| r.status)
+            .expect_err("send");
+        assert!(err.contains("invalid peer certificate"), "{err}");
+    }
+
+    #[test]
+    fn https_stream_to_an_untrusted_certificate_is_a_certificate_error() {
+        let client = Client::new(untrusted_tls(), None);
+        let err = client.sse_frames("/act/x", &[], Duration::from_secs(10), || {}, |_| true).expect_err("sse_frames");
+        assert!(err.contains("invalid peer certificate"), "{err}");
     }
 
     #[test]

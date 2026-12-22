@@ -279,10 +279,11 @@ fn disambiguate_path_params(object_path: &str) -> (String, Vec<String>) {
 fn openapi_paths(
     state: &AppState,
     principal: &Principal,
+    delegated: bool,
 ) -> (serde_json::Map<String, serde_json::Value>, Vec<Component>) {
     let mut paths = serde_json::Map::new();
     let mut comps = Vec::new();
-    for vi in crate::discovery::visible_descriptors(state, principal) {
+    for vi in crate::discovery::listed_descriptors(state, principal, delegated) {
         let method = method_for_kind(vi.kind);
         let descriptor = crate::discovery::verb_descriptor_json(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
@@ -300,9 +301,9 @@ fn openapi_paths(
 /// the MERGE of that base with the live generated parts (ADR-0055,
 /// [`merge_openapi_base`]) when `RESTACT_OPENAPI_SPEC` loaded one onto
 /// [`AppState::openapi_base`].
-pub(crate) fn openapi_document(state: &AppState, principal: &Principal) -> serde_json::Value {
+pub(crate) fn openapi_document(state: &AppState, principal: &Principal, delegated: bool) -> serde_json::Value {
     let live_x_restact = crate::discovery::service_config_json(state);
-    let (generated_paths, comps) = openapi_paths(state, principal);
+    let (generated_paths, comps) = openapi_paths(state, principal, delegated);
     let mut doc = match &state.openapi_base {
         Some(base) => merge_openapi_base(base, live_x_restact, &generated_paths),
         None => serde_json::json!({
@@ -451,17 +452,18 @@ fn body_etag(body: &[u8]) -> String {
 pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     use crate::discovery::with_identity_headers;
     // ADR-0139 D2: authenticated like any other request; a failed credential is the helper's `401`.
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
-        Ok((p, _delegation)) => p,
+    let (principal, delegation) = match crate::authenticate_in_span(&state, &headers).await {
+        Ok(v) => v,
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
+    let delegated = delegation.is_some();
     let authenticated = principal.subject.is_some();
     let permit = match state.acquire_read(&principal, "").await {
         Ok(p) => p,
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
     let (st, pr) = (state.clone(), principal.clone());
-    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr)).await {
+    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr, delegated)).await {
         Ok(d) => d,
         Err(j) => {
             return with_identity_headers(
@@ -503,7 +505,7 @@ mod tests {
         assert_eq!(method_for_kind(VerbKind::Action), "post");
 
         let state = fresh_state();
-        let doc = openapi_document(&state, &Principal::anonymous());
+        let doc = openapi_document(&state, &Principal::anonymous(), false);
         assert_eq!(doc["openapi"], "3.1.0");
         assert!(doc["info"]["title"].is_string());
         assert!(doc["info"]["version"].is_string());

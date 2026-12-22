@@ -357,8 +357,9 @@ pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()
 }
 
-/// Delete the objects under `tag` and the exact paths `also` in one statement (a row at a time starves the
-/// tests waiting for connection units), crediting owners as `delete_attrs` does. Returns (deleted under `tag`, left under it).
+/// Delete the objects under `tag`, their replay-floor tombstones and the exact paths `also` in one statement
+/// (a row at a time starves the tests waiting for connection units), crediting owners as `delete_attrs` does.
+/// Returns (deleted under `tag`, left under it).
 pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> io::Result<(i64, i64)> {
     let pool = pg.pool();
     let (tag, also) = (tag.to_owned(), also.to_vec());
@@ -366,6 +367,7 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         let io = |e: sqlx::Error| io::Error::other(e.to_string());
         let deleted: i64 = sqlx::query_scalar(
             "WITH gone AS (DELETE FROM object_attrs WHERE starts_with(object_path, $1) OR object_path = ANY($2) \
+             OR starts_with(object_path, '@replay-floor/' || $1) \
              RETURNING object_path, CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END AS owner), \
              by_owner AS (SELECT owner, count(*) AS n FROM gone WHERE owner IS NOT NULL GROUP BY owner), \
              credit AS (UPDATE object_counts c SET n = GREATEST(c.n - b.n, 0) FROM by_owner b WHERE c.owner = b.owner RETURNING 1) \
@@ -377,11 +379,14 @@ pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> 
         .await
         .map_err(io)?;
         // Only the tag counts: a sibling test may write an `also` path again between the two statements.
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM object_attrs WHERE starts_with(object_path, $1)")
-            .bind(&tag)
-            .fetch_one(&pool)
-            .await
-            .map_err(io)?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM object_attrs \
+             WHERE starts_with(object_path, $1) OR starts_with(object_path, '@replay-floor/' || $1)",
+        )
+        .bind(&tag)
+        .fetch_one(&pool)
+        .await
+        .map_err(io)?;
         Ok((deleted, left))
     })
 }

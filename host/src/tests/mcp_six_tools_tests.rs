@@ -54,6 +54,10 @@ struct Host {
 }
 
 fn host(authed: bool, mount: bool) -> Host {
+    host_with(authed, mount, false)
+}
+
+fn host_with(authed: bool, mount: bool, pinned: bool) -> Host {
     let runs = Runs::default();
     let exec = {
         let mut e = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
@@ -100,6 +104,10 @@ fn host(authed: bool, mount: bool) -> Host {
         public(),
         Arc::new(|_ctx| Err(InvocationError { code: "invalid-input".into(), message: "OP-FAILED".into() })),
     );
+
+    if pinned {
+        exec.pin_secret_seal(MOUNT);
+    }
 
     let jwt = authed.then(|| SECRET.to_vec());
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), jwt, Default::default());
@@ -355,10 +363,31 @@ async fn seal_on_the_secrets_mount_is_forbidden_through_either_call_tool() {
         }
     }
     assert_eq!(total(&h.runs.seal_action), 0, "the seal handler never ran");
-    // Control: the HTTP plane still runs it.
-    let (s, _, v) = request(&h.st, "POST", "/act/ws/a/secrets/k:seal", None, &[], Some(json!({}))).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    // Control: the handler is reachable through the executor, so the zero above means the facet ran nothing.
+    let anyone = crate::auth::Principal::default();
+    h.st.exec.invoke("ws/a/secrets/k:seal", Some(VerbKind::Action), &anyone, b"{}".to_vec()).expect("stand-in runs");
     assert_eq!(total(&h.runs.seal_action), 1);
+    // The HTTP plane answers `seal` itself, so `{}` is a bad seal body and no stored verb runs.
+    let (s, _, v) = request(&h.st, "POST", "/act/ws/a/secrets/k:seal", None, &[], Some(json!({}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(total(&h.runs.seal_action), 1);
+}
+
+/// The same refusals with the server's own `seal` pinned over the mount.
+#[tokio::test]
+async fn the_pinned_seal_is_neither_listed_nor_callable_at_the_facet() {
+    let h = host_with(false, true, true);
+    let routes = listed_routes(&h.st).await;
+    assert!(!routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "seal is hidden: {routes:?}");
+    for name in ["call_action", "call_function"] {
+        let v = tool(&h.st, None, name, json!({"route": "ws/a/secrets/k:seal", "input": {"value": "s3cr3t"}})).await;
+        problem(&v, 403, "forbidden", name);
+    }
+    // Control: the pin is in place, so the executor refuses where the stand-in would have run.
+    let anyone = crate::auth::Principal::default();
+    let got = h.st.exec.invoke("ws/a/secrets/k:seal", Some(VerbKind::Action), &anyone, b"{}".to_vec());
+    assert!(got.is_err(), "{got:?}");
+    assert_eq!(total(&h.runs.seal_action), 0);
 }
 
 #[tokio::test]

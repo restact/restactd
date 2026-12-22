@@ -26,6 +26,53 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+/// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
+/// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
+pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
+    let path = path.strip_prefix("/act/").unwrap_or(path);
+    let mut req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/act/{path}:seal"))
+        .header(axum::http::header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    req.body(axum::body::Body::from(serde_json::json!({ "value": value }).to_string())).expect("seal request")
+}
+
+/// Writes a secrets-mount value over HTTP. Assert only on success or the refusal status and on what the body must
+/// not contain: a success status, `ETag` and `Location` depend on the door.
+pub(crate) async fn seal(
+    app: &Arc<crate::AppState>,
+    token: Option<&str>,
+    path: &str,
+    value: &str,
+) -> (axum::http::StatusCode, String) {
+    let router = crate::build_router(app.clone(), Vec::new());
+    let resp = tower::ServiceExt::oneshot(router, seal_request(token, path, value)).await.expect("router");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Writes a secrets-mount value through the executor. The `Ok` flag says the slot was created.
+pub(crate) fn seal_core<E: crate::executors::Executor + ?Sized>(
+    exec: &E,
+    who: &crate::auth::Principal,
+    path: &str,
+    value: &[u8],
+) -> Result<bool, crate::wasm_exec::InvokeError> {
+    crate::executors::Executor::secret_seal(
+        exec,
+        path,
+        who,
+        zeroize::Zeroizing::new(value.to_vec()),
+        None,
+        crate::ancestry_guard::CreateOrigin::REQUEST,
+    )
+    .map(|sealed| sealed.created)
+}
+
 type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);
 
 /// A case's panic payload as text.
@@ -323,6 +370,126 @@ impl LoopbackServer {
         let incoming = Incoming { listener, stop: stop.clone() };
         let handle = std::thread::spawn(move || serve(incoming));
         Self { addr, port: addr.port(), handle: Some(handle), stop, _keep_bound: keep_bound }
+    }
+}
+
+/// A one-shot TLS origin on loopback, serving a self-signed certificate for
+/// `cert_name`. The point is the NAME: the host verifies the certificate
+/// against the connector's DECLARED host, so a certificate for anything else
+/// must be rejected — the argument part 3 could only make in prose.
+///
+/// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
+/// (restact#1033, restact#1054).
+pub(crate) struct TlsListener {
+    server: LoopbackServer,
+    /// The serving thread's report on the one connection (restact#1045).
+    saw: std::sync::mpsc::Receiver<TlsSaw>,
+}
+
+impl std::ops::Deref for TlsListener {
+    type Target = LoopbackServer;
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+/// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
+/// connection never yields a parsed ClientHello, so `sni.is_some()` proves a TLS client
+/// really began a handshake with this listener.
+#[derive(Debug, Default)]
+pub(crate) struct TlsSaw {
+    /// A complete ClientHello was parsed.
+    pub(crate) client_hello: bool,
+    /// Its server_name (SNI), if it carried one.
+    pub(crate) sni: Option<String>,
+    /// The handshake finished and the request was read.
+    pub(crate) completed: bool,
+}
+
+impl TlsListener {
+    /// The serving thread's report. Bounded, so a dial that never reaches the listener fails
+    /// the test instead of hanging it: no report in time reads as "saw nothing".
+    pub(crate) fn server_saw(&self) -> TlsSaw {
+        self.saw.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default()
+    }
+
+    pub(crate) fn start(cert_name: &str) -> Self {
+        use std::io::{Read, Write};
+        let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()]).expect("self-signed certificate");
+        let der = cert.cert.der().to_vec();
+        let key = cert.signing_key.serialize_der();
+        // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(der)],
+                rustls::pki_types::PrivateKeyDer::try_from(key).expect("key"),
+            )
+            .expect("server config");
+        let cfg = Arc::new(cfg);
+        let (tx, saw) = std::sync::mpsc::channel();
+        // Bound to `localhost` because callers dial that name, and the egress resolver pins its
+        // FIRST address, which may be `::1`.
+        let server = LoopbackServer::start("localhost:0", move |incoming| {
+            let Some(mut sock) = incoming.next() else {
+                return;
+            };
+            // Parse the ClientHello first, so the SNI is recorded even if the client then
+            // abandons the handshake over the certificate.
+            let mut acceptor = rustls::server::Acceptor::default();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            let accepted = loop {
+                match acceptor.read_tls(&mut sock) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(TlsSaw::default());
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                match acceptor.accept() {
+                    Ok(Some(accepted)) => break accepted,
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = tx.send(TlsSaw::default());
+                        return;
+                    }
+                }
+            };
+            let mut saw = TlsSaw {
+                client_hello: true,
+                sni: accepted.client_hello().server_name().map(str::to_string),
+                completed: false,
+            };
+            let Ok(mut conn) = accepted.into_connection(cfg) else {
+                let _ = tx.send(saw);
+                return;
+            };
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            let mut buf = [0u8; 8192];
+            // A handshake failure ends here, which is the point of the
+            // wrong-name case: nothing is ever served.
+            if tls.read(&mut buf).is_err() {
+                let _ = tx.send(saw);
+                return;
+            }
+            saw.completed = true;
+            let _ = tx.send(saw);
+            let body = r#"{"tls":"ok"}"#;
+            let _ = tls.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = tls.flush();
+        });
+        Self { server, saw }
     }
 }
 

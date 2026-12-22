@@ -51,7 +51,6 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
     "dep:reqwest",
-    "dep:rustls",
     "dep:rustls-platform-verifier",
 ]
 
@@ -112,7 +111,6 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 # Exporter TLS (ADR-0100 D12, ADR-0133): per-client ClientConfig, no skip-verify, `SSL_CERT_FILE` replaces roots.
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
 
 # WebAssembly execution. Default features minus `cache` (ADR-0119 D1); keep equal to wasmtime's defaults minus `cache`.
@@ -139,7 +137,10 @@ base64 = "0.23"
 # CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
+# ureq's `rustls` feature would pull aws-lc-rs, so its parts are named and `ureq_tls.rs` passes `ring` (ADR-0133).
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+# The provider for every `ureq` agent and the exporter's client config.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # ChaCha20-Poly1305 for sealed page tokens (ADR-0071); already in the tree, adds no crate.
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
@@ -191,7 +192,5 @@ tempfile = "3"
 wat = "1"
 # TLS origin for the egress adversarial fixture (ADR-0094 D7); `ring`, no second crypto provider.
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
-# The listener for that fixture, on the same rustls as ureq.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
 tokio = { version = "1", features = ["test-util"] }

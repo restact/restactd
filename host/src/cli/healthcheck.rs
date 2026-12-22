@@ -60,7 +60,7 @@ fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     // ureq 3's global timeout covers the whole call, the connect included, so it alone bounds the
     // probe. A 3xx or 4xx/5xx is a response to report, not an error, and the probe never follows
     // a redirect or reads a proxy variable.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::ureq_tls::agent_config()
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .http_status_as_error(false)

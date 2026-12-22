@@ -60,8 +60,10 @@ mod clocks;
 pub(crate) mod component_charge;
 mod data;
 mod deploy;
+mod governor_hold;
 pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
+use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
 #[rustfmt::skip]
@@ -97,6 +99,7 @@ pub use types::*;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
+pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 
@@ -2027,7 +2030,7 @@ fn persist_object_data_checked(
     // as `Unavailable`, so the call never reports success for a write that is not known to be in place.
     let merge = |key: &str, written: &HashSet<String>, src: &crate::store::Attrs| -> Option<InvokeError> {
         let mut failure: Option<InvokeError> = None;
-        let locked = commit_locked(ctx, &[key], &mut || {
+        let locked = commit_locked(ctx, &[key], &[], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2104,7 +2107,8 @@ fn persist_object_data_checked(
     // re-acquire it.
     let mut instance_change: Option<bool> = None;
     if !d.wrote_instance.is_empty() {
-        let locked = commit_locked(ctx, &[d.object_path.as_str()], &mut || {
+        let key = d.object_path.as_str();
+        let locked = commit_held(ctx, &[key], &mut |hold| {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
@@ -2115,7 +2119,7 @@ fn persist_object_data_checked(
                     }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
-                    // the mediated PUT or a stamped, manage-gated write
+                    // the 'seal' verb or a stamped, manage-gated write
                     // (`write_object_props_pre`); this path carries no birth
                     // `$policy` (it does stamp `$owner` on a create, but an owned,
                     // policy-less slot would still inherit the workspace grant), so
@@ -2125,7 +2129,7 @@ fn persist_object_data_checked(
                         let object_path_esc = crate::egress::escape_field(&d.object_path);
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the mediated PUT)",
+                            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the 'seal' verb or a data-plane write)",
                             object_path_esc
                         );
                         return Ok(());
@@ -2143,8 +2147,10 @@ fn persist_object_data_checked(
                     // restact#375: an EXISTING ownerless object (legacy data, no
                     // `$owner`) is held to the same anchor admission, as on the data
                     // plane; a no-op without a governing anchor.
+                    let mut anchor = None;
                     if !fresh.contains_key("$owner") {
-                        if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
+                        let gate = ctx.creation_gate_anchor(&d.object_path, &fresh, principal, false);
+                        if let Err(e) = gate.map(|a| anchor = a) {
                             // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
@@ -2201,6 +2207,12 @@ fn persist_object_data_checked(
                                 object_path_esc,
                                 e.code
                             );
+                            return Ok(());
+                        }
+                        // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
+                        if ctx.newly_governed(true, None, None)
+                            && !hold.admit(&d.object_path, anchor.as_deref(), principal)?
+                        {
                             return Ok(());
                         }
                         // The ancestor-creation guard, the race backstop for the call-time check.
@@ -2456,16 +2468,17 @@ fn lock_error_text(e: &InvokeError) -> String {
     }
 }
 
-/// `Coordinator::with_locks` for a commit. A lock the coordinator could not take (a PostgreSQL
-/// outage, a failed lock file) never runs `body`; that failure is a store failure at commit, not
-/// success, whatever error type the coordinator reports it as.
+/// `Coordinator::with_locks_shared` for a commit. A lock the coordinator could not take (a
+/// PostgreSQL outage, a failed lock file) never runs `body`; that failure is a store failure at
+/// commit, not success, whatever error type the coordinator reports it as.
 fn commit_locked(
     ctx: &ExecCtx,
     keys: &[&str],
+    shared: &[&str],
     body: &mut dyn FnMut() -> std::result::Result<(), InvokeError>,
 ) -> std::result::Result<(), InvokeError> {
     let mut entered = false;
-    let r = ctx.coordinator.with_locks(keys, &mut || {
+    let r = ctx.coordinator.with_locks_shared(keys, shared, &mut || {
         entered = true;
         body()
     });
@@ -2477,6 +2490,15 @@ fn commit_locked(
         }
         other => other,
     }
+}
+
+/// [`commit_locked`] for a commit that may newly govern an object (ADR-0209).
+fn commit_held(
+    ctx: &ExecCtx,
+    keys: &[&str],
+    body: &mut dyn FnMut(&mut GovernorHold<'_>) -> std::result::Result<(), InvokeError>,
+) -> std::result::Result<(), InvokeError> {
+    with_governor_hold(keys, &mut |shared, locked| commit_locked(ctx, keys, shared, locked), body)
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -2567,8 +2589,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
     let mut staged: Vec<(crate::store::Attrs, bool, bool)> = Vec::with_capacity(pending.len());
-    let committed = commit_locked(ctx, &keys, &mut || {
+    let committed = commit_held(ctx, &keys, &mut |hold| {
         staged.clear();
+        // Each object this set creates, with the anchor its creation gate resolved.
+        let mut born: Vec<(&str, Option<String>)> = Vec::new();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
         // not run yet): the whole set is discarded (all-or-nothing).
@@ -2619,7 +2643,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the mediated PUT)",
+                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the 'seal' verb or a data-plane write)",
                         key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
@@ -2636,8 +2660,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
+                let mut anchor = None;
                 if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
-                    .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
+                    .and_then(|()| {
+                        ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
+                            .map(|a| anchor = a)
+                    })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
                     .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
@@ -2719,6 +2747,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
                 if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
+                    born.push((op, anchor));
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
@@ -2748,6 +2777,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
             }
             staged.push((merged, created, true));
+        }
+        // Every anchor is asked for at once, so one second pass holds them all (ADR-0209). A verb
+        // writes no `$policy`, so every create is newly governed.
+        let mut held = true;
+        for (op, anchor) in &born {
+            if ctx.newly_governed(true, None, None) {
+                held &= hold.admit(op, anchor.as_deref(), principal)?;
+            }
+        }
+        if !held {
+            return Ok(());
         }
         // Phase B — commit the WHOLE write set as one unit (ADR-0050, ADR-0184): the store
         // puts every row back on any error the call returns, and a cross-node reader never
@@ -2834,9 +2874,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         }
     }
     match committed {
-        Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => {
-            Err(e)
-        }
+        // The ancestor claim, and the lost anchor of ADR-0209: no other refusal reaches here.
+        Err(e @ InvokeError::Refused { .. }) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
         Err(e @ InvokeError::Timeout) => Err(e),
@@ -3852,7 +3891,7 @@ impl HostState {
             )
             // The ancestor-creation guard, at the call, after the authorization gates; a create
             // the guard admitted once is not asked again for this buffer.
-            .and_then(|()| {
+            .and_then(|_| {
                 if buf.ancestry_admitted {
                     return Ok(());
                 }
@@ -4013,7 +4052,7 @@ impl HostState {
                 .and_then(|()| {
                     if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
                         Err(InvokeError::Forbidden(format!(
-                            "'{path}' is on the secrets mount and is born only through the mediated PUT"
+                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                         )))
                     } else {
                         Ok(())
@@ -6745,7 +6784,8 @@ fn invoke_native(
     state.wall.arm(deadline, ctx.tick_ms);
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
-    // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code.
+    // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
+    // the host's refusal of ADR-0209.
     let mut store_fault: Option<InvokeError> = None;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
@@ -6778,6 +6818,11 @@ fn invoke_native(
                     persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref())
                 {
                     result = Err(match e {
+                        InvokeError::Refused { code, detail } if detail == MOVED_DETAIL => {
+                            let g = ie(&code, detail.clone());
+                            store_fault = Some(InvokeError::Refused { code, detail });
+                            g
+                        }
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
                         InvokeError::Forbidden(m) => ie("forbidden", m),
@@ -6814,6 +6859,8 @@ pub struct WasmtimeExecutor {
     /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
     /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
     restore_fault: std::sync::atomic::AtomicBool,
+    /// See [`Self::set_request_deadline_ms`].
+    request_deadline_ms: u64,
 }
 
 impl ExecCtx {
@@ -7248,11 +7295,19 @@ impl WasmtimeExecutor {
     /// which flip fields tests need without an env round-trip). Never called for
     /// a worker's own executor: a worker never serves the HTTP data plane
     /// (`build_worker_executor` leaves this unset, so `secrets_backend` stays
-    /// `None` there — the mediated PUT/DELETE trait methods are unreachable on
+    /// `None` there — the mediated seal/DELETE trait methods are unreachable on
     /// that path in the first place, since `data_plane.rs` only ever holds the
     /// PARENT's `Arc<dyn Executor>`).
     pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
         self.ctx.secrets_backend = Some(backend);
+    }
+
+    /// The server's request deadline (`0` = none, which keeps the default), stated as the wall limit of the
+    /// server-provided `seal`.
+    pub(crate) fn set_request_deadline_ms(&mut self, ms: u64) {
+        if ms > 0 {
+            self.request_deadline_ms = ms;
+        }
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
