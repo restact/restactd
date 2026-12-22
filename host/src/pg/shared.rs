@@ -1574,6 +1574,27 @@ mod tests {
         .await;
     }
 
+    /// A claim the database cannot answer is still refused, but not as in progress: nothing shows that another
+    /// request is running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_idem_claim_on_a_database_error_is_neither_granted_nor_in_progress() {
+        with_scratch("pg_idem_claim_on_a_database_error", None, |url| async move {
+            let claimer = PgSharedState::new(op_backend(&url));
+            let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
+            sqlx::query("ALTER TABLE idempotency RENAME TO idempotency_away")
+                .execute(&mut admin)
+                .await
+                .expect("break the claim table");
+            let got =
+                tokio::task::spawn_blocking(move || idem_shape(&claimer.idem_claim("alice\0POST /act/c/x:inc\0k")))
+                    .await
+                    .expect("join");
+            assert!(got != "Claimed" && !got.starts_with("Replay"), "the claim fails closed: {got}");
+            assert_ne!(got, "InProgress", "a database error attests nothing about a first request");
+        })
+        .await;
+    }
+
     /// The ordinary path over two nodes sharing one database: claim, refuse while pending, replay once done.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_idem_claim_two_nodes_claim_refuse_then_replay() {

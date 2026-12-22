@@ -575,7 +575,8 @@ async fn pg_a_takeover_is_refused_at_a_full_cap() {
     .await;
 }
 
-/// A database error on a claim or a start answers `InFlight`: the guard fails closed.
+/// A database error on a claim or a start is refused (the guard fails closed), but never as `InFlight`, which
+/// would attest that a first delivery is running.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_database_error_fails_closed() {
     with_scratch("pg_a_database_error_fails_closed", 1, |u| async move {
@@ -583,12 +584,13 @@ async fn pg_a_database_error_fails_closed() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(
-            g.webhook_claim(&id(2), &owner(0), ret(&b)),
-            WebhookClaim::InFlight,
-            "a claim that cannot be recorded is refused"
+        let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
+        assert!(
+            !matches!(claim, WebhookClaim::Claimed(_) | WebhookClaim::Accepted | WebhookClaim::InFlight),
+            "a claim that cannot be recorded is refused, not in flight: {claim:?}"
         );
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight, "a start that cannot be recorded does not run");
+        let start = g.webhook_start(&id(1), &t);
+        assert!(!matches!(start, WebhookStart::Run | WebhookStart::InFlight | WebhookStart::Accepted), "{start:?}");
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the guard recovers with the table");
     })
@@ -609,7 +611,7 @@ async fn pg_a_start_whose_row_is_gone_answers_in_flight() {
     .await;
 }
 
-/// The claim statement itself failing (counts still cached) answers `InFlight` and records nothing.
+/// The claim statement itself failing (counts still cached) is refused, not as in flight, and records nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_failed_claim_statement_fails_closed() {
     with_scratch("pg_a_failed_claim_statement_fails_closed", 1, |u| async move {
@@ -617,7 +619,11 @@ async fn pg_a_failed_claim_statement_fails_closed() {
         let g = node(&b, 60, 1000);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim caches the counts");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight);
+        let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
+        assert!(
+            !matches!(claim, WebhookClaim::Claimed(_) | WebhookClaim::Accepted | WebhookClaim::InFlight),
+            "{claim:?}"
+        );
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert!(row(&b, 2).is_none(), "the refused claim left no row");
     })
