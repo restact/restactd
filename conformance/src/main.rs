@@ -11939,6 +11939,14 @@ fn is_seal_entry(e: &serde_json::Value, path: &str) -> bool {
     pat.len() == got.len() && pat.iter().zip(&got).all(|(p, g)| (p.starts_with('{') && p.ends_with('}')) || p == g)
 }
 
+/// Whether an MCP tool name is the `seal` of the mount that holds `path`: bare, or beside the mount's collection segment.
+fn names_seal_tool(name: &str, path: &str) -> bool {
+    let collection = path.rsplit('/').nth(1).unwrap_or_default();
+    let tokens: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    tokens.contains(&"seal")
+        && (tokens.len() == 1 || tokens.iter().any(|t| *t == collection || *t == collection.trim_end_matches('s')))
+}
+
 /// Runs `check` with a fresh name under the mount, then deletes every reference it named.
 fn with_references<T>(c: &Client, ah: &str, check: impl FnOnce(&mut dyn FnMut(&str) -> String) -> T) -> T {
     let mut made: Vec<String> = Vec::new();
@@ -11965,7 +11973,7 @@ fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, ta
             let _ = c.send("DELETE", &format!("{list}/{id}"), &[("authorization", ah)], None);
         }
         if refused {
-            client_error(&r, &format!("a registration at {list} targeting `seal`"))?;
+            status(&r, 403).map_err(|e| format!("a registration at {list} targeting `seal`: {e}"))?;
         } else {
             status(&r, 201).map_err(|e| format!("control: an ordinary registration at {list}: {e}"))?;
         }
@@ -11981,7 +11989,7 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
     r.run("OPT/SECRETS-SEAL-FACET", Level::Optional("secrets-management"), |c| {
         let list = mcp_request(c, Some(ah), "tools/list", serde_json::json!({}))?;
         let tools = list["tools"].as_array().ok_or_else(|| format!("no tools: {list}"))?;
-        if tools.iter().any(|t| t["name"].as_str().is_none_or(|n| n.contains("seal"))) {
+        if tools.iter().any(|t| t["name"].as_str().is_none_or(|n| names_seal_tool(n, path))) {
             return Err(format!("tools/list names a `seal` tool: {list}"));
         }
         let listed = mcp_tool_result(&mcp_tool_call(c, ah, "list_verbs", serde_json::json!({}))?)?;
@@ -11994,12 +12002,14 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
         with_references(c, ah, |fresh| {
             let p = fresh("facet");
             let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
-            let got = mcp_tool_result(&mcp_tool_call(c, ah, "call_action", args)?)?;
-            if !mcp_is_error(&got) {
-                return Err(format!("call_action sealed through the facet: {got}"));
+            for tool in ["call_function", "call_action"] {
+                let got = mcp_tool_result(&mcp_tool_call(c, ah, tool, args.clone())?)?;
+                if !mcp_is_error(&got) {
+                    return Err(format!("{tool} of the mount's `seal` is not refused: {got}"));
+                }
+                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
             }
-            status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                .map_err(|e| format!("the refused call_action stored something: {e}"))?;
             // Control: the same path is sealable over HTTP, so the refusal is the facet's.
             seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
                 .map(|_| ())
@@ -14510,5 +14520,16 @@ mod tests {
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/b/{id}:other")));
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/c/{id}:probe")));
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/act/a/{id}/b/{id}:probe");
+    }
+
+    #[test]
+    fn a_tool_name_is_the_mounts_seal_only_if_it_names_it() {
+        let path = "ws/1/secrets/conf-birth";
+        for name in ["seal", "secrets_seal", "seal-secret", "ws/{ws}/secrets/{name}:seal"] {
+            assert!(super::names_seal_tool(name, path), "{name}");
+        }
+        for name in ["unseal", "sealed_secrets", "seal_envelope", "call_action", "list_objects"] {
+            assert!(!super::names_seal_tool(name, path), "{name}");
+        }
     }
 }
