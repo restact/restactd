@@ -15,7 +15,7 @@ ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 . "$(dirname "$0")/handoff-lib.sh"
 INDEX="$ROOT/.claude/HANDOFF.md"
 OWN=$(handoff_for_session "$ROOT" "$SID")
-LINE_MAX=800   # characters kept per own-handoff line; a longer line is cut and marked
+LINE_MAX=800   # characters kept per own-handoff line, a multiple of 100; a longer line is cut and marked
 WHOLE_MAX=5800 # an own handoff up to this many characters is printed whole
 HEAD_MAX=1800  # characters of the head kept when trimming
 TAIL_MAX=4800  # characters of the Next section (or file tail) kept when trimming
@@ -28,7 +28,8 @@ budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; 
 print_own() {
   local f=$1 r=$2 tmp total hend anchor start
   tmp=$(mktemp "${TMPDIR:-/tmp}/session-start.XXXXXX") || return
-  sed -E "s/^(.{$LINE_MAX}).+\$/\\1 […line cut]/" "$f" >"$tmp"
+  # BSD, macOS and musl regex libraries cap a repeat count at 255, so LINE_MAX is matched in 100s.
+  sed -E "s/^((.{100}){$((LINE_MAX / 100))}).+\$/\\1 […line cut]/" "$f" >"$tmp"
   total=$(wc -l <"$tmp")
   if [ "$(wc -m <"$tmp")" -le "$WHOLE_MAX" ]; then
     cat "$tmp"

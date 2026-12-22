@@ -21,9 +21,16 @@
 #      which is how scripts/plugins-e2e.sh serves a local fixture); the pinned
 #      sha256 gates whatever any path fetched, so the override cannot run an
 #      unverified binary.
-#   3. Any failure above (no release yet, unsupported platform, download or
-#      sha mismatch) falls back to `cargo install --git` (HEAD, or the pinned
-#      tag if one exists) into the same cache dir.
+#      A sha256 mismatch is a hard failure: the download or the pin is wrong,
+#      and building from source instead would hide that.
+#   3. Any other failure above (no release yet, unsupported platform, failed
+#      download) falls back to `cargo install --locked --git`, so the build
+#      uses the committed Cargo.lock: at the pinned commit
+#      (RESTACT_MCP_RELEASE_REV), else the pinned tag, else HEAD. Each is
+#      cached under its own cargo-install/<rev|tag|head> dir, so a build of an
+#      older pin is never run once the pins move. A HEAD build is never run
+#      silently: every launch, reuse included, says on stderr that it is
+#      unpinned, which commit it was built from and when, and how to rebuild.
 #
 # stdout is the MCP stdio JSON-RPC channel — every diagnostic in this script
 # goes to stderr, and the script always ends by `exec`ing the resolved binary
@@ -34,7 +41,7 @@ set -euo pipefail
 ARGS=("$@")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="stackumi/restactd"
+REPO="restact/restactd"
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact"
 
 log() { printf 'restact-bootstrap: %s\n' "$*" >&2; }
@@ -88,10 +95,37 @@ detect_target() {
   esac
 }
 
+# head_stamp <root> — records the commit and date a HEAD build was made.
+head_stamp() { printf '%s/.restact-head-build' "$1"; }
+
+# built_commit <root> — the commit cargo built, from its install metadata (`...#<sha>`):
+# what was compiled, where a git ls-remote before the build could name a later push.
+built_commit() {
+  local f sha
+  for f in "$1/.crates2.json" "$1/.crates.toml"; do
+    [ -f "$f" ] || continue
+    sha="$(grep -oE 'git\+[^" ]*#[0-9a-f]{40}' "$f" | head -n 1 | sed 's/.*#//')"
+    [ -z "$sha" ] || { printf '%s' "$sha"; return 0; }
+  done
+  return 1
+}
+
+# warn_unpinned_head <root> — the launch-time notice for a HEAD build. A missing or empty
+# stamp falls back to cargo's metadata and the binary's mtime, so a reuse still says what runs.
+warn_unpinned_head() {
+  local root="$1" sha="" built="" stamp
+  stamp="$(head_stamp "$root")"
+  if [ -s "$stamp" ]; then read -r sha built <"$stamp" || true; fi
+  { [ -n "$sha" ] && [ "$sha" != unknown ]; } || sha="$(built_commit "$root" || true)"
+  [ -n "$built" ] || built="$(date -u -r "$root/bin/restact" +%Y-%m-%d 2>/dev/null || true)"
+  log "running an unpinned HEAD build of restact: commit ${sha:-unknown}, built ${built:-unknown}; no release is pinned yet, so this is whatever HEAD was at build time"
+  log "to rebuild from the current HEAD, delete $root (the cargo-install/head directory) and relaunch"
+}
+
 # cargo_fallback <reason> — logs why, then builds+execs restact via
-# `cargo install --git`, pinned to RESTACT_MCP_RELEASE_TAG when non-empty (else
-# plain HEAD of the default branch). Never returns; exits nonzero if cargo
-# itself is unavailable or the install fails.
+# `cargo install --locked --git`, pinned to RESTACT_MCP_RELEASE_REV when set,
+# else RESTACT_MCP_RELEASE_TAG, else plain HEAD of the default branch. Never
+# returns; exits nonzero if cargo itself is unavailable or the install fails.
 cargo_fallback() {
   local reason="$1"
   log "$reason"
@@ -100,10 +134,27 @@ cargo_fallback() {
     exit 1
   fi
 
-  local root="$CACHE_ROOT/cargo-install"
+  local rev="${RESTACT_MCP_RELEASE_REV:-}" tag="${RESTACT_MCP_RELEASE_TAG:-}" key pin
+  local args=(install --locked --git "https://github.com/$REPO")
+  if [ -n "$rev" ]; then
+    if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+      log "RESTACT_MCP_RELEASE_REV in restact-pins.env is not a 40-character commit id: $rev"
+      exit 1
+    fi
+    key="$rev" pin="commit $rev"
+    args+=(--rev "$rev")
+  elif [ -n "$tag" ]; then
+    key="$tag" pin="tag $tag"
+    args+=(--tag "$tag")
+  else
+    key="head" pin="HEAD, no release pinned yet"
+  fi
+
+  local root="$CACHE_ROOT/cargo-install/$key"
   local bin="$root/bin/restact"
   if [ -x "$bin" ]; then
     log "reusing previously cargo-installed binary at $bin"
+    [ "$key" != head ] || warn_unpinned_head "$root"
     exec "$bin" ${ARGS[@]+"${ARGS[@]}"}
   fi
 
@@ -111,14 +162,8 @@ cargo_fallback() {
   # Let cargo shell out to git so a git credential helper (gh auth setup-git,
   # keychain, ...) can authenticate a fork or private mirror.
   export CARGO_NET_GIT_FETCH_WITH_CLI=true
-  local args=(install --git "https://github.com/$REPO" --root "$root")
-  if [ -n "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
-    args+=(--tag "$RESTACT_MCP_RELEASE_TAG")
-    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
-  else
-    log "cargo install --git (HEAD, no release tag yet) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
-  fi
-  args+=(restact)
+  args+=(--root "$root" restact)
+  log "cargo install --locked --git ($pin) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
 
   if ! cargo "${args[@]}" >&2; then
     log "cargo install failed"
@@ -127,6 +172,14 @@ cargo_fallback() {
   if [ ! -x "$bin" ]; then
     log "cargo install reported success but $bin is missing"
     exit 1
+  fi
+  if [ "$key" = head ]; then
+    # A stamp that cannot be written only costs the date; the notice falls back to cargo's metadata.
+    if ! { printf '%s %s\n' "$(built_commit "$root" || echo unknown)" "$(date -u +%Y-%m-%d)" >"$(head_stamp "$root").tmp" \
+      && mv -f "$(head_stamp "$root").tmp" "$(head_stamp "$root")"; }; then
+      log "could not record the HEAD build stamp under $root"
+    fi
+    warn_unpinned_head "$root"
   fi
   exec "$bin" ${ARGS[@]+"${ARGS[@]}"}
 }
@@ -262,7 +315,11 @@ fi
 
 ACTUAL_SHA="$(sha256_of "$TARBALL")" || fail "cannot compute the sha256 of $ASSET"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  fail "sha256 mismatch for $ASSET (expected $EXPECTED_SHA, got $ACTUAL_SHA) — refusing to run an unverified binary"
+  rm -rf "$WORK"
+  log "sha256 mismatch for $ASSET (expected $EXPECTED_SHA, got $ACTUAL_SHA) — refusing to run an unverified binary"
+  log "the download or the pin in restact-pins.env is wrong; this is not retried as a source build"
+  log "hint: report it at https://github.com/$REPO/issues; meanwhile build restact yourself and set RESTACT_MCP_BOOTSTRAP_BIN to it"
+  exit 1
 fi
 log "sha256 verified ($ACTUAL_SHA)"
 

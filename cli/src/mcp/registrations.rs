@@ -51,8 +51,19 @@ struct DeleteArgs {
 }
 
 #[derive(Debug, Deserialize)]
-struct IdArgs {
-    id: String,
+struct OperationArgs {
+    name: String,
+}
+
+/// The id in an operation name, exactly `operations/<id>`; the id passes `check_id`, so no
+/// name can reach another path.
+fn operation_id(name: &str) -> Result<&str, McpError> {
+    name.strip_prefix("operations/").filter(|id| check_id("name", id).is_ok()).ok_or_else(|| {
+        invalid(format!(
+            "'name' ({name:?}) is not an operation name: it is exactly `operations/<id>`, the \
+             `name` of a 202 response, with no leading '/'; nothing was sent"
+        ))
+    })
 }
 
 fn refusal(title: &str, detail: String) -> CallToolResult {
@@ -64,9 +75,7 @@ fn refusal(title: &str, detail: String) -> CallToolResult {
 fn missing_feature(tool: &str, needs: &str) -> CallToolResult {
     refusal(
         &format!("{tool} unavailable"),
-        format!(
-            "{tool} needs the host's {needs}, which this host does not advertise; nothing was sent"
-        ),
+        format!("{tool} needs the host's {needs}, which this host does not advertise; nothing was sent"),
     )
 }
 
@@ -80,9 +89,7 @@ fn check_id(field: &str, id: &str) -> Result<(), McpError> {
     let ok = !id.is_empty()
         && id != "."
         && id != ".."
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'));
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'));
     if ok {
         Ok(())
     } else {
@@ -104,10 +111,7 @@ fn check_target(target: &str) -> Result<String, McpError> {
     crate::mcp::route::invoke_route(target)
 }
 
-async fn discover(
-    host: &HostClient,
-    bearer: Option<&str>,
-) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
+async fn discover(host: &HostClient, bearer: Option<&str>) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
     BridgeServer::discover_for_tool(host, bearer).await
 }
 
@@ -125,13 +129,8 @@ fn finish(
 
 fn created(what: &str, body: Value) -> CallToolResult {
     let id = body.get("id").and_then(Value::as_str).unwrap_or("?");
-    let mut result =
-        CallToolResult::success(vec![ContentBlock::text(format!("Created {what} {id}."))]);
-    result.structured_content = Some(if body.is_object() {
-        body
-    } else {
-        json!({ "result": body })
-    });
+    let mut result = CallToolResult::success(vec![ContentBlock::text(format!("Created {what} {id}."))]);
+    result.structured_content = Some(if body.is_object() { body } else { json!({ "result": body }) });
     result
 }
 
@@ -143,7 +142,7 @@ pub(crate) async fn call(
     host: &HostClient,
     bearer: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer);
+    let call = crate::mcp::write_scope::apply_class(host.with_bearer(bearer), name);
     match name {
         crate::mcp::admin_tools::CREATE_SCHEDULE => {
             let args: CreateScheduleArgs = deserialize_args(arguments, name)?;
@@ -152,9 +151,7 @@ pub(crate) async fn call(
                 .interval_seconds
                 .as_u64()
                 .filter(|n| *n > 0)
-                .ok_or_else(|| {
-                    invalid("'intervalSeconds' must be a positive whole number of seconds")
-                })?;
+                .ok_or_else(|| invalid("'intervalSeconds' must be a positive whole number of seconds"))?;
             let doc = match discover(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -163,11 +160,9 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, "`schedules` feature"));
             }
             let body = json!({"target": target, "intervalSeconds": interval});
-            finish(
-                call.registry_request(reqwest::Method::POST, "/v1/schedules", Some(&body))
-                    .await,
-                |b| created("schedule", b),
-            )
+            finish(call.registry_request(reqwest::Method::POST, "/act/schedules", Some(&body)).await, |b| {
+                created("schedule", b)
+            })
         }
         crate::mcp::admin_tools::CREATE_SUBSCRIPTION => {
             let args: CreateSubscriptionArgs = deserialize_args(arguments, name)?;
@@ -203,12 +198,7 @@ pub(crate) async fn call(
                 ));
             }
             finish(
-                call.registry_request(
-                    reqwest::Method::POST,
-                    "/v1/subscriptions",
-                    Some(&Value::Object(body)),
-                )
-                .await,
+                call.registry_request(reqwest::Method::POST, "/act/subscriptions", Some(&Value::Object(body))).await,
                 |b| created("subscription", b),
             )
         }
@@ -218,17 +208,11 @@ pub(crate) async fn call(
                 Err(timed_out) => return Ok(timed_out),
             };
             let mut out = Map::new();
-            for (token, key) in [
-                (SCHEDULES, "schedules"),
-                (VERB_SUBSCRIPTIONS, "subscriptions"),
-            ] {
+            for (token, key) in [(SCHEDULES, "schedules"), (VERB_SUBSCRIPTIONS, "subscriptions")] {
                 if !doc.service.has_feature(token) {
                     continue;
                 }
-                match call
-                    .registry_request(reqwest::Method::GET, &format!("/v1/{key}"), None)
-                    .await
-                {
+                match call.registry_request(reqwest::Method::GET, &format!("/act/{key}"), None).await {
                     Ok(Invocation::Ok { body, .. }) => {
                         // The host wraps the list under its own key; tolerate a bare array.
                         let list = body.get(key).cloned().unwrap_or(body);
@@ -239,10 +223,7 @@ pub(crate) async fn call(
                 }
             }
             if out.is_empty() {
-                return Ok(missing_feature(
-                    name,
-                    "`schedules` or `verb-subscriptions` feature",
-                ));
+                return Ok(missing_feature(name, "`schedules` or `verb-subscriptions` feature"));
             }
             Ok(tools::json_success_result(Value::Object(out)))
         }
@@ -255,14 +236,14 @@ pub(crate) async fn call(
                 Some("schedule") => ("schedules", SCHEDULES),
                 Some("subscription") => ("subscriptions", VERB_SUBSCRIPTIONS),
                 Some(other) => {
-                    return Err(invalid(format!(
-                        "'kind' ({other:?}) must be \"schedule\" or \"subscription\""
-                    )))
+                    return Err(invalid(format!("'kind' ({other:?}) must be \"schedule\" or \"subscription\"")))
                 }
-                None => return Err(invalid(
-                    "'kind' is required: say \"schedule\" or \"subscription\" (list_registrations \
+                None => {
+                    return Err(invalid(
+                        "'kind' is required: say \"schedule\" or \"subscription\" (list_registrations \
                          shows which collection each id is in)",
-                )),
+                    ))
+                }
             };
             let doc = match discover(host, bearer).await? {
                 Ok(doc) => doc,
@@ -273,24 +254,18 @@ pub(crate) async fn call(
             }
             let id = args.id;
             finish(
-                call.registry_request(
-                    reqwest::Method::DELETE,
-                    &format!("/v1/{collection}/{id}"),
-                    None,
-                )
-                .await,
+                call.registry_request(reqwest::Method::DELETE, &format!("/act/{collection}/{id}"), None).await,
                 |_| {
-                    let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
-                        "Deleted {collection} {id}."
-                    ))]);
+                    let mut result =
+                        CallToolResult::success(vec![ContentBlock::text(format!("Deleted {collection} {id}."))]);
                     result.structured_content = Some(json!({"id": id, "deleted": true}));
                     result
                 },
             )
         }
         crate::mcp::admin_tools::GET_OPERATION => {
-            let args: IdArgs = deserialize_args(arguments, name)?;
-            check_id("id", &args.id)?;
+            let args: OperationArgs = deserialize_args(arguments, name)?;
+            let id = operation_id(&args.name)?;
             let doc = match discover(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -299,12 +274,7 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, "`async-operations` feature"));
             }
             finish(
-                call.registry_request(
-                    reqwest::Method::GET,
-                    &format!("/operations/{}", args.id),
-                    None,
-                )
-                .await,
+                call.registry_request(reqwest::Method::GET, &format!("/operations/{id}"), None).await,
                 tools::json_success_result,
             )
         }

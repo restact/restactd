@@ -1,0 +1,25 @@
+THIRD-PARTY LICENSES
+Artifact: restact (x86_64-unknown-linux-gnu)
+Generator: scripts/release/notices.sh (cargo-about 0.9.3)
+Third-party components only; the project's own licence is in LICENSE.
+
+INDEX
+bitflags MIT OR Apache-2.0
+
+LICENSE TEXTS
+
+--------------------------------------------------------------------------------
+Used by:
+  bitflags
+--------------------------------------------------------------------------------
+Copyright (c) bitflags developers
+BITFLAGS-MIT-FIXTURE
+
+TOOLCHAIN COMPONENTS
+
+Rust standard library (std, core, alloc) 1.99.1: MIT OR Apache-2.0
+
+--------------------------------------------------------------------------------
+Rust standard library (std, core, alloc) 1.99.1
+--------------------------------------------------------------------------------
+Rust standard library licence fixture MIT OR Apache-2.0

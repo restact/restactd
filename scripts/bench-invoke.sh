@@ -17,8 +17,8 @@
 # Usage:  ./scripts/bench-invoke.sh [requests] [concurrency] [runs]   (defaults 20000 8 3)
 # Env:    BENCH_OUT=<file>   raw tab-separated results (default: a temp file, path printed)
 #         BENCH_WORKDIR=<dir> data dir, compile cache and scratch files; <dir>/data is DELETED and
-#                            recreated for every fresh host (default: mktemp -d, which is
-#                            tmpfs on many systems; point it at a real disk to measure disk effects)
+#                            recreated for every fresh host (default: a bench-invoke.XXXXXX dir under $TMPDIR, often
+#                            tmpfs; point it at a real disk to measure disk effects)
 #         BENCH_ONLY=lat|cold|mem   run one section only
 #         BENCH_SKIP_BUILD=1 use the existing target/release/restactd
 set -u
@@ -35,7 +35,7 @@ done
 N="${1:-20000}"
 C="${2:-8}"
 RUNS="${3:-3}"
-if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d)"; OWN_WORK=1; fi
+if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d "${TMPDIR:-/tmp}/bench-invoke.XXXXXX")"; OWN_WORK=1; fi
 case "${BENCH_ONLY:-}" in ''|lat|cold|mem) ;; *) echo "BENCH_ONLY must be lat, cold or mem"; exit 2 ;; esac
 want() { [ -z "${BENCH_ONLY:-}" ] || [ "$BENCH_ONLY" = "$1" ]; }
 OUT="${BENCH_OUT:-$WORK/results.tsv}"
@@ -78,8 +78,9 @@ rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(l
 # other session left on the port would be benchmarked, and our verbs deployed into it.
 launch() {
   local mode="$1" cache="$2"
-  local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
-  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
+  local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_SEED_DIRS=)
+  # Dumpable, so the ownership check below can see the listener (lsof cannot see a non-dumpable parent).
+  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1)
   local t0 t1 up='' _ l n=0
   t0="$(now_us)"
   env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &
@@ -115,11 +116,11 @@ deploy() {
   case "$tier" in
     rust) cat "$RUST_WASM" ${extra:+"$extra"} > "$WORK/up.wasm"
           curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/wasm' \
-            --data-binary @"$WORK/up.wasm" "$B/v1/modules?verb=$verb&kind=action" ;;
+            --data-binary @"$WORK/up.wasm" "$B/act/modules?verb=$verb&kind=action" ;;
     js)   curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' \
-            --data-binary "$JS_SRC$extra" "$B/v1/modules?verb=$verb&kind=action&lang=text/javascript" ;;
+            --data-binary "$JS_SRC$extra" "$B/act/modules?verb=$verb&kind=action&lang=text/javascript" ;;
     py)   curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/x-python' \
-            --data-binary "$PY_SRC$extra" "$B/v1/modules?verb=$verb&kind=action&lang=text/x-python" ;;
+            --data-binary "$PY_SRC$extra" "$B/act/modules?verb=$verb&kind=action&lang=text/x-python" ;;
   esac
 }
 # now_us: wall-clock microseconds from $EPOCHREALTIME (bash 5), with no process spawn
@@ -127,7 +128,7 @@ now_us() { local t="$EPOCHREALTIME"; echo "${t/[.,]/}"; }
 # call_ms VERB: one POST, wall milliseconds
 call_ms() {
   curl -gs -o /dev/null -w '%{time_total}' -X POST -H 'Content-Type: application/octet-stream' \
-    --data-binary @"$BODY" "$B/v1/$1" | awk '{printf "%.2f", $1*1000}'
+    --data-binary @"$BODY" "$B/act/$1" | awk '{printf "%.2f", $1*1000}'
 }
 rss_kb() { awk '/^VmRSS/{print $2}' "/proc/$1/status" 2>/dev/null; }
 # tree_rss_kb: host plus its direct children (isolation workers)
@@ -150,9 +151,9 @@ for mode in inproc process; do
     code="$(deploy "bench:$t" "$t")"
     [ "$code" = 201 ] || { echo "deploy $t -> $code"; exit 2; }
     # warm up: touch the verb enough that pools and caches are in steady state
-    oha -n 500 -c "$C" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/v1/bench:$t" >/dev/null 2>&1
+    oha -n 500 -c "$C" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/act/bench:$t" >/dev/null 2>&1
     for r in $(seq 1 "$RUNS"); do
-      J="$(oha -n "$N" -c "$C" -m POST -T application/octet-stream -D "$BODY" --no-tui --output-format json "http://$B/v1/bench:$t" 2>/dev/null)"
+      J="$(oha -n "$N" -c "$C" -m POST -T application/octet-stream -D "$BODY" --no-tui --output-format json "http://$B/act/bench:$t" 2>/dev/null)"
       ok="$(echo "$J" | jq -r '.statusCodeDistribution["200"] // 0')"
       rec lat "$mode" "$t" "$r" ok_of_n "$ok/$N"
       rec lat "$mode" "$t" "$r" p50_ms "$(echo "$J" | jq -r '.latencyPercentiles.p50 * 1000')"
@@ -228,7 +229,7 @@ for mode in inproc process; do
         code="$(deploy "mem:$t" "$t")"; [ "$code" = 201 ] || { echo "mem deploy $t -> $code"; exit 2; }
         call_ms "mem:$t" >/dev/null; sleep 1
         rec mem "$mode" "$t" "$r" "idle_rss_mb_c$conc" "$(awk -v k="$(tree_rss_kb)" 'BEGIN{printf "%.1f", k/1024}')"
-        oha -z 6s -c "$conc" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/v1/mem:$t" >/dev/null 2>&1 &
+        oha -z 6s -c "$conc" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/act/mem:$t" >/dev/null 2>&1 &
         LG=$!
         sleep 1.5; peak=0
         while kill -0 "$LG" 2>/dev/null; do

@@ -8,6 +8,27 @@ summary: >-
 ---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
 
+Amended by [ADR-0202](0202-js-runner-web-platform-subset.md) (2026-12-15): the runner provides a pure-computation subset of the web platform as lazy native globals.
+
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
+Amended by [ADR-0167](0167-js-runner-tick-cap-from-the-embedder.md): an embedder without wasm fuel can lower the tick cap in sub-decision 4 through one WASI environment value.
+
+Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gains an options flag (bit `0x80` of the mode byte) that adds a per-call heap cap, which can only lower the 24 MiB heap.
+
+Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
+
+Amended 2026-12-09 ([restactd#2111](https://github.com/restact/restactd/issues/2111), approved by Chris Byrd, 2026-12-09): the entry-point contract. `invoke` and `handle` may be `async` or return a promise, and queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`, a `FinalizationRegistry` cleanup) run inside the call, under the same runtime, tick cap, heap cap, fuel and wall budget.
+
+1. The runner runs the job queue dry once the script's top level has evaluated and before the entry is called, as a host does after evaluating a script, so work the top level queued has run when the entry starts. After the entry returns normally it runs the queue to completion, then reads the answer. A synchronous entry's answer is read after the queue ran, so a `toJSON` sees the final state. The read is script too: whatever a `toJSON`, a getter or a collector cleanup queued while it ran is run before the call answers, with the bytes already read kept as the answer, under the same stops and rules 2 and 3. An `async` entry, or one returning a promise, answers its resolved value; a rejection ends the call like a throw (a host-error tag on the reason keeps its code). A `handle`'s resolved value goes through the same response check as a synchronous return.
+2. If the entry throws, no job runs and the call answers as for any throw.
+3. A promise rejected and still unhandled when the queue is empty fails the call `script-error` (the reason keeps a host-error tag's code). A rejection handled before the queue empties is no failure. That holds for the top-level queue too: a rejection from the script's top-level work that is still unhandled when that queue is empty fails the call, even if the entry would handle it later.
+4. An entry promise still pending when the queue is empty ends the call `script-error` with a fixed message that names nothing of the script.
+
+A job that throws ends the drain and fails the call as an uncaught throw. The runner reads the stop flags (tick-cap trip, stack overflow, heap refusal) before every job, so no job starts after a stop and the answer is the stop's own; the host imports already refuse to act after one ([ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md) D9). A `FinalizationRegistry` is the engine's own: a cleanup callback runs as an ordinary job when the collector queued it, and its timing is the engine's choice, so a script must not depend on it.
+
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload
@@ -109,10 +130,12 @@ script** — never compiling user source on the host.
    builtins (the Promise constructor, thenable lookup, `using` disposal) catch the abort without
    honouring its uncatchable flag and let the script resume. The handler therefore carries a
    backstop: once it has been called a handful of times after the trip, it traps the instance, and
-   restactd answers that trap with `500`. The bound covers script loops, not every builtin: one
-   that loops natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like)
-   never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
-   its own wall-clock bound; this one stops ordinary runaway loops cleanly before that. The
+   restactd answers that trap with `500`. Every handler call also reads the monotonic clock and
+   discards the value, so a host with no fuel or epochs can end a runaway script by trapping in its
+   clock import at a deadline. The bound covers script loops, not every builtin: one that loops
+   natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like, or a string
+   search) never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
+   its own wall-clock bound (ADR-0182 now makes the runner's native builtins poll the handler too; only its listed residuals still need that bound); this one stops ordinary runaway loops cleanly before that. The
    cap sits above the host's per-verb fuel ceiling: `MIN_FUEL_PER_TICK`, the fuel one tick costs on
    the cheapest measured workload halved, times the cap is at least `DEFAULT_MAX_VERB_FUEL`, and a
    host unit test pins that product. At the default ceiling the fuel and wall limits therefore
@@ -152,7 +175,7 @@ script** — never compiling user source on the host.
   `text/javascript` upload returns 415). The runner is built by `scripts/build-js-runner.sh`
   (separate from `build-examples.sh` because the `rquickjs` build fetches a WASI SDK and compiles
   QuickJS from C).
-- Registry: the [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) `text/javascript`
+- Registry: the [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) `text/javascript`
   row now describes host-interpretation by the embedded runner; the registry intro is broadened to
   permit a language that is *interpreted by a host-provided runtime targeting a frozen
   `rest-act:plugin@0.1.0` world*, in addition to one compiled/transpiled to a component.

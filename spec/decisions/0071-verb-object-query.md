@@ -5,6 +5,7 @@ summary: >-
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
   (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
   pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
+  Wall-clock bounded.
 ---
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
@@ -150,9 +151,9 @@ performance capability.
   predicate, no ranges, no boolean composition, no numeric or collation-aware ordering). A verb that
   ignores the cursor sees at most 1000 rows, intentionally.
 - Coverage: `scripts/query-test.sh` (both backends, including ACL parity and no-oracle predicate
-  checks under HS256 auth) and the unit tests `verb_query_clamps_the_per_call_limit`,
+  checks under HS256 auth) and the unit cases `verb_query_clamps_the_per_call_limit`,
   `verb_query_acl_filters_for_a_non_owner_caller` and `verb_query_predicate_and_cursor_paginate` in
-  `wasm_exec/data.rs`. There is no conformance item: exercising the binding requires deploying a
+  `wasm_exec/data.rs`, run by `verb_query_acl_filters_cases` (and `set_at_if_retry_cases` for the retry cases). There is no conformance item: exercising the binding requires deploying a
   verb, and the suite cannot assume a scripting tier.
 
 ## Alternatives considered
@@ -219,23 +220,35 @@ Superseded in part by ADR-0135 D4: new tokens carry version `0x02`, whose plaint
 
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
-opt(lp(key) ‖ lp(value)) ‖ opt(subject)`, where `lp` is a u32be length prefix and `opt` is `0x00`
-for none or `0x01` then the `lp` value.
+opt(lp(key) ‖ lp(value)) ‖ opt(subject) ‖ [0x01 when the ordering places rows per caller]`, where `lp` is a
+u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 
 - `plane` is `0x01` for the listing (`GET /v1`, the MCP facet, `Executor::query_objects`) and
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
-- `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
-  minted under property order is never resumed under path order. The listing's is always none.
-  A column orders a page only if the row filter could show it to this caller on every declaration
-  of that name: instance scope and a read ACL that statically admits the caller. Otherwise (a
-  `shared`-scope declaration, or a read ACL that needs the row or does not admit the caller) the
-  column is ignored: path order, and each row's order value is its path.
+- `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
+  filter could show it to this caller on every declaration of that name: instance scope and a read ACL
+  that statically admits the caller. The listing's is always none.
+  Otherwise (a `shared`-scope declaration, or a read ACL that needs the row or does not admit the
+  caller, or a secrets-mount `value`) each row is placed by what this caller may read on it, on Mem and
+  Fs: a row whose value the caller may read orders on its stored value (not an inherited one); any other
+  row orders as one where the column is absent, with the order value `text("")`. Rows with equal keys
+  order by path, and `descending` reverses the whole order, the path tie-break included. A hidden
+  row's place and order value depend on its path alone. Such an ordering is bound by the trailing
+  `0x01`, so a token minted under a static order, under path order, or under another caller's
+  placement is refused, and its sealed position is the effective key, never a stored value the caller
+  may not read. The first row of the order can be any row, so the prefix is examined in path order and
+  past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
+  a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
+  reading the prefix in path order in batches and keeping only the page's window.
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
   running as the same owner.
-- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, scopes,
-  roles, groups, and time. There is no expiry. A token grants nothing: it positions a scan whose
+- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, and time.
+  Scopes, roles, groups and claims are bound only on a placed ordering, by a digest of them beside
+  the subject, because two credentials of one subject can read different rows there. A `claim:` matcher
+  can name any claim, so every claim counts except the registered ones a renewal changes (`exp`, `iat`,
+  `nbf`, `jti`, `auth_time`, `nonce`); a renewed token of the same user resumes the cursor. There is no expiry. A token grants nothing: it positions a scan whose
   rows are each re-checked against the presenting caller's current authority. The draft permits
   expiry without requiring it, and a resumable job may keep a cursor in object data between runs.
 
@@ -329,9 +342,9 @@ would only re-open the disclosure.
 ### Consequences
 
 - Clients that already treated the token as opaque are unaffected: restact-mcp, the JS and Rust SDK
-  round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
-  does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
-  `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
+  round trips, the plugins. A client that built a `pageToken` now gets `400`. A downstream
+  embedder does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has
+  no `prefix` parameter. It pins restactd by revision, so nothing breaks before it bumps; the
   replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
   a cursor across invocations fails until the cursor is cleared if the key is regenerated (a
@@ -383,8 +396,38 @@ unchanged round trip. Python tier: no query bridge.
 - Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
   presents the token.
 
+## Amendment (2026-11-17, restactd#1600): the invocation's wall clock
+
+A verb's `object.query` checks the invocation's wall-clock deadline before each store batch, the first
+included, and before each row's permission check. The query carries the deadline into the store, and the
+Mem and Fs scans check it before each object read. Once it has passed, the invocation ends with `timeout`
+(504 at the root), as any overrun does. The call never returns a short page, and a JavaScript or Python verb
+cannot catch the error.
+
+- The accepted overrun is one store read plus one row's ancestor walk (memoised, bounded by path depth) on
+  every backend. On PostgreSQL the read is one batch round trip, which the `LIMIT` bounds.
+- `GET /v1`, the `/mcp` listing and the native `query` capability are unchanged: they pass no deadline.
+- No knob, feature token, `wit/` or spec change.
+
+## Amendment (2026-12-15, restactd#2202): a refused prefix fails the invocation
+
+A verb's `object.query` fails the invocation with `invalid-input` (`422` at the root) on every prefix
+`GET /v1` refuses: a non-empty prefix that does not end in `/`, or one no object path can begin with (a
+leading `/`, `//`, `.` or `..`, a segment that starts with `@`, U+0000). It replaces the empty page with no
+cursor. The check runs before anything is read, and the error text is the listing's own and never contains
+the prefix. The native `query` capability refuses the same way.
+
+- Deny-by-default still comes first: a verb without the `object` grant (the grant check) gets
+  an empty page whatever the prefix, so a verb without the grant learns nothing from `query`, not even
+  whether a prefix is valid.
+- An isolation worker reports the same `invalid-input` as the in-process executor.
+- No knob or feature token. The only `wit/` change is the doc comment of `query` (comment only, approved by
+  Chris Byrd on 2026-12-15); the spec text for the prefix rule changes in restact/restact.
+- [ADR-0028](0028-object-collection-listing.md) and [ADR-0140](0140-nul-refused-on-every-write-surface.md)
+  carry matching amendments.
+
 ## References
 
 ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,
-ADR-0070, ADR-0077, ADR-0119; draft §Object Data Access, §Collections; restact#261, restact#291,
+ADR-0070, ADR-0077, ADR-0119; Objects draft §Object Data Access; draft §Collections; restact#261, restact#291,
 restact#380; RFC 8439.

@@ -8,5 +8,12 @@
 //! argument parser in [`restactd::cli`].
 
 fn main() -> anyhow::Result<std::process::ExitCode> {
+    // First thing, before the CLI parses anything: a descriptor the supervisor handed this process must not reach
+    // a worker, the compile child or the boot probe child (ADR-0177).
+    #[cfg(unix)]
+    if let Err(e) = restact_cwasm::inherited_fds::mark_inherited_fds_cloexec() {
+        eprintln!("fatal: {e}");
+        return Ok(std::process::ExitCode::from(1));
+    }
     restactd::cli::main()
 }

@@ -1,0 +1,26 @@
+{
+ "packages": [
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0",
+   "license": "MIT OR Apache-2.0",
+   "manifest_path": "@REG@/bitflags-2.5.0/Cargo.toml",
+   "name": "bitflags",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "2.5.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": []
+}

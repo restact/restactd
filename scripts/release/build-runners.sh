@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the two runner components (js_runner.wasm, py_runner.wasm) from the pinned inputs in
 # release/versions.env, inside release/build.Dockerfile (stage `runners`). Writes the two files and a
-# SHA256SUMS into OUT (default dist/runners) and prints the sums.
+# SHA256SUMS into OUT (default dist/runners), plus the WebAssembly runner pair in OUT/wasm-runner/ with
+# its own SHA256SUMS, and prints both sums.
 #   RESTACT_RUNNERS_NO_CACHE=1   rebuild every layer (use for the reproducibility double build)
 # Usage: build-runners.sh [OUT]
 set -euo pipefail
@@ -19,3 +20,5 @@ args=(--platform linux/amd64 --file release/build.Dockerfile --target runners-ex
 DOCKER_BUILDKIT=1 docker build "${args[@]}" .
 echo "runners in $OUT:"
 cat "$OUT/SHA256SUMS"
+echo "wasm-runner in $OUT/wasm-runner:"
+cat "$OUT/wasm-runner/SHA256SUMS"

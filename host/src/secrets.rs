@@ -9,10 +9,12 @@
 //!
 //! **No guest verb, and no method on this module's own trait reachable from a
 //! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
-//! the mediated-egress splice's point-of-use resolution (ADR-0094), its sole caller.
+//! the mediated-egress splice's point-of-use resolution (ADR-0094), the deploy-time
+//! length check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17); each holds the
+//! value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
-//! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
-//! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
+//! mediated mount (D4: `wasm_exec::data`'s `secret_seal`/
+//! `secret_mount_delete`), whose own authorization/creation-gate/lock
 //! logic lives in `wasm_exec::data` (it needs the per-object write lock and the
 //! governed-creation/manage-tightening gates that live there); this module
 //! carries the two backend adapters (the file backend here (D2, tranche a); the
@@ -23,6 +25,7 @@
 //! stamp (`birth_policy_json`), RFC 3339 rendering (`rfc3339_utc`), and the D8
 //! audit line (`audit`).
 
+use crate::BootError;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -34,6 +37,48 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::now_unix;
+
+/// One resolved secret value, alive only while a request is being built.
+///
+/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
+/// `{:?}` on any structure that transitively holds one — a tracing span, a
+/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
+/// There is deliberately NO `Display`, no `Serialize`, and no public accessor: the
+/// accessors are crate-private and borrow, so a value is never copied out.
+pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+
+impl SecretValue {
+    pub(crate) fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+
+    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
+    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
+    pub(crate) fn expose_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
+    /// `None` when the material is not valid UTF-8, which the splicer refuses by
+    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
+    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
+    /// credential byte, and `from_utf8_lossy` would additionally allocate a
+    /// non-zeroized copy of the material to do it. Callers: the
+    /// untyped connector's template substitutor (`substitute`, in `egress.rs`) and
+    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
+    /// ONE fixed credential header slot directly (no template — D2 forbids a
+    /// typed connector from carrying `splice` at all).
+    pub(crate) fn expose_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the value, never its LENGTH (D9: "never values, never lengths").
+        f.write_str("[redacted:secret]")
+    }
+}
 
 /// Metadata about a stored secret — **never a value, never a value length**
 /// (ADR-0087 D1). `version` is monotonic, bumped on every `put` (create counts as
@@ -51,7 +96,8 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only, called by the mediated-egress splice (ADR-0094).
+/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094), the
+/// deploy-time check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17) call it.
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -61,15 +107,55 @@ pub trait SecretsBackend: Send + Sync {
     /// Purge `key`. Idempotent: deleting an absent key is not an error (a crashed
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
-    /// Resolve `key`'s current value. **Host-internal only** — its only
-    /// caller is the mediated-egress splice (ADR-0094). The returned
-    /// buffer zeroizes on drop.
+    /// Resolve `key`'s current value. **Host-internal only** — its callers are
+    /// the mediated-egress splice (ADR-0094), the deploy-time check of a
+    /// verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17). The returned buffer zeroizes on drop.
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
     /// backend) or an authenticated round-trip (OpenBao, tranche b).
     fn ping(&self) -> io::Result<()>;
     /// Human label for logs (matches the `Store`/`Coordinator` convention).
     fn label(&self) -> &'static str;
+}
+
+/// A backend whose writes drop the webhook key cache's entry for the key (ADR-0161 D17), so a
+/// rotated or deleted verify key stops serving on this node at once. Reads pass straight through:
+/// the cache resolves through the inner backend.
+pub(crate) struct InvalidatingBackend {
+    inner: Arc<dyn SecretsBackend>,
+    cache: Arc<crate::http_verb::webhook::keys::KeyCache>,
+}
+
+impl InvalidatingBackend {
+    pub(crate) fn new(inner: Arc<dyn SecretsBackend>, cache: Arc<crate::http_verb::webhook::keys::KeyCache>) -> Self {
+        Self { inner, cache }
+    }
+}
+
+impl SecretsBackend for InvalidatingBackend {
+    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+        // Invalidate whatever the write's outcome: a failed write may still have landed.
+        let r = self.inner.put(key, value);
+        self.cache.invalidate(key);
+        r
+    }
+    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
+        self.inner.meta(key)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let r = self.inner.delete(key);
+        self.cache.invalidate(key);
+        r
+    }
+    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.resolve(key)
+    }
+    fn ping(&self) -> io::Result<()> {
+        self.inner.ping()
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -95,11 +181,7 @@ struct StoredSecret {
 
 impl From<&StoredSecret> for SecretMeta {
     fn from(s: &StoredSecret) -> Self {
-        SecretMeta {
-            version: s.version,
-            created_at_unix: s.created_at_unix,
-            updated_at_unix: s.updated_at_unix,
-        }
+        SecretMeta { version: s.version, created_at_unix: s.created_at_unix, updated_at_unix: s.updated_at_unix }
     }
 }
 
@@ -160,11 +242,7 @@ impl FileSecretsBackend {
             // `serde_json`'s own `Display` unchanged -- every existing byte pin
             // for an empty/malformed-syntax file stays byte-identical.
             if e.classify() == serde_json::error::Category::Data {
-                io::Error::other(format!(
-                    "invalid secrets-file record at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                io::Error::other(format!("invalid secrets-file record at line {} column {}", e.line(), e.column()))
             } else {
                 io::Error::other(e)
             }
@@ -187,12 +265,8 @@ impl SecretsBackend for FileSecretsBackend {
         let mut value_b64 = Zeroizing::new(base64_encode(value));
         let version = map.get(key).map(|s| s.version + 1).unwrap_or(1);
         let created_at_unix = map.get(key).map(|s| s.created_at_unix).unwrap_or(now);
-        let rec = StoredSecret {
-            version,
-            created_at_unix,
-            updated_at_unix: now,
-            value_b64: std::mem::take(&mut *value_b64),
-        };
+        let rec =
+            StoredSecret { version, created_at_unix, updated_at_unix: now, value_b64: std::mem::take(&mut *value_b64) };
         let meta = SecretMeta::from(&rec);
         map.insert(key.to_string(), rec);
         let result = self.write_map(&map);
@@ -227,9 +301,7 @@ impl SecretsBackend for FileSecretsBackend {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
         let out = match map.get(key) {
-            Some(s) => Some(Zeroizing::new(
-                base64_decode(&s.value_b64).map_err(io::Error::other)?,
-            )),
+            Some(s) => Some(Zeroizing::new(base64_decode(&s.value_b64).map_err(io::Error::other)?)),
             None => None,
         };
         zeroize_map(&mut map);
@@ -272,10 +344,7 @@ fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn set_owner_only_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Refuse (D3: the caller treats this as fatal) if `path`, or its containing
@@ -321,10 +390,7 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn check_secure_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Monotonic per-process counter making each temp filename unique — the
@@ -343,21 +409,13 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-secrets");
-    let tmp_name = format!(
-        "{stem}.{}.{}.tmp",
-        std::process::id(),
-        SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let tmp_name = format!("{stem}.{}.{}.tmp", std::process::id(), SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
     let tmp = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
     let staged = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
     })();
@@ -379,10 +437,7 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_atomic_secure(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 // ---------------------------------------------------------------------------
@@ -395,11 +450,11 @@ fn env_opt(key: &str) -> Option<String> {
 
 /// The pure D3 decision: given the two env values and whether the `openbao`
 /// Cargo feature is compiled in, what selection outcome is demanded? Factored out
-/// from the `process::exit` side effects (`open_secrets_backend_from_env`) so the
+/// from the refusal side effects (`open_secrets_backend_from_env`) so the
 /// fail/pass matrix is unit-testable in-process — a fatal boot check can't
 /// otherwise be exercised without spawning a subprocess, which this repo's
 /// existing boot interlocks (`open_backends`'s bad `RESTACT_DATABASE_URL`, the
-/// governed-creation gate in `lib.rs::serve`) also leave to the embedding
+/// governed-creation gate in `server/serve.rs::serve`) also leave to the embedding
 /// consumer's own smoke suite rather than a host unit test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selection {
@@ -412,7 +467,7 @@ enum Selection {
     /// `http(s)://` scheme, and the `openbao` Cargo feature IS compiled: the raw
     /// URL to open the OpenBao adapter against (tranche b). Whether the resulting
     /// open/ping actually succeeds is NOT decided here — `decide` stays pure and
-    /// process::exit-free (see the doc comment above); `open_secrets_backend_from_env`
+    /// free of side effects (see the doc comment above); `open_secrets_backend_from_env`
     /// performs the (fallible, fatal-on-error) construction.
     OpenBao(String),
     /// `http(s)://` scheme, but the `openbao` Cargo feature is NOT compiled.
@@ -450,38 +505,43 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
 /// [`crate::telemetry::facade::TARGET_SECRETS`] `error` event (which reaches
 /// stderr, conditional on `RESTACT_LOG` — ADR-0100 B.6 cluster 7a; this may run
 /// before the parent/worker split in a future tranche threads it through
-/// `ExecCtx`, but today it is called from `serve()` only — see `lib.rs`) and
-/// exits the process, matching the `open_backends` / governed-creation
+/// `ExecCtx`, but today it is called from `serve()` only — see `server/serve.rs`) and
+/// refuses to start with a `BootError`, matching the `open_backends` / governed-creation
 /// precedents' posture.
-pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>> {
+pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
     let url = env_opt("RESTACT_SECRETS_URL");
     let mount = env_opt("RESTACT_SECRETS_MOUNT");
     match decide(url.as_deref(), mount.as_deref(), cfg!(feature = "openbao")) {
-        Selection::Off => None,
+        Selection::Off => Ok(None),
         Selection::File(path) => {
-            let backend = FileSecretsBackend::open(&path).unwrap_or_else(|e| {
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_SECRETS,
-                    "fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"
-                );
-                std::process::exit(1);
-            });
+            let backend = match FileSecretsBackend::open(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!(
+                        target: crate::telemetry::facade::TARGET_SECRETS,
+                        "fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"
+                    );
+                    return Err(BootError::refused(format!("cannot open RESTACT_SECRETS_URL={path}: {e}")));
+                }
+            };
             if let Err(e) = backend.ping() {
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_SECRETS,
                     "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"
                 );
-                std::process::exit(1);
+                return Err(BootError::refused(format!("RESTACT_SECRETS_URL secrets file failed its boot check: {e}")));
             }
             println!("secrets: file backend at {path}");
-            Some(Arc::new(backend))
+            Ok(Some(Arc::new(backend)))
         }
         Selection::FatalPartialConfig => {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"
             );
-            std::process::exit(1);
+            Err(BootError::refused(
+                "RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither",
+            ))
         }
         Selection::OpenBao(url) => open_openbao_backend(url),
         Selection::FatalOpenBaoNotCompiled => {
@@ -489,7 +549,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\"value\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
             );
-            std::process::exit(1);
+            Err(BootError::refused("RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {\"value\":…} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."))
         }
         Selection::FatalUnknownScheme(u) => {
             // ADR-0100 D10: defence in depth — an
@@ -505,7 +565,9 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
             );
-            std::process::exit(1);
+            Err(BootError::refused(format!(
+                "RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
+            )))
         }
     }
 }
@@ -514,7 +576,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// `Selection::OpenBao(url)`. Split out from `open_secrets_backend_from_env`'s
 /// match arm so the `#[cfg(feature = "openbao")]` / `#[cfg(not(...))]` split is
 /// contained to one small function — the `open_backends` `postgres`-feature
-/// precedent in `lib.rs`.
+/// precedent in `boot.rs`.
 ///
 /// Reads `RESTACT_SECRETS_TOKEN_FILE` here (not in `decide`, which stays pure and
 /// env-var-free beyond its explicit parameters) — an unset, unreadable, or
@@ -548,7 +610,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 ///   The warning names ONLY `RESTACT_SECRETS_URL`, the scheme and the parsed
 ///   host — never a query string or the configured mount/path.
 #[cfg(feature = "openbao")]
-fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
+fn open_openbao_backend(url: String) -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
     // ADR-0100 hardening fix round 1 (I-1, 2026-09-28): both
     // checks below run on the RAW string, before `url::Url::parse` is ever
     // attempted. The previous shape gated the userinfo check on a
@@ -574,7 +636,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
             target: crate::telemetry::facade::TARGET_SECRETS,
             "fatal: RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead"
         );
-        std::process::exit(1);
+        return Err(BootError::refused("RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead"));
     }
     // I-1: a query string or fragment is refused outright, checked on the
     // RAW string as a whole (not just the authority) so it can't be routed
@@ -595,7 +657,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
             target: crate::telemetry::facade::TARGET_SECRETS,
             "fatal: RESTACT_SECRETS_URL carries a query string or fragment (`?`/`#`), which is refused — an OpenBao KV v2 mount path is a plain URL"
         );
-        std::process::exit(1);
+        return Err(BootError::refused("RESTACT_SECRETS_URL carries a query string or fragment (`?`/`#`), which is refused — an OpenBao KV v2 mount path is a plain URL"));
     }
     if let Ok(parsed) = url::Url::parse(&url) {
         if parsed.scheme() == "http" {
@@ -609,54 +671,32 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
             }
         }
     }
-    let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
+    let Some(token_file) = env_opt("RESTACT_SECRETS_TOKEN_FILE") else {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
             "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set — the backend credential is a token FILE, never inline env"
         );
-        std::process::exit(1);
-    });
-    let backend =
-        crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
-            |e| {
-                // ADR-0100 D10: `url` may carry a
-                // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
-                // own error (already redacted at its source) once that fix
-                // lands. Redact this line's own copy of `url` too.
-                //
-                // ADR-0100 D10: `redact_secrets_url`
-                // so a query string never rides along either.
-                //
-                // CORRECTION (hardening fix round 1, 2026-09-28):
-                // 48d94f0's commit message and an
-                // earlier version of this comment claimed userinfo "can no
-                // longer reach this closure at all post-A2" — false as of
-                // that commit: A2 ran only after `url::Url::parse`
-                // succeeded, and an out-of-range port
-                // (`http://user:pass@127.0.0.1:99999`) fails that parse,
-                // silently skipping A2 and reaching this closure with the
-                // userinfo still in `url`. This round's I-1 fix moved A2's
-                // userinfo (and a new query/fragment) check onto the RAW
-                // string, checked before ANY parse attempt, at the top of
-                // `open_openbao_backend` — so the claim is true now, and
-                // this `redact_secrets_url` call is genuinely defense in
-                // depth, not the mechanism, against any future caller of
-                // `open_openbao_backend` that doesn't route through that
-                // check.
-                let url = crate::telemetry::redact_secrets_url(&url);
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_SECRETS,
-                    "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
-                );
-                std::process::exit(1);
-            },
-        );
+        return Err(BootError::refused("RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set — the backend credential is a token FILE, never inline env"));
+    };
+    let backend = match crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file) {
+        Ok(b) => b,
+        Err(e) => {
+            // `url` may carry userinfo or a query if a caller skipped the raw-string check at the top
+            // of `open_openbao_backend`, so redact it before logging (ADR-0100 D10).
+            let url = crate::telemetry::redact_secrets_url(&url);
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
+            );
+            return Err(BootError::refused(format!("cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}")));
+        }
+    };
     if let Err(e) = backend.ping() {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
             "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"
         );
-        std::process::exit(1);
+        return Err(BootError::refused(format!("RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}")));
     }
     // ADR-0100 D10: shadow with the
     // redacted form so this boot banner's userinfo never reaches stdout, while
@@ -667,7 +707,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     // query string never reaches this success banner either.
     let url = crate::telemetry::redact_secrets_url(&url);
     println!("secrets: openbao backend at {url}");
-    Some(Arc::new(backend))
+    Ok(Some(Arc::new(backend)))
 }
 
 /// `decide` only returns `Selection::OpenBao` when it was called with
@@ -677,10 +717,8 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
 /// function (not inlined into the match) so both cfg variants have the identical
 /// shape or the compiler catches drift.
 #[cfg(not(feature = "openbao"))]
-fn open_openbao_backend(_url: String) -> Option<Arc<dyn SecretsBackend>> {
-    unreachable!(
-        "Selection::OpenBao is only constructed when the `openbao` feature is compiled"
-    )
+fn open_openbao_backend(_url: String) -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
+    unreachable!("Selection::OpenBao is only constructed when the `openbao` feature is compiled")
 }
 
 // ---------------------------------------------------------------------------
@@ -697,18 +735,23 @@ fn open_openbao_backend(_url: String) -> Option<Arc<dyn SecretsBackend>> {
 /// `RESTACT_SECRETS_URL` is ALSO set (the same both-or-neither rule `decide`
 /// enforces for the backend). Read from ONE source by every consumer that needs
 /// the mount PATTERN without needing the backend itself:
-/// `ExecCtx::secrets_mount_pattern` (R1's verb-tier `value`/`version` refusal,
-/// reachable identically in the parent AND a `RESTACT_ISOLATION=process`
-/// worker — the same env reaches the worker at spawn, mirroring
-/// `governed_creation_from_env`) and `AppState::secrets_mount` (D7's discovery
-/// token + the data-plane mediation's own mount check). A worker never runs
-/// `serve()`'s boot interlock, so it never re-validates the URL scheme/backend
-/// reachability here — by the time anything reads this, the parent's fail-fast
-/// boot check has already exited on any misconfiguration, so a clean
-/// `Some`/`None` pair is the only outcome a live process ever observes.
+/// `ExecCtx::secrets_mount_pattern` (R1's verb-tier `value`/`version` refusal)
+/// and `AppState::secrets_mount` (D7's discovery token + the data-plane
+/// mediation's own mount check). A `RESTACT_ISOLATION=process` worker's
+/// environment holds neither variable (the URL can name the credentials file),
+/// so the parent hands it the resolved pattern in the request
+/// (`WireRequest::secrets_mount_pattern`). A caller never re-validates the
+/// URL scheme or backend reachability here: `serve()`'s boot check has already
+/// exited on any misconfiguration.
 pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
-    match (env_opt("RESTACT_SECRETS_URL"), env_opt("RESTACT_SECRETS_MOUNT")) {
-        (Some(_), Some(mount)) => Some(mount),
+    secrets_mount_pattern(env_opt("RESTACT_SECRETS_URL").as_deref(), env_opt("RESTACT_SECRETS_MOUNT").as_deref())
+}
+
+/// The pure half of [`secrets_mount_pattern_from_env`]: the mount pattern when BOTH values are
+/// set, `None` otherwise (restact#1030: tests call this, never mutating the process environment).
+pub(crate) fn secrets_mount_pattern(url: Option<&str>, mount: Option<&str>) -> Option<String> {
+    match (url, mount) {
+        (Some(_), Some(mount)) => Some(mount.to_string()),
         _ => None,
     }
 }
@@ -747,7 +790,7 @@ pub(crate) fn mount_matches(pattern: &str, path: &str) -> bool {
     pat.len() == seg.len() && pat.iter().zip(seg.iter()).all(|(p, s)| is_wild_segment(p) || p == s)
 }
 
-fn is_wild_segment(seg: &str) -> bool {
+pub(crate) fn is_wild_segment(seg: &str) -> bool {
     seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}')
 }
 
@@ -758,25 +801,37 @@ fn is_wild_segment(seg: &str) -> bool {
 /// refusal is defined once and reads identically on every executor backend.
 /// `mount_pattern: None` (the feature not configured) makes this always
 /// `false` — byte-identical to before this ADR.
-pub(crate) fn is_mount_reserved_member(
-    mount_pattern: Option<&str>,
-    object_path: &str,
-    name: &str,
-) -> bool {
+pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path: &str, name: &str) -> bool {
     (name == "value" || name == "version")
-        && mount_pattern
-            .map(|pattern| mount_matches(pattern, object_path))
-            .unwrap_or(false)
+        && mount_pattern.map(|pattern| mount_matches(pattern, object_path)).unwrap_or(false)
+}
+
+/// The boot log: one warning per stored definition the server's `seal` shadows.
+pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
+    // Stored routes are tenant text and unbounded in number, so the lines are capped.
+    const LINES: usize = 20;
+    for s in shadowed.iter().take(LINES) {
+        let rest = if s.wholly { "" } else { " for paths on the mount; it still serves its other paths" };
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: on the secrets mount the server-provided seal answers in place of the verb {}{rest}",
+            crate::egress::escape_field(&s.route)
+        );
+    }
+    if shadowed.len() > LINES {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: on the secrets mount the server-provided seal answers in place of {} more stored verbs, not listed",
+            shadowed.len() - LINES
+        );
+    }
 }
 
 /// Is `object_path` under the host's configured secrets mount? The one answer the
-/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
-/// branch), so those sites cannot drift apart. Always `false` with no mount configured.
+/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the `seal` edge, the data plane's `PUT`
+/// refusal and `DELETE`), so those sites cannot drift apart. Always `false` with no mount configured.
 pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
-    state
-        .secrets_mount
-        .as_deref()
-        .is_some_and(|pattern| mount_matches(pattern, object_path))
+    state.secrets_mount.as_deref().is_some_and(|pattern| mount_matches(pattern, object_path))
 }
 
 /// Is `name` the `value` member of an object under the configured mount? A slot's value
@@ -800,6 +855,22 @@ pub(crate) fn birth_policy_json() -> String {
         inherit: false,
     };
     serde_json::to_string(&rec).unwrap_or_default()
+}
+
+/// ADR-0087 R1 (amended): the refusal detail for a creating write at the mount whose own `$policy`
+/// grants more than the owner, or `None` when it is owner-only. Judged by what the stored record would
+/// grant: an omitted or empty `read` list falls back to the object default (public read), so it is
+/// broader too; an unparseable value fails closed. An `inherit` mark widens no access to the reference itself.
+/// The detail names the rule, never a principal.
+pub(crate) fn birth_policy_refusal(raw: Option<&str>) -> Option<String> {
+    use crate::policy::Subject;
+    let raw = raw?;
+    let only_owner = |l: &[Subject]| !l.is_empty() && l.iter().all(|s| *s == Subject::Owner);
+    let owner_only = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw).is_ok_and(|rec| {
+        let p = rec.to_policy();
+        only_owner(&p.read) && only_owner(&p.write) && only_owner(&p.delete)
+    });
+    (!owner_only).then(|| "a secret reference is born owner-only; widen its policy after creating it".to_string())
 }
 
 /// ADR-0087 R1/D5: an RFC 3339 (UTC, second precision, `Z` suffix) rendering of
@@ -862,7 +933,7 @@ pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str)
     // record plus a caller-authored second `secrets-audit` line, and a `%20`
     // lets a naive reader see a forged field ahead of the real one.
     // `crate::egress::escape_field` is the SAME treatment `access_log` already
-    // applies to its own caller-influenced `subject` (`lib.rs:2517-2528`).
+    // applies to its own caller-influenced `subject` (`server/access_log.rs`).
     let object_path = crate::egress::escape_field(object_path);
     let principal = crate::egress::escape_field(principal);
     tracing::info!(
@@ -985,12 +1056,6 @@ pub(crate) mod test_dirs {
         make_private(dir.path());
         dir
     }
-
-    /// `create_dir_all(dir)` then 0700 on `dir` itself.
-    pub(crate) fn create_private_dir(dir: &Path) {
-        std::fs::create_dir_all(dir).expect("temp dir");
-        make_private(dir);
-    }
 }
 
 #[cfg(test)]
@@ -1080,10 +1145,7 @@ mod tests {
 
     #[test]
     fn decide_is_fatal_when_exactly_one_env_var_is_set() {
-        assert_eq!(
-            decide(Some("file:/tmp/x.json"), None, false),
-            Selection::FatalPartialConfig
-        );
+        assert_eq!(decide(Some("file:/tmp/x.json"), None, false), Selection::FatalPartialConfig);
         assert_eq!(decide(None, Some("ws/{ws}/secrets/{name}"), false), Selection::FatalPartialConfig);
     }
 
@@ -1132,46 +1194,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_secrets_backend_from_env_is_none_when_unset() {
-        // Isolated from the process environment on purpose: clear both vars (they
-        // are unset by default in this test process) rather than relying on
-        // ambient state.
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert!(open_secrets_backend_from_env().is_none());
-    }
-
     // ---- ADR-0087 D4-D8 (tranche c): the mediated mount's pure/standalone pieces ----
 
     #[test]
-    fn secrets_mount_pattern_from_env_is_both_or_neither() {
-        // A single consolidated test (not several `#[test]` fns) — cargo test runs
-        // functions in parallel within one process, and every other case here
-        // mutates the SAME two process-global env vars `open_secrets_backend_from_env`
-        // also reads; interleaving would flake. Sequential steps within one
-        // function have no such race.
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "both unset");
-
-        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "url only (partial)");
-        std::env::remove_var("RESTACT_SECRETS_URL");
-
-        std::env::set_var("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "mount only (partial)");
-
-        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
-        assert_eq!(
-            secrets_mount_pattern_from_env(),
-            Some("ws/{ws}/secrets/{name}".to_string()),
-            "both set"
-        );
-
-        std::env::remove_var("RESTACT_SECRETS_URL");
-        std::env::remove_var("RESTACT_SECRETS_MOUNT");
-        assert_eq!(secrets_mount_pattern_from_env(), None, "cleaned up back to unset");
+    fn secrets_mount_pattern_is_both_or_neither() {
+        // Pure: no process-environment mutation (restact#1030), so it cannot race a spawned
+        // host or another test.
+        let m = "ws/{ws}/secrets/{name}";
+        assert_eq!(secrets_mount_pattern(None, None), None, "both unset");
+        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), None), None, "url only (partial)");
+        assert_eq!(secrets_mount_pattern(None, Some(m)), None, "mount only (partial)");
+        assert_eq!(secrets_mount_pattern(Some("file:/tmp/x.json"), Some(m)), Some(m.to_string()), "both set");
     }
 
     #[test]
@@ -1214,6 +1247,22 @@ mod tests {
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert_eq!(rec.delete, vec!["owner".to_string()]);
         assert!(!rec.inherit, "D6.4: the stamp is UNMARKED — a reference governs only itself");
+    }
+
+    #[test]
+    fn birth_policy_refusal_admits_only_owner_only_records() {
+        let ok = |p: &str| assert_eq!(birth_policy_refusal(Some(p)), None, "{p}");
+        let no = |p: &str| assert!(birth_policy_refusal(Some(p)).is_some(), "{p}");
+        assert_eq!(birth_policy_refusal(None), None, "no own policy is the stamp's case");
+        ok(&birth_policy_json());
+        ok(r#"{"read":["owner"]}"#);
+        ok(r#"{"read":["owner"],"write":["owner"]}"#);
+        no(r#"{"write":["owner"]}"#); // an omitted read is the public default
+        no(r#"{"read":[],"write":["owner"],"delete":["owner"]}"#);
+        no(r#"{"read":["owner","sub:bob"]}"#);
+        no(r#"{"read":["owner"],"delete":["public"]}"#);
+        ok(r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#);
+        no("not json");
     }
 
     #[test]

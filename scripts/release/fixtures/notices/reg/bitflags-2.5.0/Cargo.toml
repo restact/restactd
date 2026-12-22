@@ -1,0 +1,6 @@
+[package]
+name = "bitflags"
+version = "2.5.0"
+
+# A fixture, not a workspace member: its own empty workspace keeps cargo from looking for the root one.
+[workspace]

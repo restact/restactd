@@ -1,10 +1,22 @@
 # Install
 
-The quickest route is to download a release archive, check it against its checksum and unpack it. You can also run a published container image, or build restactd from a clone of the repository.
+For the [book club quickstart](quickstart.md), you need the **restactd server**
+with its JavaScript runner and **curl**. The `restact` command line client is
+optional. Install it too for the [two-caller walkthrough](../guides/caller-walkthrough.md)
+or the [MCP bridge](../guides/ai-agents.md#2-use-the-restact-mcp-bridge).
+
+| If you want to… | Start here |
+|---|---|
+| Try the code in this checkout | [Build from source](#build-from-source) |
+| Run a packaged binary | [Download an archive](#download-a-release) if [GitHub Releases](https://github.com/restact/restactd/releases) lists one for your platform |
+| Use Docker | [Run a published image](#run-a-container-image) if available, or [build an image](#build-a-docker-image) from the checkout |
+
+If there’s no published release yet, use the source instructions. Once your
+server starts, [check the install](#check-the-install) in a second terminal.
 
 ## Download a release
 
-Releases are on [GitHub](https://github.com/stackumi/restactd/releases). Each one carries archives for three platforms, named by Rust target triple:
+On [GitHub Releases](https://github.com/restact/restactd/releases), look for the archive named for your platform.
 
 | Platform | Target |
 |---|---|
@@ -14,7 +26,7 @@ Releases are on [GitHub](https://github.com/stackumi/restactd/releases). Each on
 
 Other platforms, Intel Macs included, build from source untested. Windows is not supported.
 
-The examples below use `VERSION` for the release you want, such as `0.1.0`. Substitute your own, and the target for your machine.
+Set `VERSION` to the release tag without its leading `v`, including any `-rc` suffix. The commands use `0.1.0-rc.1` and x86-64 Linux as examples. Replace both values with the ones you selected.
 
 ### Pick an archive
 
@@ -26,20 +38,20 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 | `restactd-full-vVERSION-TARGET.tar.gz` | The host with PostgreSQL, OpenBao and OpenTelemetry. |
 | `restact-vVERSION-TARGET.tar.gz` | The `restact` client and its MCP bridge. |
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
-| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components alone. The host archives already contain them. |
+| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components, which the host archives also contain, and the wasm-runner pair, which they do not. |
 | `restactd-docs-vVERSION.tar.gz` | These docs as static files, built for restact.org/docs. A `.sha256` file sits beside it. |
 | `checksums.txt` | SHA-256 of every file above. |
 
 ### Verify
 
-Download the archives you want and `checksums.txt` into one directory, then check them:
+Download the archives and `checksums.txt` into a fresh directory, then check them. The commands include the optional client. For a server-only install, skip the `restact-v` download and extraction. For the full server, substitute `restactd-full-v` for `restactd-v` in the filenames and paths.
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.0-rc.1
 TARGET=x86_64-unknown-linux-gnu
-base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
-curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz    # optional client
 curl -fLO $base/checksums.txt
 sha256sum -c checksums.txt --ignore-missing
 ```
@@ -47,34 +59,85 @@ sha256sum -c checksums.txt --ignore-missing
 On macOS, use `shasum -a 256 -c checksums.txt --ignore-missing`. The release workflow also records a build provenance attestation for each archive, which the GitHub CLI checks:
 
 ```sh
-gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo stackumi/restactd --deny-self-hosted-runners
+gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo restact/restactd --deny-self-hosted-runners
 ```
 
 ### Unpack and run
 
 ```sh
 tar -xzf restactd-v$VERSION-$TARGET.tar.gz
-tar -xzf restact-v$VERSION-$TARGET.tar.gz
+tar -xzf restact-v$VERSION-$TARGET.tar.gz          # optional client
 export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
 restactd --version
 restactd                                 # serves http://127.0.0.1:8080
 ```
 
+Leave `restactd` in the foreground and [check the install](#check-the-install)
+in a second terminal with curl. To use the optional client there, change to the
+directory where you unpacked both archives, set `VERSION` and `TARGET` and run
+the `export PATH=` line again.
+
 Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
 
-Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md` and `LICENSE`. The host archives hold:
+Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md`, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last lists the third-party crates that archive contains with their licences and licence texts. The host archives hold:
 
 ```text
-restactd-v0.1.0-x86_64-unknown-linux-gnu/
+restactd-v0.1.0-rc.1-x86_64-unknown-linux-gnu/
   bin/restactd
   share/restactd/runners/js_runner.wasm
   share/restactd/runners/py_runner.wasm
   share/restactd/runners/SHA256SUMS
+  share/restactd/types/js/restact.d.ts
+  share/restactd/types/js/restact-web.d.ts
+  share/restactd/types/python/restact.pyi
+  share/restactd/types/python/__builtins__.pyi
 ```
+
+Use the [editor type declarations](../../sdk/README.md#editor-types-for-javascript-and-python-verbs)
+in `share/restactd/types/` for JavaScript and Python completions. The `restact`
+client archive includes the same four files under `share/restact/types/`.
+
+The runners tarball unpacks to the same `share/restactd/runners/` layout, beside `LICENSE` and its own `THIRD-PARTY-LICENSES.txt`, with one more directory for hosts that embed the wasm-runner (restactd itself does not load it):
+
+```text
+share/restactd/runners/js_runner.wasm
+share/restactd/runners/py_runner.wasm
+share/restactd/runners/SHA256SUMS
+share/restactd/runners/wasm-runner/wasm_compiler.wasm
+share/restactd/runners/wasm-runner/wasm_runner.wasm
+share/restactd/runners/wasm-runner/wasm-runner.json
+share/restactd/runners/wasm-runner/SHA256SUMS
+```
+
+The wasm-runner's files, their checksums and how a host pins them are in [The wasm-runner](../reference/wasm-runner.md).
 
 The host finds the runners by their place next to the binary: a `restactd` in `bin/` looks in the sibling `share/restactd/runners/`, so the JavaScript and Python tiers work from the unpacked directory without any setting. If you copy the binary somewhere else, copy `share/` with it and keep the two side by side, for example `/usr/local/bin/restactd` and `/usr/local/share/restactd/`. The runner variables are in [Configuration](../configuration.md).
 
-A release build reports its version number as the first line on stdout, in place of the `dev` a source build prints. `restactd --version` prints that line without starting the server.
+`restactd --version` prints the same build information as the first line at
+startup. A release archive reports its release version and the hashes of
+its bundled runners.
+
+### Installing with Cargo
+
+If the version you want is published on crates.io, set `VERSION` to the
+crate version without the leading `v`. Include the full `-rc.N` suffix for
+a release candidate. Cargo skips prereleases unless you name one explicitly.
+
+```sh
+VERSION=0.1.0-rc.1
+cargo install --locked --version "$VERSION" restactd
+```
+
+Cargo installs the binary alone. For the JavaScript quickstart, use a host
+archive, [build the runner](#build-from-source) or unpack the matching
+`restactd-runners` archive. Set `RESTACT_JS_RUNNER_WASM` to the full path
+of `js_runner.wasm` and, for Python, `RESTACT_PY_RUNNER_WASM` to the full
+path of `py_runner.wasm`. [Configuration](../configuration.md#seeding-and-runners)
+also covers pinning the runner hashes.
+
+A packaged crate with `.cargo_vcs_info.json` reports the crate version
+and reads the commit from that file. A regular Git checkout reports
+`dev` by default, even with `cargo build --release`.
 
 ### Linux requirements
 
@@ -90,74 +153,108 @@ xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET restact-v$VERSION-$TAR
 
 ## Run a container image
 
-Releases publish two images to `ghcr.io/stackumi/restactd`:
+Releases publish two images to `ghcr.io/restact/restactd`:
 
 | Image | Tags | Contents |
 |---|---|---|
 | slim | `VERSION`, `X.Y`, `latest` | Filesystem store only. |
 | full | `VERSION-full`, `X.Y-full`, `full` | Adds PostgreSQL, OpenBao and OpenTelemetry. |
 
-A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
+Set `VERSION` in your shell to the image tag from
+[GitHub Releases](https://github.com/restact/restactd/releases), for example
+`VERSION=0.1.0-rc.1` for the slim image of release `v0.1.0-rc.1`. Omit the leading `v`.
+Release candidates have only the exact `VERSION` and `VERSION-full` tags.
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data \
+  -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 \
+  "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
 ```
 
-For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
+The container listens on `0.0.0.0` internally. This local example publishes
+only on loopback and sets `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` so it can
+start without credentials. Before giving anyone else access, configure
+[authentication](../guides/authentication.md) and
+[allowed host names](../operate/docker.md#allowed-host-names).
+
+The image contains the server. Use curl on your machine to
+[check the install](#check-the-install). The named volume keeps your work
+across restarts. Use a fresh volume for the [quickstart](quickstart.md).
+To use the optional client, [unpack the `restact` archive](#unpack-and-run)
+on your machine and put its `bin/` on your `PATH`.
+
+To pin an exact image, stop the local container with Ctrl-C and inspect
+the tag you chose.
 
 ```sh
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
+docker buildx imagetools inspect "ghcr.io/restact/restactd:${VERSION:?Set VERSION to a published image tag}"
 ```
 
-The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
+Set `DIGEST` to the full top-level digest from the output or the release
+notes, including the `sha256:` prefix. Set `SECRET` to your HS256 signing
+secret. For a local test, generate one with `SECRET=$(openssl rand -base64 48)`.
+This authenticated example uses a separate data volume.
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-auth-data:/data \
+  -e RESTACT_JWT_SECRET="${SECRET:?Set SECRET to your signing secret}" \
+  "ghcr.io/restact/restactd@${DIGEST:?Set DIGEST including the sha256 prefix}"
+```
+
+Each image carries its third-party notices at `/usr/local/share/doc/restactd/THIRD-PARTY-LICENSES.txt`.
+
+The attestation check also works on an image: `gh attestation verify oci://ghcr.io/restact/restactd:$VERSION --repo restact/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
 
 ## Build from source
 
-Building from source is for working on restactd itself or for a platform with no archive. restactd is built and tested on x86-64 Linux.
+If you already have a checkout, start at `rustup toolchain install` in the repository root. The project builds and tests restactd on x86-64 Linux.
 
 You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and network access. The first build compiles Wasmtime and takes several minutes.
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
-# cargo-component builds the JavaScript runner; it compiles from source
+# cargo-component builds the JavaScript runner from source
 cargo install cargo-component --locked --version 0.21.1
 make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
 
-The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
+The checkout pins Rust 1.100.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
 
-The server prints its build as the first line on stdout. A build from source reports `dev` as its version, and the commit it was built from, read from git in every profile; `commit=unknown` appears only when there is no git checkout and `RESTACT_BUILD_COMMIT` is unset. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
+Use `cargo run -p restactd -- --version` to check the build without starting it.
+A checkout normally reports `dev` and the Git commit. If the build has no
+commit information, it reports `commit=unknown`. See
+[build-time variables](../configuration.md#build-time-variables) for
+`RESTACT_BUILD_COMMIT` and `RESTACT_RELEASE_VERSION`.
 
-In a second terminal, check that the server is up:
+Run the server from the repository root so it finds the runner. Leave it
+running and [check the install](#check-the-install) with curl in a second terminal.
+
+### Build the optional client
+
+In the second terminal, from the same checkout, build the [`restact` client](../cli.md)
+and put the local binaries on your path for this shell.
 
 ```sh
-curl localhost:8080/healthz
+cargo build -p restact
+export PATH="$PWD/target/debug:$PATH"
+restact --url http://127.0.0.1:8080 discover
 ```
-
-```text
-ok
-```
-
-The `restact` command line is a separate binary from the same checkout: `cargo build -p restact` writes `target/debug/restact`. The [quickstart](quickstart.md) uses it, and the [reference](../cli.md) lists its commands.
-
-Run `cargo run -p restactd` from the repository root. The host looks for the runners and example verbs at paths relative to the working directory.
 
 ### Optional pieces
 
-Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. With `RESTACT_EXAMPLES=1` it also prints a `warning:` line for each example verb it cannot find.
+Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. A seed bundle's `optional` entries whose module is missing are skipped (see [Seed content at startup](../seeding.md)).
 
 | You want | Run | Notes |
 |---|---|---|
 | Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to an exact version. |
-| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
+| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only when `RESTACT_SEED_DIRS` names `examples/`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
-| The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
+| The browser playground | `make run`, then `make playground` | `make run` seeds the two bundles through `RESTACT_SEED_DIRS` and admits the playground's origin; `make playground` serves the static page at `http://127.0.0.1:9160`, which calls the host on `:8080`. |
 
-`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
+`./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools` and `cargo-component` at their pinned versions, the repository's git hooks, and the gate tools through mise (gitleaks, cargo-deny, cargo-nextest, shellcheck, node, actionlint and zizmor). It also checks that PyYAML and jsonschema are importable. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
 If you use [mise](https://mise.jdx.dev), `mise.toml` in the repository pins the same toolchain.
 
@@ -165,38 +262,36 @@ If you use [mise](https://mise.jdx.dev), `mise.toml` in the repository pins the 
 
 ### Change the port
 
-The host binds `127.0.0.1:8080`. Set `RESTACT_BIND` to move it:
+If another program is using `127.0.0.1:8080`, pick a free port for your
+server. For example, to use port 9180 from a checkout, run this in the
+server terminal.
 
 ```sh
 RESTACT_BIND=127.0.0.1:9180 cargo run -p restactd
 ```
 
-Only one instance can hold a port. To stop the one on 8080, kill whatever is listening on it:
-
-```sh
-lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill
-```
-
-`make kill` does the same for the configured bind address. Do not use `pkill` on the binary name: it stops every restactd on the machine.
+For an installed binary, use `RESTACT_BIND=127.0.0.1:9180 restactd`.
+Use the same port in the checks and client commands below. Stop your
+own foreground server with Ctrl-C when you’re done.
 
 ## Build a Docker image
 
 The `Dockerfile` is a multi-stage build. The builder stage compiles the host, the example verbs and both runners. The runtime stage is the distroless `cc-debian13` base, with no shell and no package manager, running as the non-root uid 65532. It contains the binary, the built verbs and the runners. You need Docker, `git` and `make`.
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
-make docker-build      # builds ghcr.io/stackumi/restactd:dev with both scripting tiers
+make docker-build      # builds ghcr.io/restact/restactd:dev with both scripting tiers
 make docker-run        # serves http://127.0.0.1:8080 until Ctrl-C
 ```
 
-Things to know about the image:
+For a fresh book club example, use `make docker-run DOCKER_SEED_DIRS= DATA_VOL=restact-books` with a new volume name. Otherwise, the following defaults apply.
 
-- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. `PORT=0.0.0.0:8080 make docker-run` publishes it on every interface, which serves an unauthenticated server to your network unless you configure authentication.
+- It listens on `0.0.0.0:8080` inside the container, and `make docker-run` publishes that port on `127.0.0.1` only. The image has no authentication, so `make docker-run` passes `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1` only while it publishes on loopback: `PORT=0.0.0.0:8080 make docker-run` is refused at boot rather than serving an unauthenticated host to your network. To expose it, run `docker run` with `RESTACT_JWT_SECRET` (see [Run with Docker](../operate/docker.md)).
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.
-- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`) and the example content (`RESTACT_EXAMPLES=1`); the image itself seeds no example content.
+- `make docker-run` also seeds the example content (`RESTACT_SEED_DIRS`) and admits the playground's origin (`RESTACT_CORS_ALLOW_ORIGIN`); the image carries the bundles under `/app/` and seeds nothing until the variable names them.
 
 For a lighter image with no JavaScript or Python tier, use `make docker-build-core`. It builds faster and serves only compiled verbs.
 
@@ -204,17 +299,30 @@ Pass any configuration variable with `docker run -e`. [Run with Docker](../opera
 
 ## Check the install
 
-With the server running, discovery lists what this build supports:
+Confirm the server you started is listening at the expected address.
+In a second terminal, use that address to check the process, store and
+available languages.
 
 ```sh
-restact discover
+BASE=http://127.0.0.1:8080
+curl -fsS -w '\n' "$BASE/healthz"
+curl -fsS -w '\n' "$BASE/readyz"
+curl -fsS "$BASE/.well-known/restact"
 ```
 
-Look for `text/javascript` in the `languages` line (`service.acceptedSourceLanguages` in the raw document, which `curl localhost:8080/.well-known/restact` also returns). If it is missing, the JavaScript runner was not built or was not found; for a release archive, check that `share/restactd/runners/` sits next to `bin/`; for a source build, rerun `make build-js-runner` and restart from the repository root.
+Expect `ok`, then `ready`, then a JSON [discovery document](../concepts/discovery.md).
+Look for `text/javascript` in `service.acceptedSourceLanguages`. If it’s missing,
+check that the archive’s `share/restactd/runners/` directory sits alongside
+`bin/`. For a source build, rerun `make build-js-runner` and restart the server
+from the repository root.
 
 > [!WARNING]
-> With no authentication configured, every caller is anonymous and may deploy, replace or delete any verb. The default bind address keeps that to your machine. Read [Add authentication](../guides/authentication.md) and the [production checklist](../operate/production.md) before you expose a host.
+> With no authentication configured, every caller shares the same anonymous identity. Anyone who can reach a fresh local server can change its code and data. Keep it on loopback. Read [Add authentication](../guides/authentication.md) and the [production checklist](../operate/production.md) before you expose a host.
 
 ## Next
 
-Follow the [Quickstart](quickstart.md) to deploy a verb. Every environment variable is listed in [Configuration](../configuration.md).
+With a fresh server running, [create the club’s library](quickstart.md#create-the-library)
+using the `BASE` you set above. See [Configuration](../configuration.md) for all
+server settings. Before hosting other people’s code, review the
+[security model](../architecture/security-model.md) and work through the
+[production checklist](../operate/production.md).

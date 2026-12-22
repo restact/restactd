@@ -14,6 +14,8 @@ import { ecThemes } from './src/lib/ec-themes.mjs';
 import { buildSidebar } from './scripts/sync-content.mjs';
 import {
   INDEXABLE,
+  REPO_BRANCH,
+  REPO_URL,
   SITE_DESCRIPTION,
   SITE_TITLE,
 } from './site.config.mjs';
@@ -21,8 +23,11 @@ import {
 /* Deployment shape is a knob. GitHub Pages under a project repo serves at
    https://<owner>.github.io/<repo>/, and the workflow passes DOCS_SITE and DOCS_BASE from
    actions/configure-pages. The defaults are that same deployed shape, so a local build matches. */
-const site = process.env.DOCS_SITE ?? 'https://stackumi.github.io';
+const site = process.env.DOCS_SITE ?? 'https://restact.github.io';
 const base = process.env.DOCS_BASE ?? '/restactd';
+/* Only the restact.org build is indexable; the GitHub Pages mirror of main stays out of search, so
+   the two copies never compete. */
+const indexable = INDEXABLE && site === 'https://restact.org';
 
 const manifest = JSON.parse(
   readFileSync(fileURLToPath(new URL('./content.manifest.json', import.meta.url)), 'utf8'),
@@ -81,7 +86,7 @@ const robotsTxt = {
   name: 'restactd:robots',
   hooks: {
     'astro:build:done': (/** @type {{ dir: URL }} */ { dir }) => {
-      const body = INDEXABLE ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n';
+      const body = indexable ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n';
       writeFileSync(new URL('robots.txt', dir), body);
     },
   },
@@ -145,7 +150,9 @@ export default defineConfig({
       },
       lastUpdated: false,
       credits: false,
-      /* No editLink: the repository is private, so an "Edit page" link would 404 for readers. */
+      /* Pages are copied from docs/ and carry their own `editUrl` (scripts/sync-content.mjs). This base
+         covers the hand-written pages under docs-site/src/content/docs; the 404 opts out. */
+      editLink: { baseUrl: `${REPO_URL}/edit/${REPO_BRANCH}/docs-site/` },
       customCss: [
         '@fontsource-variable/space-grotesk',
         // The header wordmark and its label, in restact-site's face.
@@ -166,7 +173,7 @@ export default defineConfig({
         // Adds the deployment base to the hero action links (see the component).
         Hero: './src/components/Hero.astro',
       },
-      head: INDEXABLE
+      head: indexable
         ? []
         : [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex, nofollow' } }],
       sidebar: buildSidebar(manifest),

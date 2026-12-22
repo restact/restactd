@@ -9,6 +9,12 @@ summary: >-
 ---
 # ADR-0062 — Prefix-inherited object policy: tree-governed authorization
 
+Amended by [ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md): a descendant that is itself a governing anchor is managed by the anchor above it, like any other descendant.
+
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): deleting a marked anchor records a replay tombstone, and is refused `503` when it cannot.
+
+Amended by [ADR-0199](0199-deleting-a-governing-anchor.md): deleting a marked anchor needs the authority a `$policy` write needs, and is refused `409` `governing-anchor` while a stored descendant takes its policy from it.
+
 - Feature token: `object-policy-inheritance`
 - Env flag: `RESTACT_POLICY_INHERITANCE=1` (off by default)
 
@@ -164,8 +170,8 @@ serializes byte-identically to the pre-ADR shape.
 
 `ExecCtx::policy_inheritance` (read once from env, so the isolation worker resolves identically),
 `nearest_marked_anchor` / `effective_object_policy` / `object_read_allowed` / `check_creation_gate` /
-`authorize_governed_policy_write`; every object-level gate routes through them. Coverage:
-`scripts/policy-inheritance-test.sh` (both backends, process isolation, flag-off leg).
+`authorize_policy_write`; every object-level gate routes through them. Coverage:
+`scripts/cas-test.sh` (both backends, process isolation, flag-off leg).
 
 ## Channel reach
 

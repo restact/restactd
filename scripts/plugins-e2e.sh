@@ -15,6 +15,9 @@
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
+# RESTACT_PLUGINS_E2E_NO_BUILD=1 skips the cargo build and uses the binaries already in target/debug
+# (CI's suites lane: its warmup builds them, and a build here would swap restactd under the other lanes).
+#
 # Prereqs: the host + restact build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
 # jq is on PATH for the MCP JSON-RPC assertions.
@@ -24,6 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default   # verify-discovery must validate a populated discovery document, not an empty host's
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 RESTACT="$ROOT/target/debug/restact"
@@ -51,7 +55,12 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p restact || exit 1
+if [ -z "${RESTACT_PLUGINS_E2E_NO_BUILD:-}" ]; then
+  cargo build -p restactd -p restact || exit 1
+fi
+for bin in "$RESTACTD" "$RESTACT"; do
+  [ -x "$bin" ] || { echo "missing $bin (build it, or unset RESTACT_PLUGINS_E2E_NO_BUILD)" >&2; exit 1; }
+done
 DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/plugins-e2e.XXXXXX")"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
@@ -124,8 +133,8 @@ esac
 
 say "strict binding: object first, then deploy"
 code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
-if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
+  -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/act/e2e")"
+if [ "$code" = 201 ]; then ok "PUT /act/e2e creates the object ($code)"; else bad "PUT /act/e2e -> $code (a first PUT creates: 201)"; fi
 
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 # deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
@@ -229,7 +238,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
   # unenriched fallback: build_catalog only ever sets outputSchema when SOME
   # document described a response for the route at all (see
-  # cli/scripts/mcp/m6-advertised-openapi.sh for the same reasoning against a live
+  # cli/scripts/mcp/m0-core.sh's M6 section for the same reasoning against a live
   # host).
   if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
     ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"
@@ -369,8 +378,8 @@ else
   else
     bad "sha mismatch: stdout is not empty, the binary may have run: $(cat "$BS_DIR/c2.out")"
   fi
-  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err"; then
-    ok "sha mismatch: stderr reports the mismatch"
+  if grep -q 'sha256 mismatch' "$BS_DIR/c2.err" && grep -q 'not retried as a source build' "$BS_DIR/c2.err"; then
+    ok "sha mismatch: stderr reports the mismatch, and that it is not retried as a source build"
   else
     bad "sha mismatch: stderr does not report it: $(tail -n 3 "$BS_DIR/c2.err" | tr '\n' '|')"
   fi
@@ -397,7 +406,7 @@ else
     *.wasm*.js*.py*) ok "unsupported language -> refused locally, naming the supported extensions" ;;
     *) bad "unsupported-language refusal does not name the extensions: $out" ;;
   esac
-  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/v1/e2e:nope/code")"
+  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/act/e2e:nope/code")"
   case "$nope" in
     404|405) ok "nothing was deployed for the refused language ($nope)" ;;
     *) bad "e2e:nope/code answered $nope after a refused deploy (expected 404/405)" ;;

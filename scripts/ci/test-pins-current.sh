@@ -50,6 +50,9 @@ has '^BEHIND cargo-component 0\.21\.1 -> 0\.21\.2$' && ok "cargo-component (work
 printf '%s\n' "$OUT" | grep -qE 'cargo-deny' && bad "cargo-deny: 0.19.9 is 1 day old and 0.19.10 is yanked; nothing may be reported: $OUT" || ok "cargo-deny: in-cooldown patch and yanked version not reported"
 has '^BEHIND cargo-nextest 0\.9\.148 -> 0\.9\.150$' && ok "cargo-nextest: an aqua:owner/repo/name key in mise.toml is looked up as cargo-nextest" || bad "cargo-nextest line missing/wrong (backend key not mapped to its tool name): $OUT"
 printf '%s\n' "$OUT" | grep -qE 'gitleaks|8\.31' && bad "gitleaks pin equals the newest release (the rc is a prerelease): must be clean: $OUT" || ok "gitleaks: equal pin clean, prerelease ignored"
+# cargo-about is pinned under a github backend key with a mixed-case owner; it is looked up on crates.io as cargo-about.
+has '^BEHIND cargo-about 0\.9\.1 -> 0\.9\.2$' && ok "cargo-about (github:EmbarkStudios/cargo-about key): newest past-cooldown patch 0.9.2 reported" || bad "cargo-about line missing/wrong: $OUT"
+printf '%s\n' "$OUT" | grep -q '0\.9\.3' && bad "cargo-about 0.9.3 is 1 day old, inside the patch cooldown: $OUT" || ok "cargo-about: in-cooldown 0.9.3 not reported"
 printf '%s\n' "$OUT" | grep -qE 'shellcheck' && bad "shellcheck is current: $OUT" || ok "shellcheck: current pin clean"
 printf '%s\n' "$OUT" | grep -qE '^node|node ' && bad "node = \"24\" is floating, not an exact pin: $OUT" || ok "floating node pin skipped"
 printf '%s\n' "$OUT" | grep -q '^DIFF' && bad "DIFF lines without --align: $OUT" || ok "no DIFF lines without --align"
@@ -59,6 +62,7 @@ run --root "$fx/tree-b"
 printf '%s\n' "$OUT" | grep -q 'pnpm' && bad "tree-b pins pnpm 12.14.0 == newest eligible; must be clean: $OUT" || ok "equal pnpm pin clean"
 
 run --root "$fx/tree-a" --align "$fx/tree-b"
+has '^DIFF cargo-about 0\.9\.1 0\.9\.2$' && ok "--align: a github-backend pin is compared under its tool name" || bad "DIFF cargo-about line missing/wrong: $OUT"
 has '^DIFF pnpm 12\.11\.2 12\.14\.0$' && ok "--align: differing shared pin printed (pnpm)" || bad "DIFF pnpm line missing/wrong: $OUT"
 printf '%s\n' "$OUT" | grep -E '^DIFF' | grep -qE 'gitleaks|shellcheck|cargo-deny|cargo-component' && bad "--align printed an agreeing pin as DIFF: $OUT" || ok "--align: agreeing pins not printed"
 has '^BEHIND pnpm' && ok "--align still prints BEHIND lines" || bad "BEHIND lost under --align: $OUT"

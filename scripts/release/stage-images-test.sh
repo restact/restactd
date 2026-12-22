@@ -4,7 +4,13 @@
 #   - a missing tarball outside --amd64-only is REFUSED before any docker call (never skipped silently);
 #   - --amd64-only: the arm64 tarballs may be absent, the amd64 ones may not; builds linux/amd64 only;
 #   - a failing `docker load` fails the script;
-#   - differing builds are refused.
+#   - differing builds are refused;
+#   - each tarball's THIRD-PARTY-LICENSES.txt is staged beside bin/ in dist/<flavour>/linux-<arch>/, byte for byte
+#     (the image Dockerfile copies it), and a tarball without it is refused before any docker call;
+#   - each tarball's share/restactd/types tree is staged beside bin/ in dist/<flavour>/linux-<arch>/share/restactd/types/,
+#     byte for byte (the image Dockerfile copies it to /usr/local/share/restactd/types/), and a tarball without the
+#     four stubs, or with one of them empty, is refused before any docker call, naming the file; the staged tree is
+#     0755 directories and 0644 files whatever modes the tarball held.
 set -u
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,7 +31,7 @@ sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 # script can read the archive's amd64 config digest (the loaded image must carry it).
 layout() { # layout DEST PLATFORMS SUFFIX
   local dest="$1" plat="$2" sfx="$3" d ms="" arch cd_ m md idx idd
-  d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"
+  d="$(mktemp -d "${TMPDIR:-/tmp}/oci-layout.XXXXXX")"; mkdir -p "$d/blobs/sha256"
   for arch in amd64 arm64; do
     case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
     cd_="$(sha "config-$arch$sfx")"; printf 'config-%s%s' "$arch" "$sfx" > "$d/blobs/sha256/$cd_"
@@ -66,7 +72,21 @@ setup() { # setup DIR : a scratch repo with every tarball
   printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/dist/runners/SHA256SUMS"
   for product in restactd restactd-full; do for triple in x86_64 aarch64; do
     t="$triple-unknown-linux-gnu"; n="$product-v$V-$t"
-    mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"
+    rm -rf "$TMP/mk/$n"; mkdir -p "$TMP/mk/$n/bin"; echo bin > "$TMP/mk/$n/bin/restactd"
+    if [ -z "${NO_TYPES:-}" ]; then
+      mkdir -p "$TMP/mk/$n/share/restactd/types/js" "$TMP/mk/$n/share/restactd/types/python"
+      printf 'dts for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/js/restact.d.ts"
+      printf 'web dts for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/js/restact-web.d.ts"
+      printf 'pyi for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/python/restact.pyi"
+      printf 'builtins for %s\n' "$n" > "$TMP/mk/$n/share/restactd/types/python/__builtins__.pyi"
+      [ -z "${DROP_STUB:-}" ] || rm "$TMP/mk/$n/share/restactd/types/$DROP_STUB"
+      [ -z "${EMPTY_STUB:-}" ] || : > "$TMP/mk/$n/share/restactd/types/$EMPTY_STUB"
+      if [ -n "${ODD_MODES:-}" ]; then
+        chmod 0600 "$TMP/mk/$n/share/restactd/types/js/"* "$TMP/mk/$n/share/restactd/types/python/"*
+        chmod 0700 "$TMP/mk/$n/share/restactd/types/js" "$TMP/mk/$n/share/restactd/types/python" "$TMP/mk/$n/share/restactd/types"
+      fi
+    fi
+    [ -n "${NO_NOTICE:-}" ] || printf 'notices for %s\n' "$n" > "$TMP/mk/$n/THIRD-PARTY-LICENSES.txt"
     tar -czf "$d/dist/tarballs/$n.tar.gz" -C "$TMP/mk" "$n"
   done; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
@@ -84,6 +104,69 @@ run "$A"
 printf '%s\n' "$OUT" | grep -qE '^slim=sha256:[0-9a-f]{64}$' && printf '%s\n' "$OUT" | grep -qE '^full=sha256:[0-9a-f]{64}$' && [ "$(printf '%s\n' "$OUT" | wc -l)" -eq 2 ] && ok "stdout is exactly slim= and full=" || bad "stdout is exactly slim= and full=" "[$OUT]"
 grep -q 'PLATFORM linux/amd64,linux/arm64' "$TMP/log" && ok "both platforms are built" || bad "both platforms are built" "$(grep PLATFORM "$TMP/log")"
 [ -f "$A/dist/slim/linux-arm64/bin/restactd" ] && [ -f "$A/dist/full/linux-amd64/bin/restactd" ] && ok "the binaries are staged for both arches" || bad "the binaries are staged for both arches"
+
+# Third-party notices: the file each tarball carries is staged next to its binary, for the image Dockerfile.
+st_ok=1
+for pair in slim:restactd full:restactd-full; do
+  fl="${pair%%:*}" pr="${pair#*:}"
+  for pa in amd64:x86_64 arm64:aarch64; do
+    f="$A/dist/$fl/linux-${pa%%:*}/THIRD-PARTY-LICENSES.txt"
+    want_txt="notices for $pr-v$V-${pa#*:}-unknown-linux-gnu"
+    if [ "$(cat "$f" 2>/dev/null)" != "$want_txt" ]; then st_ok=0; bad "THIRD-PARTY-LICENSES.txt staged for $fl/linux-${pa%%:*} from its own tarball" "$f: [$(cat "$f" 2>/dev/null)] want [$want_txt]"; fi
+  done
+done
+[ "$st_ok" = 1 ] && ok "THIRD-PARTY-LICENSES.txt is staged for every flavour and arch, from the matching tarball"
+# The editor stubs ride along the same way, from the matching tarball.
+ty_ok=1
+for fl in slim full; do
+  for pa in amd64:x86_64 arm64:aarch64; do
+    n="restactd-v$V-${pa#*:}-unknown-linux-gnu"; [ "$fl" = full ] && n="restactd-full-v$V-${pa#*:}-unknown-linux-gnu"
+    for st in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
+      f="$A/dist/$fl/linux-${pa%%:*}/share/restactd/types/$st"
+      [ "$(cat "$f" 2>/dev/null)" = "$(cat "$TMP/mk/$n/share/restactd/types/$st" 2>/dev/null)" ] && [ -s "$f" ] || { ty_ok=0; bad "$st staged for $fl/linux-${pa%%:*} from its own tarball" "$f"; }
+    done
+  done
+done
+[ "$ty_ok" = 1 ] && ok "the editor stubs are staged for every flavour and arch, from the matching tarball"
+Nt="$TMP/notypes"; NO_TYPES=1 setup "$Nt"
+run "$Nt"
+if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -q 'restact.d.ts\|types'; then ok "a tarball without the editor stubs is refused, naming them"; else bad "a tarball without the editor stubs is refused, naming them" "rc=$RC out=[$OUT] err=[$ERR]"; fi
+[ ! -s "$TMP/log" ] && ok "a tarball without the editor stubs is refused before any docker call" || bad "a tarball without the editor stubs is refused before any docker call" "$(head -3 "$TMP/log")"
+sn=0
+# One stub short, or one empty: refused naming that stub, before any docker call.
+for stub in js/restact.d.ts js/restact-web.d.ts python/restact.pyi python/__builtins__.pyi; do
+  for how in missing empty; do
+    desc="a tarball with $how $stub"
+    Ns="$TMP/stub-$((++sn))"
+    case "$how" in missing) DROP_STUB=$stub setup "$Ns" ;; *) EMPTY_STUB=$stub setup "$Ns" ;; esac
+    run "$Ns"
+    if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -qF -- "$stub"; then ok "$desc is refused, naming the stub"; else bad "$desc is refused, naming the stub" "rc=$RC out=[$OUT] err=[$ERR]"; fi
+    [ ! -s "$TMP/log" ] && ok "$desc is refused before any docker call" || bad "$desc is refused before any docker call" "$(head -3 "$TMP/log")"
+  done
+done
+# The staged tree takes the image's modes, not the tarball's.
+Nm="$TMP/oddmodes"; ODD_MODES=1 setup "$Nm"
+run "$Nm"
+[ "$RC" -eq 0 ] && ok "a tarball with odd stub modes stages" || bad "a tarball with odd stub modes stages" "rc=$RC $ERR"
+md_ok=1
+for fl in slim full; do for ga in amd64 arm64; do
+  td="$Nm/dist/$fl/linux-$ga/share/restactd/types"
+  for dd in "$td" "$td/js" "$td/python"; do [ "$(stat -c %a "$dd" 2>/dev/null)" = 755 ] || { md_ok=0; bad "$dd is mode 0755" "$(stat -c %a "$dd" 2>&1)"; }; done
+  for ff in "$td/js/restact.d.ts" "$td/js/restact-web.d.ts" "$td/python/restact.pyi" "$td/python/__builtins__.pyi"; do [ "$(stat -c %a "$ff" 2>/dev/null)" = 644 ] || { md_ok=0; bad "$ff is mode 0644" "$(stat -c %a "$ff" 2>&1)"; }; done
+done; done
+[ "$md_ok" = 1 ] && ok "the staged types tree is 0755 directories and 0644 files for every flavour and arch"
+# Tarball extraction runs before docker; a tarball lacking the file is refused naming it, and nothing is built.
+Nn="$TMP/nonotice"; NO_NOTICE=1 setup "$Nn"
+run "$Nn"
+if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -q 'THIRD-PARTY-LICENSES'; then ok "a tarball without THIRD-PARTY-LICENSES.txt is refused, naming it"; else bad "a tarball without THIRD-PARTY-LICENSES.txt is refused, naming it" "rc=$RC out=[$OUT] err=[$ERR]"; fi
+[ ! -s "$TMP/log" ] && ok "a tarball without the notices is refused before any docker call" || bad "a tarball without the notices is refused before any docker call" "$(head -3 "$TMP/log")"
+# One tarball short only: the slim arm64 one.
+Nw="$TMP/nonotice-one"; setup "$Nw"
+n1="restactd-v$V-aarch64-unknown-linux-gnu"; rm -rf "$TMP/mk/$n1"; mkdir -p "$TMP/mk/$n1/bin"; echo bin > "$TMP/mk/$n1/bin/restactd"
+tar -czf "$Nw/dist/tarballs/$n1.tar.gz" -C "$TMP/mk" "$n1"
+run "$Nw"
+[ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'THIRD-PARTY-LICENSES' && ok "one tarball without the notices is enough to refuse" || bad "one tarball without the notices is enough to refuse" "rc=$RC err=[$ERR]"
+[ ! -s "$TMP/log" ] && ok "one tarball without the notices: no docker call either" || bad "one tarball without the notices: no docker call either" "$(head -3 "$TMP/log")"
 
 # A missing arm64 tarball without --amd64-only: refused, naming the file, before any docker call.
 M="$TMP/miss"; setup "$M"; rm "$M/dist/tarballs/restactd-full-v$V-aarch64-unknown-linux-gnu.tar.gz"

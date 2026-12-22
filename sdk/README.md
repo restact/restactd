@@ -1,7 +1,7 @@
 # Guest SDKs
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component for the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract, in the world that names exactly
+component for the [`rest-act:plugin@0.1.0`](../wit/) contract, in the world that names exactly
 the capabilities it imports (from `plugin`, log only, to `plugin-object-compose-event-llm`). The table in the
 `restact-sdk` section below lists the six worlds the SDK offers.
 
@@ -47,7 +47,7 @@ bindings::export!(Component with_types_in bindings);
 ```
 
 Build: `cargo component build --release`, then upload via the management plane
-(`PUT /v1/<obj>:<verb>/code`, `Content-Type: application/wasm`).
+(`PUT /act/<obj>:<verb>/code`, `Content-Type: application/wasm`).
 
 ## The `restact-sdk` crate ([`rust/`](rust), ADR-0036)
 
@@ -80,7 +80,7 @@ it — no `cargo-component`):
 
 ```sh
 cargo build --release --target wasm32-wasip2
-# -> target/wasm32-wasip2/release/<crate>.wasm ; upload via PUT /v1/<obj>:<verb>/code
+# -> target/wasm32-wasip2/release/<crate>.wasm ; upload via PUT /act/<obj>:<verb>/code
 ```
 
 **World selection is by Cargo feature**, so a verb imports exactly the capabilities it declares
@@ -96,9 +96,9 @@ cargo build --release --target wasm32-wasip2
 | `compose,event` | `plugin-object-compose-event` | everything |
 
 With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
-`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and
 the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
-`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. `invoker` and `actor` are reachable raw under
+`is_anonymous`, `roles`, `scopes`, `groups`, `claim` and `subject_kind`. `subject` is an opaque pairwise identifier by default; `object::set_subject` stores the real one, and on a pairwise host it is refused `403` unless the caller's own token carries `identity:disclose` or the verb's owner started the work. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`, as is anything else the wrappers don't cover.
 
 World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).
@@ -113,14 +113,17 @@ crate is on crates.io, depend on it by path from a checkout, as shown above.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
-[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features).
+[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features) and
+[`examples/obj-probe-wscope-sdk`](../examples/obj-probe-wscope-sdk) (the `object` feature alone).
 
 ## Editor types for JavaScript and Python verbs
 
 The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
-undefined. Two type files declare them. They list exactly what the two runners install, and
+undefined. The type files declare them. They list exactly what the two runners install, and
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
+
+A release carries the same four files, so a verb author without a checkout has them: under `share/restactd/types/` (`js/restact.d.ts`, `js/restact-web.d.ts`, `python/restact.pyi`, `python/__builtins__.pyi`) in the `restactd` and `restactd-full` archives and at `/usr/local/share/restactd/types/` in the images, and under `share/restact/types/` in the `restact` client archive.
 
 **JavaScript.** [`js/restact.d.ts`](js/restact.d.ts) is a global script file. Copy it next to your
 verb and reference it from the verb file:
@@ -130,11 +133,15 @@ verb and reference it from the verb file:
 ```
 
 or list it in `jsconfig.json` or `tsconfig.json`. The runner is QuickJS with no DOM, so leave the
-browser and Node typings out; the `Console` declaration merges with them if you keep them:
+browser and Node typings out; the `Console` declaration merges with them if you keep them.
+[`js/restact-web.d.ts`](js/restact-web.d.ts) declares the web-platform globals the runner provides
+(`TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto`, `navigator`, `reportError`,
+`self`, `atob`, `btoa`, `performance`, `queueMicrotask` and `DOMException`); list it beside `restact.d.ts`.
+It is the only source of those names under `"types": []`, and `lib.dom.d.ts` would add names the runner lacks:
 
 ```json
 { "compilerOptions": { "checkJs": true, "lib": ["ES2023"], "types": [] },
-  "files": ["restact.d.ts", "my-verb.js"] }
+  "files": ["restact.d.ts", "restact-web.d.ts", "my-verb.js"] }
 ```
 
 **Python.** [`python/restact.pyi`](python/restact.pyi) holds the types and
@@ -157,8 +164,14 @@ if TYPE_CHECKING:
 
 The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
 `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
-`caller.actor()` and `caller.invoker()`, and the stubs declare them. `query` and `set_at_if` take their
-arguments by keyword as well as by position; every other call is positional only.
+`caller.actor()` and `caller.invoker()`, and the stubs declare them. Every call except `log` takes
+its arguments by keyword as well as by position (`llm.complete`'s keyword is `req`, which the stub
+leaves undeclared).
+
+Property values are typed: a string, number, boolean, array or object (`RestactValue` in the JavaScript
+stub, `PropertyValue` in the Python one). A string reads back as the same string, so narrow what
+`obj.get` returns before you do arithmetic on it, for example `Number(obj.get("n") ?? 0)` in JavaScript or
+`n = v if isinstance(v, int) else 0` after `v = obj.get("n")` in Python.
 
 ## Status
 
@@ -179,4 +192,4 @@ arguments by keyword as well as by position; every other call is positional only
   [docs/authoring-verbs.md](../docs/authoring-verbs.md#python-server-side-no-toolchain)).
 - **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
   compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
-  [source-languages registry](https://github.com/stackumi/restact/blob/main/registries/source-languages.md)).
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md)).

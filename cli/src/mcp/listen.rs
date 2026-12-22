@@ -36,6 +36,8 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Listeners {
     slots: AtomicUsize,
     generation: watch::Sender<u64>,
+    last_limited_wake: std::sync::Mutex<Option<std::time::Instant>>,
+    wake_window: Duration,
 }
 
 impl Default for Listeners {
@@ -43,6 +45,8 @@ impl Default for Listeners {
         Self {
             slots: AtomicUsize::new(0),
             generation: watch::channel(0).0,
+            last_limited_wake: std::sync::Mutex::new(None),
+            wake_window: Duration::from_secs(1),
         }
     }
 }
@@ -78,24 +82,39 @@ impl Listeners {
     pub fn acquire(self: &Arc<Self>) -> Option<Slot> {
         let taken = self
             .slots
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_LISTENERS).then_some(n + 1)
-            })
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LISTENERS).then_some(n + 1))
             .is_ok();
         if !taken {
             return None;
         }
         let seen = self.generation.subscribe();
-        Some(Slot {
-            listeners: Arc::clone(self),
-            seen,
-        })
+        Some(Slot { listeners: Arc::clone(self), seen })
     }
 
     /// Record that the tool list changed; every open stream's task wakes and writes its own
     /// notification. Never awaits, so a stalled stream cannot slow the caller.
     pub fn notify_tools_list_changed(&self) {
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// A pool whose limited wake allows one per `window`, so a test never depends on real timing.
+    #[cfg(test)]
+    pub fn with_wake_window(window: Duration) -> Listeners {
+        Listeners { wake_window: window, ..Listeners::default() }
+    }
+
+    /// `notify_tools_list_changed` at most once a second per pool, for a trigger a caller can
+    /// fire at will (a call naming a stale tool). `true` when this call woke the streams.
+    pub fn notify_tools_list_changed_limited(&self) -> bool {
+        let mut last = self.last_limited_wake.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < self.wake_window) {
+            return false;
+        }
+        *last = Some(now);
+        drop(last);
+        self.notify_tools_list_changed();
+        true
     }
 }
 

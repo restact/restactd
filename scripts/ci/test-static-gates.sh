@@ -7,7 +7,7 @@ G=scripts/ci/check-static-gates.sh
 fail=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+t=$(mktemp -d "${TMPDIR:-/tmp}/test-static-gates.XXXXXX"); trap 'rm -rf "$t"' EXIT
 
 expect() { # name want-rc makefile ci
   bash "$G" "$3" "$4" >/dev/null 2>&1; rc=$?

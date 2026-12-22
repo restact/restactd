@@ -1,0 +1,36 @@
+openapi: 3.1.0
+info:
+  title: Webhook receiver
+  version: 1.0.0
+  description: A verified GitHub webhook receiver deployed as an HTTP-shaped verb.
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    features:
+      - code-management
+      - secrets-management
+      - verb-http-handler
+      - webhook-verification
+    httpVerbs:
+      requestHeaders: [accept, content-type, x-github-event, x-hub-signature-256]
+      webhookSchemes: [github, slack, standard-webhooks, stripe]
+paths: {}
+components:
+  x-restact-verbs:
+    receive:
+      name: receive
+      kind: action
+      binding: unbound
+      capabilities:
+        world: plugin-object-http-handler
+        interfaces:
+          - rest-act:plugin/host
+          - rest-act:plugin/object
+          - rest-act:plugin/request
+          - rest-act:plugin/response
+      httpVerb:
+        requestHeaders: [x-github-event, x-hub-signature-256]
+        produces: [application/json]
+        redirects: none
+        verify:
+          scheme: github

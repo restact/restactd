@@ -10,7 +10,7 @@ summary: >-
 # ADR-0138 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
 Proposed 2026-10-30; accepted 2026-10-30. The standard change was approved on 2026-10-29
-(stackumi/restact#30), and this design was accepted as
+(restact/restact#30), and this design was accepted as
 proposed: the `featureToken` enum value falls within that approval, the token is the code's own
 string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
 verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
@@ -28,7 +28,7 @@ there can refuse the change, and treats "nothing deployed there" as consent. Tod
 answer `not-found`: an absent route (`InvokeError::NotFound`, `sub-verb not deployed`), and a
 deployed veto that refused with `not-found`, whether its own code, an object it may not read (#583)
 or a pass-up from its own call. A caller that reads every `not-found` as absence skips a deployed
-veto; stackumi's three mutators do exactly this. The message is no help: any verb can write
+veto; a downstream embedder's mutators do exactly this. The message is no help: any verb can write
 `sub-verb not deployed`, and a veto passing up its own call's message looks absent.
 
 The caller needs a code meaning "no verb ran for the route I named" that no verb can produce, with
@@ -118,7 +118,7 @@ guards its descendants. C5 applies only when none holds one.
 | B1 | Unbound `/:verb` | resolves at the root only; `verb-not-deployed` when the root has none, even if `a:verb` exists |
 | B2 | Bound literal `a/b:verb` | the walk `a/b`, `a`, root |
 | B3 | Entity `counters/{id}:incr` | resolves for every `counters/<x>`, stored or not, readable or not, so the code says nothing about instances |
-| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (draft §Object Binding) |
+| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (Objects draft §Object Binding) |
 | P1 | Execute denied | `401` / `403` (H7, C7) |
 | P2 | `read` denied on `code`/`meta`, execute allowed | the verb runs |
 | P3 | Bound to an object the caller may not read | resolution ignores objects; the verb runs or is refused by execute policy, and its reads of that object answer `not-found` |
@@ -317,8 +317,8 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
 
 ## Consequences
 
-- A composing verb can call an optional verb safely. stackumi's three mutators switch to the D5
-  test.
+- A composing verb can call an optional verb safely. An embedder's mutators that do so
+  switch to the D5 test.
 - An absent route's code changes for every invocation. Clients keyed on `404` see no difference;
   clients keyed on `not-found` for "no such verb" switch. The `restact` CLI prints
   `verb-not-deployed (HTTP 404): no verb deployed`.
@@ -336,7 +336,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
   `docs/guides/javascript.md`, `docs/guides/python.md`, `CHANGELOG.md`.
 - **Host `/mcp` facet**: `invoke_verb` matches HTTP (D7).
 - **`restact mcp` bridge**: forwards the host's problem, and `Problem::summary()` names the code; no
-  code change. `m2-forge.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
+  code change. `cli/scripts/mcp/m0-core.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
 - **`plugins/`**: `restact-http-basics/references/error-codes.md`,
   `restact-publish-verbs/references/script-verb-contract.md` (the `compose` row),
   `restact-rust-verb-sdk/references/sdk-cheatsheet.md`; then `make plugins-sync`, the re-bless
@@ -352,7 +352,7 @@ public surfaces (the router, `Executor::invoke`), so they compile today and fail
   and `invoke_error_to_ie`, with `not-found` kept for objects; the D3 rewrite of `Guest`, `Remote`
   and `Refused`, other codes untouched; the telemetry outcome `VerbError`; A3 at the bare-path
   mapping.
-- **HTTP, in-process** (`host/src/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
+- **HTTP, in-process** (`host/src/tests/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
   `GET`, `HEAD` and `POST`, bound and unbound (B1), with the B2 and B3 controls running; H1 (`..`)
   and H3 (`@`, the edge's `400 invalid-input`); H2 (a sub-token and a read-only grant get the same `403` on an
   absent and a present route); H5; H7 (bob `403`, anonymous `401`, born-private `403`); H9 (an
@@ -424,10 +424,10 @@ Python check `SKIP`s without its source language, as `CORE/METH-06` does:
 
 ## References
 
-restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
+restactd#737, #803, #750, #627; restact/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,
-`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/lib.rs`
+`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/server/dispatch.rs`
 (bare-path dispatch), `host/src/discovery.rs`, `examples/js-runner/src/lib.rs`,
 `examples/py-runner/src/lib.rs`, `wit/world.wit`.

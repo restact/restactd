@@ -3,13 +3,20 @@
 
 use super::*;
 use crate::ancestry_guard::{claim_detail, AncestryGuard, CreateOrigin, CLAIM_CODE};
-use crate::store::{probe_row_is_foreign, Probe, FOREIGN_DESCENDANT_BOUND};
+use crate::store::{
+    check_probe_deadline, is_probe_timeout, probe_deadline, probe_row_is_foreign, Probe, ProbeDeadline,
+    FOREIGN_DESCENDANT_BOUND,
+};
 use crate::telemetry::facade::TARGET_ANCESTRY;
 
 /// What the walks found.
 enum Finding {
     Clear,
-    Foreign { kind: &'static str, path: String, owner: Option<String> },
+    Foreign {
+        kind: &'static str,
+        path: String,
+        owner: Option<String>,
+    },
     Bound,
     /// Something foreign lies below, but the operator exemption covers it.
     Exempted,
@@ -105,10 +112,8 @@ impl ExecCtx {
         pending: u64,
     ) -> std::result::Result<(), InvokeError> {
         let Some(cap) = self.store.object_cap() else { return Ok(()) };
-        let held = self
-            .store
-            .owner_object_count(principal.label())
-            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        let held =
+            self.store.owner_object_count(principal.label()).map_err(|e| super::data::store_fault(path, "read", &e))?;
         if held.saturating_add(pending) >= cap {
             return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
         }
@@ -118,19 +123,42 @@ impl ExecCtx {
     /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the
     /// bound. Under the operator exemption only an orphan definition counts; the object walk
     /// still runs so the exemption is logged only when it mattered.
+    ///
+    /// The walks end by the tightest deadline in reach (a verb frame's wall, set by its call site, the
+    /// tree's, a worker's, the request's), so a slow store cannot outlive the caller's wall. A passed
+    /// deadline is `Timeout`, never a store fault, and the caller refuses the creation (ADR-0118).
     fn find_foreign_below(
         &self,
         path: &str,
         principal: &Principal,
         exempt: bool,
     ) -> std::result::Result<Finding, InvokeError> {
+        let found = self.walk_foreign_below(path, principal, exempt);
+        if matches!(found, Err(InvokeError::Timeout)) {
+            // Only this path says a write's `timeout` is the probe's, so only it traps the guest.
+            note_probe_timeout();
+        }
+        found
+    }
+
+    fn walk_foreign_below(
+        &self,
+        path: &str,
+        principal: &Principal,
+        exempt: bool,
+    ) -> std::result::Result<Finding, InvokeError> {
         let owner = principal.subject.as_deref();
+        let deadline = [probe_deadline(), lazy_deadline()].into_iter().flatten().min();
+        let _scope = ProbeDeadline::enter(deadline);
+        let timed_out = || check_probe_deadline().map_err(|_| InvokeError::Timeout);
         let mut visited = 0usize;
         let mut exempted = false;
         if self.ancestry_guard == AncestryGuard::ObjectsAndDefinitions {
+            timed_out()?;
             let mut defs = self.definitions_at_or_below(path)?;
             defs.sort();
             for (route, anchor, def_owner) in defs {
+                timed_out()?;
                 if visited >= FOREIGN_DESCENDANT_BOUND {
                     return Ok(Finding::Bound);
                 }
@@ -147,27 +175,24 @@ impl ExecCtx {
         }
         let left = FOREIGN_DESCENDANT_BOUND - visited;
         let hit = |f: Finding| if exempt { Finding::Exempted } else { f };
+        timed_out()?;
         match self.store.probe_foreign_descendant(path, owner, left) {
             Ok(Probe::None) if exempted => Ok(Finding::Exempted),
             Ok(Probe::None) => Ok(Finding::Clear),
             Ok(Probe::Foreign { path, owner }) => Ok(hit(Finding::Foreign { kind: "object", path, owner })),
             Ok(Probe::BoundReached) => Ok(hit(Finding::Bound)),
+            Err(e) if is_probe_timeout(&e) => Err(InvokeError::Timeout),
             Err(e) => Err(super::data::store_fault(path, "read", &e)),
         }
     }
 
     /// Every uploaded definition anchored at `path` or below, as `(route, anchor, owner)`, read
     /// from the store so a definition this node has not loaded yet counts.
-    fn definitions_at_or_below(
-        &self,
-        path: &str,
-    ) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
+    fn definitions_at_or_below(&self, path: &str) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
         let want = crate::registry::split_segments(path).join("/");
         let below = format!("{want}/");
-        let recs = self
-            .store
-            .deployments_anchored_under(path)
-            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        let recs =
+            self.store.deployments_anchored_under(path).map_err(|e| super::data::store_fault(path, "read", &e))?;
         Ok(recs
             .into_iter()
             .filter_map(|r| {
@@ -188,10 +213,7 @@ impl ExecCtx {
         if anchor == creating {
             return Ok(true);
         }
-        let attrs = self
-            .store
-            .get_attrs(anchor)
-            .map_err(|e| super::data::store_fault(anchor, "read", &e))?;
+        let attrs = self.store.get_attrs(anchor).map_err(|e| super::data::store_fault(anchor, "read", &e))?;
         Ok(!crate::ancestry_guard::anchor_owned_by(&attrs, def_owner))
     }
 }

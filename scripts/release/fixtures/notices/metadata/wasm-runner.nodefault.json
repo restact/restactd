@@ -1,0 +1,55 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/examples/wasm-runner#wasm-runner@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/examples/wasm-runner/Cargo.toml",
+   "name": "wasm-runner",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#wasm-crate-b@1.0.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/wasm-crate-b-1.0.0/Cargo.toml",
+   "name": "wasm-crate-b",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "1.0.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#wasm-crate-b@1.0.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "wasm-crate-b",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#wasm-crate-b@1.0.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/wasm-runner#wasm-runner@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#wasm-crate-b@1.0.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/examples/wasm-runner#wasm-runner@0.1.0"
+ ]
+}

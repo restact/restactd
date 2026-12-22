@@ -10,7 +10,7 @@ summary: >-
 # ADR-0136 — Typed property values (restactd #807, #814)
 
 Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
-(stackumi/restact#36). Not yet implemented.
+(restact/restact#36). Not yet implemented.
 This ADR amends the following:
 
 - [ADR-0013](0013-consistency-and-transactions.md): the object ETag.
@@ -35,8 +35,8 @@ so `null` is never a stored value.
 
 Today every user-data member is a UTF-8 string. The draft reserves richer values as "a reserved
 increment" (§Native representation) and lets a server refuse a non-string member with `422`. The
-reference host refuses one with `400` (`data_plane.rs`, "must be a string value"). stackumi stores
-JSON in string properties in 86 of its 103 verbs, and 62 of those verbs use CAS. The WIT package
+reference host refuses one with `400` (`data_plane.rs`, "must be a string value"). Embedders store
+JSON in string properties, often under CAS. The WIT package
 can still change its `object` signatures once before the freeze (#798). After the freeze, typed
 access would be a second API kept beside the string one for good.
 
@@ -121,10 +121,10 @@ How each guest maps values:
 
 - *JSON text in the existing `string` positions* (#814's recommendation). It lost on ADR-0116 D4: a
   stored script verb keeps its deploy-time runner blob. With unchanged signatures, the old runner
-  still links, so stackumi's stored verbs would silently misbehave. They would read `"\"abc\""` for
-  `abc`, a legacy `obj.set(k,"123")` would store a number, and `obj.set(k,"abc")` would fail. The
-  variant makes that runner fail loudly (`500 verb-unlinkable`). This option also escapes every
-  string crossing, and strings are nearly all of today's values.
+  still links, so an embedder's stored verbs would silently misbehave. They would read `"\"abc\""`
+  for `abc`, a legacy `obj.set(k,"123")` would store a number, and `obj.set(k,"abc")` would fail.
+  The variant makes that runner fail loudly (`500` trap). This option also escapes every string
+  crossing, and strings are nearly all of today's values.
 - *A string raw and anything else as JSON text, in `string`* (#815's shim). `"123"` and `123` cross
   identically, so the value is lossy on a read-modify-write.
 - *Typed methods added after the freeze.* That leaves two parallel APIs forever.
@@ -165,8 +165,8 @@ serialization.
 **ETag:** `"` + `sha256_hex(JCS(readable map))` + `"`. For an all-string object, JCS bytes equal
 today's input, `serde_json::to_vec(&BTreeMap<String,String>)`. The one exception is a pair of keys
 that order differently by UTF-16 than by code point, which needs a character at or above U+10000
-against one in U+E000–U+FFFF. **ETags therefore do not change in practice**, and stackumi's cached
-ETags (`client/src/facetHttp.ts`) stay valid.
+against one in U+E000–U+FFFF. **ETags therefore do not change in practice**, and a client's cached
+ETags stay valid.
 
 **Alternatives.**
 
@@ -225,8 +225,8 @@ text("")`.
 
 **Alternatives.**
 
-- *Parse the literal first* (#814's recommendation). It breaks clients: stackumi filters on stored
-  `"true"` and `"1"`.
+- *Parse the literal first* (#814's recommendation). It breaks clients: an embedder filters on
+  stored `"true"` and `"1"`.
 - *jsonb's native order.* It compares strings by collation, not bytewise as Fs/Mem do and as today's
   order does.
 - *Bytewise canonical text for every type.* It sorts `10` before `9`.
@@ -247,10 +247,10 @@ A host without the token behaves as follows:
 - It refuses `json(...)` writes with `invalid-input`.
 - It only ever returns `text`.
 
-The token serves three consumers. Conformance gates the typed cells on it. stackumi detects support
-at its pinned revision from discovery. The roadmap's "every wire change behind a token" rule holds.
-The roadmap also treats typed values as core. Both hold, because the core profile can list the token
-as required (restact#37), as it promotes `data-plane`.
+The token serves three consumers. Conformance gates the typed cells on it. An embedder detects
+support at its pinned revision from discovery. The roadmap's "every wire change behind a token" rule
+holds. The roadmap also treats typed values as core. Both hold, because the core profile can list
+the token as required (restact#37), as it promotes `data-plane`.
 
 **Alternative.** An un-tokened baseline. A string-only host would then look non-conformant, and
 conformance would have nothing to gate on.
@@ -300,12 +300,12 @@ No deployed verb's source has to change. The observable changes:
 |---|---|---|
 | 1 | Data-plane non-string member: `400` → stored | Acceptable: the feature |
 | 2 | JS `obj.set(k, 5)`: throws (rquickjs `String` does not coerce) → stores `5` | Acceptable |
-| 3 | Python `obj.set(k, 5)`: silently stores `""` (`as_str` default) → stores `5`. `obj.set(k, None)`: `""` → `invalid-input` | Acceptable: fixes silent data loss; stackumi has no Python verbs |
+| 3 | Python `obj.set(k, 5)`: silently stores `""` (`as_str` default) → stores `5`. `obj.set(k, None)`: `""` → `invalid-input` | Acceptable: fixes silent data loss |
 | 4 | A reader that `JSON.parse`s a property another writer typed now gets an object and throws | Acceptable only under the rule that a property goes typed when all its readers are typed-aware |
 | 5 | An edge-case object's ETag changes once (D2) | Acceptable |
-| 6 | Stored script verbs: `500 verb-unlinkable` until rebound | Acceptable only with D8's mitigation |
-| 7 | Compiled object components and the SDK API break | Acceptable: pre-adoption (ADR-0116 D3); stackumi has none |
-| 8 | `NativeCtx` (ADR-0052) | Signatures kept, since stackumi's `src/wake.rs` calls `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
+| 6 | Stored script verbs: `500` trap until rebound | Acceptable only with D8's mitigation |
+| 7 | Compiled object components and the SDK API break | Acceptable: pre-adoption (ADR-0116 D3) |
+| 8 | `NativeCtx` (ADR-0052) | Signatures kept, since embedders call `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
 | 9 | Non-string `dataProperty.default`: refused → admitted (the schema already allows one) | Acceptable |
 
 ### D8. Sequencing
@@ -317,7 +317,7 @@ shim that stringifies them at the WIT. That state breaks verbs in three ways:
 - Its `set-at-if` with `expected "5"` never matches, so a retry loop spins to its limit.
 - A read-modify-write turns the number into a string.
 
-stackumi can bump to any main revision. The plan avoids that state:
+An embedder can bump to any main revision. The plan avoids that state:
 
 1. **#815: no WIT change and no observable change.** It swaps the type to `serde_json::Value`, and
    adds D2's canonicalizer and normalization (the ETag is unchanged for strings), D4, and D6's
@@ -326,11 +326,11 @@ stackumi can bump to any main revision. The plan avoids that state:
    unit-tested at store and executor level on Mem, Fs and PostgreSQL.
 2. **#517 (rebind script verbs to the current runner) does not gate #816** (it still
    needs a design, so it is not small enough to pull forward). #816's release notes require a
-   redeploy of every stored script verb; stackumi's rev bump performs that redeploy.
+   redeploy of every stored script verb; an embedder's rev bump performs that redeploy.
 3. **#816 is one PR under ADR-0116 D3.** It carries the D1 WIT change and removes the shim. It lifts
    the refusal and admits typed defaults. It adds the `NativeCtx` siblings and updates both runners,
    the SDK, examples, conformance, docs and cheat-sheets. It also advertises the token. It brings
-   typed black-box cells on both backends (spike-smoke, `object-parity-test.sh`, `query-test.sh`,
+   typed black-box cells on both backends (spike-smoke, `cas-test.sh`, `query-test.sh`,
    `py-parity-test.sh`, conformance), and the restact#37 PR merges in step.
 
 Tests come first and pin these cases:
@@ -364,6 +364,24 @@ Tests come first and pin these cases:
 
 ## References
 
-- restactd #807, #814, #815, #816, #812, #517, #798; stackumi/restact#37, #36, #45.
+- restactd #807, #814, #815, #816, #812, #517, #798; restact/restact#37, #36, #45.
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
+
+## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
+
+D2's normalization also refuses a string or member name holding U+0000 (`400 invalid-input` / verb-tier `invalid-input`), because PostgreSQL cannot store it.
+
+## Amendment 2026-12-08: the raw-value member name (restactd#1982)
+
+D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
+
+## Amendment 2026-12-08: a ceiling on the values and objects in one JSON document
+
+D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 128) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) now holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
+
+The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of single-digit numbers holds, the most a flat array can reach under the byte cap, with a 2x margin. The object ceiling allows 16 bytes of a 1 MiB document per non-empty object, which a realistic array of records stays well under. They are constants, not configuration.
+
+Properties are checked one at a time as they arrive, so a merged object can pass each check and still hold more than the ceiling in total. The object-size check that enforces the 1 MiB and 1024-property caps therefore counts the values and non-empty objects across every property the merged object would hold, and a write that would exceed either is refused `413` like the existing caps. The object's own property map counts as one value and, when it holds any property, one non-empty object, so a stored object stays within the ceiling as a document: a read that parses it never meets one it would refuse, and a body read back and written again is admitted.
+
+The `/mcp` facet's parse charge is in ADR-0165's amendment of the same date.

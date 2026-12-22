@@ -73,7 +73,7 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   that path's next write.
 - The frozen WIT contract is untouched — an HTTP/storage feature, not a guest capability.
 - Advertised in discovery (`object-listing`), enumerated in `featureToken`
-  (`openapi/x-restact-extension.schema.json`), specified in the draft (§Object collection listing),
+  (`openapi/x-restact-extension.schema.json`), specified in the Objects draft (§Object collection listing),
   gated in conformance (`OPT/OBJLIST-01`, `AUTHZ/OBJLIST-FILTER`).
 
 ## Access log
@@ -110,9 +110,9 @@ are approved, and a prefix must end in `/` (L2).
 
 ### Context
 
-`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. The
-stackumi sidecar seeks: `queryTailPaged` (`agent/src/hostWriter.ts`) and several ledgers send
-`pageToken=<the prefix without its trailing slash>` and keep the entries that start with the prefix.
+`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. A
+downstream embedder seeks: it sends `pageToken=<the prefix without its trailing slash>` and keeps
+the entries that start with the prefix.
 restact#291 seals the token, so each of those seeks now answers `400 invalid-input`; the draft
 already forbade building one (§Collections).
 
@@ -126,11 +126,10 @@ facet's `filter_by_prefix`): they drop non-matching entries from the page the ho
 caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
 
 The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and
-ordered by `object_path` in the database collation. restact#378, from research memo A
-(`spec/decisions/board/research-memo-A.md`), measured that `LIKE $1` loses the
+ordered by `object_path` in the database collation. restact#378 records that `LIKE $1` loses the
 `object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after
 five executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about
-200k rows read to return 51. Until now only a deployer whose verb holds the `object` grant could
+200k rows read. Until now only a deployer whose verb holds the `object` grant could
 choose the prefix. This amendment gives the choice to every caller, anonymous ones included on a
 read-open host.
 
@@ -157,8 +156,8 @@ request for token purposes (both bind `""`).
   a client reads with `GET /v1/ws/7`.
 - It is still a plain string prefix. On a P that ends in `/`, a string match and a whole-segment
   match select the same rows, so `Store::query`, the token's `lp(prefix)` AAD field (ADR-0071 A3) and
-  `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is a check in
-  `list_objects_op` only.
+  `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is the one check
+  `object_list::prefix_refusal`, which every caller of the listing and query planes gets.
 - Why `/` is required: a timing channel. Each unreadable row in range costs the host a store read
   and an ACL evaluation (`read_object_from_attrs`) before it is dropped, so the time an empty page
   takes grows with the number of unreadable rows the prefix covers. With any string allowed, an
@@ -167,9 +166,9 @@ request for token purposes (both bind `""`).
   (alphabet size × name length) requests per name. With `/` required, each probe tests one whole
   guessed segment name: a dictionary attack, not extraction. Residual risk states what that still
   reveals.
-- `obj.query` keeps accepting any prefix. Probing through it needs a verb that holds the `object`
-  grant and passes on a chosen prefix: a deployer's choice, not a surface every host exposes. Shipped
-  verbs that query part of a segment keep working. Under auth an anonymous caller cannot deploy
+- `obj.query` refuses the same prefixes the listing does, so it offers no finer probe than the listing
+  (see the 2026-12-15 amendment below). Probing through it needs a verb that holds the `object`
+  grant: a deployer's choice, not a surface every host exposes. Under auth an anonymous caller cannot deploy
   (M3); with no auth configured anyone can, which Residual risk covers.
 
 **L3. No path-scoped listing route.** `GET /v1/<prefix>/` would overload the data-plane path, where
@@ -190,11 +189,11 @@ The second refusal also keeps the scan cap honest, and must never be relaxed. Th
 `ExecCtx::query_objects_capped` skips a non-addressable row before it counts toward
 `MAX_QUERY_SCAN` (the `is_addressable_object_path` check comes before `scanned += 1`). Every row a
 prefix like `@shared/` reaches is non-addressable, so such a request would read the whole range
-without the cap ever firing. `obj.query` has that gap today for a verb-chosen prefix
-(restact#458).
+without the cap ever firing. `obj.query` refuses such a prefix with the same check.
 
 Nothing else is checked:
-- No length cap. The host caps path length nowhere, `obj.query` takes any prefix, matching is linear
+- No length cap on the prefix. The host caps a stored object path at 1024 bytes, but a prefix is not a
+  stored path, matching is linear
   in the prefix, the token's size does not depend on it (the prefix is AAD, not plaintext), and the
   URI limit bounds it. A cap would be a number with no store rule behind it.
 - Other control characters, `:` and spaces are accepted. `is_addressable_object_path` accepts them
@@ -319,10 +318,11 @@ three are approved.
   `prefix` (L1).
 - **A path-scoped route** (`GET /v1/<prefix>/`, `/v1/<parent>/children`). Lost to routing collisions
   (L3).
-- **Answer an unlistable prefix with an empty page**, as `obj.query` does. Lost on the HTTP plane:
-  the common mistake, a leading `/`, would look like an empty store. `obj.query` keeps its empty page:
-  a verb builds prefixes from data it holds (`obj.path() + "/"`), and turning that page into a trap
-  would change shipped verb behaviour for no safety gain.
+- **Answer an unlistable prefix with an empty page.** Lost on the HTTP plane: the common mistake, a
+  leading `/`, would look like an empty store. `obj.query` answered this way when this ADR was accepted,
+  on the grounds that a verb builds prefixes from data it holds and a trap would change shipped verb
+  behaviour; a maintainer ruled otherwise on 2026-12-15, and it now fails the invocation with
+  `invalid-input` (amendment below).
 - **Refuse every control character.** Lost: paths can hold them, the data plane reads them, and the
   prefix is neither logged nor echoed, so the refusal would close no injection surface and would only
   make such paths unlistable by prefix. Only U+0000, which PostgreSQL cannot store, is refused.
@@ -396,6 +396,19 @@ diagnostics (L6). JS and Python runners: unchanged.
 ### References
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
-ADR-0092; draft §Object collection listing, §Collections, Security Considerations; restact#291,
-restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j);
-research memo A (`spec/decisions/board/research-memo-A.md`).
+ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
+restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j).
+
+## Amendment (2026-12-15, restactd#2202): `obj.query` refuses the prefixes the listing refuses
+
+A verb's `object.query` and the native `query` capability fail the invocation with `invalid-input` on a
+prefix `GET /v1` refuses, before any read, instead of answering an empty page. The passages above
+that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
+grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.
+
+## Amendment (2026-12-16, restactd#2238): every listing-plane caller is checked
+
+The prefix check sits in the shared query core, so every caller of the listing plane gets it, not only the
+`GET /v1` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
+forwards a client prefix gets `PageTokenError::PrefixRefused` before any read, with the listing's own text and
+never the prefix, and maps it to its own status. Host-chosen prefixes (the demo's `""`) are inside the grammar.

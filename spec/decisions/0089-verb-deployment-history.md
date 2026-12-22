@@ -125,7 +125,7 @@ lifecycle-hook code (owner-only — ADR-0109 D6 c).
 **D6 — the `verb-history` feature token.** Minted in the feature-token registry (provisional),
 mirrored in `openapi/x-restact-extension.schema.json`'s enum, emitted **unconditionally** from
 discovery (the `identity-invoker` static-list pattern). The normative text for the two routes is
-the draft §verb-history and `spec/registries/verb-property-names.md` (`history`/`rollback`).
+the Objects draft §verb-history and `spec/registries/verb-property-names.md` (`history`/`rollback`).
 
 **D7 — durability caveat.** History is deployment metadata, not an archival guarantee:
 `POST /admin/reset` and checkpoint-restore destroy/replace blob stores, after which an entry may

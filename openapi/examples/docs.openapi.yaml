@@ -55,7 +55,7 @@ servers:
 
 paths:
   # ---- A pure FUNCTION: no side effects, invoked with GET, cacheable. --------
-  /v1/docs/{id}:wordCount:
+  /act/docs/{id}:wordCount:
     parameters:
       - $ref: "#/components/parameters/DocId"
     get:
@@ -90,7 +90,7 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
 
   # ---- A side-effecting ACTION: invoked with POST, optionally async. ---------
-  /v1/docs/{id}:summarize:
+  /act/docs/{id}:summarize:
     parameters:
       - $ref: "#/components/parameters/DocId"
     post:
@@ -149,16 +149,16 @@ paths:
           description: Accepted for asynchronous execution.
           headers:
             Location:
-              description: URL of the operation resource (mirrors statusUrl).
+              description: URL of the operation resource (the operation named in the body).
               schema: { type: string, format: uri-reference }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RestactAsyncAccepted" }
-        "408": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+        "504": { $ref: "#/components/responses/Problem" }
 
   # ---- A verb referenced from the reusable components.x-restact-verbs map. ----
-  /v1/docs/{id}:archive:
+  /act/docs/{id}:archive:
     parameters:
       - $ref: "#/components/parameters/DocId"
     post:
@@ -174,12 +174,12 @@ paths:
               schema: { type: object }
         "409": { $ref: "#/components/responses/Problem" }
 
-  # ---- The OBJECT DATA PLANE: the bare noun GET/PUT/DELETE /v1/docs/{id}. -----
+  # ---- The OBJECT DATA PLANE: the bare noun GET/PUT/DELETE /act/docs/{id}. -----
   # An object's stored data is a plain REST resource (features data-plane /
   # object-data-access, ADR-0023). The object-level `$policy` (ADR-0031) governs
   # access but is NEVER part of the representation; an authorized manager reads it
   # back through the metadata channel `?meta=policy` (feature object-policy-read).
-  /v1/docs/{id}:
+  /act/docs/{id}:
     parameters:
       - $ref: "#/components/parameters/DocId"
     get:
@@ -227,7 +227,8 @@ paths:
               type: object
               additionalProperties: { type: string }
       responses:
-        "204": { description: Stored. }
+        "201": { description: Created. }
+        "204": { description: Replaced. }
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
     delete:
@@ -237,12 +238,12 @@ paths:
         "204": { description: Deleted. }
         "404": { $ref: "#/components/responses/Problem" }
 
-  # ---- The OBJECT COLLECTION: GET /v1 lists objects that have data. -----------
+  # ---- The OBJECT COLLECTION: GET /act lists objects that have data. -----------
   # A built-in (not a verb): enumerates the client-addressable objects with
   # stored data that the caller may read, filtered by per-property read ACL so
-  # the listing is a subset of what GET /v1/<obj> would reveal (feature
+  # the listing is a subset of what GET /act/<obj> would reveal (feature
   # object-listing, ADR-0028).
-  /v1:
+  /act:
     get:
       operationId: listObjects
       summary: List the objects that have stored data and are readable by the caller.
@@ -388,16 +389,16 @@ components:
   schemas:
     RestactAsyncAccepted:
       type: object
-      required: [callId, statusUrl]
+      required: [name, done]
       properties:
-        callId: { type: string }
-        statusUrl: { type: string, format: uri-reference }
-        estimatedDurationSeconds: { type: number, minimum: 0 }
+        name: { type: string }
+        done: { const: false }
+        metadata: { type: object }
     RestactObjectPolicy:
       type: object
       description: >-
         An object's effective object-level policy (ADR-0031), returned by
-        GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject
+        GET /act/<obj>?meta=policy. Each dimension is a list of canonical subject
         tokens (public / owner / sub: / role: / scope: / claim:); defaults are
         filled for any dimension $policy left unset.
       required: [owner, read, write, delete]

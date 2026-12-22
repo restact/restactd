@@ -6,6 +6,10 @@ summary: >-
 ---
 # ADR-0100 — Observability for the reference host: `tracing` in, OTLP out
 
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob reclaim counters and the `restact.store.blob.path` label.
+
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): in D4's note on the `/mcp` facet, `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (amended 2026-12-22).
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -214,8 +218,13 @@ isolation `invoke_core` runs in the child, which exports nothing (D9), and a spa
 hardened posture with no invocation span. The only roots are `http.server`, `restact.schedule.fire` and
 `restact.subscription.deliver`; verb lifecycle spans (`restact.verb.deploy`/`.property`/`.rollback`),
 `restact.object.delete` and `restact.mcp.call_tool` are children of a request. `restact.mcp.call_tool`
-is a child of `http.server` only (the `/mcp` transport is owned by the `rmcp` SDK, so there is no
-dedicated `restact.auth` seam). The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
+is a child of `http.server` only, and a `restact.auth` span is its child: the facet authenticates through
+`authenticate_in_span` like every other caller. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D8):
+this note said the `/mcp` transport, owned by the `rmcp` SDK, left no dedicated `restact.auth` seam; the span now
+records `enduser.id`, the actor and the grant id for a facet call, and `restact.mcp.call_tool` carries no
+`enduser.id` field of its own.* *Amended 2026-12-22 ([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md) D6):
+the facet authenticates each `POST` before the tool call, so `restact.auth` is a child of `http.server` and ends
+before `restact.mcp.call_tool` starts beside it.* The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
 enters it inside the task. SSE subscriptions get an event and a gauge, never a long-lived span (it
 would not export until it closes and is lost on `SIGKILL`). An async operation's continuation is a new
 root linked to its kickoff (D8).
@@ -233,7 +242,7 @@ root linked to its kickoff (D8).
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process`/`process` | resource; metric | As a metric it is a per-point label on `restact.invoke.inflight` only. |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token`, `delegated` | span, metric | Derived from the principal's shape (`is_anonymous()`, `sub_scope`), never its id; `delegated` (changed by ADR-0109) for a request authenticated through a delegated token. `Principal` has no agent class, so there is no `agent` value. |
-| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites, and MCP under `restact.mcp.call_tool`), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
+| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | `Principal` carries no mechanism, so it is recorded inside `authenticate_request` onto the already-current `restact.auth` span; the span is minted by the caller (the shared `authenticate_in_span` helper, a few hand-minted sites), and a source-shape test closes the set of direct callers. **Absent when no credential was presented** (anonymity belongs to `caller.kind`), so `restact.auth.decisions` counts presented credentials only and no metric counts unauthenticated requests; they are visible on spans and in the access log. |
 | `restact.auth.actor`, `restact.auth.grant_id` | delegated actor id; grant id | span (`restact.auth`), log only | Delegated requests only (ADR-0109). **Never a metric attribute** (cardinality). |
 | `enduser.id` | authenticated subject, **raw** | span, log only | Never on a metric. One facade function produces it. |
 | `restact.trace.parent_source` | `local`/`remote` | span | `remote` on every adopted parent (D8). |
@@ -247,6 +256,7 @@ root linked to its kickoff (D8).
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed`: the worker never started or the parent lost its handle. A stdin-write failure is classified from what the child then did. |
 | `restact.events.topic_class` | `object`, `anchor` (`gap` on `.dropped`) | metric | `anchor` for an `@host/...` virtual topic, else `object`. |
 | `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
+| `restact.store.blob.path` | `overwrite`, `release`, `boot`, `checkpoint`, `pin-expiry` | metric | Which reclaim freed a blob (ADR-0151). A closed set of five, always paired with `restact.store.backend`. |
 | `restact.store.outcome`, `restact.schedule.outcome`, `restact.egress.status_class`, `restact.egress.direction`, `restact.llm.outcome`, `restact.llm.direction`, `restact.guest.log.reason` | closed enums (`ok`/`error`; `ok`/`verb-error`/`task-failed`; `1xx`…`5xx`/`other`; `in`/`out`; taxonomy; `in`/`out`; `rate`/`size`) | metric | An out-of-set value drops the point rather than record an unbounded string. |
 
 **Never an attribute, on any signal:** request or response bodies, verb inputs and results, `$secret`
@@ -298,6 +308,7 @@ is bounded.
 | `restact.auth.decisions` | counter | mechanism (never `anonymous`), outcome |
 | `restact.policy.decisions` | counter | decision, reason class |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) and nothing else |
+| `restact.store.blob.reclaimed`, `.reclaimed_bytes` | counters | backend, blob reclaim path (ADR-0151; PostgreSQL's trigger path is not counted) |
 
 `model` is verb-supplied and so unbounded; it rides on the span if at all.
 
@@ -513,10 +524,11 @@ class and fuel from `WireResponse`. The same holds for metrics: the child builds
 anything a worker-side path would increment (e.g. `restact.guest.log.dropped`) never reaches the
 exporter, and the parent's `restact.worker.spawn.duration` point is the whole metric-side story.
 
-The spawn's `env_remove` chain gains **nine** names: `OTEL_EXPORTER_OTLP_ENDPOINT`, the three per-signal
-endpoint spellings, `OTEL_EXPORTER_OTLP_HEADERS` and its three per-signal spellings, and
-`OTEL_SDK_DISABLED`. That is **defence in depth**, not the mechanism: the mechanism is D2's
-`RESTACT_WORKER` gate. An inherited `TRACEPARENT` is removed and then re-set (D7, D8).
+The worker's environment is an allowlist (`env_clear`, then the names it reads), so none of the **nine** OTEL
+names reaches it: `OTEL_EXPORTER_OTLP_ENDPOINT`, the three per-signal endpoint spellings,
+`OTEL_EXPORTER_OTLP_HEADERS` and its three per-signal spellings, and `OTEL_SDK_DISABLED`. That is **defence
+in depth**, not the mechanism: the mechanism is D2's `RESTACT_WORKER` gate. The names appear in the code
+only in test-only lists. An inherited `TRACEPARENT` is never passed on; the parent sets its own (D7, D8).
 
 **Honest cost.** On the hardened posture the invocation tree is **one span**: no sub-invocation spans,
 store timings or per-call egress span from inside the child. The child's stderr carries a trace id only
@@ -569,13 +581,12 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 
 **F-2.** A present but unparseable `deployments.json`/`registrations.json` makes `FsStore::open` refuse;
 under `RESTACT_DATA_DIR` that is a fatal boot (durability was asked for, so no silent fall-back to
-`MemStore`), and mid-life writes are refused with a generic 500 `store-error`, never the raw parse
+`MemStore`), and mid-life writes are refused with a generic 503 `unavailable` ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)), never the raw parse
 failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
 invocation extension makes the access log the **unsampled per-route record** D5's overflow fold relies
-on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed. `egress-audit:`/`llm-audit:`
-still interpolate `principal.label()` raw while `secrets-audit:` escapes it (see Context).
+on, so with `RESTACT_ACCESS_LOG_INVOCATIONS` off that control is not armed.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 
@@ -733,3 +744,7 @@ the source of truth for the per-decision pins.
   [ADR-0109](0109-delegated-tokens.md): `caller.kind=delegated` and the actor/grant attributes.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
+
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

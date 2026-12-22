@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0113 — An authenticated host defaults to `strict` object binding
 
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): an explicit `auto-create` refuses to boot, so D2 honors `implicit` and `strict` only.
+
 Driven by restact#282. Changes ADR-0030's default (`implicit`) to be posture-dependent and moves ADR-0079's
 `strict` adoption from downstream configuration to the upstream default. No feature token: discovery's
 `objectBinding` is unchanged and advertises the resolved mode.
@@ -38,7 +40,7 @@ observe their requests. Downstream deployments already ran `strict`; the referen
   binding begins with a wildcard (`{id}:verb`) is `409` for everyone, operator included; `DELETE
   /v1/{obj}` cascades to the verbs bound to it and to every definition anchored at it. Nothing is retroactive: verbs already deployed
   keep running. An operator who needs the old behavior sets `implicit` explicitly.
-- **D5 — Normative text.** The draft's §Object Binding says a server that supports `strict` and has
+- **D5 — Normative text.** The core draft's §Conformance and Feature Discovery says a server that supports `strict` and has
   any authentication configured MUST default to `strict` unless its operator explicitly chooses
   another mode, and SHOULD warn on `implicit`; the OpenAPI descriptions say the same.
 - **D6 — Conformance and scripts.** No black-box conformance check: a runner cannot tell an operator's

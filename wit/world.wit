@@ -1,6 +1,7 @@
-// REST:ACT plugin contract — versioned 0.1.0; freezes at outside adoption.
+// REST:ACT plugin contract — versioned 0.1.0; frozen: this file is not edited (see wit/README.md).
 //
-// Every ACT verb is a WebAssembly component that targets one of two worlds:
+// Every ACT verb is a WebAssembly component that targets a world. This file
+// holds the two base worlds (wit/README.md lists the rest of the package's worlds):
 //
 //   * `plugin`         — the minimal world: structured logging only.
 //   * `plugin-compose` — adds the (gated) `compose` capability.
@@ -12,70 +13,14 @@
 //
 // Deny-by-default: a verb can only reach capabilities its world IMPORTS. There
 // is intentionally NO wasi:filesystem and NO wasi:sockets in either world.
-//
-// Validate / inspect with:  wasm-tools component wit wit/
-// (see scripts/bootstrap.sh for tooling). Imports are shaped so the WASI 0.3
-// async upgrade (stream<T> / future<T>) is a refactor, not a rewrite.
 package rest-act:plugin@0.1.0;
-
-/// Types shared across the host/guest boundary.
-interface types {
-    /// Severity of a log record.
-    enum log-level {
-        trace,
-        debug,
-        info,
-        warn,
-        error,
-    }
-
-    /// A structured, machine-readable error. The host maps this onto an HTTP
-    /// status + an RFC 9457 Problem Details response.
-    record invocation-error {
-        /// Stable machine code, e.g. "invalid-input", "not-found".
-        code: string,
-        /// Human-readable detail (safe to surface to callers).
-        message: string,
-    }
-
-    /// Opaque request/response payloads. Encoding (JSON by default, or a
-    /// negotiated binary form) is carried at the HTTP layer, not here.
-    type payload = list<u8>;
-}
-
-/// Minimal ambient host capability granted to every verb: structured logging.
-interface host {
-    use types.{log-level};
-
-    /// Emit a log record to the host. Subject to per-tenant rate limits.
-    log: func(level: log-level, message: string);
-}
-
-/// Composition capability: lets a verb invoke ANOTHER verb.
-///
-/// GATED. The host links this import only for verbs that target the
-/// `plugin-compose` world AND declare their call edges in their deployment
-/// manifest. At runtime the host enforces the declared call graph,
-/// depth/fan-out/cycle limits, a single shared per-request resource budget, and
-/// capability attenuation (the callee receives a SUBSET of the caller's
-/// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the draft §Composition.
-interface compose {
-    use types.{payload, invocation-error};
-
-    /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
-    /// Returns the callee's output payload, or a structured error (including
-    /// budget-exhausted / depth-exceeded / cycle-detected / not-declared).
-    invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;
-}
 
 /// The minimal contract every ACT verb implements. Only structured logging is
 /// reachable; there is no composition and no ambient authority. This is the
-/// whole host surface for a deny-by-default verb in v1.
+/// whole host surface for a deny-by-default verb.
 ///
-/// Read-only host context (request headers, the visitor event object, scoped
-/// key-value, allow-listed egress) will be added in later versions as separate,
-/// individually-gated worlds/interfaces so a verb's world stays an exact,
-/// auditable capability manifest.
+/// Further capabilities are separate interfaces, each with its own feature
+/// token, so a verb's world stays an exact, auditable capability manifest.
 world plugin {
     use types.{payload, invocation-error};
 
@@ -90,9 +35,9 @@ world plugin {
 /// The composition-enabled contract: `plugin` plus the gated `compose` import.
 /// A verb built against this world is, by construction, declaring that it
 /// composes other verbs; a host that does not support composition MUST refuse
-/// to deploy it (501 unsupported-feature). A host that does support composition
-/// still enforces the declared call graph, shared budget, bounds, and
-/// attenuation at runtime (draft §Composition).
+/// to deploy it. A host that does support composition still enforces the
+/// declared call graph, shared budget, bounds, and attenuation at runtime
+/// (core draft §Composition).
 world plugin-compose {
     include plugin;
 

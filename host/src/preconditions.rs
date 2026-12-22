@@ -1,5 +1,5 @@
 //! Data-plane `If-Match` / `If-None-Match` handling: one parser and one value
-//! type shared by `GET`, `PUT` (JSON, binary and the secrets mount) and the
+//! type shared by `GET`, `PUT` (JSON and binary), `DELETE` (the secrets mount's included) and the
 //! executor write paths (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2).
 
 use axum::http::{HeaderMap, HeaderName};
@@ -7,7 +7,9 @@ use axum::http::{HeaderMap, HeaderName};
 /// One entity-tag: `"opaque"` or `W/"opaque"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityTag {
+    /// True for a weak (`W/`) tag, which only the weak comparison matches.
     pub weak: bool,
+    /// The tag text between the quotes.
     pub opaque: String,
 }
 
@@ -15,7 +17,9 @@ pub struct EntityTag {
 /// of entity-tags. Repeated header lines combine as one comma list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntityTags {
+    /// The `*` form, matching any current representation.
     Star,
+    /// An explicit list of tags.
     Tags(Vec<EntityTag>),
 }
 
@@ -53,10 +57,7 @@ impl EntityTags {
     }
 
     /// Parse the (possibly repeated) header `name`. `Ok(None)` when absent.
-    pub fn from_headers(
-        headers: &HeaderMap,
-        name: &HeaderName,
-    ) -> Result<Option<EntityTags>, InvalidPrecondition> {
+    pub fn from_headers(headers: &HeaderMap, name: &HeaderName) -> Result<Option<EntityTags>, InvalidPrecondition> {
         let mut joined: Vec<u8> = Vec::new();
         let mut seen = false;
         for v in headers.get_all(name) {
@@ -146,7 +147,9 @@ pub(crate) enum ReadPrecondition {
 /// The write preconditions of one request, parsed once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preconditions {
+    /// The parsed `If-Match` header, when sent.
     pub if_match: Option<EntityTags>,
+    /// The parsed `If-None-Match` header, when sent.
     pub if_none_match: Option<EntityTags>,
     /// Set when a header failed to parse. The refusal (`400`) is deferred to
     /// the point where the caller's authority has been checked, so a caller
@@ -182,10 +185,7 @@ impl Preconditions {
         let tags = if t == "*" {
             EntityTags::Star
         } else {
-            EntityTags::Tags(vec![EntityTag {
-                weak: t.starts_with("W/"),
-                opaque: opaque_of(t).to_string(),
-            }])
+            EntityTags::Tags(vec![EntityTag { weak: t.starts_with("W/"), opaque: opaque_of(t).to_string() }])
         };
         Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
     }

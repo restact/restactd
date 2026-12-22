@@ -10,8 +10,10 @@ summary: >-
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's removals are buffered and discarded with its other writes.
+
 Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
-stackumi. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
+a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
@@ -25,10 +27,10 @@ draft text listed under "Draft and registry changes". The restact-specs PR (#31)
 
 Neither plane can delete a property. A verb's `set`/`set-at` and a data-plane `PUT` can only write a
 string, and a `PUT` member that is not a string is refused with `400`. A stale key can be tolerated
-or read around, never removed. stackumi has two live cases (#197):
+or read around, never removed. An embedder has two live cases (#197):
 
 1. Older connector records carry a legacy `secretRef` key holding the string `"null"`, which
-   stackumi's strict write validator refuses. A migration cannot strip it.
+   the embedder's strict write validator refuses. A migration cannot strip it.
 2. An older budget state root may carry a dead top-level `nextLedgerSeq` copy that every writer
    ignores.
 
@@ -182,7 +184,7 @@ shows its ancestor's value only to a caller who may read that ancestor, as today
 A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
 with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
 and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host refuses such a component at upload (restactd
-[#625](https://github.com/stackumi/restactd/issues/625)).
+[#625](https://github.com/restact/restactd/issues/625)).
 
 A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
 Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse
@@ -277,6 +279,11 @@ A removal joins the invocation's write set like a `set` of the same name.
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
   not exist creates no object. This relies on the `admitted.is_empty()`
   early return in `persist_object_data` (restactd #612, `host/src/wasm_exec.rs`).
+- **Presence at a free path.** Where nothing is stored, the invocation sees an object (a later `remove`
+  does not answer `not-found`) and counts a pending create against the owner's object cap only while
+  some buffered write leaves a property or a binary value set there. A `set` then `remove` of the
+  same name leaves nothing, so the path behaves as if neither call had been made. One predicate
+  (`leaves_set`: a written name still in the overlay) decides this for the bound and foreign buffers.
 - **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
   sets and removals is checked on its result.
 
@@ -374,8 +381,8 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 
 ## Consequences
 
-- stackumi's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host advertises
-  the tokens, closing both #197 cases downstream.
+- The embedder's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host
+  advertises the tokens, closing both #197 cases downstream.
 - `final` gains a sharper meaning: a set `final` property cannot be blanked or removed.
 - A client that sent `null` and relied on the `400` now changes data on a host with the token.
   restactd has no deployments, so no compatibility mode is kept.
@@ -423,7 +430,7 @@ the store and cross-node cases.
   object. An effective removal fires `onChange` only and changes the `ETag`; removing the last data
   member leaves the object readable. A removal survives a restart on Fs and PostgreSQL and is seen
   on another PostgreSQL node.
-- **Where.** Unit tests beside the object-capability tests; a new `scripts/remove-test.sh` (HS256
+- **Where.** Unit tests beside the object-capability tests; a new black-box group in `scripts/cas-test.sh` (HS256
   auth, JS and Python probes); `spike-smoke.sh` assertions for `null`; conformance checks gated on
   each token (JS probes `SKIP` without a source tier, as `CORE/METH-06` does); one `mcp/scripts`
   check; `make check-verb-types check-sdk-wit check-bindings`.
@@ -463,7 +470,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 ## References
 
 - restactd #197, #612 (fixed by PR #615), #625; the restact-specs non-reader rule (§Refusing a
-  caller who may not read), §WIT contract and §Declared Data Properties
+  caller who may not read), §WIT contract and Objects draft §Declared Data Properties
 - ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0095, 0099,
   0111, 0112, 0116 and 0120, linked where the text cites them
 - RFC 7396, JSON Merge Patch

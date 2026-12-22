@@ -11,7 +11,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/update-pins-issue.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-update-pins-issue.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }

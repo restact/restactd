@@ -1,32 +1,108 @@
 # Identity and authority
 
-Every request is made by a principal, and a verb acts with that principal's authority. This page covers who the principals are, how access rules are written, and what changes once you turn authentication on.
+A verb's `execute` policy decides **who can call it**. Its `runs_as` setting decides
+**whose permissions it uses** once the call starts. These are separate decisions. For example,
+`exec=public` lets anyone invoke a new verb and leaves it running as the caller by default.
 
 ## Principals
 
-The host resolves the caller from the request through an ordered chain: a trusted identity header from a proxy (if configured), a verified OIDC bearer token (if configured), an HS256 bearer token, and finally anonymous. The first source that yields a named principal wins. A principal has a subject, and optionally roles, scopes and groups. Setup is in [Add authentication](../guides/authentication.md).
+A principal is the identity the host uses for access checks. A named principal has a subject
+and may also have roles, scopes, groups and claims. The host checks the configured identity
+sources in order, starting with a trusted proxy header, then OIDC, then HS256. Either of the
+first two can work without an HS256 secret. A request with no credentials is anonymous.
+See [Add authentication](../guides/authentication.md).
 
 With no authentication configured, every request is the `anonymous` principal. That is meant for local development on loopback. The subject name `anonymous` is reserved, and a credential that claims it is refused.
 
 ## Run as the caller
 
-A verb executes as the principal that called it. Its effective authority is the intersection of:
+By default, a verb acts as the principal that called it. If Alice can read a book and Bob
+cannot, the same function can return that book to Alice and omit it for Bob. The host checks
+the verb's capabilities and the target's access policy on each operation. See
+[one verb, two callers](../guides/caller-walkthrough.md) for a working example.
 
-- what the caller is allowed to do,
-- what the verb declared it needs (its imports and call graph),
-- what the target's policy allows.
-
-A verb therefore cannot do anything the caller could not do directly. When verbs call verbs, each callee runs with at most the caller's authority. Cost is charged to the caller.
-
-A verb can read who is calling through the `identity` capability: `subject`, `is-anonymous`, `roles`, `scopes`, `groups` and individual token claims. That lets it key data per user or record an audit line. It cannot change them.
+A composed verb inherits the current principal by default. Each verb in the chain has its own
+grants and declared calls. For ordinary invocations, the whole call tree counts against
+the original caller's quota. Verified webhook deliveries count against the verb owner's
+separate webhook account.
 
 ### Running as the owner
 
-A verb deployed with `?runs_as=owner` is the exception. It runs with its owner's subject-only authority, like a setuid program. The execute check still runs against the real caller, and the bill still goes to the caller. Use it for a privileged operation the platform deliberately exposes, such as a write that only the owner could otherwise perform. Lifecycle hooks work the same way: they run as the principal who deployed the hook, not as the user who triggered it.
+With `runs_as=owner`, the host first checks that the calling principal may execute the verb.
+It then switches to the verb owner's subject, without the owner's roles, groups, scopes or
+token claims. A carefully limited action can therefore let Bob request a specific change to
+Alice's book without giving Bob general write access. Review the action's inputs and
+`execute` policy before sharing it. A request with a
+[write scope](../http-api.md#write-scope-invocation-write-scope) cannot enter another owner's
+`runs_as=owner` verb.
+
+Lifecycle hooks run as the principal who deployed the hook. Schedules and subscriptions
+start calls as the principal who registered them.
+
+### Lent authority
+
+When Alice's `runs_as=owner` action calls a helper, the helper normally inherits
+Alice's permissions. This is **lent authority**. The same rule covers calls made
+by a lifecycle hook, and both the target of a schedule or subscription and the
+calls it makes. A switch to the anonymous principal lends no authority.
+
+After checking `execute`, the host asks two more questions before an uploaded
+verb can use lent authority.
+
+- **Who wrote the current code?** The verb's owner must have saved it with
+  their own full credential. If someone else saved it, even with a write share,
+  or there's no recorded writer, the host returns `503` `unavailable`. This also
+  rules out an anonymous seeded verb running with Alice's permissions. If the
+  owner used a delegated token, the host returns `403` `delegation-bound`.
+- **Who owns the verb?** In Alice's example, the helper must belong to Alice
+  or to the owner recorded for that exact route when the calling verb's owner
+  last saved it. A `*:name` pattern and a route with no matching verb at save
+  time record no owner, so they can reach only Alice's own helpers. If another
+  principal adds a more specific definition that redirects an exact call to
+  an unapproved owner, the host returns `503` `unavailable`. A schedule or
+  subscription records its target's owner when the registration is created.
+
+A refused verb never starts or incurs a charge. Every caller gets the same
+refusal, including the owner. These checks exempt native verbs and direct calls
+running as the caller. A verb with `runs_as=owner` switches to its own owner
+and lends that owner's authority to its helpers.
+
+The refusal doesn't name the verb. Check the verbs the request reaches.
+On a verb you own, `ownedByCaller: false` in discovery or an unexpected
+`deployedBy` or `deployedVia` in its history can help you locate the change.
+These clues can miss an ownership transfer back to the writer or an agent
+saving the same bytes again.
+
+**Check the owner of every exact route before you save.** Saving records
+the owner each route reaches now. If another principal added a more specific
+verb that shadows the one you intended, change the route. Saving the caller
+with the shadow in its `calls` would lend that principal your authority.
+
+To approve replacement code, review and save it with your own full credential.
+If the affected verb is unclear, repeat this for each verb you own in the chain.
+To approve a new target owner, name the exact route in the calling verb's
+`calls` and save it again, or recreate the schedule or subscription. Editing
+policy or properties or transferring ownership cannot clear a refusal.
+See [composing under lent authority](../authoring-verbs.md#composing-under-lent-authority)
+and the [HTTP refusal rules](../http-api.md#lent-authority).
+
+### What a verb can learn
+
+The `identity` interface describes the principal the verb runs as. In an owner-run verb,
+`subject()` identifies the owner. A verb deployed with `invoker=1` can also read the original
+caller's identifier with `invoker()`. By default both identifiers are **pairwise**. Each is
+stable for one user and one verb owner, and differs across owners. `subject-kind()` reports
+`pairwise` or `real`. On a pairwise host, `claim()` returns only claims the operator lists and
+`actor()` reports `delegated` when a delegation bounds the call.
+
+A `prop:` matcher needs the real subject. Use `set-subject` to record it. On a pairwise host,
+calls outside the owner's own chain require the `identity:disclose` scope on a non-delegated
+credential. See [Reading the caller](../authoring-verbs.md#reading-the-caller-identity) for
+the exact rule and examples.
 
 ## Policies and matchers
 
-Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions (`read`, `write`, `execute`, `manage`) to lists of matchers. A request is allowed if any matcher in the list admits the principal.
+Verbs, individual object properties and whole objects each carry an access policy. A policy maps actions to lists of matchers. A verb policy takes `owner`, `read`, `execute` and `write`; managing a verb is always owner-only. An object `$policy` takes `read`, `write` and `delete`. A request is allowed if any matcher in the list admits the principal.
 
 | Matcher | Admits |
 |---|---|
@@ -37,8 +113,18 @@ Verbs, individual object properties and whole objects each carry an access polic
 | `group:<g>` | principals in a group |
 | `scope:<s>` | principals whose token carries an OAuth scope |
 | `claim:<k>=<v>` | principals whose token has that claim value |
+| `prop:<name>` | the subject stored in the named property of the object (object policies and property ACLs; admits no one on an object with no data) |
+| `readers:<path>` | whoever may read the object at `<path>`, checked live (verb policies only) |
 
-A new verb defaults to `owner` for `execute`, `read` and `write`, so on a host with authentication only its deployer can run it until the policy is widened (for example `{"execute":"public"}` on `…:verb/policy`). The first writer of an object becomes its owner, and a verb's deployer owns the verb. Object-level `$policy` sets a baseline `read`, `write` and `delete` rule for an object, and property ACLs can narrow it. A property can also be declared write-once. For per-instance rules, `prop:<name>` admits the subject named by that object's own `<name>` value. The routes for editing policies are in the [HTTP API](../http-api.md).
+A new verb defaults to `owner` for `execute`, `read` and `write`. The deployer can share
+it by setting `exec=public` at deployment or editing its [policy](../http-api.md#verb-properties).
+
+**Object data is public to read by default.** Only the owner can write or delete it by default.
+Set `$policy.read` to restrict reads, even if the verb that uses the data is private. Undeclared
+properties follow the effective object policy. Property ACLs can narrow access further, and
+`final` makes a property write-once. See [the data plane](../http-api.md#data-plane-the-noun).
+
+A caller can ask what it may do with an object before trying: `GET /act/<object>?meta=access` answers its own `read`, `write`, `delete` and `manage` decisions, and says nothing about anyone else (see the [HTTP API](../http-api.md)).
 
 ## Who owns a new object
 
@@ -47,7 +133,7 @@ The first principal to write an object at a path where nothing exists owns it. O
 On a host shared by several tenants this means a child path under another principal's object can be taken by whoever writes first. To keep that in your hands:
 
 - Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
-- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it.
+- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it. Deleting an anchor needs the authority to write its `$policy`, whatever its `delete` list says, and is refused `409` (`governing-anchor`) while an object below it still takes its policy from it: delete those objects, give each a `$policy` of its own, or remove the `inherit` marker first.
 - Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
 - Use ids that cannot be guessed where a path would otherwise be predictable.
 
@@ -55,10 +141,25 @@ A dedicated permission to create beneath an object, granted by the object's owne
 
 ## Anonymous callers
 
-Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read and invoke public actions but cannot mutate. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them. A verb's execute policy still decides whether an anonymous caller may invoke it.
+Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read public data and invoke public actions. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them, and `GET /act/<object>?meta=policy` answers `404`, since an anonymous caller owns nothing to set. A verb's execute policy still decides whether an anonymous caller may invoke it.
 
 With no authentication configured, the deployment is open on purpose: every caller is anonymous and therefore the owner of anything anonymous created. Do not expose such a host beyond loopback.
 
 ## Who may define a verb
 
-Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under the coupled modes you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to the operator named by `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).
+With [strict binding](verbs-and-objects.md#binding-modes), creating a verb on an object
+or replacing its code requires **both ownership of the object and permission to write it**.
+For a route such as `books/{id}:review`, the host checks the object at `books`.
+Implicit binding skips these object checks.
+
+Replacing code with `POST /act/modules` at an existing route or `PUT …/code` also requires
+the verb's `write` permission. Only the verb owner can replace a `runs_as=owner` verb.
+Rolling back to a version in that route's own history skips the object ownership and
+write checks. The verb's access rules still apply, and strict binding still requires the
+object to exist.
+
+With authentication enabled, only an operator named by a `sub:` entry in
+`RESTACT_ADMIN_RESET` can deploy, replace or roll back a verb at the service root
+(`:review`) or on a route starting with a wildcard (`{id}:review`). Strict binding
+rejects leading wildcards even for operators. See [Configuration](../configuration.md#who-may-define-a-verb-where)
+for the full rules.

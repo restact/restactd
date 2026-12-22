@@ -7,7 +7,7 @@
 //! path segment may be a wildcard (`{id}`) that matches any single concrete
 //! segment, giving bound-verb pattern matching.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::policy::{Policy, PropertyDef};
@@ -23,12 +23,156 @@ pub struct VerbSchemas {
 }
 
 /// One segment of a verb's definition path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
+#[cfg_attr(not(test), derive(PartialEq))]
 pub enum Seg {
     /// A literal object-name segment.
     Lit(String),
     /// A `{id}` wildcard matching any single concrete segment.
     Wild,
+}
+
+/// Test-only work counters: how many `Seg` equality checks, `pattern_matches` calls and whole-entry walk
+/// steps (`Entries::iter`) the current thread made.
+/// They count comparisons, never time, so a test pins a cost shape without a clock.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
+        pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
+        pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
+        pub(super) static MOUNT_JOIN: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        SEG_EQ.with(|c| c.set(0));
+        PATTERN_MATCH.with(|c| c.set(0));
+        ENTRY_VISIT.with(|c| c.set(0));
+        MOUNT_JOIN.with(|c| c.set(0));
+    }
+
+    /// Concrete paths joined to ask whether they are on the secrets mount.
+    pub(crate) fn mount_join() -> u64 {
+        MOUNT_JOIN.with(Cell::get)
+    }
+
+    /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
+    pub(crate) fn seg_eq() -> u64 {
+        SEG_EQ.with(Cell::get)
+    }
+
+    /// `pattern_matches` calls since the last reset: the per-entry cost of a resolve walk.
+    pub(crate) fn pattern_match() -> u64 {
+        PATTERN_MATCH.with(Cell::get)
+    }
+
+    /// Entries visited by a walk over all of them since the last reset: the per-entry cost of a scan
+    /// that selects by something other than `(verb, path)`, such as a sha.
+    pub(crate) fn entry_visit() -> u64 {
+        ENTRY_VISIT.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for Seg {
+    fn eq(&self, other: &Self) -> bool {
+        work::SEG_EQ.with(|c| c.set(c.get() + 1));
+        match (self, other) {
+            (Seg::Lit(a), Seg::Lit(b)) => a == b,
+            (Seg::Wild, Seg::Wild) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Why a restored record carries no runnable code (ADR-0016): its blob read failed, or the blob is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeFault {
+    ReadError,
+    Missing,
+}
+
+/// The grants a verb's record holds (`?compose=`, `?object=`, `?event=`, `?llm=`), before the code's imports
+/// narrow them. Mirrors the stored record's `granted_*` fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredGrants {
+    pub compose: bool,
+    pub data: bool,
+    pub event: bool,
+    pub llm: bool,
+    /// The capabilities the record holds a decision for; an omitted flag keeps the stored grant only for these.
+    pub held: HeldGrants,
+    /// False for a record stored before ADR-0205, whose grant for a capability it never declared is the old default.
+    pub settled: bool,
+}
+
+impl DeclaredGrants {
+    /// The grants a code or policy write carries forward: the stored ones, unchanged. A record stored before
+    /// ADR-0205 gets the omitted-flag rule for a capability its code never declared, so code that first declares
+    /// `event` or `llm` is not granted it by the old default.
+    pub fn carried(self) -> Self {
+        if self.settled {
+            return self;
+        }
+        let h = self.held;
+        Self {
+            settled: true,
+            compose: !h.compose || self.compose,
+            data: !h.data || self.data,
+            event: h.event && self.event,
+            llm: h.llm && self.llm,
+            held: h,
+        }
+    }
+}
+
+/// The gated capabilities that some deployment of a verb's code declared (ADR-0205). A replacement that omits a
+/// flag keeps the record's grant for these, and applies the omitted-flag rule to any other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldGrants {
+    pub compose: bool,
+    pub data: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
+impl HeldGrants {
+    pub(crate) fn union(self, o: Self) -> Self {
+        Self {
+            compose: self.compose || o.compose,
+            data: self.data || o.data,
+            event: self.event || o.event,
+            llm: self.llm || o.llm,
+        }
+    }
+
+    /// The grant-flag names, as the record stores them.
+    pub(crate) fn names(self) -> Vec<String> {
+        [("compose", self.compose), ("object", self.data), ("event", self.event), ("llm", self.llm)]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n.to_string())
+            .collect()
+    }
+
+    pub(crate) fn from_names(names: &[String]) -> Self {
+        let has = |n: &str| names.iter().any(|x| x == n);
+        Self { compose: has("compose"), data: has("object"), event: has("event"), llm: has("llm") }
+    }
+}
+
+/// Who wrote a verb's current code, relative to its owner (ADR-0196 D2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeWriter {
+    /// The owner, with a full-authority credential.
+    OwnerFull,
+    /// The owner, under a delegation.
+    OwnerDelegated,
+    /// Another principal, or none recorded.
+    #[default]
+    NotOwner,
 }
 
 /// A deployed verb.
@@ -43,9 +187,13 @@ pub struct DeployedVerb {
     pub imports: Vec<String>,
     /// Verb ids this verb is permitted to invoke via `compose.invoke`.
     pub allowed_calls: HashSet<String>,
+    /// The subset of `allowed_calls` recorded as action calls when the verb was written (ADR-0043).
+    pub action_calls: HashSet<String>,
+    /// The owner each exact declared edge resolved to when the verb was written (ADR-0197).
+    pub call_owners: std::collections::BTreeMap<String, String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
-    /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
+    /// Whether the host GRANTS the compose capability: declared AND imported (E-3).
     pub granted_compose: bool,
     /// Whether the host GRANTS the object-data capability (⊆ declared; ADR-0023).
     pub granted_data: bool,
@@ -55,6 +203,12 @@ pub struct DeployedVerb {
     /// declared; ADR-0095). A `function`-kind verb can never have this true in
     /// practice — deploy refuses a `function` that declares `llm` (D4).
     pub granted_llm: bool,
+    /// The declared grants the four above are derived from. A code-only replacement or a policy write
+    /// re-derives the effective grants from these, so an import a replacement drops and a later one
+    /// restores does not withdraw the grant for good.
+    pub declared: DeclaredGrants,
+    /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/javascript`. Surfaced in discovery.
     pub source_media_type: String,
@@ -70,6 +224,8 @@ pub struct DeployedVerb {
     /// `None` for a native (host-registered) verb (that ADR carries no
     /// native-verb description surface).
     pub description: Option<String>,
+    /// Feature tokens the verb requires (`requiresFeatures`); empty for a native verb.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
     pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
@@ -92,11 +248,20 @@ pub struct DeployedVerb {
     pub elevated: Option<crate::store::DelegatedWrite>,
     /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
     pub paused: bool,
+    /// The owner wrote the verb's code, declarations and data-property declarations (ADR-0191 D7),
+    /// derived from the record's writer fields. False for a native verb.
+    pub owner_authored: bool,
+    /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
+    /// lent-authority check never reads.
+    pub code_writer: CodeWriter,
+    /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
+    /// but its code could not be read, so it never runs (ADR-0016).
+    pub code_fault: Option<CodeFault>,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
     /// ordinary wasm/source verb. Native verbs are registered at startup (never
-    /// uploaded) and act as DEFAULTS an uploaded verb at the same key shadows.
+    /// uploaded); an upload never takes their key, and shadows one at a more specific route only if it opted in.
     pub native: Option<crate::wasm_exec::NativeHandler>,
 }
 
@@ -141,6 +306,8 @@ pub struct VerbInfo {
     pub binding: Binding,
     pub imports: Vec<String>,
     pub allowed_calls: Vec<String>,
+    /// The subset of `allowed_calls` recorded as action calls (ADR-0043).
+    pub action_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
     /// Effective (granted) capability flags. For a source-language verb these are
@@ -150,6 +317,10 @@ pub struct VerbInfo {
     pub granted_data: bool,
     pub granted_event: bool,
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4), mirrored from the deployment record; nothing reads
+    /// it until discovery lists HTTP verbs.
+    #[allow(dead_code)]
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -157,6 +328,8 @@ pub struct VerbInfo {
     /// `description`. `None` for a verb with none declared — the key is then
     /// OMITTED from the descriptor, never emitted as `null`/`""`.
     pub description: Option<String>,
+    /// Feature tokens the verb requires, surfaced as `requiresFeatures` when non-empty.
+    pub requires: Vec<String>,
     /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
     pub schemas: VerbSchemas,
     pub data_properties: Vec<PropertyDef>,
@@ -171,6 +344,30 @@ pub struct VerbInfo {
     /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
     /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
     pub policy: crate::policy::Policy,
+    /// Whether the owner wrote the code and every declaration (ADR-0191 D7); the ownership marker needs it.
+    pub owner_authored: bool,
+    /// A lifecycle hook paused by an operator reown (ADR-0111 D4); `meta` shows it, the descriptor never does.
+    pub paused: bool,
+}
+
+/// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeConflict {
+    /// The write names a native verb's own route; refused whatever the native's `shadow` says.
+    Key,
+    /// The write would define a route that wins over a `Shadow::Deny` native on some path.
+    Shadow,
+}
+
+/// The kind of write whose conflict with a native verb is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWrite {
+    /// Defines or replaces code: `POST /act/modules`, `PUT :verb/code`, `POST :verb/rollback`.
+    Define,
+    /// `PUT :verb/policy`: also creates a definition at a route with no exact upload of its own (instance-path creation).
+    Policy,
+    /// Changes or removes a definition that exists: `DELETE :verb/code`, `PUT :verb/props`.
+    Edit,
 }
 
 struct Entry {
@@ -178,19 +375,13 @@ struct Entry {
     path: Vec<Seg>,
     verb: String,
     dv: Arc<DeployedVerb>,
-    /// Whether this entry is a native (host-registered) DEFAULT (ADR-0052). An
-    /// uploaded entry and a native default may COEXIST at the same `(path, verb)`
-    /// key; the uploaded one shadows the native default at resolution time (so
-    /// removing the upload re-exposes the default).
+    /// Whether this entry is a native (host-registered) verb (ADR-0052). An upload and a native may
+    /// COEXIST at the same `(path, verb)` key (a record stored before the registration); the native is
+    /// the definition there and the upload is dormant (see `Entries::dormant`).
     is_native: bool,
+    /// For a native default: an upload that would win over it on some path is refused (`Shadow::Deny`).
+    shadow_deny: bool,
     /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
-    stamp: u64,
-}
-
-/// A local removal of an uploaded `(path, verb)`, stamped from the same sequence as entries.
-struct Tombstone {
-    path: Vec<Seg>,
-    verb: String,
     stamp: u64,
 }
 
@@ -209,18 +400,332 @@ thread_local! {
     static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// One node of a verb's path trie: a literal segment's child, the wildcard child, and the entries
+/// defined at exactly this path. An exact key and a resolution step walk the path, never the entries.
+#[derive(Default)]
+struct Node {
+    lits: HashMap<String, Node>,
+    wild: Option<Box<Node>>,
+    /// Stamps of the entry at this path: `[uploaded, native default]`.
+    slots: [Option<u64>; 2],
+}
+
+impl Node {
+    fn is_empty(&self) -> bool {
+        self.lits.is_empty() && self.wild.is_none() && self.slots.iter().all(Option::is_none)
+    }
+
+    fn at(&self, path: &[Seg]) -> Option<&Node> {
+        let mut n = self;
+        for s in path {
+            n = match s {
+                Seg::Lit(l) => n.lits.get(l)?,
+                Seg::Wild => n.wild.as_deref()?,
+            };
+        }
+        Some(n)
+    }
+
+    fn at_or_insert(&mut self, path: &[Seg]) -> &mut Node {
+        let mut n = self;
+        for s in path {
+            n = match s {
+                Seg::Lit(l) => n.lits.entry(l.clone()).or_default(),
+                Seg::Wild => n.wild.get_or_insert_with(Default::default),
+            };
+        }
+        n
+    }
+
+    /// Clear `slot` at `path`, returning the stamp it held and dropping the nodes left empty.
+    fn unset(&mut self, path: &[Seg], slot: usize) -> Option<u64> {
+        let Some((head, rest)) = path.split_first() else { return self.slots[slot].take() };
+        match head {
+            Seg::Lit(l) => {
+                let c = self.lits.get_mut(l)?;
+                let taken = c.unset(rest, slot);
+                if c.is_empty() {
+                    self.lits.remove(l);
+                }
+                taken
+            }
+            Seg::Wild => {
+                let c = self.wild.as_mut()?;
+                let taken = c.unset(rest, slot);
+                if c.is_empty() {
+                    self.wild = None;
+                }
+                taken
+            }
+        }
+    }
+
+    /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
+    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); a native
+    /// outranks an upload at one pattern (ADR-0052).
+    fn best(&self, concrete: &[&str]) -> Option<u64> {
+        let Some((head, rest)) = concrete.split_first() else { return self.slots[1].or(self.slots[0]) };
+        if let Some(s) = self.lits.get(*head).and_then(|c| c.best(rest)) {
+            return Some(s);
+        }
+        self.wild.as_ref()?.best(rest)
+    }
+}
+
+/// The registered entries, kept in write order, with the indexes that keep an insert, an exact lookup
+/// and a resolution from scanning them (restactd#1787). Each entry costs one extra trie path (shared
+/// among entries with a common prefix) and an 8-byte stamp slot; a restore of N records is O(N).
+#[derive(Default)]
+struct Entries {
+    /// Write order: a replace moves an entry to the end, as a push after a removal would.
+    by_stamp: BTreeMap<u64, Entry>,
+    /// A trie per verb name.
+    roots: HashMap<String, Node>,
+    /// How many uploaded entries run each sha, so "no route references it" is a lookup.
+    uploaded_refs: HashMap<String, usize>,
+    /// Stamps of uploaded entries that sit at the exact key of a native verb. The native is the definition
+    /// there (ADR-0052), so such an entry is never resolved, listed or served; it stays stored and becomes
+    /// live again if the native is gone.
+    dormant: std::collections::HashSet<u64>,
+    /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
+    deny_natives: HashMap<String, usize>,
+    /// The server-provided `seal` of the secrets mount, kept outside the trie because it outranks every
+    /// definition on the mount's paths and matches no other depth (ADR-0087).
+    pin: Option<Pin>,
+}
+
+/// The pinned entry and the mount pattern it answers, as configured.
+struct Pin {
+    pattern: String,
+    entry: Entry,
+}
+
+/// A stored definition the pin takes paths from.
+pub(crate) struct Shadowed {
+    pub(crate) route: String,
+    /// Every path it could serve at its own depth is on the mount.
+    pub(crate) wholly: bool,
+}
+
+/// The one verb name the server pins.
+const PINNED_VERB: &str = "seal";
+
+impl Pin {
+    /// Whether `concrete` is a path on the mount.
+    fn on_mount(&self, concrete: &[&str]) -> bool {
+        // Length first, so a walk up a deep path joins one ancestor only.
+        if concrete.len() != self.entry.path.len() {
+            return false;
+        }
+        #[cfg(test)]
+        work::MOUNT_JOIN.with(|c| c.set(c.get() + 1));
+        crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
+    }
+
+    /// Whether every path the definition `(path, verb)` could serve at its own depth is on the mount, so it
+    /// serves none: a rendered `{id}` matches a wildcard of the mount and no literal.
+    fn covers(&self, path: &[Seg], verb: &str) -> bool {
+        verb == PINNED_VERB && crate::secrets::mount_matches(&self.pattern, &render_path(path))
+    }
+
+    /// Whether some mount path is one the definition `(path, verb)` would have served at its own depth.
+    fn overlaps(&self, path: &[Seg], verb: &str) -> bool {
+        verb == PINNED_VERB
+            && path.len() == self.entry.path.len()
+            && path.iter().zip(&self.entry.path).all(|(a, b)| match (a, b) {
+                (Seg::Lit(x), Seg::Lit(y)) => x == y,
+                _ => true,
+            })
+    }
+
+    /// How a write at `(q, verb)` collides with the pin: at its own pattern, or by creating a definition that
+    /// resolution would prefer to it on a mount path.
+    fn conflict(&self, q: &[Seg], verb: &str, creates: bool) -> Option<NativeConflict> {
+        if !self.overlaps(q, verb) {
+            return None;
+        }
+        match q.iter().zip(&self.entry.path).find(|(a, b)| a != b) {
+            None => Some(NativeConflict::Key),
+            Some((Seg::Lit(_), _)) if creates => Some(NativeConflict::Shadow),
+            Some(_) => None,
+        }
+    }
+}
+
+impl Entries {
+    /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
+    /// index regressing to a scan shows.
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        let it = self.by_stamp.iter().filter(|(s, _)| !self.dormant.contains(s)).map(|(_, e)| e);
+        #[cfg(test)]
+        let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
+        it
+    }
+
+    /// Every entry, a dormant upload included. Property declarations resolve over this: a dormant record's
+    /// declarations keep their ACLs after a native registers at its key, so registering a native never loosens
+    /// who may read or write a property.
+    fn iter_all(&self) -> impl Iterator<Item = &Entry> {
+        let it = self.by_stamp.values();
+        #[cfg(test)]
+        let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
+        it
+    }
+
+    /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
+    /// path: `q` is deeper, or of the same depth with the literal at the first segment where the two differ
+    /// (they agree segment by segment otherwise). `q` equal to the native's own pattern is not a shadow.
+    /// Walks only the verb's trie, down the segments of `q`.
+    fn shadows_deny_native(&self, q: &[Seg], verb: &str) -> bool {
+        if !self.deny_natives.contains_key(verb) {
+            return false;
+        }
+        let Some(root) = self.roots.get(verb) else { return false };
+        // `first_diff`: whether `q` holds the literal at the first segment where the paths differ.
+        fn walk(es: &Entries, node: &Node, q: &[Seg], first_diff: Option<bool>) -> bool {
+            let native_denies = node.slots[1].and_then(|s| es.by_stamp.get(&s)).is_some_and(|e| e.shadow_deny);
+            if native_denies && (!q.is_empty() || first_diff == Some(true)) {
+                return true;
+            }
+            let Some((head, rest)) = q.split_first() else { return false };
+            match head {
+                Seg::Lit(l) => {
+                    node.lits.get(l).is_some_and(|c| walk(es, c, rest, first_diff))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff.or(Some(true))))
+                }
+                Seg::Wild => {
+                    node.lits.values().any(|c| walk(es, c, rest, first_diff.or(Some(false))))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff))
+                }
+            }
+        }
+        walk(self, root, q, None)
+    }
+
+    /// The entry of the given kind at exactly `(path, verb)`.
+    fn get(&self, path: &[Seg], verb: &str, native: bool) -> Option<&Entry> {
+        let stamp = self.roots.get(verb)?.at(path)?.slots[usize::from(native)]?;
+        self.by_stamp.get(&stamp)
+    }
+
+    /// The entry that resolves `verb` at exactly the concrete `concrete` (one ancestor level).
+    fn best(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
+        let stamp = self.roots.get(verb)?.best(concrete)?;
+        self.by_stamp.get(&stamp)
+    }
+
+    fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
+        let root = self.roots.get_mut(verb)?;
+        let sibling = root.at(path).and_then(|n| n.slots[usize::from(!native)]);
+        let stamp = root.unset(path, usize::from(native))?;
+        if root.is_empty() {
+            self.roots.remove(verb);
+        }
+        let e = self.by_stamp.remove(&stamp)?;
+        self.dormant.remove(&stamp);
+        if e.is_native {
+            // The upload under a removed native is live again, unless the pin covers the key.
+            if let Some(s) = sibling.filter(|_| !self.pin.as_ref().is_some_and(|p| p.covers(path, verb))) {
+                self.dormant.remove(&s);
+            }
+            if e.shadow_deny {
+                if let Some(n) = self.deny_natives.get_mut(verb) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.deny_natives.remove(verb);
+                    }
+                }
+            }
+        }
+        if !e.is_native {
+            if let Some(n) = self.uploaded_refs.get_mut(&e.dv.sha256) {
+                *n -= 1;
+                if *n == 0 {
+                    self.uploaded_refs.remove(&e.dv.sha256);
+                }
+            }
+        }
+        Some(e)
+    }
+
+    /// The definition that answers `verb` on `concrete`, walking up the ancestry. On the mount, `seal` is the
+    /// server's at the path itself, and no ancestor on the mount lends its definition downward.
+    fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
+        let pin = self.pin.as_ref().filter(|_| verb == PINNED_VERB);
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            if let Some(p) = pin.filter(|p| p.on_mount(anc)) {
+                if anc_len == concrete.len() {
+                    return Some(&p.entry);
+                }
+                continue;
+            }
+            if let Some(e) = self.best(anc, verb) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Add `e`; its key's slot of that kind must be empty (`take` first).
+    fn put(&mut self, e: Entry) {
+        let node = self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path);
+        let sibling = node.slots[usize::from(!e.is_native)];
+        let slot = &mut node.slots[usize::from(e.is_native)];
+        debug_assert!(slot.is_none(), "put over an occupied slot: take it first");
+        *slot = Some(e.stamp);
+        // Of an upload and a native at one key, the upload is dormant.
+        if let Some(s) = sibling {
+            self.dormant.insert(if e.is_native { s } else { e.stamp });
+        }
+        if self.pin.as_ref().is_some_and(|p| p.covers(&e.path, &e.verb)) {
+            self.dormant.insert(e.stamp);
+        }
+        if e.is_native && e.shadow_deny {
+            *self.deny_natives.entry(e.verb.clone()).or_default() += 1;
+        }
+        if !e.is_native {
+            *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
+        }
+        self.by_stamp.insert(e.stamp, e);
+    }
+
+    /// Drop every upload and keep the natives: they are the host's own registrations, not stored state, so
+    /// a reset must not leave their keys open to a deployment.
+    fn clear(&mut self) {
+        let old = std::mem::take(self);
+        self.pin = old.pin;
+        let natives: Vec<Entry> = old.by_stamp.into_values().filter(|e| e.is_native).collect();
+        for e in natives {
+            self.put(e);
+        }
+    }
+
+    /// Of `shas`, those no uploaded entry references (each once).
+    fn unreferenced(&self, mut shas: Vec<String>) -> Vec<String> {
+        shas.sort();
+        shas.dedup();
+        shas.retain(|s| !self.uploaded_refs.contains_key(s));
+        shas
+    }
+}
+
+/// A removed route's key: the verb and the rendered definition path (injective: a literal segment is never `{id}`).
+type TombKey = (String, String);
+
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
-    inner: RwLock<Vec<Entry>>,
+    inner: RwLock<Entries>,
     /// Monotonic write sequence: every insert takes the next value as its entry's stamp.
     seq: std::sync::atomic::AtomicU64,
     /// Local removals newer than the oldest running reconcile's floor. An `insert` under a
     /// floor skips a key removed after it, so a read older than the removal cannot re-add the
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
-    tombs: std::sync::Mutex<Vec<Tombstone>>,
-    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
-    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    tombs: std::sync::Mutex<HashMap<TombKey, u64>>,
+    /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
+    /// the RECORDS it applies only while holding it, so a read is never older than an earlier reconcile's
+    /// write. (`refresh_definitions` lists routes outside it, as candidates only, and re-reads each record under it.)
     reconcile: std::sync::Mutex<()>,
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.
@@ -252,7 +757,7 @@ impl Registry {
     pub fn begin_reconcile(&self) -> (std::sync::MutexGuard<'_, ()>, u64) {
         let guard = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
         let floor = self.mark();
-        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.stamp > floor);
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, stamp| *stamp > floor);
         (guard, floor)
     }
 
@@ -266,11 +771,19 @@ impl Registry {
         self.warned.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
 
-    /// The sha256 of the UPLOADED entry at exactly `(object_path, verb)`, if any.
+    /// The sha256 of the UPLOADED, runnable entry at exactly `(object_path, verb)`, if any. A fenced entry
+    /// reports none, so a reload reads its code again.
     pub fn uploaded_sha(&self, object_path: &str, verb: &str) -> Option<String> {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native).map(|e| e.dv.sha256.clone())
+        r.get(&path, verb, false).filter(|e| e.dv.code_fault.is_none()).map(|e| e.dv.sha256.clone())
+    }
+
+    /// Whether a fenced entry (its code could not be read) for exactly `(object_path, verb)` carries `sha256`.
+    pub fn is_fenced_at(&self, object_path: &str, verb: &str, sha256: &str) -> bool {
+        let path = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.get(&path, verb, false).is_some_and(|e| e.dv.code_fault.is_some() && e.dv.sha256 == sha256)
     }
 
     /// Record a local removal, only while a reconcile that could undo it may be running.
@@ -286,7 +799,7 @@ impl Registry {
         if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
             return;
         }
-        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).push(Tombstone { path, verb, stamp });
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).insert((verb, render_path(&path)), stamp);
     }
 
     /// Tombstones currently held (tests).
@@ -295,12 +808,13 @@ impl Registry {
         self.tombs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
-    /// resolves 404 until bootstrap / new deploys repopulate the index.
+    /// Remove every uploaded entry (the operator clean-reset, ADR-0047); the natives stay. Subsequent
+    /// resolves of an uploaded verb 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
-    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
-    /// could still re-add a cleared verb.
+    /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
+    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
+    /// next resync heals that.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -310,16 +824,19 @@ impl Registry {
     /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
     /// reject ambiguous declarations so property resolution (hence the ACL it
     /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
+    /// `natives_only` restricts the scan to host-registered verbs (identical on every node, never
+    /// stored): a multi-node host checks uploads against the store instead (restact#1168).
     pub fn property_conflict(
         &self,
         object_path: &str,
         verb: &str,
         names: &[String],
+        natives_only: bool,
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        for e in r.iter() {
-            if e.path == pattern && e.verb != verb {
+        for e in r.iter_all() {
+            if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
                         return Some((p.name.clone(), e.verb.clone()));
@@ -332,95 +849,158 @@ impl Registry {
 
     /// Deploy `verb` defined on object-path `object_path` (e.g. `docs/{id}`,
     /// `demo`, or `""` for an unbound verb at the service root). Replaces an
-    /// existing identical `(path, verb)` definition.
-    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) {
+    /// existing identical `(path, verb)` definition. Returns the shas the replacement left
+    /// without a route.
+    pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, false)
+    }
+
+    /// [`Registry::insert`] for a native default (`dv.native` set); `shadow_deny` refuses uploads that
+    /// would win over it (ADR-0052).
+    pub fn insert_native(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, shadow_deny)
+    }
+
+    /// How a `write` at `(object_path, verb)` collides with a registered native verb: at its own key
+    /// (whatever its `shadow`), or by creating a definition that wins over a `Shadow::Deny` native on some
+    /// path. Reads the registry only.
+    pub fn native_conflict(&self, object_path: &str, verb: &str, write: NativeWrite) -> Option<NativeConflict> {
+        let q = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        if r.get(&q, verb, true).is_some() {
+            return Some(NativeConflict::Key);
+        }
+        let creates = match write {
+            NativeWrite::Define => true,
+            NativeWrite::Policy => r.get(&q, verb, false).is_none(),
+            NativeWrite::Edit => false,
+        };
+        if let Some(c) = r.pin.as_ref().and_then(|p| p.conflict(&q, verb, creates)) {
+            return Some(c);
+        }
+        (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
+    }
+
+    /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the definitions it takes paths
+    /// from, sorted by route.
+    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<Shadowed> {
+        // Read as `mount_matches` reads it, so the pin and every mount check agree.
+        let path = split_segments(pattern)
+            .into_iter()
+            .map(|s| if crate::secrets::is_wild_segment(s) { Seg::Wild } else { Seg::Lit(s.to_string()) })
+            .collect();
+        let entry = Entry {
+            path,
+            verb: PINNED_VERB.to_string(),
+            dv: Arc::new(dv),
+            is_native: true,
+            shadow_deny: true,
+            stamp: 0,
+        };
+        let pin = Pin { pattern: pattern.to_string(), entry };
+        let mut w = self.inner.write_safe();
+        let mut shadowed = Vec::new();
+        let mut covered = Vec::new();
+        for (stamp, e) in &w.by_stamp {
+            let wholly = pin.covers(&e.path, &e.verb);
+            if pin.overlaps(&e.path, &e.verb) {
+                shadowed.push(Shadowed { route: render_route(&e.path, &e.verb), wholly });
+            }
+            if wholly {
+                covered.push(*stamp);
+            }
+        }
+        w.dormant.extend(covered);
+        w.pin = Some(pin);
+        shadowed.sort_by(|a, b| a.route.cmp(&b.route));
+        shadowed.dedup_by(|a, b| a.route == b.route);
+        shadowed
+    }
+
+    /// Whether `dv` is the pinned entry itself.
+    pub(crate) fn is_pin(&self, dv: &Arc<DeployedVerb>) -> bool {
+        self.inner.read_safe().pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.entry.dv, dv))
+    }
+
+    /// The canonical route of every uploaded entry, a dormant one included.
+    pub(crate) fn uploaded_routes(&self) -> Vec<String> {
+        self.inner.read_safe().iter_all().filter(|e| !e.is_native).map(|e| render_route(&e.path, &e.verb)).collect()
+    }
+
+    fn insert_entry(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
         let path = parse_pattern(object_path);
-        let verb = verb.to_string();
         let is_native = dv.native.is_some();
         let mut w = self.inner.write_safe();
         // Replace a prior entry of the SAME kind at this key (an upload replaces an
         // upload, a native default replaces a native default), but let an upload and
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
         if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
-            if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
-                return;
+            if w.get(&path, verb, is_native).is_some_and(|e| e.stamp > floor) {
+                return Vec::new();
             }
-            if !is_native
-                && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
-            {
-                return;
+            if !is_native {
+                let tombs = self.tombs.lock().unwrap_or_else(|e| e.into_inner());
+                if !tombs.is_empty()
+                    && tombs.get(&(verb.to_string(), render_path(&path))).is_some_and(|stamp| *stamp > floor)
+                {
+                    return Vec::new();
+                }
             }
         } else if !is_native {
-            self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
+            let mut tombs = self.tombs.lock().unwrap_or_else(|e| e.into_inner());
+            if !tombs.is_empty() {
+                tombs.remove(&(verb.to_string(), render_path(&path)));
+            }
         }
-        w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
+        // A native default holds no stored component.
+        let replaced: Vec<String> = match w.take(&path, verb, is_native) {
+            Some(old) if !is_native => vec![old.dv.sha256.clone()],
+            _ => Vec::new(),
+        };
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
+        w.put(Entry {
+            path,
+            verb: verb.to_string(),
+            dv: Arc::new(dv),
+            is_native,
+            shadow_deny: is_native && shadow_deny,
+            stamp,
+        });
+        w.unreferenced(replaced)
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
     /// up the hierarchy (target object → ancestors → root); the most-specific
     /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        // Deepest path (full path) first, down to the root (empty prefix).
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            // Within a level, the leftmost literal-versus-wildcard difference
-            // decides, so `counters/2` overrides `counters/{id}` — independent of
-            // insertion order (see `rank`).
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
-                return Some(e.dv.clone());
-            }
-        }
-        None
+        // Deepest path first, down to the root; within a level the leftmost literal-versus-wildcard
+        // difference decides, so `counters/2` overrides `counters/{id}` (see `rank`).
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| e.dv.clone())
     }
 
     /// Like `resolve`, but also returns the DEFINITION path the verb matched on
     /// (the pattern, e.g. `counters/{id}` or `site`). This is the object a
     /// `shared` data property's single value is stored against (ADR-0020).
     pub fn resolve_def(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String)> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
-                return Some((e.dv.clone(), render_path(&e.path)));
-            }
-        }
-        None
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| (e.dv.clone(), render_path(&e.path)))
     }
 
     /// Like `resolve_def`, but ALSO returns the full deployed **route**
     /// (`{def_path}:{verb}`) rendered by [`render_route`] from the registry
     /// entry's OWN `verb` field, never re-spliced from the caller's verb
-    /// token. `resolve_def`'s `e.verb == verb` filter
-    /// guarantees the two strings are byte-identical today, but a
+    /// token. The lookup reads `roots[verb]`, which holds only entries of that
+    /// verb, so the two strings are byte-identical today, but a
     /// hand-spliced `format!("{def_path}:{verb}")` at the call site is sound
-    /// only BECAUSE of that filter — this method sources the verb component
+    /// only BECAUSE of that — this method sources the verb component
     /// from the entry itself, the same way `Registry::info` already does,
     /// so a call site building `restact.verb.route` (ADR-0100 D4) never
     /// depends on that coincidence. Every field this method returns comes
     /// straight from the matched entry `e`.
-    pub fn resolve_def_route(
-        &self,
-        object_path: &str,
-        verb: &str,
-    ) -> Option<(Arc<DeployedVerb>, String, String)> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
-                return Some((
-                    e.dv.clone(),
-                    render_path(&e.path),
-                    render_route(&e.path, &e.verb),
-                ));
-            }
-        }
-        None
+    pub fn resolve_def_route(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String, String)> {
+        self.inner
+            .read_safe()
+            .walk(&split_segments(object_path), verb)
+            .map(|e| (e.dv.clone(), render_path(&e.path), render_route(&e.path, &e.verb)))
     }
 
     /// Find the declaration of data property `name` on the object at
@@ -432,11 +1012,7 @@ impl Registry {
     /// to apply per-property ACLs without running the declaring verb (ADR-0023).
     /// `None` → undeclared (the caller applies the instance-scoped, public-read
     /// default).
-    pub fn resolve_property(
-        &self,
-        object_path: &str,
-        name: &str,
-    ) -> Option<(PropertyDef, String, String)> {
+    pub fn resolve_property(&self, object_path: &str, name: &str) -> Option<(PropertyDef, String, String)> {
         // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
         if crate::wasm_exec::props::is_reserved_property(name) {
@@ -448,9 +1024,7 @@ impl Registry {
             let anc = &concrete[..anc_len];
             // Among the verbs declaring `name` at this level, the most-specific
             // object wins (literal over wildcard), so the choice is deterministic.
-            let declarers = r
-                .iter()
-                .filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
+            let declarers = r.iter_all().filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
             if let Some(e) = most_specific(declarers, anc) {
                 if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
                     return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
@@ -460,15 +1034,25 @@ impl Registry {
         None
     }
 
-    /// Every registered declaration of data property `name`, at ANY object path.
-    /// Backs the query ordering gate (restact#261): whether the caller can read the
-    /// column on EVERY row is decided from these, without a per-path probe.
-    pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
+    /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
+    /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
+    /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
+    pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<PropertyDef> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
+        let segs = split_segments(prefix);
+        let partial = !prefix.is_empty() && !prefix.ends_with('/');
+        let covers = |pattern: &[Seg]| {
+            pattern.iter().zip(&segs).enumerate().all(|(i, (p, s))| match p {
+                Seg::Wild => true,
+                Seg::Lit(l) if partial && i + 1 == segs.len() => l.starts_with(*s),
+                Seg::Lit(l) => l == s,
+            })
+        };
         let r = self.inner.read_safe();
-        r.iter()
+        r.iter_all()
+            .filter(|e| covers(&e.path))
             .flat_map(|e| e.dv.data_properties.iter())
             .filter(|p| p.name == name)
             .cloned()
@@ -488,9 +1072,8 @@ impl Registry {
         let names: Vec<String> = {
             let r = self.inner.read_safe();
             let mut names: Vec<String> = Vec::new();
-            for e in r.iter() {
-                let matches_ancestor =
-                    (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
+            for e in r.iter_all() {
+                let matches_ancestor = (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
                 if matches_ancestor {
                     for p in &e.dv.data_properties {
                         if !names.contains(&p.name) {
@@ -503,25 +1086,19 @@ impl Registry {
         };
         // Resolve each name to its most-specific declaration (read lock released
         // above, so this re-locks per name without nesting).
-        names
-            .into_iter()
-            .filter_map(|n| self.resolve_property(object_path, &n))
-            .collect()
+        names.into_iter().filter_map(|n| self.resolve_property(object_path, &n)).collect()
     }
 
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
     /// walk (ADR-0060 D1: a redeploy over an existing registration is gated on
     /// THAT registration's own policy, never an ancestor's). If an uploaded entry
-    /// and a native default coexist at the same key (ADR-0052), the uploaded one
-    /// wins — same ranking `most_specific` applies, restricted to this one key
-    /// (a native default still counts as a registration when nothing shadows it).
+    /// and a native coexist at the same key (ADR-0052), the native wins — same
+    /// ranking `most_specific` applies, restricted to this one key.
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter()
-            .filter(|e| e.verb == verb && e.path == pattern)
-            .max_by_key(|e| usize::from(!e.is_native))
-            .map(|e| e.dv.clone())
+        let pinned = r.pin.as_ref().map(|p| &p.entry).filter(|e| e.verb == verb && e.path == pattern);
+        pinned.or_else(|| r.get(&pattern, verb, true)).or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
@@ -615,12 +1192,13 @@ impl Registry {
             // The entry's pattern must match the concrete path at the entry's depth
             // — i.e. it is deployed on an ancestor level this path resolves through.
             let depth = e.path.len();
-            if depth <= concrete.len()
-                && pattern_matches(&e.path, &concrete[..depth])
-                && !names.contains(&e.verb)
-            {
+            if depth <= concrete.len() && pattern_matches(&e.path, &concrete[..depth]) && !names.contains(&e.verb) {
                 names.push(e.verb.clone());
             }
+        }
+        // The pin refuses every verb, so a mount path lists no `seal`; an entry that loses to it lists none either.
+        if let Some(p) = &r.pin {
+            names.retain(|n| n != PINNED_VERB || r.walk(&concrete, n).is_some_and(|e| !std::ptr::eq(e, &p.entry)));
         }
         names.sort();
         names
@@ -653,7 +1231,38 @@ impl Registry {
     pub fn exists_exact_uploaded(&self, object_path: &str, verb: &str) -> bool {
         let path = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
+        r.get(&path, verb, false).is_some()
+    }
+
+    /// The canonical routes of every UPLOADED entry of `verb` that could resolve for a prefix of
+    /// `object_path` (restact#1167), so a caller can re-read each from the store.
+    pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        r.iter()
+            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
+    /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
+    /// resolves for `object_path`'s `verb`, or does nothing resolve? A candidate ranks like
+    /// `resolve_def_route` walks: a longer pattern first, then `rank`; ties count as outranking.
+    pub(crate) fn failed_could_outrank<'a>(
+        &self,
+        object_path: &str,
+        verb: &str,
+        failed: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        let key = |p: &[Seg]| (p.len(), rank(p));
+        let concrete = split_segments(object_path);
+        if verb == PINNED_VERB && self.inner.read_safe().pin.as_ref().is_some_and(|p| p.on_mount(&concrete)) {
+            return false;
+        }
+        let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
+        let resolved = key(&parse_pattern(&resolved));
+        let mut failed = failed;
+        failed.any(|r| key(&parse_pattern(crate::wasm_exec::split_route(r).0)) >= resolved)
     }
 
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
@@ -661,59 +1270,34 @@ impl Registry {
     /// literally (a concrete path becomes a literal pattern). Removes only the
     /// UPLOADED entry (management/data-plane DELETE never targets a native default,
     /// ADR-0052), so un-deploying an upload re-exposes the native default beneath it.
+    #[cfg(test)]
     pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
-        let path = parse_pattern(object_path);
-        let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
-        let removed = w.len() != before;
-        self.tombstone(path, verb.to_string());
-        removed
+        self.remove_exact_gone(object_path, verb).0
     }
 
-    /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.
-    pub fn remove_exact_unless_newer(&self, object_path: &str, verb: &str, floor: u64) -> bool {
+    /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
+    pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
-        let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor));
-        w.len() != before
+        let taken = w.take(&path, verb, false);
+        self.tombstone(path, verb.to_string());
+        (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
+    }
+
+    /// [`remove_exact_gone`](Self::remove_exact_gone), except an uploaded entry written after `floor` stays.
+    pub fn remove_exact_unless_newer_gone(&self, object_path: &str, verb: &str, floor: u64) -> (bool, Vec<String>) {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        if !w.get(&path, verb, false).is_some_and(|e| e.stamp <= floor) {
+            return (false, Vec::new());
+        }
+        let taken = w.take(&path, verb, false);
+        (taken.is_some(), w.unreferenced(taken.map(|e| e.dv.sha256.clone()).into_iter().collect()))
     }
 
     /// Build a descriptor for a single resolved verb (for the `meta` property).
     pub fn info(&self, object_path: &str, verb: &str) -> Option<VerbInfo> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
-                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                calls.sort();
-                return Some(VerbInfo {
-                    route: render_route(&e.path, &e.verb),
-                    name: e.verb.clone(),
-                    kind: e.dv.kind,
-                    binding: binding_of(&e.path),
-                    imports: e.dv.imports.clone(),
-                    allowed_calls: calls,
-                    limits: e.dv.limits,
-                    source_media_type: e.dv.source_media_type.clone(),
-                    granted_compose: e.dv.granted_compose,
-                    granted_data: e.dv.granted_data,
-                    granted_event: e.dv.granted_event,
-                    granted_llm: e.dv.granted_llm,
-                    produces: e.dv.produces.clone(),
-                    description: e.dv.description.clone(),
-                    schemas: e.dv.schemas.clone(),
-                    data_properties: e.dv.data_properties.clone(),
-                    runs_as_owner: e.dv.runs_as_owner,
-                    invoker_grant: e.dv.invoker_grant,
-                    elevated: e.dv.elevated.clone(),
-                    policy: e.dv.policy.clone(),
-                });
-            }
-        }
-        None
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(verb_info_of)
     }
 
     /// The registrants of every deployed lifecycle hook.
@@ -726,42 +1310,53 @@ impl Registry {
             .collect()
     }
 
-    /// Verb descriptors for the discovery document, sorted by route.
+    /// Verb descriptors for the discovery document, sorted by route. One per route: at a native's key
+    /// the native is the definition that runs, so a stored upload there is left out (ADR-0191 D2).
     pub fn descriptors(&self) -> Vec<VerbInfo> {
-        let mut v: Vec<VerbInfo> = self
-            .inner
-            .read_safe()
-            .iter()
-            .map(|e| {
-                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                calls.sort();
-                VerbInfo {
-                    route: render_route(&e.path, &e.verb),
-                    name: e.verb.clone(),
-                    kind: e.dv.kind,
-                    binding: binding_of(&e.path),
-                    imports: e.dv.imports.clone(),
-                    allowed_calls: calls,
-                    limits: e.dv.limits,
-                    source_media_type: e.dv.source_media_type.clone(),
-                    granted_compose: e.dv.granted_compose,
-                    granted_data: e.dv.granted_data,
-                    granted_event: e.dv.granted_event,
-                    granted_llm: e.dv.granted_llm,
-                    produces: e.dv.produces.clone(),
-                    description: e.dv.description.clone(),
-                    schemas: e.dv.schemas.clone(),
-                    data_properties: e.dv.data_properties.clone(),
-                    runs_as_owner: e.dv.runs_as_owner,
-                    invoker_grant: e.dv.invoker_grant,
-                    elevated: e.dv.elevated.clone(),
-                    policy: e.dv.policy.clone(),
-                }
-            })
-            .collect();
+        let r = self.inner.read_safe();
+        let mut v: Vec<VerbInfo> = r.iter().map(verb_info_of).collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         v
     }
+}
+
+/// The one snapshot of a registry entry that discovery and `meta` both render from (ADR-0206).
+fn verb_info_of(e: &Entry) -> VerbInfo {
+    let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+    calls.sort();
+    VerbInfo {
+        route: render_route(&e.path, &e.verb),
+        name: e.verb.clone(),
+        kind: e.dv.kind,
+        binding: binding_of(&e.path),
+        imports: e.dv.imports.clone(),
+        allowed_calls: calls,
+        action_calls: sorted_set(&e.dv.action_calls),
+        limits: e.dv.limits,
+        source_media_type: e.dv.source_media_type.clone(),
+        granted_compose: e.dv.granted_compose,
+        granted_data: e.dv.granted_data,
+        granted_event: e.dv.granted_event,
+        granted_llm: e.dv.granted_llm,
+        http: e.dv.http.clone(),
+        produces: e.dv.produces.clone(),
+        description: e.dv.description.clone(),
+        requires: e.dv.requires.clone(),
+        schemas: e.dv.schemas.clone(),
+        data_properties: e.dv.data_properties.clone(),
+        runs_as_owner: e.dv.runs_as_owner,
+        invoker_grant: e.dv.invoker_grant,
+        elevated: e.dv.elevated.clone(),
+        policy: e.dv.policy.clone(),
+        owner_authored: e.dv.owner_authored,
+        paused: e.dv.paused,
+    }
+}
+
+fn sorted_set(set: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = set.iter().cloned().collect();
+    v.sort();
+    v
 }
 
 fn binding_of(path: &[Seg]) -> Binding {
@@ -820,17 +1415,23 @@ pub(crate) fn anchored_at(
 fn parse_pattern(path: &str) -> Vec<Seg> {
     split_segments(path)
         .into_iter()
-        .map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                Seg::Wild
-            } else {
-                Seg::Lit(s.to_string())
-            }
-        })
+        .map(|s| if s.starts_with('{') && s.ends_with('}') { Seg::Wild } else { Seg::Lit(s.to_string()) })
         .collect()
 }
 
+/// Could the definition `route` (`pattern:verb`) resolve for some ancestor prefix of the concrete
+/// `object_path` (root included)? The verb name is not compared. Same rule `resolve` walks.
+pub(crate) fn route_could_resolve(route: &str, object_path: &str) -> bool {
+    pattern_could_resolve(&parse_pattern(crate::wasm_exec::split_route(route).0), &split_segments(object_path))
+}
+
+fn pattern_could_resolve(pattern: &[Seg], concrete: &[&str]) -> bool {
+    pattern.len() <= concrete.len() && pattern_matches(pattern, &concrete[..pattern.len()])
+}
+
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
+    #[cfg(test)]
+    work::PATTERN_MATCH.with(|c| c.set(c.get() + 1));
     pattern.len() == concrete.len()
         && pattern.iter().zip(concrete).all(|(p, c)| match p {
             Seg::Lit(l) => l == c,
@@ -884,16 +1485,13 @@ fn rank(pattern: &[Seg]) -> Vec<bool> {
 /// Picking by rank (not iteration order) makes resolution deterministic even
 /// though the registry is rebuilt from the store's HashMap-ordered manifest on
 /// every process-isolation worker (`FsStore::deployments`).
-fn most_specific<'a>(
-    entries: impl Iterator<Item = &'a Entry>,
-    concrete: &[&str],
-) -> Option<&'a Entry> {
+fn most_specific<'a>(entries: impl Iterator<Item = &'a Entry>, concrete: &[&str]) -> Option<&'a Entry> {
     entries
         .filter(|e| pattern_matches(&e.path, concrete))
-        // Rank by (leftmost-literal order, is-uploaded): the literal prefix decides,
-        // and at the SAME pattern an UPLOADED verb outranks a native default
-        // (ADR-0052). Order-independent: it depends only on the entries' properties.
-        .max_by_key(|e| (rank(&e.path), usize::from(!e.is_native)))
+        // Rank by (leftmost-literal order, is-native): the literal prefix decides,
+        // and at the SAME pattern a native outranks an upload (ADR-0052).
+        // Order-independent: it depends only on the entries' properties.
+        .max_by_key(|e| (rank(&e.path), usize::from(e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -906,6 +1504,53 @@ fn render_route(path: &[Seg], verb: &str) -> String {
 pub(crate) fn canonical_route(route: &str) -> String {
     let (object_path, verb) = crate::wasm_exec::split_route(route);
     render_route(&parse_pattern(object_path), verb)
+}
+
+/// Rewrites the alias `/a/:x` to `/a:x`: joins a `:verb` segment onto a preceding name segment while the route
+/// holds no verb. A leading, post-empty, `.`, `..` or `@` position is left for its own refusal.
+pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
+    if !route.contains("/:") {
+        return std::borrow::Cow::Borrowed(route);
+    }
+    let mut out = String::with_capacity(route.len());
+    let mut verb_seen = false;
+    let mut prev_name = false;
+    for (i, seg) in route.split('/').enumerate() {
+        let joined = i > 0 && seg.starts_with(':') && prev_name && !verb_seen;
+        if i > 0 && !joined {
+            out.push('/');
+        }
+        out.push_str(seg);
+        let has_verb = joined || seg.contains(':');
+        verb_seen |= has_verb;
+        prev_name = !seg.is_empty() && !verb_seen && seg != "." && seg != ".." && !seg.starts_with('@');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
+/// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
+/// (the registry may lag a peer). The caller holds `props:<pattern>`.
+pub(crate) fn stored_property_conflict(
+    store: &dyn crate::store::Store,
+    route: &str,
+    names: &[String],
+) -> std::io::Result<Option<(String, String)>> {
+    let own = canonical_route(route);
+    let (object_path, _) = crate::wasm_exec::split_route(route);
+    let path = render_path(&parse_pattern(object_path));
+    for r in store.deployment_routes(&format!("{path}:"), None)? {
+        // A `:` inside the object path lists under the same prefix; compare paths as `property_conflict` does.
+        if r == own || crate::wasm_exec::split_route(&r).0 != path {
+            continue;
+        }
+        if let Some(rec) = store.deployment(&r)? {
+            if let Some(p) = rec.data_properties.iter().find(|p| names.contains(&p.name)) {
+                return Ok(Some((p.name.clone(), crate::wasm_exec::split_route(&r).1.to_string())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
@@ -926,10 +1571,36 @@ mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
 
-    /// `canonical_route` collapses exactly the spellings the registry treats as one route
-    /// (a wildcard's name, empty segments) and nothing else.
+    /// `failed_could_outrank`: longer pattern first, then rank; a tie (or nothing resolving) counts.
     #[test]
-    fn canonical_route_collapses_aliases_and_nothing_more() {
+    fn failed_could_outrank_cases() {
+        let r = Registry::new();
+        r.insert("a/{id}", "go", dv(VerbKind::Function));
+        // Same length, failed ranked higher (literal) -> true; lower (the resolved is `a/{id}` itself, wildcard) .
+        assert!(r.failed_could_outrank("a/x", "go", ["a/x:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", ["{id}/{id}:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", [":go"].into_iter()), "shorter never outranks");
+        assert!(r.failed_could_outrank("a/x", "go", ["a/{id}:go"].into_iter()), "the same pattern ties");
+        assert!(r.failed_could_outrank("a/x/y", "other", ["a:other"].into_iter()), "nothing resolves");
+        let mut native = dv(VerbKind::Function);
+        native.native = Some(Arc::new(|_| Ok(Vec::new())));
+        r.insert("n/{id}", "go", native);
+        assert!(
+            r.failed_could_outrank("n/x", "go", ["n/{id}:go"].into_iter()),
+            "a native that resolves ties with the same pattern"
+        );
+    }
+
+    /// `canonical_route_collapses_aliases_and_nothing_more`: `canonical_route` collapses exactly the spellings the registry treats as one route
+    /// (a wildcard's name, empty segments) and nothing else.
+    ///
+    /// `join_verb_alias_rewrites_only_the_alias`: `join_verb_alias` joins exactly the `/a/:x` alias and nothing else.
+    ///
+    /// `route_could_resolve_covers_every_level`: restact#1167: a definition could resolve for the path when its pattern matches a prefix of
+    /// the path at ANY level (root included), the verb name aside.
+    #[test]
+    fn route_normalization_patterns_and_binding_helpers() {
+        // canonical_route
         for (raw, want) in [
             ("a/{x}:go", "a/{id}:go"),
             ("a/{y}:go", "a/{id}:go"),
@@ -946,18 +1617,89 @@ mod tests {
             assert_eq!(canonical_route(raw), want, "canonical_route({raw:?})");
             assert_eq!(canonical_route(want), want, "idempotent on {want:?}");
         }
-        for (a, b) in [("a/x:go", "a/{x}:go"), ("t/a{b}:v", "t/{b}:v"), ("a/{x}/b:go", "a/{y}/c:go"), ("a/b:go", "a/b:run")] {
+        for (a, b) in
+            [("a/x:go", "a/{x}:go"), ("t/a{b}:v", "t/{b}:v"), ("a/{x}/b:go", "a/{y}/c:go"), ("a/b:go", "a/b:run")]
+        {
             assert_ne!(canonical_route(a), canonical_route(b), "{a:?} and {b:?} are different routes");
+        }
+
+        // join_verb_alias
+        for (raw, want) in [
+            ("a/:x", "a:x"),
+            ("a/b/:x", "a/b:x"),
+            ("a/b/:x/code", "a/b:x/code"),
+            ("a/:x/meta", "a:x/meta"),
+            ("things/{id}/:x", "things/{id}:x"),
+            ("a/:x:y", "a:x:y"),
+            ("*:x", "*:x"),
+            ("*/:x", "*:x"),
+            ("a:x", "a:x"),
+            ("a/b", "a/b"),
+            ("", ""),
+            // A leading verb is the unbound root verb; an empty segment before one is left to its refusal.
+            (":x", ":x"),
+            ("/:x", "/:x"),
+            ("a//:x", "a//:x"),
+            ("a/b//:x", "a/b//:x"),
+            // A second verb stays a second verb.
+            ("a:x/:y", "a:x/:y"),
+            ("a:x/meta/:y", "a:x/meta/:y"),
+            ("a/:x/:y", "a:x/:y"),
+            ("a/:x/meta/:y", "a:x/meta/:y"),
+            ("a:x//:y", "a:x//:y"),
+            ("t/../:x/:y", "t/../:x/:y"),
+            ("t/./:x", "t/./:x"),
+            ("t/@h/:x", "t/@h/:x"),
+        ] {
+            assert_eq!(join_verb_alias(raw), want, "join_verb_alias({raw:?})");
+            assert_eq!(join_verb_alias(want), want, "idempotent on {want:?}");
+        }
+
+        // parse_pattern, pattern_matches, route_could_resolve, binding_of, concrete_ancestor
+        assert_eq!(parse_pattern("counters/{id}"), vec![Seg::Lit("counters".into()), Seg::Wild]);
+        assert_eq!(parse_pattern(""), Vec::<Seg>::new());
+        assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
+        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
+        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
+
+        for r in [":go", "o:go", "o/{id}:go", "o/x/b/{id}:go", "{id}/{id}:go", "o/x/b/y:go", "{id}:go"] {
+            assert!(route_could_resolve(r, "o/x/b/y"), "{r} could resolve for o/x/b/y");
+        }
+        for r in ["ox:go", "o/y:go", "o/x/b/y/z:go", "p/{id}:go"] {
+            assert!(!route_could_resolve(r, "o/x/b/y"), "{r} cannot resolve for o/x/b/y");
+        }
+
+        assert!(matches!(binding_of(&parse_pattern("counters/{id}")), Binding::Entity));
+        assert!(matches!(binding_of(&parse_pattern("docs")), Binding::Collection));
+        assert!(matches!(binding_of(&parse_pattern("")), Binding::Unbound));
+
+        for (route, want) in [
+            ("zzz:yyy", Some("zzz")),
+            ("docs:render", Some("docs")),
+            ("a/b/c:v", Some("a/b/c")),
+            ("counters/{id}:increment", Some("counters")),
+            ("a/{x}/b/{y}:v", Some("a")),
+            (":bulkPing", None),
+            ("{id}:v", None),
+            ("noColon", None),
+        ] {
+            assert_eq!(concrete_ancestor(route).as_deref(), want, "concrete_ancestor({route:?})");
         }
     }
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            call_owners: Default::default(),
+            declared: Default::default(),
+            owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
+            http: None,
             sha256: "deadbeef".into(),
             kind,
             limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
             imports: vec![],
             allowed_calls: HashSet::new(),
+            action_calls: Default::default(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,
@@ -967,70 +1709,83 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
             paused: false,
+            code_fault: None,
             native: None,
         }
     }
 
-    // ---- pure segment/pattern helpers ------------------------------------
+    // ---- resolution / ancestor walk / exact ops ----------------------------
 
+    /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: Fully concrete paths return themselves.
+    ///
+    /// An entity pattern resolves to its concrete collection ancestor.
+    ///
+    /// Nested wildcards stop at the FIRST wildcard (deeper literals are not
+    /// addressable objects and could never satisfy the gate).
+    ///
+    /// No concrete object: unbound (service-root) verb, or a leading wildcard.
+    ///
+    /// A bare verb with no colon is unbound (whole string is the verb name).
     #[test]
-    fn parse_pattern_distinguishes_literal_and_wildcard() {
-        assert_eq!(parse_pattern("counters/{id}"), vec![Seg::Lit("counters".into()), Seg::Wild]);
-        assert_eq!(parse_pattern(""), Vec::<Seg>::new()); // root
-        assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
-        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
-        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
-    }
+    fn resolution_ancestor_walk_specificity_and_exact_operations() {
+        // Exact, ancestor walk, and resolve_exact (no ancestor walk).
+        {
+            let r = Registry::new();
+            r.insert("docs", "ping", dv(VerbKind::Function));
+            // exact
+            assert!(r.resolve("docs", "ping").is_some());
+            // A concrete descendant sees `ping` via `resolve`'s ancestor walk, but
+            // NOT via `resolve_exact` — no registration exists at that precise key.
+            // ancestor walk: a verb defined on `docs` resolves for a child object
+            // ADR-0060 D1: resolve_exact answers ONLY the exact key — an ancestor
+            // definition never satisfies it (unlike `resolve`).
+            assert!(r.resolve("docs/123", "ping").is_some());
+            // wrong verb name does not resolve
+            assert!(r.resolve("docs", "nope").is_none());
+            assert!(r.resolve_exact("docs", "ping").is_some());
+            assert!(r.resolve_exact("docs/123", "ping").is_none());
+            assert!(r.resolve_exact("docs", "nope").is_none());
+        }
 
-    #[test]
-    fn binding_classification() {
-        assert!(matches!(binding_of(&parse_pattern("counters/{id}")), Binding::Entity));
-        assert!(matches!(binding_of(&parse_pattern("docs")), Binding::Collection));
-        assert!(matches!(binding_of(&parse_pattern("")), Binding::Unbound));
-    }
+        // Wildcard entity, resolve_def, and remove_exact (literal only).
+        {
+            let r = Registry::new();
+            r.insert("counters/{id}", "inc", dv(VerbKind::Action));
+            assert!(r.resolve("counters/42", "inc").is_some());
+            // the bare collection path doesn't match the 2-segment {id} pattern
+            assert!(r.resolve("counters", "inc").is_none());
+            let (_dv, def) = r.resolve_def("counters/42", "inc").unwrap();
+            assert_eq!(def, "counters/{id}");
+            // a concrete path is matched literally and does NOT remove the pattern
+            assert!(!r.remove_exact("counters/42", "inc"));
+            assert!(r.resolve("counters/42", "inc").is_some());
+            // the exact definition pattern removes it
+            assert!(r.remove_exact("counters/{id}", "inc"));
+            assert!(r.resolve("counters/42", "inc").is_none());
+        }
 
-    // ---- resolution / ancestor walk --------------------------------------
+        // Most specific wins + insert replaces identical definition.
+        {
+            let r = Registry::new();
+            r.insert("docs", "ping", dv(VerbKind::Function));
+            r.insert("docs/{id}", "ping", dv(VerbKind::Action));
+            // docs/5 should bind the more-specific docs/{id} definition (Action)
+            assert_eq!(r.resolve("docs/5", "ping").unwrap().kind, VerbKind::Action);
+            // docs (collection) only matches the ancestor definition (Function)
+            assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Function);
+            r.insert("docs", "ping", dv(VerbKind::Action));
+            assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Action);
+            assert_eq!(r.descriptors().len(), 2);
+        }
 
-    #[test]
-    fn resolve_exact_and_ancestor_walk() {
-        let r = Registry::new();
-        r.insert("docs", "ping", dv(VerbKind::Function));
-        // exact
-        assert!(r.resolve("docs", "ping").is_some());
-        // ancestor walk: a verb defined on `docs` resolves for a child object
-        assert!(r.resolve("docs/123", "ping").is_some());
-        // wrong verb name does not resolve
-        assert!(r.resolve("docs", "nope").is_none());
-    }
-
-    #[test]
-    fn resolve_wildcard_entity() {
-        let r = Registry::new();
-        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
-        assert!(r.resolve("counters/42", "inc").is_some());
-        // the bare collection path doesn't match the 2-segment {id} pattern
-        assert!(r.resolve("counters", "inc").is_none());
-    }
-
-    #[test]
-    fn resolve_most_specific_wins() {
-        let r = Registry::new();
-        r.insert("docs", "ping", dv(VerbKind::Function)); // ancestor
-        r.insert("docs/{id}", "ping", dv(VerbKind::Action)); // more specific
-        // docs/5 should bind the more-specific docs/{id} definition (Action)
-        assert_eq!(r.resolve("docs/5", "ping").unwrap().kind, VerbKind::Action);
-        // docs (collection) only matches the ancestor definition (Function)
-        assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Function);
-    }
-
-    #[test]
-    fn resolve_literal_overrides_same_depth_wildcard() {
+        // Literal overrides same-depth wildcard regardless of insertion order.
         // A concrete entity definition (`counters/2`) must override a same-depth
         // wildcard (`counters/{id}`) — and the choice must NOT depend on which was
         // inserted first (the registry is rebuilt from a HashMap-ordered manifest
@@ -1038,11 +1793,11 @@ mod tests {
         for wildcard_first in [true, false] {
             let r = Registry::new();
             if wildcard_first {
-                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
-                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function));
+                r.insert("counters/2", "increment", dv(VerbKind::Action));
             } else {
-                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
-                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
+                r.insert("counters/2", "increment", dv(VerbKind::Action));
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function));
             }
             // counters/2 → the specific (Action); any other id → the wildcard (Function).
             assert_eq!(r.resolve("counters/2", "increment").unwrap().kind, VerbKind::Action);
@@ -1051,118 +1806,6 @@ mod tests {
             assert_eq!(r.resolve_def("counters/2", "increment").unwrap().1, "counters/2");
             assert_eq!(r.info("counters/2", "increment").unwrap().route, "counters/2:increment");
         }
-    }
-
-    #[test]
-    fn resolve_def_returns_definition_pattern() {
-        let r = Registry::new();
-        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
-        let (_dv, def) = r.resolve_def("counters/42", "inc").unwrap();
-        assert_eq!(def, "counters/{id}"); // shared-state key target
-    }
-
-    #[test]
-    fn resolve_exact_is_literal_no_ancestor_walk() {
-        // ADR-0060 D1: resolve_exact answers ONLY the exact key — an ancestor
-        // definition never satisfies it (unlike `resolve`).
-        let r = Registry::new();
-        r.insert("docs", "ping", dv(VerbKind::Function));
-        assert!(r.resolve_exact("docs", "ping").is_some());
-        // A concrete descendant sees `ping` via `resolve`'s ancestor walk, but
-        // NOT via `resolve_exact` — no registration exists at that precise key.
-        assert!(r.resolve("docs/123", "ping").is_some());
-        assert!(r.resolve_exact("docs/123", "ping").is_none());
-        assert!(r.resolve_exact("docs", "nope").is_none());
-    }
-
-    #[test]
-    fn resolve_exact_prefers_uploaded_over_coexisting_native() {
-        // ADR-0060 D1: when an upload and a native default coexist at the same
-        // key, resolve_exact answers with the uploaded entry (same precedence as
-        // `most_specific`/`resolve`) — but a BARE native default still resolves
-        // (natives count as registrations).
-        for native_first in [true, false] {
-            let r = Registry::new();
-            if native_first {
-                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
-                r.insert("feed/{id}", "list", dv(VerbKind::Action));
-            } else {
-                r.insert("feed/{id}", "list", dv(VerbKind::Action));
-                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
-            }
-            let e = r.resolve_exact("feed/{id}", "list").unwrap();
-            assert!(e.native.is_none(), "uploaded entry wins");
-            assert_eq!(e.kind, VerbKind::Action);
-        }
-        // A bare native default (no upload) still resolves exactly.
-        let r2 = Registry::new();
-        r2.insert("sys", "objects", dv_native(VerbKind::Function));
-        let e = r2.resolve_exact("sys", "objects").unwrap();
-        assert!(e.native.is_some());
-    }
-
-    #[test]
-    fn remove_exact_is_literal_not_pattern() {
-        let r = Registry::new();
-        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
-        // a concrete path is matched literally and does NOT remove the pattern
-        assert!(!r.remove_exact("counters/42", "inc"));
-        assert!(r.resolve("counters/42", "inc").is_some());
-        // the exact definition pattern removes it
-        assert!(r.remove_exact("counters/{id}", "inc"));
-        assert!(r.resolve("counters/42", "inc").is_none());
-    }
-
-    // ---- object-binding helpers (ADR-0030) -------------------------------
-
-    #[test]
-    fn concrete_ancestor_takes_literal_prefix_up_to_first_wildcard() {
-        // Fully concrete paths return themselves.
-        assert_eq!(concrete_ancestor("zzz:yyy").as_deref(), Some("zzz"));
-        assert_eq!(concrete_ancestor("docs:render").as_deref(), Some("docs"));
-        assert_eq!(concrete_ancestor("a/b/c:v").as_deref(), Some("a/b/c"));
-        // An entity pattern resolves to its concrete collection ancestor.
-        assert_eq!(concrete_ancestor("counters/{id}:increment").as_deref(), Some("counters"));
-        // Nested wildcards stop at the FIRST wildcard (deeper literals are not
-        // addressable objects and could never satisfy the gate).
-        assert_eq!(concrete_ancestor("a/{x}/b/{y}:v").as_deref(), Some("a"));
-        // No concrete object: unbound (service-root) verb, or a leading wildcard.
-        assert_eq!(concrete_ancestor(":bulkPing"), None);
-        assert_eq!(concrete_ancestor("{id}:v"), None);
-        // A bare verb with no colon is unbound (whole string is the verb name).
-        assert_eq!(concrete_ancestor("noColon"), None);
-    }
-
-    #[test]
-    fn resolvable_verbs_walks_ancestors_and_wildcards() {
-        // ADR-0033: the `shape` verbs axis lists every verb INVOKABLE on the
-        // concrete path — the ancestor + `{id}`-wildcard walk `resolve` performs.
-        let r = Registry::new();
-        r.insert("", "ping", dv(VerbKind::Action)); // root/unbound — applies everywhere
-        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
-        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
-        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
-        r.insert("counters/2", "ping", dv(VerbKind::Action)); // dup name (literal + root)
-
-        // The concrete entity `counters/2` can invoke everything resolvable up its
-        // ancestry: its own `reset` + `ping`, the `{id}`-pattern `increment`, the
-        // ancestor collection's `list`, and the root `ping` — deduped, sorted,
-        // tails only. (An ancestor/collection verb IS invokable on a descendant via
-        // the same ancestor walk `resolve` performs.)
-        assert_eq!(
-            r.resolvable_verbs("counters/2"),
-            vec!["increment".to_string(), "list".to_string(), "ping".to_string(), "reset".to_string()]
-        );
-        // A pattern-covered but unbound instance still sees the inherited verbs
-        // (the `{id}` pattern, the collection, and root) — but not the concrete
-        // `counters/2`'s own `reset`.
-        assert_eq!(
-            r.resolvable_verbs("counters/9"),
-            vec!["increment".to_string(), "list".to_string(), "ping".to_string()]
-        );
-        // The collection sees its own `list` + the root `ping` (not the deeper
-        // pattern/entity verbs).
-        assert_eq!(r.resolvable_verbs("counters"), vec!["list".to_string(), "ping".to_string()]);
     }
 
     fn dv_with_props(kind: VerbKind, props: Vec<PropertyDef>) -> DeployedVerb {
@@ -1181,48 +1824,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn effective_properties_collects_ancestry_declarations() {
-        let r = Registry::new();
-        // A property declared on the collection ancestor and one on the entity pattern.
-        r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
-        r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
-        let mut names: Vec<String> =
-            r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name).collect();
-        names.sort();
-        assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
-        // On the bare collection, only the collection-level declaration is in effect.
-        let names: Vec<String> =
-            r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name).collect();
-        assert_eq!(names, vec!["theme".to_string()]);
-        // A path with no declarations resolves to nothing.
-        assert!(r.effective_properties("widgets/9").is_empty());
-    }
-
-    /// ADR-0111 F5: `$`-prefixed names are host-reserved, so
+    /// `resolve_property_is_none_for_declared_dollar_names`: ADR-0111 F5: `$`-prefixed names are host-reserved, so
     /// `resolve_property` returns None for them even when a verb in the registry
     /// declares one (a legacy record re-inserted by a redeploy). A non-reserved
     /// declaration on the same verb still resolves.
     #[test]
-    fn resolve_property_is_none_for_declared_dollar_names() {
-        let r = Registry::new();
-        r.insert(
-            "docs/{id}",
-            "probe",
-            dv_with_props(VerbKind::Action, vec![pdef("$policy"), pdef("$sys"), pdef("title")]),
-        );
-        assert!(r.resolve_property("docs/1", "$policy").is_none());
-        assert!(r.resolve_property("docs/1", "$sys").is_none());
-        assert!(r.resolve_property("docs/1", "title").is_some(), "control: normal names resolve");
-    }
+    fn resolvable_verbs_and_property_resolution() {
+        // resolvable_verbs walks ancestors and wildcards.
+        {
+            // ADR-0033: the `shape` verbs axis lists every verb INVOKABLE on the
+            // concrete path — the ancestor + `{id}`-wildcard walk `resolve` performs.
+            let r = Registry::new();
+            r.insert("", "ping", dv(VerbKind::Action));
+            r.insert("counters", "list", dv(VerbKind::Function));
+            r.insert("counters/{id}", "increment", dv(VerbKind::Action));
+            r.insert("counters/2", "reset", dv(VerbKind::Action));
+            r.insert("counters/2", "ping", dv(VerbKind::Action));
+            // The concrete entity `counters/2` can invoke everything resolvable up its
+            // ancestry: its own `reset` + `ping`, the `{id}`-pattern `increment`, the
+            // ancestor collection's `list`, and the root `ping` — deduped, sorted,
+            // tails only. (An ancestor/collection verb IS invokable on a descendant via
+            // the same ancestor walk `resolve` performs.)
+            assert_eq!(
+                r.resolvable_verbs("counters/2"),
+                vec!["increment".to_string(), "list".to_string(), "ping".to_string(), "reset".to_string()]
+            );
+            // A pattern-covered but unbound instance still sees the inherited verbs
+            // (the `{id}` pattern, the collection, and root) — but not the concrete
+            // `counters/2`'s own `reset`.
+            assert_eq!(
+                r.resolvable_verbs("counters/9"),
+                vec!["increment".to_string(), "list".to_string(), "ping".to_string()]
+            );
+            // The collection sees its own `list` + the root `ping` (not the deeper
+            // pattern/entity verbs).
+            assert_eq!(r.resolvable_verbs("counters"), vec!["list".to_string(), "ping".to_string()]);
+        }
 
-    #[test]
-    fn insert_replaces_identical_definition() {
-        let r = Registry::new();
-        r.insert("docs", "ping", dv(VerbKind::Function));
-        r.insert("docs", "ping", dv(VerbKind::Action)); // replace
-        assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Action);
-        assert_eq!(r.descriptors().len(), 1);
+        // effective_properties collects ancestry declarations.
+        {
+            let r = Registry::new();
+            // A property declared on the collection ancestor and one on the entity pattern.
+            r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
+            r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+            let mut names: Vec<String> =
+                r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name).collect();
+            names.sort();
+            // On the bare collection, only the collection-level declaration is in effect.
+            assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
+            let names: Vec<String> = r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name).collect();
+            assert_eq!(names, vec!["theme".to_string()]);
+            // A path with no declarations resolves to nothing.
+            assert!(r.effective_properties("widgets/9").is_empty());
+        }
+
+        // resolve_property ignores host-reserved `$`-prefixed names.
+        {
+            let r = Registry::new();
+            r.insert(
+                "docs/{id}",
+                "probe",
+                dv_with_props(VerbKind::Action, vec![pdef("$policy"), pdef("$sys"), pdef("title")]),
+            );
+            assert!(r.resolve_property("docs/1", "$policy").is_none());
+            assert!(r.resolve_property("docs/1", "$sys").is_none());
+            assert!(r.resolve_property("docs/1", "title").is_some(), "control: normal names resolve");
+        }
     }
 
     // ---- native verbs: default-vs-override precedence (ADR-0052) ----------
@@ -1234,12 +1901,95 @@ mod tests {
         DeployedVerb { native: Some(handler), ..dv(kind) }
     }
 
+    /// `native_conflict_by_kind_of_write`: A policy write creates a definition at a route with no exact upload, so it is a shadow there; an edit
+    /// of an existing definition (`DELETE code`, `PUT props`) conflicts only at a native's own key.
+    ///
+    /// `native_conflict_follows_segment_agreement_depth_and_literal_rules`: A native's own key conflicts whatever its opt-in; `{name}` is the same segment as `{id}`.
+    ///
+    /// Deeper, or the same depth with the literal where the native has `{id}`.
+    ///
+    /// A native that allows shadowing never conflicts below its own key.
+    ///
+    /// Shallower, unrelated, another name, or the native holds the literal where the upload has `{id}`.
     #[test]
-    fn uploaded_verb_shadows_native_default_and_removal_re_exposes_it() {
+    fn native_conflict_matrix_and_write_kinds() {
+        use NativeConflict::{Key, Shadow};
+        // Segment agreement, depth, and literal rules.
+        {
+            let r = Registry::new();
+            r.insert_native("feed/{id}", "t", dv_native(VerbKind::Action), true);
+            r.insert_native("open/{id}", "t", dv_native(VerbKind::Action), false);
+            r.insert_native("mix/{id}/c", "t", dv_native(VerbKind::Action), true);
+            for (path, verb, want) in [
+                ("feed/{id}", "t", Some(Key)),
+                ("feed/{x}", "t", Some(Key)),
+                ("open/{id}", "t", Some(Key)),
+                ("feed/{id}/sub", "t", Some(Shadow)),
+                ("feed/7/sub/{id}", "t", Some(Shadow)),
+                ("feed/7", "t", Some(Shadow)),
+                ("mix/x/{id}", "t", Some(Shadow)),
+                ("mix/x/c", "t", Some(Shadow)),
+                ("open/7", "t", None),
+                ("open/{id}/sub", "t", None),
+                ("feed", "t", None),
+                ("", "t", None),
+                ("feeds/7", "t", None),
+                ("feed/7", "other", None),
+                ("mix/{id}/{id}", "t", None),
+                ("mix/{id}/d", "t", None),
+            ] {
+                assert_eq!(r.native_conflict(path, verb, NativeWrite::Define), want, "conflict({path:?}, {verb:?})");
+            }
+        }
+
+        // Root deny covers every deeper pattern of its name.
+        {
+            let r = Registry::new();
+            r.insert_native("", "search", dv_native(VerbKind::Function), true);
+            assert_eq!(r.native_conflict("a/b", "search", NativeWrite::Define), Some(Shadow));
+            assert_eq!(r.native_conflict("", "search", NativeWrite::Define), Some(Key));
+        }
+
+        // Conflict by kind of write (Define / Policy / Edit).
+        {
+            let r = Registry::new();
+            r.insert_native("feed/{id}", "t", dv_native(VerbKind::Action), true);
+            r.insert("feed/7", "t", dv(VerbKind::Action));
+            let c = |p: &str, w| r.native_conflict(p, "t", w);
+            assert_eq!(c("feed/9", NativeWrite::Policy), Some(Shadow), "no exact upload: the write would create one");
+            assert_eq!(c("feed/7", NativeWrite::Policy), None, "an upload that already wins is edited in place");
+            assert_eq!(c("feed/9", NativeWrite::Edit), None);
+            assert_eq!(c("feed/7", NativeWrite::Edit), None);
+            for w in [NativeWrite::Define, NativeWrite::Policy, NativeWrite::Edit] {
+                assert_eq!(c("feed/{id}", w), Some(Key), "{w:?}");
+            }
+            assert_eq!(c("feed/9", NativeWrite::Define), Some(Shadow));
+        }
+    }
+
+    /// `a_stored_upload_at_a_native_key_is_dormant_and_the_native_answers`: At a native's exact key the native is the definition: a record stored before the native was registered
+    /// (a restart over an old store) is dormant, never resolved or listed, and live again once the native is gone.
+    /// Management admits no write there, and under a deny native none that is more specific (native_shadow_tests).
+    ///
+    /// `a_dormant_records_property_declarations_still_resolve_and_conflict`: A dormant record's property declarations stay in resolution, so registering a native at its key never
+    /// loosens a property's ACL; the native still wins a same-name tie.
+    ///
+    /// `resolve_exact_prefers_native_over_coexisting_upload`: When a stored upload and a native coexist at the same key, resolve_exact answers
+    /// with the native (same precedence as `most_specific`/`resolve`); a bare native
+    /// still resolves (natives count as registrations).
+    ///
+    /// A bare native (no upload) still resolves exactly.
+    ///
+    /// `a_stored_upload_at_a_native_key_is_dormant_and_the_native_answers`: The native is a Function; the stored upload is an Action — so the resolved
+    /// `kind` tells us which one won, order-independently.
+    ///
+    /// `more_specific_upload_beats_native_and_native_beats_less_specific_upload`: A native default on the wildcard pattern, plus an uploaded verb on a
+    /// concrete entity (more specific) and the root (less specific).
+    #[test]
+    fn native_precedence_dormant_uploads_and_clear() {
+        // Coexisting upload at native key: native answers (resolve & resolve_exact), upload dormant until native removed.
         for native_first in [true, false] {
             let r = Registry::new();
-            // The native default is a Function; the uploaded shadow is an Action — so
-            // the resolved `kind` tells us which one won, order-independently.
             if native_first {
                 r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
                 r.insert("feed/{id}", "list", dv(VerbKind::Action));
@@ -1247,69 +1997,116 @@ mod tests {
                 r.insert("feed/{id}", "list", dv(VerbKind::Action));
                 r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
             }
-            // Both coexist; the UPLOADED verb shadows the native default.
-            assert!(r.resolve("feed/7", "list").unwrap().native.is_none(), "upload wins");
-            assert_eq!(r.resolve("feed/7", "list").unwrap().kind, VerbKind::Action);
+            let exact = r.resolve_exact("feed/{id}", "list").unwrap();
+            assert!(exact.native.is_some(), "the exact match is the native");
+            assert!(exact.kind == VerbKind::Function, "the native is a function");
+            // Both coexist; the native answers and the upload is neither resolved nor listed.
+            assert!(r.resolve("feed/7", "list").unwrap().native.is_some(), "the native wins");
+            assert_eq!(r.resolve("feed/7", "list").unwrap().kind, VerbKind::Function);
+            assert!(r.info("feed/7", "list").is_some());
+            assert_eq!(r.descriptors().len(), 1, "one entry for the route");
+            assert!(r.exists_exact_uploaded("feed/{id}", "list"), "the record is still held");
 
-            // Un-deploying the upload re-exposes the native default.
-            assert!(r.remove_exact("feed/{id}", "list"));
+            // Without the native the record is live again.
+            assert!(r.inner.write_safe().take(&parse_pattern("feed/{id}"), "list", true).is_some());
             let after = r.resolve("feed/7", "list").unwrap();
-            assert!(after.native.is_some(), "native default re-exposed");
-            assert_eq!(after.kind, VerbKind::Function);
-            // A second removal targets only uploads (none left) → no-op, native stays.
-            assert!(!r.remove_exact("feed/{id}", "list"));
-            assert!(r.resolve("feed/7", "list").unwrap().native.is_some());
+            assert!(after.native.is_none(), "the stored upload answers again");
+            assert_eq!(after.kind, VerbKind::Action);
+            assert_eq!(r.descriptors().len(), 1);
+        }
+        let r_bare = Registry::new();
+        r_bare.insert("sys", "objects", dv_native(VerbKind::Function));
+        assert!(r_bare.resolve_exact("sys", "objects").unwrap().native.is_some());
+
+        // Dormant record's property declarations still resolve and conflict.
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let up = dv_with_props(VerbKind::Action, vec![pdef("secret")]);
+            if native_first {
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+                r.insert("feed/{id}", "tally", up);
+            } else {
+                r.insert("feed/{id}", "tally", up);
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+            }
+            assert!(r.resolve("feed/1", "tally").unwrap().native.is_some());
+            assert!(r.resolve_property("feed/1", "secret").is_some());
+            assert_eq!(r.effective_properties("feed/1").len(), 1);
+            assert_eq!(r.declarations_named_under("secret", "feed/").len(), 1);
+            assert_eq!(
+                r.property_conflict("feed/{id}", "other", &["secret".to_string()], false),
+                Some(("secret".to_string(), "tally".to_string()))
+            );
+        }
+
+        // clear() keeps natives and drops uploads, rebuilding deny index.
+        {
+            let r = Registry::new();
+            r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+            r.insert("feed/{id}", "tally", dv(VerbKind::Action));
+            r.insert("docs", "ping", dv(VerbKind::Action));
+            r.clear();
+            assert!(r.resolve("docs", "ping").is_none());
+            assert!(r.resolve("feed/1", "tally").unwrap().native.is_some());
+            assert!(!r.exists_exact_uploaded("feed/{id}", "tally"));
+            assert_eq!(r.native_conflict("feed/{id}", "tally", NativeWrite::Define), Some(NativeConflict::Key));
+            assert_eq!(r.native_conflict("feed/7", "tally", NativeWrite::Define), Some(NativeConflict::Shadow));
+            assert_eq!(r.descriptors().len(), 1);
+        }
+
+        // Specificity across native and uploads.
+        {
+            let r = Registry::new();
+            r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+            r.insert("feed/7", "list", dv(VerbKind::Action));
+            r.insert("", "list", dv(VerbKind::Action));
+            // feed/7: the more-specific concrete upload beats the native pattern default.
+            assert!(r.resolve("feed/7", "list").unwrap().native.is_none());
+            // feed/9: no concrete upload → the native pattern default beats the root upload.
+            assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
         }
     }
 
     #[test]
-    fn more_specific_upload_beats_native_and_native_beats_less_specific_upload() {
-        let r = Registry::new();
-        // A native default on the wildcard pattern, plus an uploaded verb on a
-        // concrete entity (more specific) and the root (less specific).
-        r.insert("feed/{id}", "list", dv_native(VerbKind::Function)); // native default
-        r.insert("feed/7", "list", dv(VerbKind::Action)); // more-specific upload
-        r.insert("", "list", dv(VerbKind::Action)); // less-specific (root) upload
+    fn exists_exact_uploaded_and_upload_native_replacement_rules() {
+        // Native-only route reports false for exists_exact_uploaded and remove_exact.
+        // `exists_exact_uploaded`'s `!e.is_native` filter is a hand-kept copy of `remove_exact`'s own (the manage
+        // `remove` and the data cascade call it as the pre-check before a store-first delete). If the two ever
+        // diverge, a native-only route would report "exists" while `remove_exact` finds nothing to remove: a false
+        // 204/success. This pins the filter directly, independent of any store-first ordering.
+        {
+            let r = Registry::new();
+            r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+            // `resolve`-style lookups do see the native default...
+            assert!(r.resolve("feed/{id}", "list").is_some());
+            // ...but `exists_exact_uploaded` must say "nothing to remove": no uploaded
+            // entry exists at this exact (path, verb), only a native one.
+            assert!(!r.exists_exact_uploaded("feed/{id}", "list"));
+            // Confirms the two filters agree: `remove_exact` also finds nothing here.
+            assert!(!r.remove_exact("feed/{id}", "list"));
+            r.insert("feed/{id}", "list", dv(VerbKind::Action));
+            assert!(r.exists_exact_uploaded("feed/{id}", "list"));
+        }
 
-        // feed/7: the more-specific concrete upload beats the native pattern default.
-        assert!(r.resolve("feed/7", "list").unwrap().native.is_none());
-        // feed/9: no concrete upload → the native pattern default beats the root upload.
-        assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
-    }
-
-    // ---- R2-M1: `exists_exact_uploaded`'s `!e.is_native`
-    // filter is a hand-kept copy of `remove_exact`'s own filter (F2's
-    // `wasm_exec/manage.rs::remove` and `wasm_exec/data.rs`'s cascade both call
-    // it as the pre-check before a store-first delete). If the two filters ever
-    // diverge, a native-only route would report "exists" here while
-    // `remove_exact` finds nothing to remove — a false 204/success. This pins
-    // the filter directly, independent of any store-first ordering.
-
-    #[test]
-    fn exists_exact_uploaded_is_false_for_a_native_only_route_even_though_resolve_finds_one() {
-        let r = Registry::new();
-        r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
-        // `resolve`-style lookups do see the native default...
-        assert!(r.resolve("feed/{id}", "list").is_some());
-        // ...but `exists_exact_uploaded` must say "nothing to remove": no uploaded
-        // entry exists at this exact (path, verb), only a native one.
-        assert!(
-            !r.exists_exact_uploaded("feed/{id}", "list"),
-            "a native-only route must never report an uploaded verb as present"
-        );
-        // Confirms the two filters agree: `remove_exact` also finds nothing here.
-        assert!(!r.remove_exact("feed/{id}", "list"));
-    }
-
-    #[test]
-    fn exists_exact_uploaded_is_true_once_an_upload_shadows_the_native_default() {
-        let r = Registry::new();
-        r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
-        r.insert("feed/{id}", "list", dv(VerbKind::Action));
-        assert!(
-            r.exists_exact_uploaded("feed/{id}", "list"),
-            "an uploaded verb shadowing a native default must be reported as present"
-        );
+        // Upload and native replace only their own kind.
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let native = |name: &str| DeployedVerb { description: Some(name.into()), ..dv_native(VerbKind::Function) };
+            if native_first {
+                r.insert("n", "v", native("native-1"));
+                r.insert("n", "v", dv_named(VerbKind::Action, "upload-1"));
+            } else {
+                r.insert("n", "v", dv_named(VerbKind::Action, "upload-1"));
+                r.insert("n", "v", native("native-1"));
+            }
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-1");
+            r.insert("n", "v", native("native-2"));
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-2");
+            assert!(r.exists_exact_uploaded("n", "v"));
+            assert!(r.remove_exact("n", "v"));
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-2");
+            assert_eq!(r.descriptors().len(), 1);
+        }
     }
 
     #[test]
@@ -1344,37 +2141,44 @@ mod tests {
         dv.and_then(|d| d.description.clone()).unwrap_or_else(|| "<none>".to_string())
     }
 
+    /// `same_level_crossed_pair_resolves_to_the_leftmost_literal_in_both_deploy_orders`: `ws/1/{id}` and `ws/{id}/p` both match `ws/1/p` at the same depth with the same
+    /// literal count. The pattern whose literal comes first (left to right) wins, whichever
+    /// was deployed first.
     #[test]
-    fn precedence_changes_lists_only_pairs_the_literal_count_rule_left_open() {
-        let r = Registry::new();
-        // Crossed, equal literal counts: the registry order used to decide.
-        r.insert("px/{id}", "v", dv(VerbKind::Action));
-        r.insert("{id}/leaf", "v", dv(VerbKind::Action));
-        // More literals on the right, the leftmost literal on the left: the winner moved.
-        r.insert("a/{id}/{id}", "w", dv(VerbKind::Action));
-        r.insert("{id}/b/c", "w", dv(VerbKind::Action));
-        // The count and D8 agree (b/c beats {id}/c): nothing changed. Disjoint literals: no overlap.
-        r.insert("b/c", "x", dv(VerbKind::Action));
-        r.insert("{id}/c", "x", dv(VerbKind::Action));
-        r.insert("q/{id}", "y", dv(VerbKind::Action));
-        r.insert("z/{id}", "y", dv(VerbKind::Action));
-        // A different verb name is a different pair.
-        r.insert("px/{id}", "other", dv(VerbKind::Action));
-        let got: Vec<_> = r.precedence_changes().into_iter().map(|p| (p.first, p.second, p.d8, p.earlier_rule)).collect();
-        assert_eq!(
-            got,
-            vec![
-                ("a/{id}/{id}:w".to_string(), "{id}/b/c:w".to_string(), "a/{id}/{id}:w".to_string(), Some("{id}/b/c:w".to_string())),
-                ("px/{id}:v".to_string(), "{id}/leaf:v".to_string(), "px/{id}:v".to_string(), None),
-            ]
-        );
-    }
+    fn same_level_precedence_and_crossed_patterns() {
+        // precedence_changes lists only pairs the literal-count rule left open.
+        {
+            let r = Registry::new();
+            // Crossed, equal literal counts: the registry order must not decide.
+            r.insert("px/{id}", "v", dv(VerbKind::Action));
+            r.insert("{id}/leaf", "v", dv(VerbKind::Action));
+            // More literals on the right, the leftmost literal on the left: the winner moved.
+            r.insert("a/{id}/{id}", "w", dv(VerbKind::Action));
+            r.insert("{id}/b/c", "w", dv(VerbKind::Action));
+            // The count and D8 agree (b/c beats {id}/c): nothing changed. Disjoint literals: no overlap.
+            r.insert("b/c", "x", dv(VerbKind::Action));
+            r.insert("{id}/c", "x", dv(VerbKind::Action));
+            r.insert("q/{id}", "y", dv(VerbKind::Action));
+            r.insert("z/{id}", "y", dv(VerbKind::Action));
+            // A different verb name is a different pair.
+            r.insert("px/{id}", "other", dv(VerbKind::Action));
+            let got: Vec<_> =
+                r.precedence_changes().into_iter().map(|p| (p.first, p.second, p.d8, p.earlier_rule)).collect();
+            assert_eq!(
+                got,
+                vec![
+                    (
+                        "a/{id}/{id}:w".to_string(),
+                        "{id}/b/c:w".to_string(),
+                        "a/{id}/{id}:w".to_string(),
+                        Some("{id}/b/c:w".to_string())
+                    ),
+                    ("px/{id}:v".to_string(), "{id}/leaf:v".to_string(), "px/{id}:v".to_string(), None),
+                ]
+            );
+        }
 
-    #[test]
-    fn same_level_crossed_pair_resolves_to_the_leftmost_literal_in_both_deploy_orders() {
-        // `ws/1/{id}` and `ws/{id}/p` both match `ws/1/p` at the same depth with the same
-        // literal count. The pattern whose literal comes first (left to right) wins, whichever
-        // was deployed first.
+        // Crossed pair resolves to leftmost literal in both deploy orders (and after redeploy).
         for left_first in [true, false] {
             let r = Registry::new();
             if left_first {
@@ -1398,39 +2202,37 @@ mod tests {
             assert_eq!(who(r.resolve("ws/2/p", "x")), "right");
             assert_eq!(who(r.resolve("ws/1/q", "x")), "left");
         }
-    }
 
-    #[test]
-    fn same_level_an_earlier_literal_beats_more_literals_further_right() {
-        // `a/b/{id}/{id}` has two literals, `a/{id}/c/d` has three. The first position where
-        // they differ is the second segment, where the first has the literal: it wins, in
-        // every deploy order. (Counting literals would pick the other one.)
-        let a = ("a/b/{id}/{id}", VerbKind::Function, "early");
-        let b = ("a/{id}/c/d", VerbKind::Action, "late");
-        for order in [[a, b], [b, a]] {
-            let r = Registry::new();
-            for (pat, kind, name) in order {
-                r.insert(pat, "x", dv_named(kind, name));
+        // Earlier literal beats more literals further right.
+        {
+            // `a/b/{id}/{id}` has two literals, `a/{id}/c/d` has three. The first position where
+            // they differ is the second segment, where the first has the literal: it wins, in
+            // every deploy order. (Counting literals would pick the other one.)
+            let a = ("a/b/{id}/{id}", VerbKind::Function, "early");
+            let b = ("a/{id}/c/d", VerbKind::Action, "late");
+            for order in [[a, b], [b, a]] {
+                let r = Registry::new();
+                for (pat, kind, name) in order {
+                    r.insert(pat, "x", dv_named(kind, name));
+                }
+                assert_eq!(who(r.resolve("a/b/c/d", "x")), "early", "deploy order {:?}", order.map(|o| o.2));
             }
-            assert_eq!(who(r.resolve("a/b/c/d", "x")), "early", "deploy order {:?}", order.map(|o| o.2));
         }
-    }
 
-    #[test]
-    fn same_level_three_way_pattern_set_picks_the_leftmost_literal_for_every_deploy_order() {
-        let pats = [("x/{id}/{id}", "first"), ("{id}/y/{id}", "second"), ("{id}/{id}/z", "third")];
-        let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-        for perm in perms {
-            let r = Registry::new();
-            for i in perm {
-                r.insert(pats[i].0, "x", dv_named(VerbKind::Action, pats[i].1));
+        // Three-way crossed set picks leftmost literal across all 6 permutations.
+        {
+            let pats = [("x/{id}/{id}", "first"), ("{id}/y/{id}", "second"), ("{id}/{id}/z", "third")];
+            let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+            for perm in perms {
+                let r = Registry::new();
+                for i in perm {
+                    r.insert(pats[i].0, "x", dv_named(VerbKind::Action, pats[i].1));
+                }
+                assert_eq!(who(r.resolve("x/y/z", "x")), "first", "deploy order {perm:?}");
             }
-            assert_eq!(who(r.resolve("x/y/z", "x")), "first", "deploy order {perm:?}");
         }
-    }
 
-    #[test]
-    fn same_level_crossed_data_property_declarations_resolve_to_the_leftmost_literal() {
+        // Crossed data-property declarations resolve to leftmost literal.
         // Declared-property resolution follows the same rule (two different verbs on the
         // crossed patterns each declare `title`).
         for left_first in [true, false] {
@@ -1450,10 +2252,8 @@ mod tests {
             assert_eq!(eff.len(), 1);
             assert_eq!(eff[0].2, "ws/1/{id}", "effective_properties agrees (left_first={left_first})");
         }
-    }
 
-    #[test]
-    fn same_level_a_native_default_takes_part_in_the_same_order() {
+        // Native default takes part in the same leftmost-literal order.
         // The "uploaded beats a native default" rule applies at the SAME pattern only. A native
         // default on the leftmost-literal pattern still beats an upload on a crossed one.
         for native_first in [true, false] {
@@ -1467,6 +2267,564 @@ mod tests {
                 r.insert("ws/1/{id}", "x", native);
             }
             assert_eq!(who(r.resolve("ws/1/p", "x")), "native-left", "native_first={native_first}");
+        }
+    }
+
+    // ---- exact-key work: independent of how many other entries are deployed ----
+    //
+    // These count `Seg` comparisons, never time (see `work`). Every entry shares one verb name, so a scan that tests
+    // the verb first still has to compare the path of each entry it passes.
+
+    /// Entries per fill: well past any constant bound, small enough that a quadratic fill stays quick.
+    const MANY: usize = 3000;
+    /// Comparisons one exact-key operation may make however many entries exist: a hash lookup or a
+    /// few probes, never a walk over the entries.
+    const EXACT_KEY_BOUND: u64 = 16;
+
+    fn dv_sha(kind: VerbKind, sha: &str) -> DeployedVerb {
+        DeployedVerb { sha256: sha.into(), ..dv(kind) }
+    }
+
+    fn filled(n: usize) -> Registry {
+        let r = Registry::new();
+        for i in 0..n {
+            r.insert(&format!("items/i{i:05}"), "run", dv_sha(VerbKind::Action, &format!("sha{i:05}")));
+        }
+        r
+    }
+
+    fn work_of(f: impl FnOnce()) -> u64 {
+        work::reset();
+        f();
+        work::seg_eq()
+    }
+
+    /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
+    #[test]
+    fn exact_key_and_resolve_work_is_independent_of_entry_count() {
+        let r = filled(MANY);
+
+        // Read-only lookups share the filled registry.
+        let mut got_sha = None;
+        let w = work_of(|| got_sha = r.uploaded_sha("items/i01500", "run"));
+        assert_eq!(got_sha.as_deref(), Some("sha01500"));
+        assert!(w <= EXACT_KEY_BOUND, "uploaded_sha made {w} comparisons");
+
+        let mut fenced = false;
+        let w = work_of(|| fenced = r.is_fenced_at("items/i01500", "run", "sha01500"));
+        assert!(!fenced);
+        assert!(w <= EXACT_KEY_BOUND, "is_fenced_at made {w} comparisons");
+
+        let mut got_exact = None;
+        let w = work_of(|| got_exact = r.resolve_exact("items/i01500", "run"));
+        assert_eq!(got_exact.unwrap().sha256, "sha01500");
+        assert!(w <= EXACT_KEY_BOUND, "resolve_exact made {w} comparisons");
+
+        work::reset();
+        assert!(r.resolve("items/i01500", "run").is_some());
+        let pw = work::pattern_match();
+        assert!(pw <= EXACT_KEY_BOUND, "resolve made {pw} pattern matches");
+
+        // Mutations on the same filled registry (disjoint / sequenced).
+        let w = work_of(|| {
+            r.insert("items/fresh", "run", dv_sha(VerbKind::Action, "fresh"));
+        });
+        assert!(w <= EXACT_KEY_BOUND, "insert new key made {w} comparisons");
+        assert!(r.resolve_exact("items/fresh", "run").is_some());
+
+        let floor = r.mark();
+        let w = work_of(|| {
+            r.with_floor(floor, || {
+                r.insert("items/i01499", "run", dv_sha(VerbKind::Function, "floor-replacement"));
+            });
+        });
+        assert!(w <= EXACT_KEY_BOUND, "reconcile-floor insert made {w} comparisons");
+
+        let w = work_of(|| {
+            r.insert("items/i01500", "run", dv_sha(VerbKind::Function, "replacement"));
+        });
+        assert!(w <= EXACT_KEY_BOUND, "insert replacing key made {w} comparisons");
+        assert_eq!(r.resolve_exact("items/i01500", "run").unwrap().kind, VerbKind::Function);
+    }
+
+    /// Half the entries share ten shas, half run one sha each: the shape where a per-sha scan and a
+    /// refcount differ most.
+    fn mixed_sha(i: usize) -> String {
+        if i.is_multiple_of(2) {
+            format!("shared{:02}", i % 20)
+        } else {
+            format!("own{i:05}")
+        }
+    }
+
+    fn mixed(n: usize) -> Registry {
+        let r = Registry::new();
+        for i in 0..n {
+            r.insert(&format!("items/i{i:05}"), "run", dv_sha(VerbKind::Action, &mixed_sha(i)));
+        }
+        r
+    }
+
+    /// `removing_many_entries_walks_no_entries`: "No route runs this sha" is a refcount lookup: a mass remove or a reload that changes many shas
+    /// walks no entries (a scan per sha would visit about MANY^2 / 2).
+    #[test]
+    fn mass_remove_and_sha_replace_walk_no_entries() {
+        {
+            let r = mixed(MANY);
+            work::reset();
+            let mut gone: Vec<String> = Vec::new();
+            for i in 0..MANY {
+                let (removed, g) = r.remove_exact_gone(&format!("items/i{i:05}"), "run");
+                assert!(removed);
+                gone.extend(g);
+            }
+            let w = work::entry_visit();
+            assert!(w <= MANY as u64, "removing {MANY} entries visited {w} entries");
+            gone.sort();
+            assert_eq!(gone.len(), 10 + MANY / 2);
+        }
+        {
+            let r = mixed(MANY);
+            work::reset();
+            let mut gone: Vec<String> = Vec::new();
+            for i in 0..MANY {
+                gone.extend(r.insert(
+                    &format!("items/i{i:05}"),
+                    "run",
+                    dv_sha(VerbKind::Action, &format!("new{i:05}")),
+                ));
+            }
+            let w = work::entry_visit();
+            assert!(w <= MANY as u64, "re-pointing {MANY} entries at new shas visited {w} entries");
+            assert_eq!(gone.len(), 10 + MANY / 2);
+        }
+    }
+
+    // ---- behaviour the index must keep ------------------------------------
+
+    #[test]
+    fn insert_sha_eviction_isolation_and_descriptor_sorting() {
+        // Later insert wins and returns unreferenced shas.
+        {
+            let r = Registry::new();
+            assert!(r.insert("docs", "ping", dv_sha(VerbKind::Function, "A")).is_empty());
+            assert_eq!(r.insert("docs", "ping", dv_sha(VerbKind::Action, "B")), vec!["A".to_string()]);
+            assert_eq!(r.resolve_exact("docs", "ping").unwrap().sha256, "B");
+            assert_eq!(r.uploaded_sha("docs", "ping").as_deref(), Some("B"));
+            assert_eq!(r.descriptors().len(), 1);
+            // A sha another route still runs is not left without one.
+            r.insert("other", "ping", dv_sha(VerbKind::Action, "B"));
+            assert!(r.insert("docs", "ping", dv_sha(VerbKind::Action, "C")).is_empty());
+            assert_eq!(r.insert("other", "ping", dv_sha(VerbKind::Action, "C")), vec!["B".to_string()]);
+        }
+
+        // Replace leaves sibling verbs/paths untouched.
+        {
+            let r = Registry::new();
+            r.insert("docs", "a", dv_sha(VerbKind::Action, "a1"));
+            r.insert("docs", "b", dv_sha(VerbKind::Action, "b1"));
+            r.insert("docs/{id}", "a", dv_sha(VerbKind::Action, "w1"));
+            r.insert("docs", "a", dv_sha(VerbKind::Function, "a2"));
+            assert_eq!(r.uploaded_sha("docs", "a").as_deref(), Some("a2"));
+            assert_eq!(r.uploaded_sha("docs", "b").as_deref(), Some("b1"));
+            assert_eq!(r.uploaded_sha("docs/{id}", "a").as_deref(), Some("w1"));
+            assert_eq!(r.descriptors().len(), 3);
+        }
+
+        // Descriptors list routes in sorted order regardless of insert order.
+        {
+            let routes =
+                [("zeta", "v"), ("alpha/{id}", "v"), ("alpha", "w"), ("alpha", "v"), ("", "root"), ("mid/1", "v")];
+            let orders: Vec<Vec<usize>> =
+                vec![(0..6).collect(), (0..6).rev().collect(), vec![3, 0, 5, 1, 4, 2], vec![2, 4, 1, 3, 5, 0]];
+            let mut first: Option<Vec<String>> = None;
+            for order in orders {
+                let r = Registry::new();
+                for i in order {
+                    r.insert(routes[i].0, routes[i].1, dv(VerbKind::Action));
+                }
+                let got: Vec<String> = r.descriptors().into_iter().map(|d| d.route).collect();
+                assert!(got.windows(2).all(|w| w[0] <= w[1]), "not sorted: {got:?}");
+                assert_eq!(got.len(), routes.len());
+                if let Some(f) = &first {
+                    assert_eq!(&got, f, "listing order depends on insert order");
+                }
+                first = Some(got);
+            }
+        }
+    }
+
+    #[test]
+    fn resolution_among_many_entries_keeps_most_specific_and_literal_over_wildcard() {
+        let r = filled(500);
+        r.insert("items", "run", dv_named(VerbKind::Action, "collection"));
+        r.insert("items/{id}", "run", dv_named(VerbKind::Action, "wild"));
+        r.insert("items/i00042", "run", dv_named(VerbKind::Action, "literal"));
+        assert_eq!(who(r.resolve("items/i00042", "run")), "literal");
+        assert_eq!(who(r.resolve("items/zz", "run")), "wild");
+        assert_eq!(who(r.resolve("items/zz/child", "run")), "wild", "ancestor walk reaches the wildcard");
+        assert_eq!(who(r.resolve("items", "run")), "collection");
+        let (_, def) = r.resolve_def("items/zz", "run").unwrap();
+        assert_eq!(def, "items/{id}", "resolve_def reports the definition pattern");
+        assert!(r.resolve("elsewhere", "run").is_none());
+    }
+
+    /// The indexed registry against an oracle that scans the entries in write order exactly as a linear
+    /// registry would: one `Vec`, a per-level most-specific pick, a scan for every exact key and sha.
+    mod differential {
+        use super::*;
+
+        struct Lcg(u64);
+
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+
+        const LITS: [&str; 3] = ["a", "b", "c"];
+        const VERBS: [&str; 3] = ["get", "run", "list"];
+        const SHAS: [&str; 5] = ["s0", "s1", "s2", "s3", "s4"];
+
+        #[derive(Clone)]
+        struct OEntry {
+            path: Vec<Seg>,
+            verb: String,
+            id: String,
+            sha: String,
+            native: bool,
+            fenced: bool,
+            stamp: u64,
+        }
+
+        #[derive(Default)]
+        struct Oracle {
+            entries: Vec<OEntry>,
+            tombs: Vec<(Vec<Seg>, String, u64)>,
+            seq: u64,
+            reconciling: bool,
+        }
+
+        fn matches(pattern: &[Seg], concrete: &[&str]) -> bool {
+            pattern.len() == concrete.len()
+                && pattern.iter().zip(concrete).all(|(p, c)| match p {
+                    Seg::Lit(l) => l == c,
+                    Seg::Wild => true,
+                })
+        }
+
+        fn lit_flags(p: &[Seg]) -> Vec<bool> {
+            p.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
+        }
+
+        impl Oracle {
+            fn unreferenced(&self, mut shas: Vec<String>) -> Vec<String> {
+                shas.sort();
+                shas.dedup();
+                shas.retain(|s| !self.entries.iter().any(|e| !e.native && &e.sha == s));
+                shas
+            }
+
+            fn take_where(&mut self, pred: impl Fn(&OEntry) -> bool) -> (bool, Vec<String>) {
+                let shas: Vec<String> = self.entries.iter().filter(|e| pred(e)).map(|e| e.sha.clone()).collect();
+                self.entries.retain(|e| !pred(e));
+                (!shas.is_empty(), shas)
+            }
+
+            fn insert(&mut self, floor: Option<u64>, e: OEntry) -> Vec<String> {
+                let same = |x: &OEntry| x.verb == e.verb && x.path == e.path;
+                if let Some(floor) = floor {
+                    if self.entries.iter().any(|x| same(x) && x.native == e.native && x.stamp > floor) {
+                        return Vec::new();
+                    }
+                    if !e.native && self.tombs.iter().any(|t| t.1 == e.verb && t.0 == e.path && t.2 > floor) {
+                        return Vec::new();
+                    }
+                } else if !e.native {
+                    self.tombs.retain(|t| !(t.1 == e.verb && t.0 == e.path));
+                }
+                let (_, mut replaced) = self.take_where(|x| same(x) && x.native == e.native);
+                if e.native {
+                    replaced.clear();
+                }
+                self.seq += 1;
+                self.entries.push(OEntry { stamp: self.seq, ..e });
+                self.unreferenced(replaced)
+            }
+
+            fn remove(&mut self, path: &[Seg], verb: &str) -> (bool, Vec<String>) {
+                let (removed, shas) = self.take_where(|e| e.verb == verb && e.path == path && !e.native);
+                self.seq += 1;
+                if self.reconciling {
+                    self.tombs.push((path.to_vec(), verb.to_string(), self.seq));
+                }
+                (removed, self.unreferenced(shas))
+            }
+
+            fn remove_unless_newer(&mut self, path: &[Seg], verb: &str, floor: u64) -> (bool, Vec<String>) {
+                let (removed, shas) =
+                    self.take_where(|e| e.verb == verb && e.path == path && !e.native && e.stamp <= floor);
+                (removed, self.unreferenced(shas))
+            }
+
+            fn best(&self, anc: &[&str], verb: &str) -> Option<&OEntry> {
+                self.entries
+                    .iter()
+                    .filter(|e| e.verb == verb)
+                    .filter(|e| matches(&e.path, anc))
+                    .max_by_key(|e| (lit_flags(&e.path), usize::from(e.native)))
+            }
+
+            fn resolve(&self, concrete: &[&str], verb: &str) -> Option<&OEntry> {
+                (0..=concrete.len()).rev().find_map(|n| self.best(&concrete[..n], verb))
+            }
+
+            fn exact(&self, path: &[Seg], verb: &str, native: bool) -> Option<&OEntry> {
+                self.entries.iter().find(|e| e.verb == verb && e.path == path && e.native == native)
+            }
+        }
+
+        fn id_of(dv: &Option<Arc<DeployedVerb>>) -> Option<String> {
+            dv.as_ref().map(|d| d.description.clone().unwrap())
+        }
+
+        struct Ctx {
+            seed: u64,
+            reg: usize,
+            op: usize,
+            log: Vec<String>,
+        }
+
+        impl Ctx {
+            fn check<T: PartialEq + std::fmt::Debug>(&self, what: &str, at: &str, got: T, want: T) {
+                if got != want {
+                    panic!(
+                        "differential mismatch: {what} at {at:?}\n  indexed: {got:?}\n  oracle:  {want:?}\n  seed {} registry {} op {}\n  ops so far:\n    {}",
+                        self.seed,
+                        self.reg,
+                        self.op,
+                        self.log.join("\n    ")
+                    );
+                }
+            }
+        }
+
+        fn pattern_text(rng: &mut Lcg) -> String {
+            let depth = [0, 1, 1, 2, 2, 3, 3, 4][rng.below(8)];
+            let segs: Vec<String> = (0..depth)
+                .map(|_| match rng.below(5) {
+                    0 => "{id}".to_string(),
+                    1 => "{x}".to_string(),
+                    n => LITS[n % 3].to_string(),
+                })
+                .collect();
+            segs.join("/")
+        }
+
+        fn concrete_text(rng: &mut Lcg) -> String {
+            let depth = rng.below(6);
+            let segs: Vec<&str> = (0..depth).map(|_| ["a", "b", "c", "z"][rng.below(4)]).collect();
+            segs.join("/")
+        }
+
+        fn compare_state(ctx: &Ctx, reg: &Registry, o: &Oracle, rng: &mut Lcg) {
+            ctx.check("mark", "", reg.mark(), o.seq);
+            for _ in 0..8 {
+                let path = concrete_text(rng);
+                let concrete = split_segments(&path);
+                let verb = VERBS[rng.below(3)];
+                let want = o.resolve(&concrete, verb);
+                ctx.check("resolve", &path, id_of(&reg.resolve(&path, verb)), want.map(|e| e.id.clone()));
+                ctx.check(
+                    "resolve_def",
+                    &path,
+                    reg.resolve_def(&path, verb).map(|(d, p)| (d.description.clone().unwrap(), p)),
+                    want.map(|e| (e.id.clone(), render_path(&e.path))),
+                );
+                ctx.check(
+                    "resolve_def_route",
+                    &path,
+                    reg.resolve_def_route(&path, verb).map(|(d, p, r)| (d.description.clone().unwrap(), p, r)),
+                    want.map(|e| (e.id.clone(), render_path(&e.path), render_route(&e.path, &e.verb))),
+                );
+                ctx.check(
+                    "info",
+                    &path,
+                    reg.info(&path, verb).map(|i| (i.route, i.description.unwrap())),
+                    want.map(|e| (render_route(&e.path, &e.verb), e.id.clone())),
+                );
+            }
+            // Exact lookups over every spelling the registry could hold, found or not.
+            for _ in 0..8 {
+                let text = pattern_text(rng);
+                let pat = parse_pattern(&text);
+                let verb = VERBS[rng.below(3)];
+                let sha = SHAS[rng.below(5)];
+                let up = o.exact(&pat, verb, false);
+                ctx.check(
+                    "resolve_exact",
+                    &text,
+                    id_of(&reg.resolve_exact(&text, verb)),
+                    o.exact(&pat, verb, true).or(up).map(|e| e.id.clone()),
+                );
+                ctx.check(
+                    "uploaded_sha",
+                    &text,
+                    reg.uploaded_sha(&text, verb),
+                    up.filter(|e| !e.fenced).map(|e| e.sha.clone()),
+                );
+                ctx.check(
+                    "is_fenced_at",
+                    &text,
+                    reg.is_fenced_at(&text, verb, sha),
+                    up.is_some_and(|e| e.fenced && e.sha == sha),
+                );
+                ctx.check("exists_exact_uploaded", &text, reg.exists_exact_uploaded(&text, verb), up.is_some());
+            }
+            // Discovery order: by route; at a native's key the native lists alone.
+            let mut want: Vec<(String, String)> = o
+                .entries
+                .iter()
+                .filter(|e| e.native || o.exact(&e.path, &e.verb, true).is_none())
+                .map(|e| (render_route(&e.path, &e.verb), e.id.clone()))
+                .collect();
+            want.sort_by(|a, b| a.0.cmp(&b.0));
+            let got: Vec<(String, String)> =
+                reg.descriptors().into_iter().map(|d| (d.route, d.description.unwrap())).collect();
+            ctx.check("descriptors", "", got, want);
+            let path = concrete_text(rng);
+            let concrete = split_segments(&path);
+            let mut names: Vec<String> = o
+                .entries
+                .iter()
+                .filter(|e| e.path.len() <= concrete.len() && matches(&e.path, &concrete[..e.path.len()]))
+                .map(|e| e.verb.clone())
+                .collect();
+            names.sort();
+            names.dedup();
+            ctx.check("resolvable_verbs", &path, reg.resolvable_verbs(&path), names);
+            let verb = VERBS[rng.below(3)];
+            let routes: Vec<String> = o
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.verb == verb
+                        && !e.native
+                        && o.exact(&e.path, &e.verb, true).is_none()
+                        && e.path.len() <= concrete.len()
+                        && matches(&e.path, &concrete[..e.path.len()])
+                })
+                .map(|e| render_route(&e.path, &e.verb))
+                .collect();
+            ctx.check("matching_routes", &path, reg.matching_routes(&path, verb), routes);
+        }
+
+        fn run_registry(seed: u64, reg_no: usize, ops: usize) {
+            let mut rng = Lcg(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ reg_no as u64);
+            let reg = Registry::new();
+            let mut o = Oracle::default();
+            let mut ctx = Ctx { seed, reg: reg_no, op: 0, log: Vec::new() };
+            let mut guard: Option<(std::sync::MutexGuard<'_, ()>, u64)> = None;
+            let mut next_id = 0u32;
+            for op in 0..ops {
+                ctx.op = op;
+                let text = pattern_text(&mut rng);
+                let pat = parse_pattern(&text);
+                let verb = VERBS[rng.below(3)];
+                let sha = SHAS[rng.below(5)];
+                let mut mk = |native: bool, rng: &mut Lcg| {
+                    next_id += 1;
+                    let fenced = !native && rng.below(5) == 0;
+                    let id = format!("v{next_id}");
+                    let base = if native { dv_native(VerbKind::Action) } else { dv(VerbKind::Action) };
+                    let d = DeployedVerb {
+                        sha256: sha.to_string(),
+                        description: Some(id.clone()),
+                        code_fault: fenced.then_some(CodeFault::Missing),
+                        ..base
+                    };
+                    let e = OEntry {
+                        path: pat.clone(),
+                        verb: verb.to_string(),
+                        id,
+                        sha: sha.to_string(),
+                        native,
+                        fenced,
+                        stamp: 0,
+                    };
+                    (d, e)
+                };
+                match rng.below(13) {
+                    0..=3 => {
+                        let (d, e) = mk(false, &mut rng);
+                        ctx.log.push(format!("insert upload {text:?}:{verb} {} sha {sha} fenced {}", e.id, e.fenced));
+                        ctx.check("insert returns", &text, reg.insert(&text, verb, d), o.insert(None, e));
+                    }
+                    4 | 5 => {
+                        let (d, e) = mk(true, &mut rng);
+                        ctx.log.push(format!("insert native {text:?}:{verb} {}", e.id));
+                        ctx.check("insert returns", &text, reg.insert(&text, verb, d), o.insert(None, e));
+                    }
+                    6 | 7 => {
+                        ctx.log.push(format!("remove {text:?}:{verb}"));
+                        ctx.check("remove_exact_gone", &text, reg.remove_exact_gone(&text, verb), o.remove(&pat, verb));
+                    }
+                    8 => {
+                        let floor = rng.below(o.seq as usize + 1) as u64;
+                        ctx.log.push(format!("remove_unless_newer {text:?}:{verb} floor {floor}"));
+                        ctx.check(
+                            "remove_exact_unless_newer_gone",
+                            &text,
+                            reg.remove_exact_unless_newer_gone(&text, verb, floor),
+                            o.remove_unless_newer(&pat, verb, floor),
+                        );
+                    }
+                    9 => {
+                        if guard.is_none() {
+                            ctx.log.push("begin_reconcile".into());
+                            let g = reg.begin_reconcile();
+                            o.tombs.retain(|t| t.2 > g.1);
+                            o.reconciling = true;
+                            guard = Some(g);
+                        } else {
+                            ctx.log.push("end_reconcile".into());
+                            guard = None;
+                            o.reconciling = false;
+                        }
+                    }
+                    10 | 11 => {
+                        let floor = guard.as_ref().map_or_else(|| rng.below(o.seq as usize + 1) as u64, |g| g.1);
+                        let native = rng.below(3) == 0;
+                        let (d, e) = mk(native, &mut rng);
+                        ctx.log.push(format!(
+                            "insert under floor {floor} native {native} {text:?}:{verb} {} sha {sha}",
+                            e.id
+                        ));
+                        let got = reg.with_floor(floor, || reg.insert(&text, verb, d));
+                        ctx.check("insert under floor returns", &text, got, o.insert(Some(floor), e));
+                    }
+                    _ => {
+                        if rng.below(8) == 0 {
+                            ctx.log.push("clear".into());
+                            reg.clear();
+                            o.entries.retain(|e| e.native);
+                        }
+                    }
+                }
+                compare_state(&ctx, &reg, &o, &mut rng);
+            }
+        }
+
+        #[test]
+        fn the_indexed_registry_answers_as_a_scan_of_the_entries_does() {
+            const SEED: u64 = 0x1787;
+            for reg_no in 0..80 {
+                run_registry(SEED, reg_no, 150);
+            }
         }
     }
 }

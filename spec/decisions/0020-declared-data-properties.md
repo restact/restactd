@@ -24,7 +24,7 @@ vocabulary (subjects `public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`, per-prop
 
 ## Decision
 
-Add an OPTIONAL **Declared Data Properties** profile (feature token `data-properties`, draft
+Add an OPTIONAL **Declared Data Properties** profile (feature token `data-properties`, Objects draft
 §Declared Data Properties). An object declares named data properties, each with:
 
 - **`scope`** — `instance` (default; the per-concrete-object behavior) or `shared` (one value

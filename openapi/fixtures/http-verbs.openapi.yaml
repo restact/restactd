@@ -1,0 +1,73 @@
+openapi: 3.1.0
+# Uses every HTTP-shaped-verb member of the x-restact schema. validate.py
+# requires it to pass, and derives its refusal cases from it by one mutation each.
+info:
+  title: HTTP-shaped verbs fixture
+  version: 1.0.0
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    features:
+      - code-management
+      - secrets-management
+      - verb-http-handler
+      - webhook-verification
+    httpVerbs:
+      requestHeaders:
+        - accept
+        - content-type
+        - x-github-event
+        - x-hub-signature-256
+      webhookSchemes:
+        - github
+        - slack
+        - standard-webhooks
+        - stripe
+paths: {}
+components:
+  x-restact-verbs:
+    receive:
+      name: receive
+      kind: action
+      capabilities:
+        world: plugin-http-handler
+        interfaces:
+          - rest-act:plugin/host
+          - rest-act:plugin/request
+          - rest-act:plugin/response
+      httpVerb:
+        requestHeaders:
+          - x-github-event
+          - x-hub-signature-256
+        produces:
+          - application/json
+        redirects: none
+        verify:
+          scheme: github
+    page:
+      name: page
+      kind: function
+      capabilities:
+        world: plugin-object-http-handler
+      httpVerb:
+        requestHeaders: [accept]
+        produces: [text/html]
+        redirects: same-origin
+    fanout:
+      name: fanout
+      kind: action
+      capabilities:
+        world: plugin-object-compose-event-http-handler
+      httpVerb:
+        requestHeaders: []
+        produces: [application/json]
+        redirects: listed-origins
+    assist:
+      name: assist
+      kind: action
+      capabilities:
+        world: plugin-object-compose-event-llm-http-handler
+      httpVerb:
+        requestHeaders: []
+        produces: [application/octet-stream]
+        redirects: none

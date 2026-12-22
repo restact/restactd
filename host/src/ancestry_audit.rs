@@ -10,25 +10,26 @@
 //!
 //! Items 1 and 3 are the ancestor-creation guard's (ADR-0118 D2): they are in scope only when the
 //! audit's own environment turns the guard on, and orphans only under a coupled binding mode (D3).
-//! Item 2 applies in every configuration. State that this host's own startup bootstrap writes,
-//! byte for byte, is listed as `host-bootstrap` and not counted, and so is an exact bootstrap
-//! ancestor whose only foreign descendants are instances of a bootstrap action's binding (ADR-0132).
+//! Item 2 applies in every configuration. State that this host's own startup seeding writes
+//! (`RESTACT_SEED_DIRS`, planned the way the server plans it), byte for byte, is listed as `host-bootstrap` and not
+//! counted, and so is an exact seeded ancestor whose only foreign descendants are instances of a seeded action's
+//! binding (ADR-0193 D7).
 //!
 //! Nothing here writes to the store. Every stored string is escaped with [`escape_field`] before
 //! it is printed; the text this module writes itself is not. Lines go to `out` as they are
 //! produced, so a store with many precedence changes is never held in memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::store::AttrsExt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 
 use crate::ancestry_guard::{anchor_owned_by, AncestryGuard};
 use crate::auth::Principal;
-use crate::bootstrap::Seeds;
 use crate::egress::escape_field;
 use crate::policy::Subject;
 use crate::provenance;
 use crate::registry::Registry;
+use crate::seed::Seeds;
 use crate::store::{probe_row_is_foreign, DeploymentRecord, Store};
 use crate::wasm_exec::is_addressable_object_path;
 
@@ -131,7 +132,10 @@ impl Claim {
             l.push_str(&format!(", hosts {} verbs", self.verbs));
         }
         if self.class == Class::HostBootstrap && self.instances > 0 {
-            l.push_str(&format!(", {} of the descendants are instances under the bootstrap object {a} (not counted)", self.instances));
+            l.push_str(&format!(
+                ", {} of the descendants are instances under the bootstrap object {a} (not counted)",
+                self.instances
+            ));
         } else if self.class == Class::HostBootstrap {
             l.push_str(", written by this host's bootstrap (not counted)");
         } else if self.exempt {
@@ -202,7 +206,7 @@ fn done_line(s: &Summary) -> String {
 
 /// Why the guard does not apply, for the one note the audit prints then.
 fn guard_off_note() -> &'static str {
-    "ancestry-audit: note: the ancestor-creation guard is off in this environment (it needs authentication and either a coupled RESTACT_OBJECT_BINDING mode or RESTACT_POLICY_INHERITANCE), so claimed ancestors and orphan definitions are not listed or counted; run the audit with the server's environment"
+    "ancestry-audit: note: the ancestor-creation guard is off in this environment (it needs authentication and either RESTACT_OBJECT_BINDING=strict or RESTACT_POLICY_INHERITANCE), so claimed ancestors and orphan definitions are not listed or counted; run the audit with the server's environment"
 }
 
 /// `$provenance.created.at` as stored: a fixed-width UTC RFC 3339 stamp, which orders as text. Any
@@ -258,34 +262,41 @@ fn anonymous(owner: Option<&serde_json::Value>) -> bool {
     owner.is_none_or(|o| o.as_str() == Some("anonymous"))
 }
 
-/// Does the stored object equal what bootstrap writes at `path`: anonymous, the expected user
-/// attributes and no system key beyond the owner and the provenance?
+/// Does the stored object equal what the seed writes at `path`: anonymous, the expected members and no system key beyond
+/// the owner, the provenance and a `$policy` equal to the seed's (stored canonical, as the data plane stores it), with the
+/// replay-floor mark a policy write stamps (ADR-0158)?
 fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &crate::store::Attrs) -> bool {
     let Some(want) = seeds.objects.get(path) else { return false };
     if !anonymous(attrs.get("$owner")) {
         return false;
     }
-    let mut user = 0;
+    let mut matched = 0;
     for (k, v) in attrs {
-        if k.starts_with('$') {
-            if k != "$owner" && k != "$provenance" {
-                return false;
-            }
-        } else if want.get(k) == Some(v) {
-            user += 1;
+        if k == "$owner" || k == "$provenance" || (k == crate::replay_floor::ATTR && want.contains_key("$policy")) {
+            continue;
+        }
+        // A seed names no other `$` member, so only `$policy` can be in `want`.
+        if want.get(k) == Some(v) {
+            matched += 1;
         } else {
             return false;
         }
     }
-    user == want.len()
+    matched == want.len()
 }
 
 /// Is `path` a direct child of `ancestor`, an object a bootstrap action verb is bound to
 /// (`counters/{id}:increment`), so that a caller's own instance of it is bootstrap's claim?
 fn is_bootstrap_instance(seeds: &Seeds, map: &HashMap<String, DeploymentRecord>, ancestor: &str, path: &str) -> bool {
     // The bound verb must be stored exactly as bootstrap deploys it.
-    seeds.instances.get(ancestor).is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
-        && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
+    seeds
+        .instances
+        .get(ancestor)
+        .is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
+        && path
+            .strip_prefix(ancestor)
+            .and_then(|r| r.strip_prefix('/'))
+            .is_some_and(|r| !r.is_empty() && !r.contains('/'))
 }
 
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
@@ -328,13 +339,17 @@ pub(crate) fn audit(
 
     // Claims: every stored ancestor of every object, judged by the guard's rule.
     if guard.is_on() {
-        let mut paths: Vec<String> = store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
+        let mut paths: Vec<String> =
+            store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
         paths.sort();
         let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
         for p in &paths {
             let attrs = store.get_attrs(p)?;
             let bootstrap = is_bootstrap_object(seeds, p, &attrs);
-            rows.insert(p, Row { owner: attrs.str_of("$owner").map(String::from), created: created_at(&attrs), bootstrap });
+            rows.insert(
+                p,
+                Row { owner: attrs.str_of("$owner").map(String::from), created: created_at(&attrs), bootstrap },
+            );
         }
         #[derive(Default)]
         struct Acc {
@@ -431,7 +446,9 @@ pub(crate) fn audit(
             let attrs = store.get_attrs(&anchor)?;
             if !anchor_owned_by(&attrs, &owner) {
                 let anchor_owner = (!attrs.is_empty()).then(|| attrs.str_of("$owner").map(String::from));
-                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
+                let bootstrap = anchor_owner.is_some()
+                    && is_bootstrap_object(seeds, &anchor, &attrs)
+                    && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
                 orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
             }
         }
@@ -446,18 +463,21 @@ pub(crate) fn audit(
     Ok(summary)
 }
 
-fn stored_map<'a>(slot: &'a mut Option<HashMap<String, DeploymentRecord>>, store: &dyn Store) -> io::Result<&'a HashMap<String, DeploymentRecord>> {
+fn stored_map<'a>(
+    slot: &'a mut Option<HashMap<String, DeploymentRecord>>,
+    store: &dyn Store,
+) -> io::Result<&'a HashMap<String, DeploymentRecord>> {
     if slot.is_none() {
         *slot = Some(deployed(store)?);
     }
     slot.as_ref().ok_or_else(|| io::Error::other("deployments unread"))
 }
 
-/// Is the stored verb at `route` exactly what bootstrap deploys there (see
-/// [`BootVerb::matches_record`](crate::bootstrap::BootVerb::matches_record))?
+/// Is the stored verb at `route` exactly what the seed deploys there (see
+/// [`SeedVerb::matches_record`](crate::seed::SeedVerb::matches_record))?
 fn is_bootstrap_verb(seeds: &Seeds, stored: &HashMap<String, DeploymentRecord>, route: &str) -> bool {
-    let (Some((verb, hash)), Some(rec)) = (seeds.verbs.get(route), stored.get(route)) else { return false };
-    verb.matches_record(hash, rec)
+    let (Some(verb), Some(rec)) = (seeds.verbs.get(route), stored.get(route)) else { return false };
+    verb.matches_record(rec)
 }
 
 #[cfg(test)]

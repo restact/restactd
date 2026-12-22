@@ -21,6 +21,13 @@
     "label": "Quickstart"
   },
   {
+    "src": "docs/start/coming-from-frameworks.md",
+    "slug": "start/coming-from-frameworks",
+    "group": "Get started",
+    "order": 35,
+    "label": "Coming from Express, FastAPI or Workers"
+  },
+  {
     "src": "docs/start/tutorial.md",
     "slug": "start/tutorial",
     "group": "Get started",
@@ -133,6 +140,13 @@
     "label": "Outbound calls and secrets"
   },
   {
+    "src": "docs/guides/webhooks.md",
+    "slug": "guides/webhooks",
+    "group": "Guides",
+    "order": 95,
+    "label": "Signed webhooks"
+  },
+  {
     "src": "docs/guides/authentication.md",
     "slug": "guides/authentication",
     "group": "Guides",
@@ -140,11 +154,32 @@
     "label": "Add authentication"
   },
   {
+    "src": "docs/guides/browser-apps.md",
+    "slug": "guides/browser-apps",
+    "group": "Guides",
+    "order": 105,
+    "label": "Call a host from a browser app"
+  },
+  {
     "src": "docs/guides/ai-agents.md",
     "slug": "guides/ai-agents",
     "group": "Guides",
     "order": 110,
     "label": "Use restactd from AI agents"
+  },
+  {
+    "src": "docs/guides/agent-walkthrough.md",
+    "slug": "guides/agent-walkthrough",
+    "group": "Guides",
+    "order": 115,
+    "label": "Walkthrough: an agent and an object"
+  },
+  {
+    "src": "docs/guides/caller-walkthrough.md",
+    "slug": "guides/caller-walkthrough",
+    "group": "Guides",
+    "order": 116,
+    "label": "Walkthrough: one verb, two callers"
   },
   {
     "src": "docs/building-applications.md",
@@ -166,6 +201,13 @@
     "group": "Operate",
     "order": 20,
     "label": "Storage and scaling"
+  },
+  {
+    "src": "docs/seeding.md",
+    "slug": "operate/seeding",
+    "group": "Operate",
+    "order": 25,
+    "label": "Seed content at startup"
   },
   {
     "src": "docs/operate/observability.md",
@@ -236,6 +278,13 @@
     "group": "Reference",
     "order": 50,
     "label": "Errors and status codes"
+  },
+  {
+    "src": "docs/reference/wasm-runner.md",
+    "slug": "reference/wasm-runner",
+    "group": "Reference",
+    "order": 55,
+    "label": "The wasm-runner"
   },
   {
     "src": "docs/reference/conformance.md",

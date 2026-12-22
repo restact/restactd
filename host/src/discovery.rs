@@ -3,7 +3,8 @@
 //! Renders the service config plus every verb's x-restact-verb descriptor
 //! (capabilities, call graph, declared data properties), reflecting *effective*
 //! (granted) capabilities for source-language verbs (ADR-0024).
-//! `verb_descriptor_json` is also reused by the `meta` management-plane property.
+//! `verb_descriptor_json` is the one descriptor renderer: discovery, `/openapi.json`, the `/mcp` facet and
+//! the `meta` property (`verb_meta_json`) all show a verb the same way (ADR-0206).
 
 use super::*;
 
@@ -12,27 +13,109 @@ use super::*;
 /// document drawn from the component catalog. Used to tag the descriptor `role`.
 pub(crate) const PRESENTATION_MEDIA_TYPE: &str = "application/vnd.restact.ui+json";
 
+/// Whether `ct` names the presentation media type: type and subtype compared case-insensitively, parameters
+/// ignored (RFC 9110, Section 8.3.1; restact#279).
+pub(crate) fn is_presentation_type(ct: &str) -> bool {
+    crate::http_util::media_base(ct) == PRESENTATION_MEDIA_TYPE
+}
+
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
 pub(crate) async fn discovery(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // ADR-0139 D2: the same identity chain as every other request. No credential is the anonymous
     // caller; a credential that fails is the helper's `401`, never a downgrade to anonymous.
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
-        Ok((p, _delegation)) => p,
+    let (principal, delegation) = match crate::authenticate_in_span(&state, &headers).await {
+        Ok(v) => v,
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
+    let delegated = delegation.is_some();
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
-    let verbs: Vec<serde_json::Value> = visible_descriptors(&state, &principal)
-        .iter()
-        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
-        .collect();
+    // ADR-0175: the read permit is taken here and moves into the blocking task.
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
+    let (st, pr) = (state.clone(), principal.clone());
+    let verbs: Vec<serde_json::Value> = match crate::invoke::run_blocking_read(permit, move || {
+        listed_descriptors(&st, &pr, delegated).iter().map(|vi| verb_entry_json(vi, &pr)).collect()
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(j) => {
+            return with_identity_headers(
+                &state,
+                problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_INVOKE, "discovery", j).to_string(),
+                    "",
+                ),
+                false,
+            )
+        }
+    };
     let body = Json(serde_json::json!({
         "service": service_config_json(&state),
         "verbs": verbs,
     }));
-    with_identity_headers(&state, body.into_response(), principal.subject.is_some())
+    let mut resp = with_identity_headers(&state, body.into_response(), principal.subject.is_some());
+    // The list is per caller and carries ownership bits, so a shared cache must revalidate it.
+    resp.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static("no-cache"));
+    resp
+}
+
+/// One discovery `verbs` entry, shared with the `/mcp` facet's `list_verbs` (ADR-0191). The marker is the
+/// entry's, never the descriptor's; it names no principal (ADR-0173) and is false for the anonymous principal.
+pub(crate) fn verb_entry_json(vi: &crate::registry::VerbInfo, principal: &Principal) -> serde_json::Value {
+    let owned =
+        vi.owner_authored && principal.subject.as_deref().is_some_and(|s| s != "anonymous" && s == vi.policy.owner);
+    serde_json::json!({ "route": vi.route, "ownedByCaller": owned, "verb": verb_descriptor_json(vi) })
+}
+
+/// The `meta` property body (ADR-0206): the entry's `route` and `verb`, the same values discovery gives,
+/// plus members every reader sees alike. Nothing here reads the caller; every member name is a host
+/// constant, so an upload controls only values inside `verb`.
+pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Value {
+    let verb = verb_descriptor_json(vi);
+    let held = |n: &str| {
+        let want = format!("rest-act:plugin/{n}");
+        verb["capabilities"]["interfaces"].as_array().is_some_and(|a| a.iter().any(|i| i.as_str() == Some(&want)))
+    };
+    // `grants` is read off the rendered interfaces so it names what the verb HOLDS (declared less
+    // withheld) and cannot disagree with `capabilities.interfaces`.
+    let grants: Vec<&str> = ["compose", "object", "event", "llm"].into_iter().filter(|n| held(n)).collect();
+    let mut limits = serde_json::Map::new();
+    for k in ["maxDurationSeconds", "maxComputeUnits", "maxMemoryBytes"] {
+        if let Some(v) = verb["capabilities"].get(k) {
+            limits.insert(k.to_string(), v.clone());
+        }
+    }
+    let mut meta = serde_json::json!({
+        "route": vi.route,
+        "verb": verb,
+        "grants": grants,
+        "limits": limits,
+        "owner": vi.policy.owner,
+    });
+    // A wasm component and a native have no source to name.
+    if vi.source_media_type != "application/wasm" && vi.source_media_type != crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE
+    {
+        meta["sourceMediaType"] = serde_json::Value::String(vi.source_media_type.clone());
+    }
+    // The actor only, never the grant id (ADR-0109 D6 c).
+    if let Some(st) = &vi.elevated {
+        meta["boundVia"] = serde_json::Value::String(st.actor.clone());
+    }
+    // Present only while a lifecycle hook is paused (ADR-0111 D4).
+    if vi.paused {
+        meta["paused"] = serde_json::Value::Bool(true);
+    }
+    meta
 }
 
 /// A memoizing `readers:<path>` resolver: asks the wrapped resolver once per distinct path and
@@ -61,11 +144,37 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 }
 
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
-/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`. A verb that requires a token this server
+/// does not advertise is left out, the same predicate that answers it `501` (ADR-0161 D3).
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+    let advertised = state.exec.advertised_features();
+    state
+        .exec
+        .descriptors()
+        .into_iter()
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
+        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .collect()
+}
+
+/// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
+/// refuse outright: authenticated, with a credential that is neither path-scoped nor delegated (ADR-0087). The entry
+/// is a pattern, so no slot's own policy can be asked.
+pub(crate) fn listed_descriptors(
+    state: &AppState,
+    principal: &Principal,
+    delegated: bool,
+) -> Vec<crate::registry::VerbInfo> {
+    let mut list = visible_descriptors(state, principal);
+    let may_seal =
+        principal.subject.as_deref().is_some_and(|s| s != "anonymous") && principal.sub_scope.is_none() && !delegated;
+    if let Some(mount) = state.secrets_mount.as_deref().filter(|_| may_seal) {
+        list.extend(state.exec.verb_info(&format!("{mount}:seal")));
+        list.sort_by(|a, b| a.route.cmp(&b.route));
+    }
+    list
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -99,6 +208,29 @@ pub(crate) fn with_identity_headers(state: &AppState, mut resp: Response, authen
         h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-cache"));
     }
     resp
+}
+
+/// Is `targeted-invalidation` (ADR-0083) advertised? The ONE predicate behind both the discovery
+/// token and the `Restact-Read-Set`(`-Coarse`) headers (#1092), so they cannot diverge: eventing
+/// on (subtree delivery rides the event bus) and no process isolation (a worker's reads never
+/// reach the parent, so the read-set would always be empty).
+pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
+    state.events_enabled && !state.process_isolation
+}
+
+/// The feature tokens `service.features` carries.
+pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSet<String> {
+    service_config_json(state)["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the executor the set discovery advertises now, so its invocation refusal and the
+/// document cannot disagree. Called after boot and after a reset.
+pub(crate) fn refresh_advertised_features(state: &AppState) {
+    let features = advertised_features(state);
+    state.exec.set_advertised_features(std::sync::Arc::new(features));
 }
 
 /// The `service` object of the discovery document — the machine-readable
@@ -135,10 +267,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "async-operations",
         "data-properties",
         "object-data-access",
+        // The read subset of the object capability (`get`/`get-at`). The host can always
+        // write, so it advertises this beside `object-data-access`, never alone.
+        "object-data-read",
         "object-listing",
-        // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
+        // Object-collection query: `filter=`/`readMask=` on `GET /act` (ADR-0038).
         "object-query",
-        // `prefix=` on `GET /v1` (ADR-0028 amendment, restact#456). Its own token because
+        // `prefix=` on `GET /act` (ADR-0028 amendment, restact#456). Its own token because
         // `object-query` hosts ignore `prefix`.
         "object-listing-prefix",
         // Verb-tier object query (ADR-0071): the `object.query` capability method (and
@@ -146,7 +281,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // CURSOR-PAGINATED read of a whole page of objects' readable property maps in
         // ONE host crossing, with optional ordering + equality pushdown. Deliberately
         // NOT folded into the `object-query` token directly above: that one names the
-        // HTTP plane's `filter=`/`read_mask=` grammar and has been advertised
+        // HTTP plane's `filter=`/`readMask=` grammar and has been advertised
         // unconditionally since ADR-0038, so a verb-tier gate keyed on it would fire on
         // hosts that have no binding at all and a client's non-binding fallback would
         // never engage. Its own token for the same reason `object-cas` is separate from
@@ -165,7 +300,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
         // a component importing `remove` cannot LINK on an older host.
         "object-remove",
-        // Data-plane property removal: a `null` member in a `PUT /v1/<obj>` body removes
+        // `set-subject` / `set-subject-at` (ADR-0173 D7): a component importing them cannot LINK on an older host.
+        "object-set-subject",
+        // Data-plane property removal: a `null` member in a `PUT /act/<obj>` body removes
         // that property (the JSON merge-patch meaning of null), under exactly the
         // authority that sets it. Unconditional, like the other data-plane rules.
         "put-null-removes",
@@ -174,7 +311,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "typed-values",
         // Declared input/output JSON Schemas on a verb (ADR-0137). Always on; documentation only.
         "verb-schemas",
-        // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
+        // Each discovery entry carries `ownedByCaller` (ADR-0191). Always on: it carries no authority.
+        "verb-owned-by-caller",
+        // Binary/blob object values (ADR-0053): a non-JSON `PUT /act/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
         "binary-values",
@@ -182,9 +321,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
+        // The `object.set-bytes`/`set-bytes-at` verb capability (#227): an uploaded verb may WRITE a
+        // binary object value, authorized as a binary `PUT` by the runs-as-caller. A separate token
+        // for the same reason; advertised at every consistency level, since the write joins the
+        // atomic write set.
+        "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
-        // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
+        // `$policy` read-back channel (`GET /act/<obj>?meta=policy`).
         "object-policy",
         "object-policy-read",
         "property-inheritance",
@@ -201,6 +345,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `invoker: true`) separately says THIS verb may read a value through
         // it. Unconditional, like `caller-groups` and `runs-as-owner`.
         "identity-invoker",
+        // `identity.subject-kind()` (ADR-0173 D1): present on every host, since the host always knows its form.
+        "identity-subject-kind",
         // Per-instance `prop:<name>` subject matcher in property ACLs and object
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
@@ -219,6 +365,8 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // owner's authority (execute policy still gates the real caller).
         "runs-as-owner",
         "query-input",
+        // Honouring `Idempotency-Key` on an action. Always on; an anonymous caller's key is ignored, as the section allows.
+        "idempotency-key",
         // `GET /operations` — the owner-scoped async-operation listing beside
         // the `/operations/{id}` item route (ADR-0049). Unconditional: the
         // operations table always exists.
@@ -244,19 +392,22 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
         // ADR-0108 D5/D13: verbs are born owner-only, `exec` is strict, an owner
-        // replacement keeps the policy; and the reference `POST /v1/modules`
+        // replacement keeps the policy; and the reference `POST /act/modules`
         // profile exists. Unconditional.
         "verb-private-default",
         "verb-reference-deployment",
         // ADR-0108 D8-D12: per-facet policy/props validators, `If-Match` on
         // every verb-management write, `If-None-Match: *` create-only on
-        // `POST /v1/modules`. Unconditional.
+        // `POST /act/modules`. Unconditional.
         "verb-conditional-requests",
+        // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
+        // Unconditional, with no off-switch.
+        "invocation-write-scope",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
     }
-    // A coupled binding mode (`auto-create` / `strict`) is in effect: deploying a verb
+    // A coupled binding mode (`strict`) is in effect: deploying a verb
     // relates to its object's existence and `DELETE` cascades. Not under `implicit`.
     if state.object_binding != crate::policy::ObjectBinding::Implicit {
         features.push("object-binding");
@@ -302,7 +453,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // "one token" text; this host now implements both.
         // Withheld under process isolation: the worker's reads never reach the
         // parent, so the read-set would always be empty.
-        if !state.process_isolation {
+        if targeted_invalidation_advertised(state) {
             features.push("targeted-invalidation");
         }
     }
@@ -310,6 +461,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // target action. Its own kill switch.
     if state.regs.schedules_enabled {
         features.push("schedules");
+    }
+    // Firing outcomes on a registration (ADR-0146 D7): with schedules, subscriptions, or both.
+    if state.regs.schedules_enabled || state.events_enabled {
+        features.push("registration-outcomes");
     }
     // Operator clean-reset (ADR-0047): `POST /admin/reset`, advertised only when
     // `RESTACT_ADMIN_RESET` configures it (the route 404s otherwise).
@@ -400,6 +555,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
+    // ADR-0173 D1: a verb sees real identities only on a host that discloses them.
+    if state.exec.identity_disclosed() {
+        features.push("identity-real");
+    }
     // Delegated tokens (ADR-0109 D12): advertised ONLY when the host can sign
     // and the operator has not switched delegation off. The SAME predicate
     // (`grants::delegation_live`) decides the stock router's mounting and
@@ -414,11 +573,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         features.push("delegated-client-actors");
         features.push("identity-actor");
     }
-    // The provenance facet (ADR-0109 D10): `GET /v1/<obj>?meta=provenance` is
+    // The provenance facet (ADR-0109 D10): `GET /act/<obj>?meta=provenance` is
     // served by every host of this build and needs no delegation, signing key or
     // switch ("usable without delegation", D12) -- so the token is advertised
     // unconditionally, exactly like the other always-on data-plane tokens.
     features.push("object-provenance");
+    // The caller's own access (`GET /act/<obj>?meta=access`) discloses nothing a probe would not and needs
+    // no switch, so it is advertised unconditionally like the provenance facet.
+    features.push("object-access-read");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
@@ -426,6 +588,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // pattern `path-scoped-tokens` just above already follows).
     if state.mcp_enabled {
         features.push("mcp-facet");
+    }
+    // The facet admits a delegated token exactly when its router recognises delegation, the
+    // predicate that pushes `delegated-tokens` above (ADR-0188 D1).
+    if state.mcp_enabled && delegation_on {
+        features.push("mcp-delegated-tokens");
     }
     // Mediated outbound calls (ADR-0094 D8): advertised ONLY when the feature
     // actually exists — `state.egress` is the SAME captured configuration
@@ -436,6 +603,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // nothing and boots unchanged; the allowlist without the mount never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
+    }
+    // HTTP-shaped verbs (ADR-0161 D1): advertised exactly when the switch is on, from the field
+    // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
+    if state.http_verbs.is_some() {
+        features.push(crate::http_verb::TOKEN_HANDLERS);
+    }
+    // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
+    if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
+        features.push(crate::http_verb::TOKEN_WEBHOOK);
     }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but
@@ -462,7 +638,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "version": EXT_VERSION,
         "consistency": crate::wasm_exec::consistency_from_env(),
         // How deploying a verb relates to the object it binds to (ADR-0030):
-        // implicit (independent planes), auto-create, or strict.
+        // implicit (independent planes) or strict.
         "objectBinding": state.object_binding.as_str(),
         // Whether a bare-object CRUD request dispatches to a defined accessor
         // verb (ADR-0031). When false, CRUD always serves stored object data.
@@ -477,7 +653,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "openapi": "/openapi.json",
         "features": features,
         "acceptedSourceLanguages": accepted,
-        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d, false),
     });
     // L9 (ADR-0092 D2 requires it): report the sub-token TTL default/ceiling
     // in discovery, alongside the `path-scoped-tokens` token that names the
@@ -496,6 +672,20 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
                     "maxSeconds": crate::sub_tokens::MAX_TTL_SECS,
                 }),
             );
+        }
+    }
+    // The header ceiling (ADR-0161 D24), sorted, with any denied name filtered so a header
+    // authentication reads is never advertised.
+    if let Some(cfg) = &state.http_verbs {
+        let mut ceiling: Vec<&String> = cfg.ceiling.iter().filter(|n| !cfg.deny.contains(n.as_str())).collect();
+        ceiling.sort();
+        ceiling.dedup();
+        if let Some(obj) = doc.as_object_mut() {
+            let mut http = serde_json::json!({ "requestHeaders": ceiling });
+            if cfg.webhooks.is_some() {
+                http["webhookSchemes"] = serde_json::json!(crate::http_verb::webhook::schemes::Scheme::NAMES);
+            }
+            obj.insert("httpVerbs".to_string(), http);
         }
     }
     // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
@@ -529,46 +719,38 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // of the unconditional "none" every other verb still gets; the schema's enum
 // description for that value does not yet say so (the schema text is pending, restact#316; permanent name, narrowed
 // meaning). Derived from the SAME `interfaces` list the caller already
-// assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
+// assembled (`verb_descriptor_json`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
 // says was granted. A script verb is granted `llm` only at a deploy on a host
 // offering `llm-connector`, so this narrowing follows the stored grant.
-fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
-    let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
-        "outbound"
-    } else {
-        "none"
-    };
-    serde_json::json!({
+//
+// A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
+// the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
+fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
+    let network_access =
+        if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) { "outbound" } else { "none" };
+    let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
         "networkAccess": network_access,
         "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
-        "maxComputeUnits": limits.fuel,
-        "maxMemoryBytes": limits.memory_bytes,
-    })
+    });
+    if !native {
+        caps["maxComputeUnits"] = limits.fuel.into();
+        caps["maxMemoryBytes"] = limits.memory_bytes.into();
+    }
+    caps
 }
 
-/// Render a deployed verb as an x-restact-verb descriptor.
-pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, false)
-}
-
-/// Like [`verb_descriptor_json`] but **redacts owner-sensitive fields** (M16): each
-/// declared data property's `default` value (which may hold a secret) and its
-/// read/write `acl` tokens (cross-tenant authorization reconnaissance) are omitted.
-/// Used for the UNAUTHENTICATED discovery document; the read-gated `:meta` channel
-/// uses the full descriptor.
-pub(crate) fn verb_descriptor_redacted(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    verb_descriptor_json_inner(state, vi, true)
-}
-
-fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
+/// Render a deployed verb as an x-restact-verb descriptor, the one form every surface shows
+/// (ADR-0206). A data property's `default` (which may hold a secret) and its read/write `acl`
+/// tokens (cross-tenant reconnaissance) are never emitted; `GET …/props` serves them under `read`.
+pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
     // otherwise every JS verb would over-report plugin-object-compose (ADR-0024).
-    let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
+    let (interfaces, has_compose, has_object, has_event) = if vi.source_media_type != "application/wasm" {
         let mut ifaces = vec!["rest-act:plugin/host".to_string()];
         if vi.granted_compose {
             ifaces.push("rest-act:plugin/compose".to_string());
@@ -589,26 +771,39 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.
         ifaces.push("rest-act:plugin/identity".to_string());
-        (ifaces, vi.granted_compose, vi.granted_data)
+        (ifaces, vi.granted_compose, vi.granted_data, vi.granted_event)
     } else {
-        let ifaces: Vec<String> = vi
+        let declared: Vec<String> = vi
             .imports
             .iter()
             .filter(|i| i.starts_with("rest-act:plugin/"))
             .map(|i| i.split('@').next().unwrap_or(i).to_string())
             .collect();
-        let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
-        let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
-        (ifaces, hc, ho)
+        // The world is the one the component targets, so it follows the declared imports.
+        let targets = |name: &str| declared.iter().any(|i| i == name);
+        let (hc, ho, he) =
+            (targets("rest-act:plugin/compose"), targets("rest-act:plugin/object"), targets("rest-act:plugin/event"));
+        let ifaces: Vec<String> = declared
+            .into_iter()
+            // What the verb imports less what its record withholds (ADR-0205).
+            .filter(|i| match i.as_str() {
+                "rest-act:plugin/compose" => vi.granted_compose,
+                "rest-act:plugin/object" => vi.granted_data,
+                "rest-act:plugin/event" => vi.granted_event,
+                "rest-act:plugin/llm" => vi.granted_llm,
+                _ => true,
+            })
+            .collect();
+        (ifaces, hc, ho, he)
     };
     // `identity` is ambient, not part of the gated world taxonomy — like `host`
     // it does not appear in the object/compose world names. It only distinguishes
     // a leaf verb that imports nothing else (`plugin-identity` vs bare `plugin`).
+    let mut interfaces = interfaces;
     let has_identity = interfaces.iter().any(|i| i == "rest-act:plugin/identity");
     // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
     // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
     // worlds include object (`plugin-object-event` / `plugin-object-compose-event`).
-    let has_event = interfaces.iter().any(|i| i == "rest-act:plugin/event");
     let world = if has_event {
         if has_compose {
             "plugin-object-compose-event"
@@ -624,21 +819,31 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             (false, false) => "plugin",
         }
     };
-    // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
-    // call functions — enforced at deploy + runtime (C2) — so its edges are always
-    // `function`, even for a not-yet-deployed callee whose kind can't be resolved
-    // (the prior default-`action` produced a schema-invalid descriptor for a
-    // function). An ACTION's edge kind is the callee's current kind (default action).
-    let caller_is_function = vi.kind.as_str() == "function";
+    // An HTTP verb (ADR-0161 D24) lists `request`/`response` and reports the `-http-handler` world
+    // extending its base when one exists; any other base is reported unchanged. The stored `http`
+    // is the only authority, so a non-HTTP verb's world and interfaces are untouched.
+    let world = if vi.http.is_some() {
+        for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
+            if !interfaces.iter().any(|x| x == i) {
+                interfaces.push(i.to_string());
+            }
+        }
+        match world {
+            "plugin" => "plugin-http-handler",
+            "plugin-object" => "plugin-object-http-handler",
+            "plugin-object-compose-event" => "plugin-object-compose-event-http-handler",
+            other => other,
+        }
+    } else {
+        world
+    };
+    // Declared call graph with each edge's kind (M11): the kind recorded when the caller was written, which
+    // is what the host enforces (ADR-0043). A function's edges are all function calls.
     let call_graph: Vec<serde_json::Value> = vi
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = if caller_is_function {
-                "function"
-            } else {
-                state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action")
-            };
+            let kind = if vi.action_calls.contains(c) { "action" } else { "function" };
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
@@ -646,7 +851,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         "name": vi.name,
         "kind": vi.kind.as_str(),
         "binding": vi.binding.as_str(),
-        "capabilities": capabilities_json(world, &interfaces, &vi.limits),
+        "capabilities": capabilities_json(world, &interfaces, &vi.limits, vi.source_media_type == crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE),
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
@@ -668,31 +873,56 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // verbs default to `application` (role omitted).
     if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
         desc["role"] = serde_json::Value::String("accessor".into());
-    } else if crate::wasm_exec::is_lifecycle_hook(&vi.name) {
+    } else if crate::wasm_exec::is_hook_name(&vi.name) && vi.kind == crate::wasm_exec::VerbKind::Action {
         // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
-        // matching data-plane mutation of the bound object.
+        // matching data-plane mutation of the bound object. Only an ACTION: a hook-named
+        // function (reloaded from the store or registered natively, which skip the deploy-time
+        // kind check) stays an application verb, as the schema's lifecycle-hook branch needs `action`.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
-    } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
-        // A presentation (view) verb (ADR-0056): a non-reserved-name function
-        // producing a UI document. Tagged so a catalog-aware client can build
-        // its navigation from discovery (the `produces` type is the equivalent
-        // signal). A reserved-name view (e.g. `:get`) keeps its accessor role
-        // above; the client keys on `produces` there.
+    } else if vi.kind == crate::wasm_exec::VerbKind::Function
+        && !crate::wasm_exec::is_hook_name(&vi.name)
+        && vi.produces.as_deref().is_some_and(is_presentation_type)
+    {
+        // A presentation (view) verb (ADR-0056, restact#279): a function whose name is not reserved and whose
+        // `produces` is the UI type by type and subtype, so a catalog-aware client can build its navigation from
+        // discovery. An action that declares the type is never a view, however it was stored, and a reserved-name
+        // view (e.g. `:get`) keeps its accessor role above.
         desc["role"] = serde_json::Value::String("view".into());
     }
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());
     }
-    // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
-    // the full and the redacted descriptor (never gated on `redact`): unlike a
-    // data-property `default`/`acl`, a description is public documentation of
-    // a route discovery already discloses, not a secret.
+    // HTTP shape (ADR-0161 D24): public like `produces`, so in both renderings. The verb's own
+    // `produces` type leads the list.
+    if let Some(h) = &vi.http {
+        let mut produces: Vec<String> = Vec::new();
+        for m in vi.produces.iter().chain(h.produces.iter()) {
+            if !produces.contains(m) {
+                produces.push(m.clone());
+            }
+        }
+        desc["httpVerb"] = serde_json::json!({
+            "requestHeaders": h.request_headers,
+            "produces": produces,
+            "redirects": h.redirects.as_str(),
+        });
+        // A verify gate shows its scheme only: the secret reference and its acceptor stay
+        // private, in both renderings (ADR-0161 D24).
+        if let Some(v) = &h.verify {
+            desc["httpVerb"]["verify"] = serde_json::json!({ "scheme": v.scheme });
+        }
+    }
+    // Deployer-authored description (ADR-0102), if declared: unlike a data-property
+    // `default`/`acl`, public documentation of a route discovery already discloses.
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
-    // Declared schemas (ADR-0137): public documentation like `description`, so
-    // emitted in BOTH the full and the redacted form, never gated on `redact`.
+    // Feature tokens the verb requires: public like `description`, omitted when none.
+    if !vi.requires.is_empty() {
+        desc["requiresFeatures"] = serde_json::json!(vi.requires);
+    }
+    // Declared schemas (ADR-0137): public documentation like `description`.
     if let Some(v) = &vi.schemas.input {
         desc["inputSchema"] = (**v).clone();
     }
@@ -705,15 +935,11 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             .data_properties
             .iter()
             .map(|p| {
-                let mut v = serde_json::to_value(store::PropertyDefRecord::from_def(p))
-                    .unwrap_or(serde_json::Value::Null);
-                // M16: in the unauthenticated document, strip the property `default`
-                // (may carry a secret) and the read/write `acl` tokens (recon).
-                if redact {
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.remove("default");
-                        obj.remove("acl");
-                    }
+                let mut v =
+                    serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("default");
+                    obj.remove("acl");
                 }
                 v
             })
@@ -728,14 +954,14 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     /// A state with an HS256 secret configured — the ONLY condition under which
     /// `path-scoped-tokens` (and with it `subTokenTtl`) is advertised.
     fn jwt_state() -> std::sync::Arc<crate::app_state::AppState> {
         let store = std::sync::Arc::new(crate::store::MemStore::new());
         let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
-        crate::http_tests::mk_state(
+        crate::tests::http_tests::mk_state(
             std::sync::Arc::new(exec),
             Some(b"discovery-schema-test-secret".to_vec()),
             Default::default(),
@@ -759,13 +985,11 @@ mod tests {
     /// value-level types are the schema's own job (and the plugins job's).
     #[test]
     fn every_discovery_field_is_declared_in_the_x_restact_schema() {
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("the x-restact schema parses");
-        let declared = schema["$defs"]["serviceConfig"]["properties"]
-            .as_object()
-            .expect("$defs.serviceConfig.properties");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json"))
+                .expect("the x-restact schema parses");
+        let declared =
+            schema["$defs"]["serviceConfig"]["properties"].as_object().expect("$defs.serviceConfig.properties");
         assert_eq!(
             schema["$defs"]["serviceConfig"]["additionalProperties"],
             serde_json::json!(false),
@@ -778,10 +1002,7 @@ mod tests {
         let states = [
             ("default (anonymous, no egress)", fresh_state()),
             ("HS256 secret (path-scoped-tokens)", jwt_state()),
-            (
-                "mediated egress configured",
-                crate::http_tests::fresh_state_egress_configured(),
-            ),
+            ("mediated egress configured", crate::tests::http_tests::fresh_state_egress_configured()),
         ];
         let mut undeclared: Vec<String> = Vec::new();
         for (label, state) in states {
@@ -810,13 +1031,10 @@ mod tests {
     /// SAME way `every_discovery_field_…` catches a `serviceConfig` drift.
     #[test]
     fn every_verb_descriptor_field_is_declared_in_the_x_restact_schema() {
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("the x-restact schema parses");
-        let declared = schema["$defs"]["verb"]["properties"]
-            .as_object()
-            .expect("$defs.verb.properties");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json"))
+                .expect("the x-restact schema parses");
+        let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
         assert_eq!(
             schema["$defs"]["verb"]["additionalProperties"],
             serde_json::json!(false),
@@ -824,12 +1042,15 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            owner_authored: false,
+            http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
             binding: crate::registry::Binding::Entity,
             imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "application/wasm".to_string(),
             granted_compose: false,
@@ -849,15 +1070,16 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            requires: Vec::new(),
             schemas: crate::registry::VerbSchemas {
                 input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
             },
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
+            paused: false,
         };
-        let state = fresh_state();
-        let desc = super::verb_descriptor_json(&state, &vi);
+        let desc = super::verb_descriptor_json(&vi);
         let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
         let undeclared: Vec<&str> = keys.iter().filter(|k| !declared.contains_key(**k)).copied().collect();
         assert!(
@@ -878,10 +1100,8 @@ mod tests {
             .expect("features")
             .iter()
             .any(|f| f == "verb-schemas"));
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("schema");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json")).expect("schema");
         let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
         assert!(tokens.iter().any(|t| t == "verb-schemas"), "featureToken lacks verb-schemas");
     }
@@ -894,22 +1114,20 @@ mod tests {
         use axum::body::Body;
         use axum::http::{header, Request};
         use tower::ServiceExt;
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../openapi/x-restact-extension.schema.json"
-        ))
-        .expect("schema");
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json")).expect("schema");
         let declared = schema["$defs"]["verb"]["properties"].as_object().expect("$defs.verb.properties");
         let state = fresh_state();
         let req = Request::builder()
             .method("POST")
-            .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
+            .uri("/act/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
-            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();
         let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
         let status = resp.status();
         assert_eq!(status, 201, "deploy with schemas");
-        let desc = super::verb_descriptor_json(&state, &state.exec.verb_info("t9:probe").expect("deployed"));
+        let desc = super::verb_descriptor_json(&state.exec.verb_info("t9:probe").expect("deployed"));
         assert_eq!(desc["inputSchema"], serde_json::json!({"type": "object"}), "{desc}");
         assert_eq!(desc["outputSchema"], serde_json::json!({"type": "string"}), "{desc}");
         for k in desc.as_object().unwrap().keys() {
@@ -948,7 +1166,7 @@ mod tests {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
-        let state = crate::http_tests::with_egress(fresh_state(), cfg);
+        let state = crate::tests::http_tests::with_egress(fresh_state(), cfg);
         assert!(
             features(&state).contains(&"mediated-egress".to_string()),
             "a configured host must advertise the token"
@@ -957,6 +1175,7 @@ mod tests {
 
     fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: Default::default(),
@@ -968,6 +1187,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -998,7 +1218,8 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = crate::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+        let wasm =
+            crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds
@@ -1030,9 +1251,9 @@ mod tests {
 
         // Configured (BOTH halves — AppState.egress discovery reads, and the
         // underlying executor's ExecCtx.egress the upload gate reads;
-        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // production wires the same Arc into both, `server/serve.rs`'s `serve()`):
         // the token appears with NO verb deployed yet.
-        let configured = crate::http_tests::fresh_state_egress_configured();
+        let configured = crate::tests::http_tests::fresh_state_egress_configured();
         assert!(
             features(&configured).contains(&"llm-connector".to_string()),
             "a configured host must advertise the token even with no llm-granted verb deployed"
@@ -1052,18 +1273,21 @@ mod tests {
     }
 
     /// A synthetic source-language `VerbInfo`, for exercising
-    /// `verb_descriptor_json_inner`'s capability-manifest branch directly
+    /// `verb_descriptor_json`'s capability-manifest branch directly
     /// without a real deploy — mirrors `crate::registry`'s own `dv()` test
     /// fixture, one level up (a discovery-facing view rather than the stored
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            owner_authored: false,
+            http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
             binding: crate::registry::Binding::Unbound,
             imports: vec![],
             allowed_calls: vec![],
+            action_calls: vec![],
             limits: crate::wasm_exec::Limits::default(),
             source_media_type: "text/javascript".to_string(),
             granted_compose: false,
@@ -1072,12 +1296,14 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
             policy: crate::policy::Policy::owner_only("alice"),
+            paused: false,
         }
     }
 
@@ -1099,30 +1325,17 @@ mod tests {
     #[test]
     fn descriptor_lists_llm_iff_the_stored_grant_on_any_host() {
         let llm = "rest-act:plugin/llm".to_string();
-        for (host, state) in [
-            ("no egress", fresh_state()),
-            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
-        ] {
-            for (rendering, granted_d, ungranted_d) in [
-                (
-                    "verb_descriptor_json",
-                    super::verb_descriptor_json(&state, &source_verb_info(true)),
-                    super::verb_descriptor_json(&state, &source_verb_info(false)),
-                ),
-                (
-                    "verb_descriptor_redacted",
-                    super::verb_descriptor_redacted(&state, &source_verb_info(true)),
-                    super::verb_descriptor_redacted(&state, &source_verb_info(false)),
-                ),
-            ] {
-                let (ifaces, net) = descriptor_facts(&granted_d);
-                assert!(ifaces.contains(&llm), "{rendering}/{host}: a granted verb lists llm, got {ifaces:?}");
-                assert_eq!(net, "outbound", "{rendering}/{host}");
-                let (ifaces, net) = descriptor_facts(&ungranted_d);
-                assert!(!ifaces.contains(&llm), "{rendering}/{host}: an ungranted verb lists no llm, got {ifaces:?}");
-                assert_eq!(net, "none", "{rendering}/{host}: ungranted");
-            }
-        }
+        // The descriptor takes no host state, so one rendering stands for every host.
+        let (granted_d, ungranted_d) = (
+            super::verb_descriptor_json(&source_verb_info(true)),
+            super::verb_descriptor_json(&source_verb_info(false)),
+        );
+        let (ifaces, net) = descriptor_facts(&granted_d);
+        assert!(ifaces.contains(&llm), "a granted verb lists llm, got {ifaces:?}");
+        assert_eq!(net, "outbound");
+        let (ifaces, net) = descriptor_facts(&ungranted_d);
+        assert!(!ifaces.contains(&llm), "an ungranted verb lists no llm, got {ifaces:?}");
+        assert_eq!(net, "none", "ungranted");
     }
 
     #[test]
@@ -1134,15 +1347,8 @@ mod tests {
         assert_eq!(svc["openapi"], "/openapi.json");
         // The companion feature token is advertised, and unconditionally (the
         // reference host always serves `/openapi.json`).
-        let feats: Vec<&str> = svc["features"]
-            .as_array()
-            .expect("features array")
-            .iter()
-            .filter_map(|f| f.as_str())
-            .collect();
-        assert!(
-            feats.contains(&"openapi-document"),
-            "features must advertise openapi-document, got {feats:?}"
-        );
+        let feats: Vec<&str> =
+            svc["features"].as_array().expect("features array").iter().filter_map(|f| f.as_str()).collect();
+        assert!(feats.contains(&"openapi-document"), "features must advertise openapi-document, got {feats:?}");
     }
 }

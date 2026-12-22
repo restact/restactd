@@ -3,6 +3,7 @@ package root:component;
 world root {
   import rest-act:plugin/types@0.1.0;
   import rest-act:plugin/object@0.1.0;
+  import rest-act:plugin/compose@0.1.0;
   import wasi:cli/environment@0.2.3;
   import wasi:cli/exit@0.2.3;
   import wasi:io/error@0.2.3;
@@ -55,6 +56,11 @@ package rest-act:plugin@0.1.0 {
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
     shape: func() -> object-shape;
+  }
+  interface compose {
+    use types.{payload, invocation-error};
+
+    invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;
   }
 }
 

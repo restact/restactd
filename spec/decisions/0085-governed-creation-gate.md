@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0085 — Governed creation: every new object is under a governing anchor or self-anchoring (`RESTACT_GOVERNED_CREATION`)
 
+Amended by [ADR-0193](0193-startup-seeding.md) (D4): the startup seeder writes as the anonymous principal through the creation gate and the object-binding gate, as any write does.
+
 ## Context
 
 [ADR-0062](0062-prefix-inherited-object-policy.md)'s creation gate (rule 5,
@@ -73,7 +75,7 @@ record removes it.
 non-zero exit; the fail-safe "never half-on" posture of the OIDC partial-config refusal). With
 inheritance off the anchor walk never returns, so *every* create is ungoverned, and since verbs can
 never write `$policy` (ADR-0062 R2), every verb-driven create would refuse — a flag that looks like
-protection and behaves like an outage. The check is at the top of `serve()` (`lib.rs`), never
+protection and behaves like an outage. The check is at the top of `serve()` (`server/serve.rs`), never
 reached on the `RESTACT_WORKER` re-exec path, which resolves the same flag the parent validated.
 
 ### D3 — What verbs can and cannot do under the gate
@@ -144,7 +146,7 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
 ## Not part of this decision
 
 - **No change to manage-tightening** (ADR-0062 Q3, ADR-0064). A first write under a marked anchor
-  that carries `$policy` stays governed by `authorize_governed_policy_write`; carving creation out
+  that carries `$policy` stays governed by `authorize_policy_write`; carving creation out
   would let a write-admitted editor self-anchor a child inside someone's governed tree and break
   revoke-means-revoke (ADR-0062 DECIDE = alpha).
 - **No principal-class gating.** The branch-3 check never inspects the principal; anonymous and
@@ -182,7 +184,7 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   parameter), the boot check (D2), the discovery push (D4), `AppState.governed_creation`, and a
   `governed-creation` entry in the x-restact `feature` enum.
 - Tests are the source of truth: unit tests on the executor in `wasm_exec/data.rs`, HTTP tests in
-  `http_tests.rs` (HS256), and `scripts/governed-creation-test.sh` (both executor backends and the
+  `http_tests.rs` (HS256), and `scripts/cas-test.sh` (both executor backends and the
   boot-interlock refusal).
 
 ## References
@@ -192,6 +194,6 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   [ADR-0031](0031-object-policy-inheritance-accessors.md); [ADR-0013](0013-consistency-and-transactions.md) /
   [ADR-0015](0015-conformance-minimal-core.md); [ADR-0087](0087-secrets-backend-and-mediated-mount.md);
   [ADR-0095](0095-typed-connectors-llm.md).
-- `host/src/wasm_exec/data.rs` (`check_creation_gate`, `nearest_marked_anchor`), `host/src/lib.rs`
+- `host/src/wasm_exec/data.rs` (`check_creation_gate`, `nearest_marked_anchor`), `host/src/server/serve.rs`
   (the D2 boot check), `host/src/discovery.rs` (the token), `host/src/wasm_exec/types.rs`
   (`governed_creation_from_env`).

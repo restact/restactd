@@ -1,5 +1,5 @@
 {
-  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason.",
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/js/restact-web.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason. A row's value_params and value_return name the parameters and the return the runners carry as a typed property value (feature typed-values), and value_fields names the query-row members that do; both stubs must type those with the tier's value_types alias, never string. Positions absent from these lists (a query predicate value, a cursor, compose and publish text, verb input) are strings. The web list names the web-platform globals the JS runner provides (sdk/js/restact-web.d.ts): those examples/js-runner/src/web/mod.rs registers, self, and the engine's own (the engine list); each must be in the runner's PINNED_GLOBALS.",
   "version": 1,
   "functions": {
     "host.log": {
@@ -50,29 +50,46 @@
       "js": "caller.actor",
       "py": "caller.actor"
     },
+    "identity.subject-kind": {
+      "js": "caller.subjectKind",
+      "py": "caller.subject_kind"
+    },
     "object.path": {
       "js": "obj.path",
       "py": "obj.path"
     },
     "object.get": {
       "js": "obj.get",
-      "py": "obj.get"
+      "py": "obj.get",
+      "value_return": true
     },
     "object.set": {
       "js": "obj.set",
-      "py": "obj.set"
+      "py": "obj.set",
+      "value_params": ["value"]
     },
     "object.get-at": {
       "js": "obj.getAt",
-      "py": "obj.get_at"
+      "py": "obj.get_at",
+      "value_return": true
     },
     "object.set-at": {
       "js": "obj.setAt",
-      "py": "obj.set_at"
+      "py": "obj.set_at",
+      "value_params": ["value"]
     },
     "object.set-at-if": {
       "js": "obj.setAtIf",
-      "py": "obj.set_at_if"
+      "py": "obj.set_at_if",
+      "value_params": ["value", "expected"]
+    },
+    "object.set-subject": {
+      "js": "obj.setSubject",
+      "py": "obj.set_subject"
+    },
+    "object.set-subject-at": {
+      "js": "obj.setSubjectAt",
+      "py": "obj.set_subject_at"
     },
     "object.remove": {
       "js": "obj.remove",
@@ -98,15 +115,82 @@
       "js": "obj.getBytesAt",
       "py": "obj.get_bytes_at"
     },
+    "object.set-bytes": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
+    "object.set-bytes-at": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 227 },
+        "py": { "issue": 227 }
+      }
+    },
     "object.query": {
       "js": "obj.query",
       "py": "obj.query"
+    },
+    "request.method": {
+      "js": "request.method",
+      "py": "request.method"
+    },
+    "request.header": {
+      "js": "request.header",
+      "py": "request.header"
+    },
+    "response.set-status": {
+      "js": "response.setStatus",
+      "py": "response.set_status"
+    },
+    "response.set-header": {
+      "js": "response.setHeader",
+      "py": "response.set_header"
+    },
+    "response.set-content-type": {
+      "js": "response.setContentType",
+      "py": "response.set_content_type"
     }
   },
+  "value_types": {
+    "js": "RestactValue",
+    "py": "PropertyValue"
+  },
+  "value_fields": [
+    { "js": "RestactQueryRow.properties", "py": "QueryRow.properties" },
+    { "js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value" }
+  ],
   "extras": {
     "js": [
-      "console.log"
+      "console.debug",
+      "console.error",
+      "console.info",
+      "console.log",
+      "console.warn"
     ],
     "py": []
+  },
+  "web": {
+    "js": [
+      "DOMException",
+      "TextDecoder",
+      "TextEncoder",
+      "URL",
+      "URLSearchParams",
+      "atob",
+      "btoa",
+      "crypto",
+      "navigator",
+      "performance",
+      "queueMicrotask",
+      "reportError",
+      "self",
+      "structuredClone"
+    ],
+    "engine": ["DOMException", "atob", "btoa", "performance", "queueMicrotask"]
   }
 }

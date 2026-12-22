@@ -3,8 +3,8 @@
 #
 # The full history (788 commits, 2026-10-14) has 7 findings, all deliberate test fixtures:
 # fake HS256 secrets in host/tests/adr0100_guestlog_accesslog.rs, a JWT-shaped sentinel in
-# host/src/spans_tests.rs, and test JWTs whose signing keys were discarded (host/src/oidc.rs,
-# host/src/delegation_client_subject_tests.rs). The pre-commit hook scans only staged changes, so
+# host/src/tests/spans_tests.rs, and test JWTs whose signing keys were discarded (host/src/oidc.rs,
+# host/src/tests/delegation_client_subject_tests.rs). The pre-commit hook scans only staged changes, so
 # they do not block commits. Add entries only for a reviewed false positive, and prefer an
 # inline `gitleaks:allow` or a .gitleaksignore fingerprint over a path-wide allowlist here.
 

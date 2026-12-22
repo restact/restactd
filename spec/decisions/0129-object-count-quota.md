@@ -9,6 +9,10 @@ summary: >-
 ---
 # ADR-0129 — Per-principal object-count quota (restact#391)
 
+Amended by [ADR-0152](0152-residency-storage-quota.md): the per-owner tally gains a bytes dimension.
+
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): a deploy never creates an object, so the "auto-create at deploy" creation site and D4's deploy case no longer apply.
+
 Accepted 2026-10-27. Driven by restact#391. The scope: an
 object count, one environment variable, checked when an object is created, shipped before the
 open-source release; the byte ledger (restact#183) comes after the release. The design decisions:
@@ -319,7 +323,7 @@ on a host without one, object creation stays unbounded (R8).
   `restact-host-config-deploy` (`SKILL.md`, `references/config-cheatsheet.md`,
   `references/docker-postgres.md`) for the variable and its default. Then `make plugins-sync` and
   `make plugins-check`.
-- **Downstream.** stackumi sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
+- **Downstream.** An embedder sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
 
 ## Testing
 

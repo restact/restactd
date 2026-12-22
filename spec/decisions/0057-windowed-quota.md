@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0057 — Windowed per-tenant quota (`RESTACT_QUOTA_WINDOW_SECS`)
 
+Amended by [ADR-0152](0152-residency-storage-quota.md): `RESTACT_QUOTA_STORAGE_BYTES` is now a durable per-owner cap on bytes held, not a write meter.
+
 Numbered 0057 alongside the unrelated [ADR-0114](0114-presentation-verbs-normative.md) (presentation verbs, formerly also numbered 0057); a bare "ADR-0057" in code and docs means this record.
 
 ## Context

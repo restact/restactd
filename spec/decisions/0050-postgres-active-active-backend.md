@@ -6,6 +6,18 @@ summary: >-
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
+Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
+
+Amended by [ADR-0016](0016-persistence-content-addressed-store.md) (2026-11-21 amendment): the reconcile also re-reads the code of each fenced record.
+
+Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
+Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
+Amended by [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md) (2026-11-24): the `put_attrs_batch` contract is all or nothing on any error it returns, on every store; atomic across a crash only where the backend says so (PostgreSQL's transaction does, the filesystem store does not).
+
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's gap reflects only events after the topic's last deletion (no gap carries `missed` since ADR-0169).
+
 
 ## Context
 
@@ -69,7 +81,7 @@ then runs the whole write set in **one transaction**.
 
 Idempotency single-flight, async operations, and quota tallies. Default impl = today's `BoundedMap`s
 + `Quotas` HashMap; PG impl = rows. Kept separate from `Coordinator` for clarity; the two always
-co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `lib.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
+co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `boot.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
 
 The `EventBus` is **extended, not replaced**: a `with_transport(Arc<dyn Coordinator>)` hook and a
 `publish_local(ev)` entry point. SSE rings, broadcast, tap, and capture mode are untouched — the PG
@@ -96,7 +108,7 @@ compat (e.g. `de_string_or_vec`) is preserved verbatim.
 | Events | `INSERT … RETURNING seq` (bigserial = cluster-wide id) + `NOTIFY restact_events '<seq>'` (a tiny pointer, dodging the ~8 KB NOTIFY cap); every node `LISTEN`s, `SELECT`s the row, and `publish_local`s it — SSE + subscription loops work unchanged on top |
 | Schedules | a **due-based CAS** `UPDATE registrations SET last_fired_unix=now WHERE id=$id AND last_fired_unix + interval <= now RETURNING last_fired_unix` — the winner is whichever node's UPDATE still finds the DB row due (NOT a per-node `prev`, which goes stale), so exactly one node fires per interval AND any node fails over if the usual one dies. Updates only the denormalized column (no per-fire jsonb rewrite; `registrations()` reads the column). A `NOTIFY restact_registrations` + per-node reconcile loop keeps every node's live set current, so a schedule registered on one node is known cluster-wide |
 | Subscriptions | advance the subscription's `subscription_cursors` row when it is below the event's seq (`INSERT … ON CONFLICT DO UPDATE … WHERE seq < $2 RETURNING`) — one node fires each (sub, event) once cluster-wide, in seq order; the cursor lives as long as its subscription, so nothing prunes it |
-| Idempotency | a single-statement claim-or-read CTE (`INSERT … ON CONFLICT DO NOTHING` + a co-selected current state); fails **closed** (→ 409) on a DB error so a blip can't double-execute a side effect; `UPDATE` on done, conditional `DELETE` on failure (matches the RAII `IdemClaim` drop) |
+| Idempotency | a single-statement claim-or-read CTE (`INSERT … ON CONFLICT DO NOTHING` + a co-selected current state); fails **closed** (→ 503) on a DB error so a blip can't double-execute a side effect; `UPDATE` on done, conditional `DELETE` on failure (matches the RAII `IdemClaim` drop) |
 | Async ops | rows; owner-scoped `WHERE`; `op_settle … WHERE NOT cancelled` so a cross-node cancel wins a race |
 | Quota | `INSERT … ON CONFLICT (tenant) DO UPDATE SET fuel=fuel+$, calls=calls+1 RETURNING` |
 
@@ -139,13 +151,15 @@ connection is held separately from the query pool.
   stall a hot key cluster-wide; the pool `acquire_timeout` + a `run_blocking` recv deadline back it.
 - **Per-seam DB-error degradation policy.** On a DB error each seam fails in the safer direction for
   its risk: `claim_subscription_fire` fails **closed** (skip — a missed delivery beats a duplicate
-  side effect); `idem_claim` fails **closed** (→ `InProgress`, so the HTTP layer 409s and the client
-  retries: a transient blip during a double-submit must not let BOTH
+  side effect); `idem_claim` fails **closed** (→ `Unavailable`, so the HTTP layer answers `503` `unavailable` with
+  `Retry-After: 1` and the client retries: a transient blip during a double-submit must not let BOTH
   side-effecting actions run, so a refusal beats a double-execute); `op_create` is fail-closed
   (`Saturated`). Quota is the sole fail-**open** seam — the cumulative cap is a soft circuit breaker,
   so a blip opens it (logged `restact.pg.quota read_failed fail_open=true`) rather than blocking
-  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (one
-  `INSERT … WHERE count(owner) < cap`), so one tenant can't starve the cluster.
+  everyone. The async-op in-flight cap is **per-tenant** and enforced atomically (a per-owner
+  `pg_advisory_xact_lock` serializes one owner's creates, then one
+  `INSERT … WHERE count(owner) < cap` that also evicts the owner's settled operations past the newest
+  `MAX_OPERATIONS`), so one tenant can't starve the cluster and an owner's listing is complete.
 - **Write concurrency is bounded by the lock pool.** Each in-flight object write holds one
   `lock_pool` connection for its critical section, so the per-node concurrent-write ceiling is the
   lock-pool size (`RESTACT_PG_LOCK_POOL_SIZE`, default 16) — tune it (and `RESTACT_PG_POOL_SIZE`)
@@ -210,7 +224,8 @@ driver heals on its own (sqlx's `try_recv` reports it as `Ok(None)`; `recv` woul
 every `RESTACT_PG_RESYNC_INTERVAL_SECS` (default 60, 1 to 86400; anything else, `0` included, is
 refused at startup, there is no off switch). A tick reads the deployments table once, plus one
 indexed single-row read per in-memory entry the table lacks, plus the code blob of a record whose
-code changed since the node indexed it. It also heals a failed `pg_notify` or a failed
+code changed since the node indexed it or whose entry is fenced because its code could not be read
+(ADR-0016, 2026-11-21 amendment). It also heals a failed `pg_notify` or a failed
 single-route reload.
 
 Rules that make a reconcile safe:
@@ -224,7 +239,11 @@ Rules that make a reconcile safe:
   reconcile holding it can have read the store before the removal; so a read older than the removal
   cannot re-add the verb. With the lock free no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
   operator reset holds the lock across the registry clear and the store wipe, so no reconcile
-  interleaves between them, and the clear records no tombstones.
+  interleaves between them, and the clear records no tombstones. *Amended 2026-11-07 (restact#1177,
+  approved by Nathan):* a management write inside its cluster-locked section refreshes its own held
+  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended), so "no reconcile
+  interleaves" has one PostgreSQL exception: such a write can land between the reset's registry clear
+  and its store wipe. The next resync heals that window.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.
@@ -279,7 +298,7 @@ prune-based bound above left the log unbounded between ticks. The rule now:
   folding the overflow raises a floor that gaps every resume below it, which can only be a false
   gap, never silence.
 - Replay signals a `gap` when the rows a cursor needs were trimmed, when a node catches up below the
-  trim point, and when a replay query fails (`missed` is then omitted, the count being unknown). The
+  trim point, and when a replay query fails (no gap carries `missed`, the replay gap included: see ADR-0169 "A lag gap carries no count", accepted 2026-11-18). The
   gap reaches a subscriber even when the topic's object was deleted or became unreadable.
 - `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
   `subscription_cursors`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then
@@ -300,6 +319,31 @@ subscription, bounded by `RESTACT_MAX_SUBSCRIPTIONS`, and nothing prunes it. Mig
 connected, so a node attempts only events published after it connected and a restart delivers nothing
 published before it. Cross-node replay (`Last-Event-ID`, first-subscribe replay) still comes from
 `event_log`. Delivery is live-only on every backend. Mem and Fs are unchanged.
+
+**Amendment (2026-12-21, restactd#2230): a claim that could not be made is not one in flight.**
+`409` `request-in-flight` tells a client that another run holds its key or delivery and will run at most
+once, so a node answers it only when it knows that. A failed statement or an exhausted race in
+`idem_claim` and `webhook_claim`, and a webhook start that fails or finds its row gone, answer
+`Unavailable`: `503` `unavailable` with `Retry-After: 1`, and nothing runs. A row still pending under
+another holder stays `InFlight`. A failed random source, or a replay-log write fault on a filesystem
+host, is the same `Unavailable`, not a full guard. After a failed claim statement the node deletes, by its
+fresh holder token, any pending row the statement left: best effort, and it can name no other holder's row.
+
+A pending idempotency row has no lease, and no request holds one left by a node that stopped, a failed
+commit or release, or a claim whose reply was lost after it committed. So a pending row older than any
+live request can hold it is an unknown outcome: `409` `conflict` with no `Retry-After`, and the claim
+does not grant the key again. Its detail says that no outcome was recorded and that the first request may
+still be running, not that it was lost, which the reading node cannot know. The bound is the webhook lease (95 s at the defaults), plus
+`RESTACT_REQUEST_TIMEOUT_MS` rounded up to a second for the wait for a wasm permit (the default 60 s
+stands in when the timeout is off), plus 30 s: 185 s at the defaults. The database clock stamps the row
+and measures its age. A `respond-async` start commits its key once the run is spawned, so a long run
+holds no pending row. The bound is an estimate: a request queued longer on a host with no timeout, or a
+run that outlasts it, reads as unknown, which runs nothing twice, and its late commit still stores the
+result for later repeats. The node that reads the row applies its own settings, so nodes should share
+them. The prune removes a pending row only once it is older than both `RESTACT_PG_RETENTION_SECS` and this
+bound (the pruning node's), so a retention shorter than a run does not free the key of a run inside the bound. A
+settled row goes on retention alone. Once a row is gone the key is new. Commit and release therefore need
+no holder token: a live request's row is not pruned.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

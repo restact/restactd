@@ -1,0 +1,20 @@
+[package]
+name = "wasm-runner-object-get"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Test-only verb for the wasm-runner harness: imports the object interface and calls only get"
+
+[dependencies]
+# Bindings come straight from the superset world, which the SDK has no feature for.
+wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

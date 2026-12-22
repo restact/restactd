@@ -19,20 +19,16 @@ pub(crate) trait ProblemExt {
 
 impl ProblemExt for Problem {
     fn into_tool_error(self) -> CallToolResult {
-        let bound = self.status == Some(403)
-            && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
+        let bound = self.status == Some(403) && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
         let line = if bound {
-            // ADR-0109: the session's delegated permission, not the user's, refused this.
+            // ADR-0109: a delegation refused this; the host's detail says which one (#270).
             let detail = self.detail.as_deref().unwrap_or("");
-            let suffix = if detail.is_empty() {
-                String::new()
+            let head = "REST:ACT problem: delegation-bound (HTTP 403): a delegation refused this call";
+            if detail.is_empty() {
+                format!("{head} (the host gave no detail).")
             } else {
-                format!(" Host detail: {detail}")
-            };
-            format!(
-                "REST:ACT problem: delegation-bound (HTTP 403): the permission this session \
-                 acts under does not allow this; ask the user.{suffix}"
-            )
+                format!("{head}; the host's detail says which one. Host detail: {detail}")
+            }
         } else {
             format!("REST:ACT problem: {}", self.summary())
         };
@@ -58,16 +54,10 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         assert_eq!(result.structured_content, Some(raw));
         let has_code_line = result.content.iter().any(|block| match block {
-            ContentBlock::Text(text) => {
-                text.text.contains("cpu-budget") && text.text.contains("429")
-            }
+            ContentBlock::Text(text) => text.text.contains("cpu-budget") && text.text.contains("429"),
             _ => false,
         });
-        assert!(
-            has_code_line,
-            "expected a content line naming the code and status, got {:?}",
-            result.content
-        );
+        assert!(has_code_line, "expected a content line naming the code and status, got {:?}", result.content);
     }
 
     fn bound_problem(status: u16, detail: Option<&str>) -> CallToolResult {
@@ -75,39 +65,46 @@ mod tests {
         if let Some(d) = detail {
             body["detail"] = json!(d);
         }
-        Problem::from_http(
-            status,
-            Some("application/problem+json"),
-            body.to_string().as_bytes(),
-        )
-        .into_tool_error()
+        Problem::from_http(status, Some("application/problem+json"), body.to_string().as_bytes()).into_tool_error()
     }
 
     fn first_text(result: &CallToolResult) -> String {
-        result
-            .content
-            .first()
-            .and_then(|b| b.as_text())
-            .map(|t| t.text.clone())
-            .unwrap_or_default()
+        result.content.first().and_then(|b| b.as_text()).map(|t| t.text.clone()).unwrap_or_default()
     }
+
+    const BOUND_PREFIX: &str = "REST:ACT problem: delegation-bound (HTTP 403): \
+         a delegation refused this call";
 
     #[test]
     fn delegation_wording_needs_the_403_status() {
         let line = first_text(&bound_problem(409, Some("x")));
-        assert!(!line.contains("ask the user"), "{line}");
+        assert!(!line.contains("a delegation refused this call"), "{line}");
         let line = first_text(&bound_problem(403, Some("x")));
-        assert!(line.contains("ask the user"), "{line}");
+        assert!(line.contains("a delegation refused this call"), "{line}");
+    }
+
+    #[test]
+    fn delegation_wording_is_neutral_and_never_says_ask_the_user() {
+        for detail in [Some("grant is read-only"), None, Some("")] {
+            let line = first_text(&bound_problem(403, detail));
+            assert!(!line.to_lowercase().contains("ask the user"), "{line}");
+            assert!(!line.contains("the permission this session"), "{line}");
+        }
     }
 
     #[test]
     fn delegation_wording_appends_the_host_detail_and_omits_an_empty_one() {
         let line = first_text(&bound_problem(403, Some("grant is read-only")));
-        assert!(line.ends_with("Host detail: grant is read-only"), "{line}");
+        assert_eq!(
+            line,
+            format!(
+                "{BOUND_PREFIX}; the host's detail says which one. \
+                 Host detail: grant is read-only"
+            )
+        );
         for none in [None, Some("")] {
             let line = first_text(&bound_problem(403, none));
-            assert!(line.contains("ask the user"), "{line}");
-            assert!(!line.contains("Host detail"), "{line}");
+            assert_eq!(line, format!("{BOUND_PREFIX} (the host gave no detail)."));
         }
     }
 }

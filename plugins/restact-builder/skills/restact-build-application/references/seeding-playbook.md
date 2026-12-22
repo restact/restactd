@@ -37,7 +37,7 @@ anonymous may write — but seed with a token anyway so the app is portable to a
 
 ### 2. Create objects owner-first
 
-`PUT /v1/<path>` each object, all owned by the seeding principal:
+`PUT /act/<path>` each object, all owned by the seeding principal:
 
 1. Prototype/collection roots (`app`, `app/widget`) and system objects (`system`, `registry`).
 2. Every concrete per-object noun the app needs.
@@ -47,13 +47,13 @@ object owns it (`$owner`) and only the owner may write its *undeclared* properti
 
 ### 3. Bind verbs
 
-`POST /v1/modules?verb=<obj>:<verb>&kind=function|action[&lang=...][&calls=...][&runs_as=owner][&exec=public]`.
+`POST /act/modules?verb=<obj>:<verb>&kind=function|action[&lang=...][&calls=...][&runs_as=owner][&exec=public]`.
 
 **A new verb is born owner-only** (ADR-0108, discovery feature `verb-private-default`): `read`,
 `execute` and `write` all start as `owner`, the seeding principal. A seed that deploys with no
 `exec` leaves every non-admin user with `403` on an auth host. Pass `exec=public` on each verb the
 app's users must call (it sets `execute` only), and choose per verb — admin-only verbs omit it.
-Finer grants: `PUT /v1/<obj>:<verb>/policy`. An owner re-deploy keeps the verb's policy, so
+Finer grants: `PUT /act/<obj>:<verb>/policy`. An owner re-deploy keeps the verb's policy, so
 re-running the seed does not reset it. Older hosts (no token) were public-execute and ignore the
 choice.
 
@@ -61,21 +61,22 @@ choice.
   via the ancestor walk; a **more-specific definition** (`app/widget:view`, `app/widget/1001:view`)
   overrides it by depth. This is the core inheritance idea — one deployment serves a whole subtree.
 - A **composing verb** must declare every call edge (`&calls=system:log`); an undeclared edge is
-  `403` at invoke. A `function` may only call functions.
+  `403` at invoke. A `function` may only call functions. Each edge's kind is recorded when the caller
+  is deployed, so redeploy callers after a callee changes kind.
 - A **`runs_as=owner`** verb executes with its owner's authority (setuid-style) — for a curated
   mutation any caller may trigger but only the owner's authority may perform.
 
 ### 4. Set property ACLs + object `$policy` — after the verbs exist
 
-A declared property's ACL lives on its **carrier verb**: `PUT /v1/<obj>:<verb>/props` with a JSON
-array of `{name, acl:{read:[...], write:[...]}, ...}`. Matchers are the canonical vocabulary
+A declared property's ACL lives on its **carrier verb**: `PUT /act/<obj>:<verb>/props` with a JSON
+object `{"dataProperties": [{name, acl:{read:[...], write:[...]}, ...}]}` (a bare array is `400`). Matchers are the canonical vocabulary
 (`public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:k=v`, and per-instance `prop:<name>`).
 An object baseline `$policy` (`{read,write,delete}`) is written on the data plane; **a `$policy`
 dimension write REPLACES that dimension's list**, so include every matcher you still want.
 
 ### 5. Register schedules/subscriptions + role config last
 
-`POST /v1/schedules` (interval → target action) and `POST /v1/subscriptions` (topic+event →
+`POST /act/schedules` (interval → target action) and `POST /act/subscriptions` (topic+event →
 target action). Both are owner-scoped and capped per tenant.
 A subscription's topic object must already exist and be readable by the registering principal
 (else `404`; ADR-0110), so create the topic objects first.
@@ -84,7 +85,7 @@ A subscription's topic object must already exist and be readable by the register
 
 - **Objects/verbs/props** — `PUT`/`POST` are naturally convergent (a re-`PUT` overwrites).
 - **Registrations** — `POST` creates a *new* one each time, so **delete this principal's existing
-  registrations by id first** (enumerate via `GET /v1/schedules` / `GET /v1/subscriptions`), then
+  registrations by id first** (enumerate via `GET /act/schedules` / `GET /act/subscriptions`), then
   re-create. Otherwise a re-seed multiplies them and hits the per-tenant cap.
 - **Monotonic counters** — an allocator's `next` must never roll backward: read the live value and
   keep `max(live, seed)`, or a re-seed reissues ids for objects that still exist.
@@ -93,9 +94,9 @@ A subscription's topic object must already exist and be readable by the register
 
 `RESTACT_ADMIN_RESET=<matcher>` enables `POST /admin/reset`. A clean rebuild: probe discovery for
 the `admin-reset` token → `POST /admin/reset` as an admitted principal (wipes ALL tenant state,
-re-runs the startup bootstrap — restart-over-fresh-data-dir equivalence, though the event `seq`
+re-runs the startup wiring and `RESTACT_SEED_DIRS` seeding — restart-over-fresh-data-dir equivalence, though the event `seq`
 survives for SSE cursors; it answers `409 conflict` while a checkpoint runs, so retry) → re-run the idempotent seed. Without the feature, the seed's own
-idempotency is the reset; groom prior-session strays with individual `DELETE`s.
+idempotency is the reset; groom prior-session strays with individual `DELETE`s. On PostgreSQL the reset is not atomic across nodes: stop the other nodes and have no management writes in flight, reset on one, then restart them.
 
 Treat the seed script + its object-data file as the app's **restorable checkpoint**. Stamp the
 data file with a format version and have the seed refuse a stale/foreign file (the

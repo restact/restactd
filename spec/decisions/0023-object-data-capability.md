@@ -13,9 +13,9 @@ A verb could only `log` and (gated) `compose`. It could not read or write the da
 bound to. That makes verbs pure input-to-output functions and omits the property that makes REST:ACT
 more than a FaaS gateway: code that **acts on server-side data** — its own object (`this`), and
 ultimately its ancestors and other ACL-permitted paths. This is the "world" / object-graph capability
-tier anticipated in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §6 and
+tier anticipated in [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §6 and
 [ADR-0009](0009-layered-capability-interfaces.md), reserved by name in the
-[capability-interfaces registry](https://github.com/stackumi/restact-specs/blob/main/registries/capability-interfaces.md). It reuses the property model
+[capability-interfaces registry](https://github.com/restact/restact/blob/main/registries/capability-interfaces.md). It reuses the property model
 of [ADR-0020](0020-declared-data-properties.md) (scope `instance`/`shared`, write-once `final`,
 per-property ACLs). Every verb is a component ([ADR-0024](0024-js-scripting-embed-interpret.md)), so the
 capability is exposed through WIT.
@@ -106,6 +106,20 @@ cover verbs that render or transform their object's data and read inherited or s
 - **Rendered HTML.** `render-html` allow-lists link/image URL schemes (dangerous schemes → `#`);
   `produces:text/html` responses carry `X-Content-Type-Options: nosniff` and a strict
   `Content-Security-Policy`.
+  Amended 2026-11-04 (#977): every verb response carries `nosniff` and the strict CSP, whatever its
+  type. A script-capable type other than `text/html` (SVG, XHTML, XML, `+xml`, `text/xsl`), and any
+  value that is not a single media type, is served as `Content-Disposition: attachment`. A verb's
+  `text/html` stays inline under the CSP; a blob's `text/html` is an attachment. Deploy refuses a
+  `produces` that is not a single ASCII media type (`400 invalid-input`).
+  Amended 2026-11-04 (#1034): the CSP ends in `frame-ancestors 'self'`, which does not fall back to
+  `default-src`. Only a page on the host's own origin (such as the built-in docs page) may frame a verb
+  response or a blob; every other origin is refused. A cross-origin client shows rendered HTML
+  through a `srcdoc` or `blob:` frame (ADR-0091), which response headers do not reach.
+  Amended 2026-11-09 (#1016): the CSP ends in a bare `sandbox`. The response gets an opaque origin (no
+  same-origin storage or cookies) and a `<meta http-equiv="refresh">` can no longer navigate the reader.
+  The sandbox also blocks popups (`target="_blank"`), page-started downloads and media autoplay.
+  Remote `img-src` and CSS `url()` stay open, so a separate origin for verb HTML remains the full answer
+  to exfiltration. Same-context links, and the docs page's sandboxed frame, are unaffected.
 
 ### Object ownership + reserved fields
 
@@ -136,7 +150,7 @@ Driven by restact#583. The direction: a caller who may not read an object is ans
 object were absent, at HTTP and inside verbs. The wording: a non-reader gets whatever an absent
 object at that same path would get. The standard text is the draft's §Representations subsection
 "Refusing a caller who may not read" (`{#non-reader}`) in
-[stackumi/restact-specs#23](https://github.com/stackumi/restact-specs/pull/23), a standard change
+[restact/restact#23](https://github.com/restact/restact/pull/23), a standard change
 that merges only with the maintainer's approval. It amends this ADR's write-ACL denial answer
 (`forbidden`, Decision above), the data-plane `DELETE` answer that rests on it, and the
 ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a coupled binding mode.

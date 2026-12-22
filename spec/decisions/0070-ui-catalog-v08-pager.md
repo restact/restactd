@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0070 — UI catalog v0.8: windowed emission — the `pager`/`pagerNav` affordances
 
-Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md);
+Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md);
 this record keeps the design choices.
 
 ## Context

@@ -1,0 +1,17 @@
+ignore-dev-dependencies = true
+
+# Apache-first: its option is satisfied by a copy of the licence, the MIT option needs a copyright line.
+prefer = ["Apache-2.0"]
+fallback-ok = ["Apache-2.0"]
+
+[[notice]]
+crate = "rquickjs-sys"
+path = "vendor/wasi-libc/NOTICE.md"
+carry = false
+evidence = "js-runner builds for wasm32-wasip2 against the pinned WASI SDK; that libc.a is not linked"
+
+[rquickjs-sys.clarify]
+license = "MIT"
+[[rquickjs-sys.clarify.files]]
+path = "quickjs/LICENSE"
+checksum = "135e38647084a88707ac3cf43e1a33009b284523b4ed1a7c3ffe7751fc6d13b4"

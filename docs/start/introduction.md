@@ -1,64 +1,73 @@
 # Introduction
 
-restactd is the reference server for REST:ACT, a protocol that lets HTTP clients upload small sandboxed programs, called verbs, and call them at a URL. This page says what restactd is, how its model fits in your head, and what ships in the repository.
+Your book club keeps a list of books on its website. Every month someone asks,
+“Which books have 300 pages or fewer?” A member can write a filter or describe
+the rule to an AI agent, review its draft and publish it on the club’s site.
+Now the next person can open a link to get a shortlist.
 
-## What restactd is
+That’s the idea behind a **mutable web**. The people who use a site can change
+what it does for the next visitor. The inspiration comes from LambdaMOO, an
+online world where people could build a room and program the objects in it.
+[REST:ACT](https://github.com/restact/restact/blob/main/concepts.md) brings that
+idea to HTTP.
 
-A REST API fixes its behavior when you deploy the server. If a client needs a new calculation, a new view of the data or a new side effect, someone changes the server and releases it.
+## What changes on the site?
 
-restactd moves that step to run time. A client uploads a verb, a small program that runs inside a WebAssembly sandbox, and then calls it like any other resource. The verb can read and write the data of the object it is attached to, call other verbs, and nothing else unless the server grants it.
+The library is an **object**. It has a URL and stores a list of books. The
+filter is a **verb**, a small program attached to that object. A member with
+permission can upload the verb while the server is running.
 
-restactd is not a general function-as-a-service platform, a container runtime or a database. It stores object data so verbs have something to act on, but it is meant to sit next to your data, not replace it. It also does not run arbitrary processes: a verb is a WebAssembly component, or JavaScript or Python source that a trusted runner component interprets inside the same sandbox.
-
-It is built for two kinds of reader. If you build an API and want clients (including AI agents) to add behavior without a server release, restactd is the server to try. If you implement or evaluate the protocol, restactd is the host the [conformance suite](../reference/conformance.md) is developed against.
-
-## The model in 30 seconds
-
-Every request names an object path and, optionally, a verb after a colon:
-
-```http
-GET  /v1/greeter:hello?input=Ada    # a function: safe to cache, cannot change state
-POST /v1/pages/home:visit           # an action: may change state
-GET  /v1/pages/home                 # no verb: the data stored on the object
-```
-
-- Object path. `pages/home` names an object. Its data is a set of named properties, each holding a JSON value, which you read and write with `GET` and `PUT`.
-- Verb. `:visit` after the path names a verb attached to that object, or to a pattern such as `pages/{id}` that covers many objects.
-- Function or action. A function is called with `GET`, may be cached, and the host refuses any write it attempts. An action is called with `POST` and may write.
-- Sandbox. Each call runs under a fuel (compute) limit, a time limit and a memory limit. A verb that loops forever is stopped with `429`, not left running.
-- Capabilities. A verb sees only the host interfaces it was granted: logging by default, and object data, composition and similar interfaces when the deployment asks for them.
-- Run as the caller. A verb acts with the authority of whoever called it. It cannot read or write anything the caller could not.
-
-[The model in one page](../concepts/overview.md) expands each of these.
-
-## Three ways to write a verb
-
-| Language | How it runs | Toolchain you need |
-|---|---|---|
-| JavaScript | Stored as source and interpreted by a shared QuickJS runner component | None beyond the server |
-| Python | Stored as source and interpreted by a shared runner built on the monty interpreter | None beyond the server |
-| Rust (or any language that emits a WASI 0.2 component) | Compiled to a WebAssembly component and uploaded as a binary | A compiler for your language |
-
-All three run under the same limits and reach the same capabilities. [Language tiers](../concepts/language-tiers.md) compares them, and the guides cover [JavaScript](../guides/javascript.md), [Python](../guides/python.md) and [Rust](../guides/rust.md).
-
-## What is in the repository
-
-| Path | What it is |
+| Request | What the club gets |
 |---|---|
-| `host/` | The restactd server: HTTP surface, sandbox executor, object store and authentication. |
-| `cli/` | The `restact` client. Its `restact mcp` subcommand is the bridge that serves a host's verbs as MCP tools for AI agents. See [Use restactd from AI agents](../guides/ai-agents.md). |
-| `sdk/rust/` | `restact-sdk`, a Rust crate for writing compiled verbs. |
-| `conformance/` | A black-box test suite that runs against any compliant server. See [Conformance suite](../reference/conformance.md). |
-| `examples/` | Example verbs in Rust, plus the JavaScript and Python runners. |
-| `wit/` | The WebAssembly interface definitions verbs compile against. See [WIT interfaces](../reference/wit.md). |
-| `plugins/` | Skills that teach coding agents to use REST:ACT. |
+| `GET /act/library` | The library’s data, including its `books` array. |
+| `GET /act/library:shortlist?input=300` | The titles of books with 300 pages or fewer. |
+| `POST /act/library:pick` | A way to record the club’s choice. |
 
-## Project status
+The club picks *Foundation* and decides to leave its last pick off the next
+shortlist. A member [updates the filter](quickstart.md#change-the-rule-at-the-same-url)
+once. Everyone’s bookmarks still work, and an
+[agent can call the same function as a tool](../guides/agent-walkthrough.md#ask-an-agent-for-the-shortlist).
+Each call checks the current books and the latest pick on the server. Only the
+matching titles come back, so the agent can answer without fetching the whole
+library. See [how the URLs work](../concepts/overview.md).
 
-restactd is pre-1.0, and its HTTP surface may still change. The WebAssembly interface `rest-act:plugin@0.1.0` only grows, so verbs you compile today keep linking.
+## Which server should I use?
 
-The protocol itself is a draft, kept in the [stackumi/restact](https://github.com/stackumi/restact) repository along with the conceptual model and the registries. restactd is one implementation of it. The draft is written as an Internet-Draft and not yet submitted to the IETF.
+**restactd** is the main reference implementation of REST:ACT. It’s a Rust
+server for applications where people can upload code, including enterprise
+systems where customers share a host. You can run it on its own or
+[embed it in a Rust application](../building-applications.md).
 
-## Next
+For a quick project in JavaScript or TypeScript, or to add REST:ACT to an
+existing Hono, Express or Fetch app, see
+[restact-js](https://github.com/restact/restact-js). restactd itself accepts
+[WebAssembly components](../guides/rust.md) and, with the corresponding
+[runners installed](../concepts/language-tiers.md),
+[JavaScript](../guides/javascript.md) and [Python](../guides/python.md) source.
 
-[Install](install.md) restactd, then follow the [Quickstart](quickstart.md) to deploy your first verb in five minutes.
+## What if someone uploads hostile code?
+
+restactd assumes an upload may be malicious. It runs uploaded code in a
+WebAssembly sandbox, restricts the host operations it can use and limits
+compute, time and memory. By default a verb runs with its caller’s permissions.
+Sharing the shortlist with another member gives them no extra access to the
+library. [Try one verb with two callers](../guides/caller-walkthrough.md) to see
+how the same URL can give two people different answers.
+
+The local example has no authentication. Everyone who can reach it shares one
+identity, so keep it on loopback. For a shared deployment, you choose how to
+[authenticate users](../guides/authentication.md), which data they can access,
+how much work each tenant can do and whether to
+[isolate calls in separate processes](../operate/storage.md#pick-an-executor).
+
+restactd is **pre-1.0**. Its interfaces can change and it hasn’t had an
+independent security audit. Review the [security model](../architecture/security-model.md),
+[known limits](../project/limits.md) and [production checklist](../operate/production.md)
+before you accept other people’s code.
+
+## Where to start
+
+- [Install restactd](install.md) and [build the club’s shortlist](quickstart.md).
+- [Build a shared bookmark collection](tutorial.md) with two users, search and a hook that reacts to new links.
+- [Connect an agent](../guides/agent-walkthrough.md) to find and call a verb as an MCP tool.
+- [Explore the repository](../development.md#repository-layout) or [check another server](../reference/conformance.md) against the [protocol drafts](https://github.com/restact/restact).

@@ -4,6 +4,10 @@
 
 use serde_json::{Number, Value};
 
+/// The member name serde_json's `raw_value` machinery reserves: deserializing into `Value` re-parses the string
+/// under it, so no stored value or property name may carry it.
+pub(crate) const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
 /// Largest integer magnitude a property value may carry: 2^53 - 1 (ADR-0136 D2).
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
@@ -20,13 +24,24 @@ fn err<T>(m: &str) -> Result<T, CanonicalError> {
     Err(CanonicalError(m.to_string()))
 }
 
-/// Fold `3.0` to `3` and `-0` to `0`; refuse an integer outside ±(2^53-1) anywhere in the tree and
-/// a top-level `null` (a nested `null` is data).
+/// Fold `3.0` to `3` and `-0` to `0`; refuse an integer outside ±(2^53-1) anywhere in the tree, a
+/// top-level `null` (a nested `null` is data), any string or member name holding U+0000 (#863:
+/// PostgreSQL text/jsonb cannot store it, so no store may), and the member name [`RAW_VALUE_KEY`].
 pub(crate) fn normalize_value(v: Value) -> Result<Value, CanonicalError> {
     if v.is_null() {
         return err("a property value may not be null");
     }
     norm(v, 1)
+}
+
+/// Does any string or member name in `v` hold U+0000? (The same rule `normalize_value` refuses.)
+pub(crate) fn contains_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(contains_nul),
+        Value::Object(o) => o.iter().any(|(k, x)| k.contains('\0') || contains_nul(x)),
+        _ => false,
+    }
 }
 
 /// Deepest nesting a property value may carry. Every store wraps a value in a few more levels of its
@@ -40,9 +55,20 @@ fn norm(v: Value, depth: usize) -> Result<Value, CanonicalError> {
     Ok(match v {
         Value::Number(n) => Value::Number(norm_number(&n)?),
         Value::Array(a) => Value::Array(a.into_iter().map(|x| norm(x, depth + 1)).collect::<Result<_, _>>()?),
-        Value::Object(o) => {
-            Value::Object(o.into_iter().map(|(k, v)| Ok((k, norm(v, depth + 1)?))).collect::<Result<_, CanonicalError>>()?)
-        }
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| {
+                    if k.contains('\0') {
+                        return err("a member name contains U+0000, which is not allowed");
+                    }
+                    if k == RAW_VALUE_KEY {
+                        return err(&format!("reserved member name \"{RAW_VALUE_KEY}\""));
+                    }
+                    Ok((k, norm(v, depth + 1)?))
+                })
+                .collect::<Result<_, CanonicalError>>()?,
+        ),
+        Value::String(s) if s.contains('\0') => return err("a string contains U+0000, which is not allowed"),
         other => other,
     })
 }

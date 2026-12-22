@@ -11,7 +11,7 @@ summary: >-
 [ADR-0098](0098-ui-catalog-v016-slot-fixes.md) (v0.16) fixed slots that already existed. Its D11 kept "new surfaces" for the next version, and named one of them: **a navigation role for linked `table` rows**. Building a book tracker (a table, views, a board and a dashboard) through an in-app agent exposed three gaps the catalog cannot express, plus the queued role problem.
 
 1. **No set-valued field.** The book tracker's tags could only be stored as free text. The catalog has single-valued `select` (one token per cell) and `relation` (a set of *opaque ids*, picked from a column's `choices` and displayed through a verb-emitted string). It has no field whose value is a *set of user-typed tokens that are their own display text*. That is the ordinary "tags" field, and a user needs to add a tag nobody has used before (create-on-type).
-2. **No way for a board to group by a set.** A `board` places each card in exactly one column today: a move commits `{target, field, value}`, and `value` is the whole new field value (the board's "Card moves" paragraph in [`ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md)). A card grouped by a set-valued field belongs in *every* column its set names. Once a card sits in several columns, `value` alone cannot say *which* placement moved, so the commit needs one more member.
+2. **No way for a board to group by a set.** A `board` places each card in exactly one column today: a move commits `{target, field, value}`, and `value` is the whole new field value (the board's "Card moves" paragraph in [`ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md)). A card grouped by a set-valued field belongs in *every* column its set names. Once a card sits in several columns, `value` alone cannot say *which* placement moved, so the commit needs one more member.
 3. **The `board` row names a `cardMove` shape the registry never tabulated.** The `board` row says "per the **`cardMove` shape** below", but the registry carried no such table. The shape was registered only in [ADR-0068](0068-ui-catalog-v07-views-relations-embeds.md) (`{verb*, field*}`). v0.17 touches this contract, so it tabulates the shape.
 4. **Linked surfaces are announced as buttons.**
    - `card.link` names `role="button"` for a surface whose activation *navigates* (the `card` node's `link` row).
@@ -142,7 +142,7 @@ No discovery token is added: everything here is client capability over ordinary 
 
 ## Registry text
 
-The normative text lives in [`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md):
+The normative text lives in [`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md):
 - the `edit` facet's `kind` and `options` rows, "Editing behavior", the `multiselect` editing rules paragraph, and "Commit contract";
 - the `gridColumn` `type` row, the `gridCell` `edit` row, and `dataGrid` old-client degradation and Since;
 - the `cardMove` shape table (editorial, no new member), "Card moves", the `boardColumn` `value` and `boardCard` `target` rows, and `board` old-client degradation and Since;

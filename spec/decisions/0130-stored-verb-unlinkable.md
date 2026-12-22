@@ -109,4 +109,4 @@ is unchanged. The operator line is on stderr only.
 ## References
 
 restact#626, #625, #517; ADR-0116 (D4), ADR-0127; `host/src/wasm_exec.rs`,
-`host/src/wasm_exec/manage.rs`, `host/src/process_exec.rs`, `host/src/verb_unlinkable_tests.rs`.
+`host/src/wasm_exec/manage.rs`, `host/src/process_exec.rs`, `host/src/tests/verb_unlinkable_tests.rs`.

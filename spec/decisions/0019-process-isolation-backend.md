@@ -7,6 +7,10 @@ summary: >-
 ---
 # ADR-0019 — Process-isolation Executor backend
 
+Amended by [ADR-0016](0016-persistence-content-addressed-store.md) (2026-11-21 amendment): a store fault during the worker's restore crosses back as a host-typed field and the parent serves its own answer, not as `InvokeError::Remote`.
+
+Amended by [ADR-0185](0185-commit-grant-before-a-worker-batch.md) (2026-11-24 amendment): the worker's kill deadline moves later, within a cap, when the parent grants the worker's `commit` request before an atomic batch write.
+
 ## Context
 
 [ADR-0018](0018-per-tenant-isolation.md) hardened the in-process runtime and left strong

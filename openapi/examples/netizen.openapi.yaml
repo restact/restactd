@@ -41,10 +41,10 @@ servers:
 
 paths:
   # ---- Bare-path read dispatched to a `get` accessor verb (active property). --
-  # The host MAY serve GET /v1/netizens/{handle} from a defined `get` accessor
+  # The host MAY serve GET /act/netizens/{handle} from a defined `get` accessor
   # rather than from storage. The accessor is a function (cacheable) and
   # composes child accessors to assemble the representation.
-  /v1/netizens/{handle}:get:
+  /act/netizens/{handle}:get:
     parameters:
       - $ref: "#/components/parameters/Handle"
     get:
@@ -84,7 +84,7 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
 
   # ---- A visitor-invokable ACTION that fans out via composition. -------------
-  /v1/netizens/{handle}:poke:
+  /act/netizens/{handle}:poke:
     parameters:
       - $ref: "#/components/parameters/Handle"
     post:
@@ -119,7 +119,7 @@ paths:
   # ---- The owner's lifecycle-hook verb, addressed as an object with -----------
   # ---- properties (code/policy). It is server-invoked (on visit), so it -------
   # ---- has no client invocation operation — only its properties are managed. --
-  /v1/netizens/{handle}:onEnter/code:
+  /act/netizens/{handle}:onEnter/code:
     parameters:
       - $ref: "#/components/parameters/Handle"
     get:
@@ -145,7 +145,7 @@ paths:
         "403": { $ref: "#/components/responses/Problem" }
         "415": { $ref: "#/components/responses/Problem" }
 
-  /v1/netizens/{handle}:onEnter/policy:
+  /act/netizens/{handle}:onEnter/policy:
     parameters:
       - $ref: "#/components/parameters/Handle"
     put:

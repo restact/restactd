@@ -1,0 +1,4 @@
+# Raw runs are folded into results.json; the Node inputs and transpiled components are rebuilt.
+runs/
+node/inputs/
+node/gen/

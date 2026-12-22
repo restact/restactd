@@ -76,6 +76,13 @@ impl ServiceInfo {
     pub fn has_feature(&self, tok: &str) -> bool {
         self.features.iter().any(|f| f == tok)
     }
+
+    /// The request-header names the host lets an HTTP verb declare (`service.httpVerbs.requestHeaders`,
+    /// the ceiling); `None` when the host advertises none, so nothing is known about it.
+    pub fn http_verb_header_ceiling(&self) -> Option<Vec<String>> {
+        let list = self.extra.get("httpVerbs")?.get("requestHeaders")?.as_array()?;
+        Some(list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,6 +91,10 @@ pub struct RouteEntry {
     /// The verb's address, e.g. `docs:summarize` or `moo/room:look` (draft §Addressing).
     pub route: String,
     pub verb: VerbDescriptor,
+    /// Entry members this model does not name, such as the per-route ownership marker a
+    /// caller reads by name.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 // `name`, `binding`, `role`, `capabilities`, `call_graph`, and `source_media_type`
@@ -110,6 +121,36 @@ pub struct VerbDescriptor {
     /// Verb-declared schemas (ADR-0137, feature `verb-schemas`); advisory.
     pub input_schema: Option<Value>,
     pub output_schema: Option<Value>,
+    /// The HTTP shape of a verb declared with `http=true` (ADR-0161 D24); absent otherwise.
+    pub http_verb: Option<HttpVerbDescriptor>,
+}
+
+/// `httpVerb` in a verb's discovery entry: the request headers it declares, the media types it
+/// answers in and its redirect policy.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpVerbDescriptor {
+    #[serde(default)]
+    pub request_headers: Vec<String>,
+    #[serde(default)]
+    pub produces: Vec<String>,
+    pub redirects: Option<String>,
+    /// The signature scheme gating the verb (ADR-0161 D22). Present means only a signed delivery
+    /// reaches it; the secret reference is never in discovery.
+    pub verify: Option<VerifyDescriptor>,
+}
+
+/// `httpVerb.verify` in discovery: the scheme and nothing else of the gate.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VerifyDescriptor {
+    pub scheme: Option<String>,
+}
+
+impl VerbDescriptor {
+    /// True for an HTTP verb a signed delivery alone can reach.
+    pub fn is_verify_gated(&self) -> bool {
+        self.http_verb.as_ref().is_some_and(|h| h.verify.is_some())
+    }
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so
@@ -190,10 +231,7 @@ mod tests {
         assert!(doc.service.has_feature("openapi-document"));
         assert_eq!(
             doc.service.accepted_source_languages,
-            vec![
-                "application/wasm".to_string(),
-                "text/javascript".to_string()
-            ]
+            vec!["application/wasm".to_string(), "text/javascript".to_string()]
         );
         assert!(doc.service.default_capabilities.is_some());
         assert_eq!(doc.verbs.len(), 2);
@@ -202,10 +240,7 @@ mod tests {
         assert_eq!(summarize.route, "docs:summarize");
         assert_eq!(summarize.verb.kind, VerbKind::Function);
         assert_eq!(summarize.verb.produces.as_deref(), Some("text/plain"));
-        assert_eq!(
-            summarize.verb.description.as_deref(),
-            Some("Summarize a doc.")
-        );
+        assert_eq!(summarize.verb.description.as_deref(), Some("Summarize a doc."));
 
         let bulk_import = &doc.verbs[1];
         assert_eq!(bulk_import.route, ":bulkImport");
@@ -249,22 +284,14 @@ mod tests {
 
     #[test]
     fn parses_real_host_discovery_document() {
-        let doc: DiscoveryDoc =
-            serde_json::from_str(REAL_FIXTURE).expect("real discovery doc must parse");
+        let doc: DiscoveryDoc = serde_json::from_str(REAL_FIXTURE).expect("real discovery doc must parse");
 
         assert!(doc.service.has_feature("query-input"));
-        assert!(doc
-            .service
-            .accepted_source_languages
-            .iter()
-            .any(|lang| lang == "text/javascript"));
+        assert!(doc.service.accepted_source_languages.iter().any(|lang| lang == "text/javascript"));
         assert!(!doc.verbs.is_empty());
 
-        let greet = doc
-            .verbs
-            .iter()
-            .find(|entry| entry.route == "demo:greet")
-            .expect("demo:greet route must be present");
+        let greet =
+            doc.verbs.iter().find(|entry| entry.route == "demo:greet").expect("demo:greet route must be present");
         assert_eq!(greet.verb.kind, VerbKind::Function);
     }
 

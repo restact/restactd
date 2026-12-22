@@ -26,15 +26,22 @@ bindings` does it without compiling.
 - **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
   `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
+- **[`obj-probe-wscope-sdk/`](obj-probe-wscope-sdk)** — the write-scope conformance probe on the SDK's `object` feature
+  alone: only `set`, `setat`, `get` and `getat`, so a server without `event` or the gated object functions still takes
+  the upload. `scripts/verb-contract-test.sh` and `scripts/conformance-test.sh` drive it.
+- **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
+  values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
+- **[`http-sdk/`](http-sdk)** — a verb on the SDK's `http` feature (the `plugin-http-handler` world): it imports
+  `request` and `response` and nothing else, and answers `201` with a plain-text body. Deploy it with
+  `http=true&produces=text/plain`; `scripts/http-verbs-test.sh` drives it.
 
 ## Object-data capability
 
 - **[`render-html/`](render-html)** — a pure **function** (`GET /…:renderHTML`) on the
   `plugin-object` world that reads its object's `document` property (Markdown) via the gated
   `object` capability ([ADR-0023](../spec/decisions/0023-object-data-capability.md)) and returns a
-  styled HTML page (`produces=text/html`). The host's `bootstrap_docs` deploys it on `docs` and
-  seeds the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs), so the project's own documentation is rendered live by this verb (see
-  `/docs.html`, which needs `RESTACT_BUILTIN_SITE=1`). Built by `scripts/build-examples.sh`.
+  styled HTML page (`produces=text/html`). `examples/restact-seed.json` deploys it on `docs:renderHTML`, and
+  `docs/restact-seed.json` seeds the docs pages as objects, so the project's own documentation is rendered live by this verb (`GET /act/docs/README:renderHTML`). Built by `scripts/build-examples.sh`.
 - **[`render-pdf/`](render-pdf)** — the same shape as `render-html`, rendering the `document`
   property to a PDF (`application/pdf`) with a small hand-written PDF writer.
 
@@ -54,6 +61,11 @@ bindings` does it without compiling.
 ## Language runners
 
 - **`js-runner/`** — the trusted QuickJS component that interprets uploaded JavaScript
-  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`.
+  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`; hosting notes are in [`js-runner/README.md`](js-runner/README.md).
 - **`py-runner/`** — the trusted monty component that interprets uploaded Python
   ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)); build it with `scripts/build-py-runner.sh`.
+- **`wasm-runner/`** — a pair of trusted components, a compiler and a runner, that let a host without
+  native Wasmtime run an uploaded Wasm verb on Pulley
+  ([ADR-0162](../spec/decisions/0162-wasm-runner-pulley-artifacts.md)); build it with
+  `make build-wasm-runner`. It ships in the runners tarball and restactd does not load it. The
+  contract is [the reference page](../docs/reference/wasm-runner.md).

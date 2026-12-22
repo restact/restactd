@@ -1,6 +1,6 @@
 ---
 name: restact-rust-verb-sdk
-description: 'Author a REST:ACT verb in Rust with the restact-sdk crate. Use when writing a wasm component verb for a restact host — a cdylib depending on restact-sdk, implementing the Verb trait plus one export_verb! line, built with plain `cargo build --target wasm32-wasip2` (no cargo-component). Covers Cargo features mapping to WIT capability worlds (compose, object, event → plugin-compose / plugin-object / plugin-object-event), the log/compose/publish/object/caller helpers, function vs action, the artifact path (target/wasm32-wasip2/release/<crate>.wasm), and the deploy handoff (Content-Type: application/wasm → POST /v1/modules or PUT :verb/code). Prefer this over the raw cargo-component bindings path.'
+description: 'Author a REST:ACT verb in Rust with the restact-sdk crate. Use when writing a wasm component verb for a restact host — a cdylib depending on restact-sdk, implementing the Verb trait plus one export_verb! line, built with plain `cargo build --target wasm32-wasip2` (no cargo-component). Covers Cargo features mapping to WIT capability worlds (compose, object, event → plugin-compose / plugin-object / plugin-object-event), the log/compose/publish/object/caller helpers, function vs action, the artifact path (target/wasm32-wasip2/release/<crate>.wasm), and the deploy handoff (Content-Type: application/wasm → POST /act/modules or PUT :verb/code). Prefer this over the raw cargo-component bindings path.'
 ---
 
 # Authoring a Rust verb with restact-sdk
@@ -28,7 +28,8 @@ line — no hand-managed `bindings` module, and it builds with **plain cargo** (
 
 ## Crate setup
 
-`restact-sdk` is **not on crates.io** — depend on it by `path` (or a rev-pinned git dep):
+This example uses the SDK from a local checkout. Adjust the path to
+`sdk/rust` relative to the verb’s `Cargo.toml`, or pin a Git dependency to a commit.
 
 ```toml
 [package]
@@ -81,7 +82,7 @@ export_verb!(WordCount);   // call EXACTLY once, at the crate root
 - Helpers by feature: `log(level, msg)` always; `compose(verb, input: &[u8]) ->
   Result<Payload, Error>` (feature `compose`); `publish(topic, name, data) ->
   Result<(), Error>` (feature `event`); the `object::{path,get,set,get_at,set_at,set_at_if,remove,remove_at,shape,
-  shape_at,get_bytes,get_bytes_at,query}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim}`
+  shape_at,get_bytes,get_bytes_at,set_bytes,set_bytes_at,set_subject,set_subject_at,query}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim,subject_kind}` (`subject` is pairwise by default, ADR-0173)
   modules (feature `object`).
 
 See `references/sdk-cheatsheet.md` for the full helper list and the three
@@ -106,19 +107,20 @@ Upload the component with `Content-Type: application/wasm`:
 ```sh
 # As a new route (declares kind; add &calls=<callee> for a composing verb):
 curl -X POST --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
-  'localhost:8080/v1/modules?verb=docs:wordCount&kind=function&exec=public'  # -> 201
+  'localhost:8080/act/modules?verb=docs:wordCount&kind=function&exec=public'  # -> 201
 
 # Or replace an existing verb's code in place:
 curl -X PUT -H 'Content-Type: application/wasm' \
   --data-binary @target/wasm32-wasip2/release/my_verb.wasm \
-  'localhost:8080/v1/docs:wordCount/code'                                # -> 204
+  'localhost:8080/act/docs:wordCount/code'                                # -> 204
 ```
 
 A new verb is born owner-only (feature `verb-private-default`, ADR-0108); `&exec=public` lets
 anyone invoke it, so add it for any verb other users must call.
 
 A composing verb must declare every call edge at deploy (`&calls=docs:wordCount`); an
-undeclared edge is `403` at invoke. The `restact-publish-verbs` skill (restact-client
+undeclared edge is `403` at invoke, and each edge's kind is recorded at deploy (redeploy a
+caller after a callee changes kind). The `restact-publish-verbs` skill (restact-client
 plugin, if installed) has a deploy helper; otherwise use raw curl as above.
 
 ## Failure modes

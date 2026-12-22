@@ -56,26 +56,24 @@
       },
       "RestactAsyncAccepted": {
         "properties": {
-          "callId": {
-            "type": "string"
+          "done": {
+            "const": false
           },
-          "estimatedDurationSeconds": {
-            "minimum": 0,
-            "type": "number"
+          "metadata": {
+            "type": "object"
           },
-          "statusUrl": {
-            "format": "uri-reference",
+          "name": {
             "type": "string"
           }
         },
         "required": [
-          "callId",
-          "statusUrl"
+          "name",
+          "done"
         ],
         "type": "object"
       },
       "RestactObjectPolicy": {
-        "description": "An object's effective object-level policy (ADR-0031), returned by GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
+        "description": "An object's effective object-level policy (ADR-0031), returned by GET /act/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
         "properties": {
           "delete": {
             "items": {
@@ -313,7 +311,7 @@
         }
       ]
     },
-    "/v1": {
+    "/act": {
       "get": {
         "operationId": "listObjects",
         "parameters": [
@@ -382,7 +380,7 @@
         "summary": "List the objects that have stored data and are readable by the caller."
       }
     },
-    "/v1/docs/{id}": {
+    "/act/docs/{id}": {
       "delete": {
         "operationId": "deleteDoc",
         "responses": {
@@ -460,8 +458,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "400": {
             "$ref": "#/components/responses/Problem"
@@ -473,7 +474,7 @@
         "summary": "Merge string-valued members (the owner may also set the reserved $policy)."
       }
     },
-    "/v1/docs/{id}:archive": {
+    "/act/docs/{id}:archive": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -502,7 +503,7 @@
         }
       }
     },
-    "/v1/docs/{id}:summarize": {
+    "/act/docs/{id}:summarize": {
       "parameters": [
         {
           "$ref": "#/components/parameters/DocId"
@@ -576,7 +577,7 @@
             "description": "Accepted for asynchronous execution.",
             "headers": {
               "Location": {
-                "description": "URL of the operation resource (mirrors statusUrl).",
+                "description": "URL of the operation resource (the operation named in the body).",
                 "schema": {
                   "format": "uri-reference",
                   "type": "string"
@@ -584,10 +585,10 @@
               }
             }
           },
-          "408": {
+          "429": {
             "$ref": "#/components/responses/Problem"
           },
-          "429": {
+          "504": {
             "$ref": "#/components/responses/Problem"
           }
         },
@@ -633,7 +634,7 @@
         }
       }
     },
-    "/v1/docs/{id}:wordCount": {
+    "/act/docs/{id}:wordCount": {
       "get": {
         "operationId": "wordCount",
         "responses": {

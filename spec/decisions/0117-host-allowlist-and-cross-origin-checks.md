@@ -3,9 +3,9 @@ status: accepted
 amends: [41, 93]
 summary: >-
   Every request's Host must be localhost, 127.0.0.1, [::1] or a name in RESTACT_ALLOWED_HOSTS; a
-  non-loopback bind without that variable refuses to start. Unsafe methods, and every /mcp request,
-  refuse a browser cross-origin request unless its origin is listed in RESTACT_CORS_ALLOW_ORIGIN, or CORS
-  is * and the request needed a preflight.
+  non-loopback bind refuses to start without that variable, or with no authentication unless
+  RESTACT_ALLOW_UNAUTHENTICATED_BIND is set. Unsafe methods and /mcp refuse a browser cross-origin
+  request unless RESTACT_CORS_ALLOW_ORIGIN lists its origin, or CORS is * and it needed a preflight.
 ---
 # ADR-0117 — Host allowlist and cross-origin request checks
 
@@ -19,12 +19,12 @@ refusals reuse `forbidden` (403) and `invalid-input` (400) from the draft's erro
 
 **DNS rebinding.** A page on `attacker.example` re-resolves its own name to `127.0.0.1`. The browser
 now treats requests to the local restactd as same-origin with `attacker.example`: no preflight, no
-CORS check, and the page reads every response. The one thing the server sees that gives it away is the
-`Host` header, `attacker.example:8080`. restactd checked neither `Host` nor `Origin` on the REST plane,
-and `mcp_facet::mount` turned rmcp's own Host check off (`disable_allowed_hosts()`), citing an
-"off-box binds are acknowledged or refused" invariant that is stackumi's, not restact's. The default
-posture (loopback, no auth, anonymous-open) was therefore fully drivable by any web page the developer
-visited: deploy a verb, read every object.
+CORS check, and the page reads every response. The one thing the server sees that gives it away is
+the `Host` header, `attacker.example:8080`. restactd checked neither `Host` nor `Origin` on the REST
+plane, and `mcp_facet::mount` turned rmcp's own Host check off (`disable_allowed_hosts()`), citing
+an "off-box binds are acknowledged or refused" invariant that is a downstream embedder's, not
+restact's. The default posture (loopback, no auth, anonymous-open) was therefore fully drivable by
+any web page the developer visited: deploy a verb, read every object.
 
 **Cross-site request forgery.** ADR-0041 argued there is no CSRF risk because authentication is a
 bearer token the page must attach. That holds for HS256 and OIDC bearers. It does not hold for
@@ -83,15 +83,31 @@ send no `Origin`.
 - Server process only. The `RESTACT_WORKER` path never binds and never checks.
 - The image sets `ENV RESTACT_ALLOWED_HOSTS=localhost`: it binds `0.0.0.0` inside the container and
   answers to loopback names only. `make docker-run`, the image `HEALTHCHECK` and the compose files
-  (reached through published `localhost` ports) keep working unchanged. Reaching the container by any
-  other name gets the D1 `403` until the operator sets the names clients use.
+  keep working unchanged: the compose files and the documented unauthenticated `docker run` publish on `127.0.0.1`
+  (restactd#978), since a bare `-p 8080:8080` publishes on every interface. Reaching the container by
+  any other name gets the D1 `403` until the operator sets the names clients use. That `403` is not
+  access control: a remote caller that sends `Host: localhost` passes, so an unauthenticated container
+  must be published on loopback.
 - This makes the invariant `mcp_facet.rs` cited true for restactd itself.
+- Amended by restactd#998: a non-loopback bind with no authentication configured (no
+  `RESTACT_JWT_SECRET`, no OIDC set, no `RESTACT_TRUSTED_IDENTITY_HEADER`) also refuses to start,
+  unless the operator sets `RESTACT_ALLOW_UNAUTHENTICATED_BIND=1`. The allowlist does not make such a
+  host safe: a non-browser caller writes any `Host` it likes, and the allowlist only stops a page
+  from rebinding a victim's browser to it. The refusal names the three ways to turn authentication
+  on and the switch. It runs at the same two points as the allowlist check: early, when
+  `RESTACT_BIND` parses, by whether the authentication variables are set; then authoritatively after
+  the bind, on the authentication the host parsed. Starting on the switch prints a boot warning. A
+  switch value that is not a boolean is a boot error.
+- The image does not set the switch, so an image run with no authentication refuses to start until
+  the operator sets `RESTACT_JWT_SECRET` or passes the switch. The compose demos, which run
+  anonymous-open by design, pass it explicitly. `make docker-run` and `make docker-run-d` pass it
+  only while `PORT` publishes on loopback, so `PORT=0.0.0.0:8080` is refused rather than exposed.
 
 **D3 — One cross-origin check for unsafe methods and `/mcp`.**
 
 - Scope: every request whose method is not `GET`, `HEAD` or `OPTIONS`, on every route (data plane,
   management, deploy, actions, grants, admin, routes an embedder registers through `HostBuilder`), and
-  every request to `/mcp` or under it, whatever the method (the MCP transport spec requires Origin
+  every request to `/mcp` or under it while the facet is mounted (ADR-0093 D5), whatever the method (the MCP transport spec requires Origin
   validation on all incoming connections).
 - Classification, the algorithm of Go's `CrossOriginProtection` and tower-http's `CsrfLayer`:
   1. An `Origin` byte-equal to an entry of the `RESTACT_CORS_ALLOW_ORIGIN` list: allowed. The opaque origin `null` is never listed, even if the operator writes it (every sandbox shares it); the host logs a boot warning for it.
@@ -141,6 +157,9 @@ send no `Origin`.
   delegation scope, span, Host guard, cross-origin guard and handlers. `CorsLayer` answers a preflight
   `OPTIONS` before the guards see it. That is acceptable: a rebinding attack is same-origin to the
   browser and sends no preflight, and a preflight response carries no data.
+  Amended by [ADR-0213](0213-cors-field-registry.md): `CorsLayer` now sits outside the request timeout and the slot
+  step, and answers only a preflight whose `Host` the guard permits. A refused one gets the guard's `403` or `400`
+  (Chris Byrd ruled, 2026-12-21).
 - Configuration is resolved once, before `AppState` is built. `AppState` gains the Host allowlist
   (off, or a list) and the parsed CORS origins (off, any, or a list); `cors_layer` and both guards read
   the same parse.
@@ -159,7 +178,7 @@ send no `Origin`.
   spelling (decimal, octal, IPv4-mapped) exactly as browsers do. Listing the address is one word of
   configuration.
 - **Built-in `*.localhost`.** Browsers resolve it to loopback, but not every client resolver does, and
-  its one known user (stackumi's `books.localhost` end-to-end test) can list the name.
+  its one known user (an embedder's end-to-end test) can list the name.
 - **Port-qualified entries.** A browser omits default ports, so `example.com:443` never matches
   `Host: example.com`. Refusing the form at boot avoids a silent miss.
 - **tower-http 0.7 `CsrfLayer`.** Same algorithm, but its bypass closure sees only the method and URI,
@@ -183,7 +202,10 @@ Operator-visible changes, all intentional:
   `pass_host_header`, nginx `proxy_set_header Host $host`) answers `403` until the public name is in
   `RESTACT_ALLOWED_HOSTS`.
 - A host that binds a non-loopback address without `RESTACT_ALLOWED_HOSTS` refuses to start. This
-  includes embedders that start through restactd's serve path; stackumi's chart binds `0.0.0.0:8080`.
+  includes embedders that start through restactd's serve path.
+- A host that binds a non-loopback address with no authentication refuses to start unless
+  `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set (restactd#998). This includes `docker run` of the image
+  with no authentication variable, and an embedder's anonymous mode.
 - The image answers `403` to any `Host` but `localhost`, `127.0.0.1` and `[::1]` until
   `RESTACT_ALLOWED_HOSTS` is overridden.
 - A cross-origin form or `text/plain` POST is refused, under CORS `*` too. A cross-origin JSON or bearer
@@ -211,9 +233,9 @@ Record changes:
   cheat-sheets that list error responses or environment variables gain the `403` and
   `RESTACT_ALLOWED_HOSTS`.
 - **Remote `/mcp` clients:** D4.
-- **stackumi (embedder):** must set `RESTACT_ALLOWED_HOSTS` in its chart (its ingress names and the
-  in-cluster service name its agent uses) and in its end-to-end launcher (`books.localhost`). Its own
-  POST routes are same-origin or server-to-server and pass D3.
+- **Embedders:** an embedder served on a non-loopback name must set `RESTACT_ALLOWED_HOSTS` in its
+  deployment (its public names and any internal service name its own components use) and in any
+  end-to-end launcher. Its own POST routes pass D3 when they are same-origin or server-to-server.
 
 ## Residual risk
 

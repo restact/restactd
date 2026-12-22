@@ -1,0 +1,226 @@
+{
+  "doc": "Verdicts on a top-level component import name. `runner` is what the wasm-runner's VALIDATE must answer: `accept` or `disallowed-import`. restactd's own functions are checked against the same entries; a `known_gap` is a reason restactd accepts a name the runner refuses, and is required for such an entry. A host interface added to restactd's HOST_INTERFACES needs an entry here. `refusal_text` is the message restactd gives a disallowed import, `{import}` standing for the offending name. `host_rule: http` marks an import the runner accepts and a host refuses or grants by the `http` declaration rule (ADR-0162 H16). `restactd: invalid-component` marks a name that is not a valid component extern name: restactd refuses it while compiling, before its allowlist runs, and the runner's section walk must still answer disallowed-import.",
+  "refusal_text": "module imports forbidden interface '{import}'",
+  "entries": [
+    {
+      "import": "rest-act:plugin/types@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/host@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/compose@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/object@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/event@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/identity@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "rest-act:plugin/llm@0.1.0",
+      "runner": "accept"
+    },
+    {
+      "import": "restactd:wasm-runner/fuel@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:plugin/request@0.1.0",
+      "runner": "accept",
+      "host_rule": "http"
+    },
+    {
+      "import": "rest-act:plugin/response@0.1.0",
+      "runner": "accept",
+      "host_rule": "http"
+    },
+    {
+      "import": "rest-act:plugin/host",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/environment@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/exit@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/stdin@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/stdout@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/stderr@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/terminal-input@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/terminal-output@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/terminal-stdin@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/terminal-stdout@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/terminal-stderr@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:clocks/monotonic-clock@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:clocks/wall-clock@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:random/random@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:random/insecure@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:random/insecure-seed@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:filesystem/preopens@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:filesystem/types@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:io/poll@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:io/streams@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:io/error@0.2.6",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:cli/environment",
+      "runner": "accept"
+    },
+    {
+      "import": "wasi:sockets/tcp@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:sockets/udp@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:sockets/network@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:sockets/instance-network@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:sockets/ip-name-lookup@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:sockets/tcp-create-socket@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:http/types@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:http/outgoing-handler@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:plugin/secret@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:plugin/object-evil@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:plugin/no-such-interface@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:plugin2/host@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "rest-act:other/host@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:clocksx/wall-clock@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:random-evil/random@0.2.6",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:keyvalue/store@0.2.0-draft",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:config/store@0.2.0-draft",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "env",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "plain",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "host",
+      "runner": "disallowed-import"
+    },
+    {
+      "import": "wasi:cli@0.2.6",
+      "runner": "disallowed-import",
+      "restactd": "invalid-component"
+    },
+    {
+      "import": "wasi_snapshot_preview1",
+      "runner": "disallowed-import",
+      "restactd": "invalid-component"
+    }
+  ]
+}

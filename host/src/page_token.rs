@@ -2,14 +2,16 @@
 //!
 //! The listing's `nextPageToken` and `object.query`'s cursor are an AEAD seal of the scan
 //! position, so a token discloses nothing about the row it resumes after and a client cannot
-//! forge one. ChaCha20-Poly1305 (RFC 8439) from `ring`; the 32-byte key lives in the store
+//! forge one. ChaCha20-Poly1305 (RFC 8439) from `ring`; the same host key also yields `k_tag`,
+//! the HMAC key behind object ETags (ADR-0148). The 32-byte key lives in the store
 //! (`Store::page_token_key`), created only by the server at boot (`server_key`) and only loaded
 //! by an isolation worker (`worker_key`).
 //!
 //! Token = base64url-no-pad of `0x02 || nonce(12) || ciphertext || tag(16)`. Plaintext is
 //! `rank(1) || u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
 //! multiple of 64. Under path order the order value IS the path, so that field is left empty.
-//! The AAD binds the plane, the prefix, the effective ordering, the predicate and the subject.
+//! The AAD binds the plane, the prefix, the effective ordering (and whether it places rows per caller), the
+//! predicate and the subject.
 //! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,7 +30,7 @@ const BUCKET: usize = 64;
 /// Which consumer a token belongs to; a token is valid on one plane only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TokenPlane {
-    /// `GET /v1`, the MCP facet, `Executor::query_objects`.
+    /// `GET /act`, the MCP facet, `Executor::query_objects`.
     Listing,
     /// `object.query`, `NativeCtx::query`.
     Query,
@@ -53,9 +55,14 @@ pub(crate) struct QueryIdentity<'a> {
     pub predicate: Option<(&'a str, &'a str)>,
     /// `Principal.subject`; anonymous is `None`.
     pub subject: Option<&'a str>,
+    /// Set when the ordering places each row by what this caller may read on it (a row-dependent column):
+    /// the token's position is an effective key, so no static-order token fits it, and it is bound to
+    /// [`caller_digest`], since two credentials of one subject can read different rows.
+    pub placed: Option<[u8; 32]>,
 }
 
-/// Why a token operation failed. One fixed message per variant, nothing about which check failed.
+/// Why a token operation failed. The message is fixed per variant (`PrefixRefused` carries the listing's
+/// fixed rule text) and says nothing about which check failed or what the caller sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageTokenError {
@@ -67,24 +74,43 @@ pub enum PageTokenError {
     /// every query entry point already returns it, and a page with no rows and no token cannot
     /// be told apart from an empty one.
     StoreUnavailable,
+    /// The query would examine more objects than one call may: an ordering that needs every row before
+    /// it can place the first. The bound counts rows before the predicate, so only a narrower prefix, or path
+    /// order, avoids it.
+    ScanBound,
+    /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
+    /// deadline; the host maps this to `timeout`.
+    DeadlinePassed,
+    /// A query prefix outside the listing grammar (see `object_list::prefix_refusal`). Carries the
+    /// rule text, never the (attacker-chosen) prefix; the host maps it to `invalid-input`.
+    PrefixRefused(&'static str),
 }
 
 impl std::fmt::Display for PageTokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
+            PageTokenError::Refused => {
+                f.write_str("page token is not one this server issued for this query and caller")
+            }
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
+            PageTokenError::ScanBound => {
+                f.write_str("the query examines more objects than one call may; narrow the prefix, or order by path")
+            }
+            PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
+            PageTokenError::PrefixRefused(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for PageTokenError {}
 
-/// The loaded AEAD key. Never printed.
+/// The loaded AEAD key and the derived object-tag MAC key `k_tag` (ADR-0148). Never printed.
 pub(crate) struct PageTokenKey {
     /// `None` only if `ring` rejected a 32-byte key, which it does not; then every call fails closed.
     key: Option<LessSafeKey>,
+    /// ADR-0148 D2: `HMAC-SHA256(k_host, "restact object-etag v1")`, the object-tag MAC key.
+    k_tag: ring::hmac::Key,
 }
 
 impl std::fmt::Debug for PageTokenKey {
@@ -127,7 +153,42 @@ fn aad(version: u8, plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
             lp(&mut a, s.as_bytes());
         }
     }
+    if let Some(d) = &id.placed {
+        a.push(0x01);
+        a.extend_from_slice(d);
+    }
     a
+}
+
+/// A digest of what a read ACL can match on besides the subject: roles, scopes, groups and claims. A `claim:`
+/// matcher may name any claim, so all are bound except the registered ones that change on every refresh of
+/// the same credential (`exp`, `iat`, `nbf`, `jti`, `auth_time`, `nonce`), which would end a cursor at the
+/// first token renewal.
+pub(crate) fn caller_digest(p: &crate::auth::Principal) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut put = |tag: u8, s: &str| {
+        ctx.update(&[tag]);
+        ctx.update(&(s.len() as u32).to_be_bytes());
+        ctx.update(s.as_bytes());
+    };
+    for (tag, list) in [(1u8, &p.roles), (2, &p.scopes), (3, &p.groups)] {
+        let mut v: Vec<&String> = list.iter().collect();
+        v.sort_unstable();
+        for s in v {
+            put(tag, s);
+        }
+        put(0xff, "");
+    }
+    for (k, v) in &p.claims {
+        if matches!(k.as_str(), "exp" | "iat" | "nbf" | "jti" | "auth_time" | "nonce") {
+            continue;
+        }
+        put(4, k);
+        put(5, v);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    out
 }
 
 fn padded_len(n: usize) -> usize {
@@ -136,11 +197,35 @@ fn padded_len(n: usize) -> usize {
 
 impl PageTokenKey {
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
-        Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new) }
+        let host = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes);
+        let k_tag =
+            ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ring::hmac::sign(&host, b"restact object-etag v1").as_ref());
+        Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new), k_tag }
+    }
+
+    /// ADR-0148 D2: the quoted object tag, `HMAC-SHA256(k_tag, be32(len(path)) || path || canonical)`
+    /// in lowercase hex, where `canonical` is the RFC 8785 form of the tag basis.
+    pub(crate) fn object_tag(&self, path: &str, canonical: &[u8]) -> String {
+        let mut ctx = ring::hmac::Context::with_key(&self.k_tag);
+        ctx.update(&(path.len() as u32).to_be_bytes());
+        ctx.update(path.as_bytes());
+        ctx.update(canonical);
+        let mut out = String::with_capacity(66);
+        out.push('"');
+        for b in ctx.sign().as_ref() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out.push('"');
+        out
     }
 
     /// Seal `pos` for `plane` and `id`. Under path order the order value is not carried.
-    pub(crate) fn seal(&self, plane: TokenPlane, id: &QueryIdentity<'_>, pos: &Cursor) -> Result<String, PageTokenError> {
+    pub(crate) fn seal(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        pos: &Cursor,
+    ) -> Result<String, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
         let ov: &[u8] = if id.order_by.is_some() { pos.order_value.as_bytes() } else { b"" };
         let mut plain = Vec::with_capacity(padded_len(9 + ov.len() + pos.path.len()) + TAG_LEN);
@@ -150,8 +235,12 @@ impl PageTokenKey {
         plain.resize(padded_len(plain.len()), 0);
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| PageTokenError::SealFailed)?;
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad(VERSION, plane, id)), &mut plain)
-            .map_err(|_| PageTokenError::SealFailed)?;
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad(VERSION, plane, id)),
+            &mut plain,
+        )
+        .map_err(|_| PageTokenError::SealFailed)?;
         let mut raw = Vec::with_capacity(1 + NONCE_LEN + plain.len());
         raw.push(VERSION);
         raw.extend_from_slice(&nonce);
@@ -160,7 +249,12 @@ impl PageTokenKey {
     }
 
     /// Open a token presented for `plane` and `id`; any failure is `Refused`.
-    pub(crate) fn open(&self, plane: TokenPlane, id: &QueryIdentity<'_>, token: &str) -> Result<Cursor, PageTokenError> {
+    pub(crate) fn open(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        token: &str,
+    ) -> Result<Cursor, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::Refused)?;
         let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| PageTokenError::Refused)?;
         if raw.len() < 1 + NONCE_LEN + TAG_LEN || !matches!(raw[0], VERSION | VERSION_V1) {
@@ -231,5 +325,30 @@ pub(crate) fn worker_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
     match store.load_page_token_key().map_err(|e| anyhow::anyhow!("page-token key: {e}"))? {
         Some(k) => Ok(PageTokenKey::from_bytes(&k)),
         None => Err(anyhow::anyhow!("page-token key absent; the server creates it at boot")),
+    }
+}
+
+#[cfg(test)]
+mod object_tag_kat {
+    use super::PageTokenKey;
+    use ring::hmac::{sign, Context, Key, HMAC_SHA256};
+
+    /// ADR-0148 D2 known answer: pins the k_tag derivation and the be32 path-length prefix.
+    #[test]
+    fn object_tag_matches_an_independent_hmac() {
+        let k = [7u8; 32];
+        let k_tag = sign(&Key::new(HMAC_SHA256, &k), b"restact object-etag v1");
+        let mut c = Context::with_key(&Key::new(HMAC_SHA256, k_tag.as_ref()));
+        c.update(&5u32.to_be_bytes());
+        c.update(b"a/b/c");
+        c.update(b"{\"x\":\"1\"}");
+        let want = format!("\"{}\"", c.sign().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let got = PageTokenKey::from_bytes(&k).object_tag("a/b/c", b"{\"x\":\"1\"}");
+        assert_eq!(got, want);
+        assert_ne!(
+            got,
+            PageTokenKey::from_bytes(&k).object_tag("a/b", b"/c{\"x\":\"1\"}"),
+            "the length prefix separates path from body"
+        );
     }
 }

@@ -8,13 +8,13 @@ use crate::client::{CliError, Client, Opts, Reply};
 use crate::out;
 use clap::{Args, Subcommand, ValueEnum};
 use restact::cmdargs::{
-    base64_encode, call_method, data_url_path, default_content_type, language_for_path,
-    read_capped, rm_url_path, route_url_path, with_query,
+    base64_encode, call_method, data_url_path, default_content_type, language_for_path, read_capped, rm_url_path,
+    route_url_path, with_query, write_scope_value,
 };
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
-use restact::output::{json_text, sanitize, sanitize_line};
 use restact::host::RouteProbe;
+use restact::output::{json_text, sanitize, sanitize_line, sanitize_text};
 use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
@@ -42,11 +42,30 @@ pub enum DenyArg {
     Compose,
     Event,
     Llm,
+    Webhook,
+}
+
+/// The capabilities a deploy grants only when asked.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum AllowArg {
+    Object,
+    Compose,
+    Event,
+    Llm,
+    Webhook,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum RunsAsArg {
     Owner,
+    Caller,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum RedirectsArg {
+    None,
+    SameOrigin,
+    ListedOrigins,
 }
 
 #[derive(Args)]
@@ -62,6 +81,9 @@ pub struct DeployArgs {
     /// Verbs this one composes (repeat, or comma-separated)
     #[arg(long, value_name = "ROUTE:VERB", value_delimiter = ',')]
     pub calls: Vec<String>,
+    /// Feature tokens the verb needs (repeat, or comma-separated); an empty value clears the list
+    #[arg(long, value_name = "TOKEN,...", value_delimiter = ',')]
+    pub requires: Option<Vec<String>>,
     /// The media type of the verb's output
     #[arg(long, value_name = "TYPE")]
     pub produces: Option<String>,
@@ -77,6 +99,9 @@ pub struct DeployArgs {
     /// Who may invoke it: public, or owner (the default)
     #[arg(long, value_enum)]
     pub exec: Option<ExecArg>,
+    /// Grant a capability the verb declares; event, llm and webhook are granted only when named (repeatable)
+    #[arg(long, value_enum, value_name = "CAP")]
+    pub allow: Vec<AllowArg>,
     /// Withhold a capability (repeatable)
     #[arg(long, value_enum, value_name = "CAP")]
     pub deny: Vec<DenyArg>,
@@ -89,9 +114,21 @@ pub struct DeployArgs {
     /// Wall-clock limit in milliseconds
     #[arg(long, value_name = "N")]
     pub wall_ms: Option<u64>,
-    /// Run with the owner's authority
+    /// Run with the owner's authority, or (the default) the caller's
     #[arg(long, value_enum)]
     pub runs_as: Option<RunsAsArg>,
+    /// Declare an HTTP-shaped verb: it answers an HTTP request as one (needs verb-http-handler)
+    #[arg(long)]
+    pub http: bool,
+    /// A request header the HTTP verb reads (repeatable; needs --http)
+    #[arg(long, value_name = "NAME")]
+    pub request_header: Vec<String>,
+    /// A media type the HTTP verb answers in (repeatable, one per flag; needs --http)
+    #[arg(long, value_name = "TYPE")]
+    pub http_produces: Vec<String>,
+    /// Where the HTTP verb may redirect: none, same-origin or listed-origins (needs --http)
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub redirects: Option<RedirectsArg>,
     /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
     #[arg(long, value_name = "FILE")]
     pub lib: Vec<String>,
@@ -103,17 +140,74 @@ pub struct DeployArgs {
     pub create_only: bool,
 }
 
+/// The invocation write scope (feature `invocation-write-scope`): the paths a call may write under.
+#[derive(Args, Default)]
+pub struct WriteScopeArgs {
+    /// Refuse every write outside this object path, as a prefix by segment (repeatable, at most 16)
+    #[arg(long, value_name = "PATH", conflicts_with = "write_scope_none")]
+    pub write_scope: Vec<String>,
+    /// Refuse every write
+    #[arg(long)]
+    pub write_scope_none: bool,
+}
+
+/// The header value to send after the local checks, so a bad option fails before any prompt, read or request.
+fn scope_value(w: &WriteScopeArgs) -> Result<Option<String>, CliError> {
+    write_scope_value(&w.write_scope, w.write_scope_none).map_err(CliError::usage)
+}
+
+/// A host that does not advertise the feature ignores the field, so the call is refused rather than sent unbounded.
+fn require_scope_feature(doc: &DiscoveryDoc) -> Result<(), CliError> {
+    if doc.service.has_feature("invocation-write-scope") {
+        return Ok(());
+    }
+    Err(unsupported(
+        "this server does not advertise invocation-write-scope, so --write-scope and --write-scope-none are not available; nothing was sent",
+    ))
+}
+
+/// `put` and `rm` read the field on object-data routes only; a verb-property path is refused here, as the host refuses it.
+async fn scope_for_object(cx: &Ctx<'_>, w: &WriteScopeArgs, path: &str) -> Result<Option<String>, CliError> {
+    let Some(v) = scope_value(w)? else {
+        return Ok(None);
+    };
+    if path.contains(':') {
+        return Err(CliError::usage(
+            "--write-scope applies to object paths, not to a verb or a verb property; nothing was sent",
+        ));
+    }
+    require_scope_feature(&read_discovery(cx.client).await?)?;
+    Ok(Some(v))
+}
+
+/// A scoped request's answer should echo the scope it ran under; a missing or different echo means the
+/// bound may not be the one asked for (an `Idempotency-Key` replay carries its original's scope).
+fn warn_missing_echo(reply: &Reply, sent: &Option<String>) {
+    let Some(sent) = sent else { return };
+    match reply.write_scope.as_deref() {
+        None => eprintln!(
+            "warning: the server did not echo Restact-Write-Scope, so the write scope may not have been applied"
+        ),
+        Some(applied) if applied.trim() != sent => eprintln!(
+            "warning: the server applied a different Restact-Write-Scope ({}) than the one sent ({}); the call ran under the applied scope",
+            sanitize_line(applied),
+            sanitize_line(sent)
+        ),
+        Some(_) => {}
+    }
+}
+
 #[derive(Args)]
 pub struct CallArgs {
     /// The verb, ROUTE:VERB (a {id} segment is sent as written)
     pub route: String,
-    /// Read the input from stdin
+    /// Read the input from stdin (a function takes it as the GET body)
     #[arg(value_name = "-", value_parser = ["-"], conflicts_with_all = ["input", "input_file"])]
     pub dash: Option<String>,
-    /// The input, as text
+    /// The input, as text (a function takes it as the `input` query parameter, an action as the body)
     #[arg(long, value_name = "TEXT", conflicts_with = "input_file")]
     pub input: Option<String>,
-    /// Read the input from a file
+    /// Read the input from a file (a function takes it as the GET body)
     #[arg(long, value_name = "FILE")]
     pub input_file: Option<String>,
     /// A query parameter, K=V (repeatable)
@@ -131,9 +225,14 @@ pub struct CallArgs {
     /// The Idempotency-Key header
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
+    /// A request header, NAME=VALUE (repeatable); a verb that declares its headers refuses others
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
     /// Write the response body to a file
     #[arg(short = 'o', value_name = "FILE")]
     pub output: Option<String>,
+    #[command(flatten)]
+    pub scope: WriteScopeArgs,
 }
 
 #[derive(Subcommand)]
@@ -178,6 +277,8 @@ pub struct PutArgs {
     /// Only write if the object's ETag is this
     #[arg(long, value_name = "ETAG")]
     pub if_match: Option<String>,
+    #[command(flatten)]
+    pub scope: WriteScopeArgs,
 }
 
 #[derive(Args)]
@@ -187,6 +288,8 @@ pub struct RmArgs {
     /// Do not ask
     #[arg(long)]
     pub yes: bool,
+    #[command(flatten)]
+    pub scope: WriteScopeArgs,
 }
 
 /// What every command reads from the global flags.
@@ -200,9 +303,7 @@ pub struct Ctx<'a> {
 
 /// The name clap gives a `ValueEnum` variant, which is the word the server takes.
 fn value_name<T: ValueEnum>(v: &T) -> String {
-    v.to_possible_value()
-        .map(|p| p.get_name().to_string())
-        .unwrap_or_default()
+    v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
 }
 
 pub(crate) fn print_json(v: &Value) {
@@ -211,9 +312,8 @@ pub(crate) fn print_json(v: &Value) {
 
 /// The discovery body as JSON, or a transport error that names `base`.
 pub fn discovery_value(base: &str, body: &[u8]) -> Result<Value, CliError> {
-    serde_json::from_slice(body).map_err(|_| {
-        CliError::transport(format!("{base} did not return a JSON discovery document"))
-    })
+    serde_json::from_slice(body)
+        .map_err(|_| CliError::transport(format!("{base} did not return a JSON discovery document")))
 }
 
 /// The typed discovery document, or a transport error that names `base`.
@@ -236,9 +336,7 @@ pub(crate) fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
     if v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         Ok(())
     } else {
-        Err(CliError::usage(format!(
-            "the {name} value must be printable ASCII on one line"
-        )))
+        Err(CliError::usage(format!("the {name} value must be printable ASCII on one line")))
     }
 }
 
@@ -247,18 +345,13 @@ pub(crate) fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
 /// open handle, and the read goes through the cap, so a file swapped or grown after the first
 /// check cannot get past either.
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
-    read_file_within(path, max)?.ok_or_else(|| {
-        CliError::usage(format!(
-            "{} is larger than --max-bytes ({max} bytes)",
-            sanitize_line(path)
-        ))
-    })
+    read_file_within(path, max)?
+        .ok_or_else(|| CliError::usage(format!("{} is larger than --max-bytes ({max} bytes)", sanitize_line(path))))
 }
 
 /// Reads `path`, or `None` when it is larger than `budget` bytes (nothing past the budget is read).
 fn read_file_within(path: &str, budget: u64) -> Result<Option<Vec<u8>>, CliError> {
-    let cannot =
-        |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
+    let cannot = |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
     let not_a_file = || CliError::usage(format!("{} is not a file", sanitize_line(path)));
     if !std::fs::metadata(path).map_err(cannot)?.is_file() {
         return Err(not_a_file());
@@ -292,6 +385,18 @@ pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 
 // ---- deploy ------------------------------------------------------------------------------
 
+/// A bare `414` to a deploy POST says the query string is the long part, not the URL.
+fn deploy_414(mut e: CliError) -> CliError {
+    let Some(raw) = e.problem.clone().filter(|_| e.status == Some(414)) else { return e };
+    let before = restact::problem::Problem::from_raw(414, raw);
+    let after = before.clone().for_deploy();
+    if after.detail != before.detail {
+        e.message = crate::client::problem_message(&after);
+        e.problem = Some(after.raw);
+    }
+    e
+}
+
 pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     let route_path = route_url_path(&a.verb).map_err(CliError::usage)?;
     let lang = language_for_path(&a.file).ok_or_else(|| {
@@ -300,18 +405,22 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             sanitize_line(&a.file)
         ))
     })?;
+    let has_http_flags = a.http || !a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some();
     let has_options = a.kind.is_some()
         || !a.calls.is_empty()
+        || a.requires.is_some()
         || a.produces.is_some()
         || a.description.is_some()
         || a.input_schema.is_some()
         || a.output_schema.is_some()
         || a.exec.is_some()
         || !a.deny.is_empty()
+        || !a.allow.is_empty()
         || a.fuel.is_some()
         || a.mem_mb.is_some()
         || a.wall_ms.is_some()
-        || a.runs_as.is_some();
+        || a.runs_as.is_some()
+        || has_http_flags;
     if a.update && has_options {
         return Err(CliError::usage(
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
@@ -320,18 +429,31 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     // Read and parse before any network call; sent compact.
     let schema = |f: &Option<String>| -> Result<Option<String>, CliError> {
         let Some(f) = f else { return Ok(None) };
-        let v: Value = serde_json::from_slice(&read_file(f, cx.max_bytes)?).map_err(|e| {
-            CliError::usage(format!("{} is not valid JSON: {e}", sanitize_line(f)))
-        })?;
+        let v: Value = serde_json::from_slice(&read_file(f, cx.max_bytes)?)
+            .map_err(|e| CliError::usage(format!("{} is not valid JSON: {e}", sanitize_line(f))))?;
         Ok(Some(v.to_string()))
     };
     let input_schema = schema(&a.input_schema)?;
     let output_schema = schema(&a.output_schema)?;
     let has_schema = input_schema.is_some() || output_schema.is_some();
+    for h in &a.request_header {
+        if !is_field_name(h) {
+            return Err(CliError::usage(format!(
+                "--request-header takes one header field name, got {}",
+                sanitize_line(h)
+            )));
+        }
+    }
+    for t in &a.http_produces {
+        if !is_one_media_type(t) {
+            return Err(CliError::usage(format!(
+                "--http-produces takes one media type per flag, got {}",
+                sanitize_line(t)
+            )));
+        }
+    }
     if !a.lib.is_empty() && lang == "application/wasm" {
-        return Err(CliError::usage(
-            "--lib is for script tiers only (.js or .py); a .wasm component has no libraries",
-        ));
+        return Err(CliError::usage("--lib is for script tiers only (.js or .py); a .wasm component has no libraries"));
     }
     // Script tiers have no module system, so the upload is each lib then the source, every lib
     // followed by one newline.
@@ -339,11 +461,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     // the total.
     let too_big = |path: &str, read_so_far: usize| {
         if read_so_far == 0 {
-            CliError::usage(format!(
-                "{} is larger than --max-bytes ({} bytes)",
-                sanitize_line(path),
-                cx.max_bytes
-            ))
+            CliError::usage(format!("{} is larger than --max-bytes ({} bytes)", sanitize_line(path), cx.max_bytes))
         } else {
             CliError::usage(format!(
                 "the libraries and {} together are larger than --max-bytes ({} bytes)",
@@ -364,18 +482,13 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if body.len() as u64 > cx.max_bytes {
         return Err(too_big(&a.file, body.len()));
     }
-    // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
+    // application/wasm is REQUIRED of every server (restact/restact registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
-    if source || a.create_only || has_schema {
+    let mut deploy_doc: Option<DiscoveryDoc> = None;
+    if source || a.create_only || has_schema || has_http_flags {
         let doc = read_discovery(cx.client).await?;
-        if source
-            && !doc
-                .service
-                .accepted_source_languages
-                .iter()
-                .any(|l| l == lang)
-        {
+        if source && !doc.service.accepted_source_languages.iter().any(|l| l == lang) {
             let accepted = if doc.service.accepted_source_languages.is_empty() {
                 "none".to_string()
             } else {
@@ -383,9 +496,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             };
             return Err(CliError::new(
                 exit::UNSUPPORTED,
-                format!(
-                    "this server does not accept {lang} (accepted source languages: {accepted})"
-                ),
+                format!("this server does not accept {lang} (accepted source languages: {accepted})"),
             ));
         }
         if has_schema && !doc.service.has_feature("verb-schemas") {
@@ -394,12 +505,24 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 "this server does not advertise verb-schemas, so --input-schema/--output-schema are not available",
             ));
         }
+        if has_http_flags && !doc.service.has_feature("verb-http-handler") {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects are not available",
+            ));
+        }
         if a.create_only && !doc.service.has_feature("verb-conditional-requests") {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
                 "this server does not advertise verb-conditional-requests, so --create-only is not available",
             ));
         }
+        deploy_doc = Some(doc);
+    }
+    if !a.http && (!a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some()) {
+        return Err(CliError::usage(
+            "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
+        ));
     }
     let mut headers = vec![("Content-Type", lang.to_string())];
     let (method, path) = if a.update {
@@ -412,8 +535,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if source {
             q.push(("lang".into(), lang.into()));
         }
-        if !a.calls.is_empty() {
-            q.push(("calls".into(), a.calls.join(",")));
+        if let Some(r) = &a.requires {
+            // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty
+            // token among others reaches the host, which refuses the list.
+            q.push(("requires".into(), r.join(",")));
         }
         if let Some(p) = &a.produces {
             q.push(("produces".into(), p.clone()));
@@ -429,60 +554,101 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if let Some(e) = a.exec {
             q.push(("exec".into(), value_name(&e)));
         }
+        for c in &a.allow {
+            if a.deny.iter().any(|d| value_name(d) == value_name(c)) {
+                return Err(CliError::usage(format!(
+                    "--allow {0} and --deny {0} contradict each other",
+                    value_name(c)
+                )));
+            }
+            q.push((value_name(c), "allow".into()));
+        }
         for d in &a.deny {
             q.push((value_name(d), "deny".into()));
         }
-        for (k, v) in [
-            ("fuel", a.fuel),
-            ("mem_mb", a.mem_mb),
-            ("wall_ms", a.wall_ms),
-        ] {
+        for (k, v) in [("fuel", a.fuel), ("mem_mb", a.mem_mb), ("wall_ms", a.wall_ms)] {
             if let Some(v) = v {
                 q.push((k.into(), v.to_string()));
             }
         }
-        if a.runs_as.is_some() {
-            q.push(("runs_as".into(), "owner".into()));
+        if let Some(r) = a.runs_as {
+            q.push(("runs_as".into(), value_name(&r)));
+        }
+        if a.http {
+            q.push(("http".into(), "true".into()));
+            if !a.request_header.is_empty() {
+                q.push(("request_headers".into(), a.request_header.join(",")));
+            }
+            if !a.http_produces.is_empty() {
+                q.push(("http_produces".into(), a.http_produces.join(",")));
+            }
+            if let Some(r) = a.redirects {
+                q.push(("redirects".into(), value_name(&r)));
+            }
         }
         if a.create_only {
             headers.push(("If-None-Match", "*".to_string()));
         }
-        ("POST", with_query("/v1/modules", &q))
+        let mut target = with_query("/act/modules", &q);
+        if !a.calls.is_empty() {
+            // Appended by hand: the entries are encoded one by one and joined by a raw comma (ADR-0043).
+            target.push_str(&format!("&calls={}", restact::host::encode_calls(&a.calls)));
+        }
+        ("POST", target)
     };
+    restact::cmdargs::check_request_url(cx.client.base(), &path)
+        .map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
+    // A redeploy re-declares the descriptor, so say what it would clear, once every local check has passed.
+    // The read never gates the deploy.
+    let cleared = if a.update || a.create_only {
+        Vec::new()
+    } else {
+        redeploy_cleared(cx, a, &route_path, &mut deploy_doc).await.unwrap_or_default()
+    };
+    if !cleared.is_empty() && !cx.json {
+        eprintln!(
+            "warning: {} already holds a verb, and a redeploy resets every option it leaves out: {} would be cleared; repeat them, or use --update to replace only the code",
+            sanitize_line(&a.verb),
+            cleared.join(", ")
+        );
+    }
     let reply = cx
         .client
-        .request(
-            method,
-            &path,
-            Opts {
-                headers,
-                body: Some(body),
-            },
-        )
+        .request(method, &path, Opts { headers, body: Some(body), ..Default::default() })
         .await
+        .map_err(|e| if a.update { e } else { deploy_414(e) })
         .map_err(|e| {
             unsupported_on_absent(
                 e,
                 if a.update {
                     "the verb is not there, or the server does not accept code replacement"
                 } else {
-                    "the server does not accept verb deployment at POST /v1/modules"
+                    "the server does not accept verb deployment at POST /act/modules"
                 },
             )
         })?;
+    print_warnings(&reply);
+    if !cx.json {
+        print_deploy_warnings(&reply);
+    }
     if cx.json {
-        print_json(&json!({
+        let mut doc = json!({
             "route": a.verb,
             "action": if a.update { "updated" } else { "deployed" },
             "status": reply.status,
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
-        }));
+        });
+        add_warnings(&mut doc, &reply);
+        if !cleared.is_empty() {
+            let w = json!({"code": "redeploy-clears-options", "verb": a.verb, "options": cleared});
+            match doc.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(list) => list.insert(0, w),
+                None => doc["warnings"] = json!([w]),
+            }
+        }
+        print_json(&doc);
     } else {
-        out(&format!(
-            "{} {}\n",
-            if a.update { "updated" } else { "deployed" },
-            sanitize_line(&a.verb)
-        ));
+        out(&format!("{} {}\n", if a.update { "updated" } else { "deployed" }, sanitize_line(&a.verb)));
     }
     Ok(())
 }
@@ -494,10 +660,7 @@ fn body_fields(r: &Reply) -> (&'static str, Value) {
     if r.body.is_empty() {
         return ("body", Value::Null);
     }
-    let jsonish = r
-        .content_type
-        .as_deref()
-        .is_some_and(|c| c.to_ascii_lowercase().contains("json"));
+    let jsonish = r.content_type.as_deref().is_some_and(|c| c.to_ascii_lowercase().contains("json"));
     if jsonish {
         if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
             return ("body", v);
@@ -526,12 +689,16 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         std::fs::write(file, &r.body)
             .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
         if cx.json {
-            print_json(&json!({
+            let mut doc = json!({
                 "status": r.status,
                 "contentType": r.content_type,
                 "bytes": r.body.len(),
                 "file": file,
-            }));
+            });
+            if let Some(l) = &r.location {
+                doc["location"] = json!(sanitize_line(l));
+            }
+            print_json(&doc);
         }
         return Ok(());
     }
@@ -539,6 +706,9 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         let (key, value) = body_fields(r);
         let mut doc = json!({ "status": r.status, "contentType": r.content_type });
         doc[key] = value;
+        if let Some(l) = &r.location {
+            doc["location"] = json!(sanitize_line(l));
+        }
         print_json(&doc);
         return Ok(());
     }
@@ -547,10 +717,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
             return Err(CliError::usage(format!(
                 "the response is binary ({} bytes{}); write it to a file with -o FILE",
                 r.body.len(),
-                r.content_type
-                    .as_deref()
-                    .map(|c| format!(", {}", sanitize_line(c)))
-                    .unwrap_or_default()
+                r.content_type.as_deref().map(|c| format!(", {}", sanitize_line(c))).unwrap_or_default()
             )));
         }
         if r.body.is_empty() {
@@ -576,9 +743,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         let (k, v) = kv
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
-            .ok_or_else(|| {
-                CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv)))
-            })?;
+            .ok_or_else(|| CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv))))?;
         q.push((k.to_string(), v.to_string()));
     }
     let mut headers: Vec<(&'static str, String)> = Vec::new();
@@ -590,10 +755,71 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         header_ok("--idempotency-key", v)?;
         headers.push(("Idempotency-Key", v.clone()));
     }
+    let scope = scope_value(&a.scope)?;
+    if let Some(v) = &scope {
+        headers.push(("Restact-Write-Scope", v.clone()));
+    }
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    for h in &a.header {
+        let (name, value) = h
+            .split_once('=')
+            .filter(|(n, _)| is_field_name(n))
+            .ok_or_else(|| CliError::usage(format!("--header takes NAME=VALUE, got {}", sanitize_line(h))))?;
+        header_ok("--header", value)?;
+        // The CLI owns the credential: its token is the only one sent.
+        if ["authorization", "proxy-authorization", "cookie"].contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; restact sends its own token",
+                sanitize_line(name)
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "restact-write-scope" {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; use --write-scope or --write-scope-none",
+                sanitize_line(name)
+            )));
+        }
+        if ["content-length", "transfer-encoding", "host", "connection", "te", "upgrade", "expect", "trailer"]
+            .contains(&lower.as_str())
+        {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; the request framing is restact's",
+                sanitize_line(name)
+            )));
+        }
+        for (flag, set) in [("--accept", &a.accept), ("--idempotency-key", &a.idempotency_key)] {
+            if set.is_some() && lower == flag.trim_start_matches("--") {
+                return Err(CliError::usage(format!(
+                    "--header {} conflicts with {flag}; give it once",
+                    sanitize_line(name)
+                )));
+            }
+        }
+        if extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(CliError::usage(format!(
+                "--header names {} twice; each field goes out once",
+                sanitize_line(name)
+            )));
+        }
+        extra_headers.push((name.to_string(), value.to_string()));
+    }
+    let mut doc: Option<DiscoveryDoc> = None;
     let kind = if a.get || a.post {
+        if !extra_headers.is_empty() || scope.is_some() {
+            let d = read_discovery(cx.client).await?;
+            if scope.is_some() {
+                require_scope_feature(&d)?;
+            }
+            doc = Some(d);
+        }
         None
     } else {
-        let doc = read_discovery(cx.client).await?;
+        let d = read_discovery(cx.client).await?;
+        let doc = doc.insert(d);
+        if scope.is_some() {
+            require_scope_feature(doc)?;
+        }
         let entries: Vec<CatalogEntry> = doc
             .verbs
             .iter()
@@ -634,9 +860,43 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         }
     };
     let method = call_method(kind, a.get, a.post).map_err(CliError::usage)?;
+    let route_key = drop_empty_segments(&a.route);
+    if let Some(v) = doc.as_ref().and_then(|d| restact::http_verb::find_verb(d, &route_key)) {
+        if !extra_headers.is_empty() {
+            let declared: &[String] = v.http_verb.as_ref().map(|h| h.request_headers.as_slice()).unwrap_or(&[]);
+            if let Some((bad, _)) =
+                extra_headers.iter().find(|(n, _)| !declared.iter().any(|d| d.eq_ignore_ascii_case(n)))
+            {
+                let list = if declared.is_empty() { "none".to_string() } else { sanitize_line(&declared.join(", ")) };
+                return Err(CliError::usage(format!(
+                    "the verb does not declare the request header {} (declared: {list}); nothing was sent",
+                    sanitize_line(bad)
+                )));
+            }
+        }
+    }
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
+    // A function takes its input as `?input=` or as a GET body, never both (the host answers 400).
+    let query_input = method == "GET" && q.iter().any(|(k, _)| k == "input");
+    if have_input && query_input {
+        let flag = if a.input.is_some() {
+            "--input"
+        } else if a.input_file.is_some() {
+            "--input-file"
+        } else {
+            "- (stdin)"
+        };
+        return Err(CliError::usage(format!(
+            "--query input=... and {flag} both give the function's input; use one of them; nothing was sent"
+        )));
+    }
     let body = if let Some(t) = &a.input {
-        Some((t.clone().into_bytes(), None))
+        if method == "GET" {
+            q.push(("input".into(), t.clone()));
+            None
+        } else {
+            Some((t.clone().into_bytes(), None))
+        }
     } else if let Some(f) = &a.input_file {
         Some((read_file(f, cx.max_bytes)?, Some(f.as_str())))
     } else if a.dash.is_some() {
@@ -644,25 +904,90 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
     } else {
         None
     };
-    if have_input && method == "GET" {
-        return Err(CliError::usage(
-            "a GET carries no input; use --post, or --query for parameters",
-        ));
-    }
     let body = body.map(|(b, file)| {
         let ct = match file {
             Some(f) => default_content_type(Some(f), None),
             None if is_json(&b) => "application/json".to_string(),
             None => "text/plain".to_string(),
         };
-        headers.push(("Content-Type", ct));
+        // A --header content-type replaces the one the input implies; a field goes out once.
+        if !extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-type")) {
+            headers.push(("Content-Type", ct));
+        }
         b
     });
-    let reply = cx
-        .client
-        .request(method, &with_query(&path, &q), Opts { headers, body })
-        .await?;
+    let target = with_query(&path, &q);
+    if method == "GET" && a.input.is_some() {
+        restact::cmdargs::check_request_url(cx.client.base(), &target).map_err(|e| {
+            CliError::usage(format!("{e} A long input goes in the body: use --input-file FILE or - (stdin)."))
+        })?;
+    }
+    let reply = match cx.client.request(method, &target, Opts { headers, extra_headers, body, redirect_ok: true }).await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(attribute_answer(cx, doc.as_ref(), &route_key, e).await),
+    };
+    if matches!(reply.status, 302 | 303) {
+        // A redirect is the verb's answer only when its entry admits it; from a proxy or a plain
+        // route it is the same refusal as any other 3xx. The entry is read here, not up front, so
+        // the outcome never depends on which flags were given.
+        let fetched;
+        let doc = match doc.as_ref() {
+            Some(d) => Some(d),
+            None => {
+                fetched = read_discovery(cx.client).await.ok();
+                fetched.as_ref()
+            }
+        };
+        let admitted = doc
+            .and_then(|d| restact::http_verb::find_verb(d, &route_key))
+            .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
+        if !admitted {
+            return Err(crate::client::redirect_error(reply.status, reply.location.as_deref()));
+        }
+    }
+    warn_missing_echo(&reply, &scope);
+    if let Some(l) = &reply.location {
+        eprintln!("Location: {}", sanitize_line(l));
+    }
     emit_reply(cx, &reply, a.output.as_deref())
+}
+
+/// An error answer that is the verb's own (three-part test) names itself and shows its body;
+/// anything else keeps the host's "HTTP NNN" text.
+async fn attribute_answer(cx: &Ctx<'_>, doc: Option<&DiscoveryDoc>, route: &str, mut e: CliError) -> CliError {
+    let (Some(status), Some((ct, body))) = (e.status, e.answer.take()) else {
+        return e;
+    };
+    // A status no verb can answer is never its own, so no discovery read is needed to say so.
+    if !restact::http_verb::is_verb_status(status) {
+        e.answer = None;
+        return e;
+    }
+    let fetched;
+    let doc = match doc {
+        Some(d) => Some(d),
+        None => {
+            fetched = read_discovery(cx.client).await.ok();
+            fetched.as_ref()
+        }
+    };
+    let verb = doc.and_then(|d| restact::http_verb::find_verb(d, route));
+    if restact::http_verb::is_verbs_own_error(verb, status, ct.as_deref()) {
+        // Capped like a synthesized problem detail: a verb's body must not flood the terminal.
+        let full = String::from_utf8_lossy(&body);
+        let full = full.trim_end();
+        let mut text: String = full.chars().take(restact::problem::SYNTHESIZED_DETAIL_LIMIT).collect();
+        let cut = text.len() < full.len();
+        text = sanitize_text(&text);
+        if cut {
+            text.push_str("... (truncated)");
+        }
+        e.message = format!("the verb answered {status}: {text}");
+        e.problem = None;
+        e.exit = exit::FAILED;
+    }
+    e
 }
 
 // ---- ls ----------------------------------------------------------------------------------
@@ -670,21 +995,13 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
 pub async fn ls(cx: &Ctx<'_>, c: &LsCmd) -> Result<(), CliError> {
     match c {
         LsCmd::Verbs { prefix } => ls_verbs(cx, prefix.as_deref()).await,
-        LsCmd::Objects {
-            prefix,
-            filter,
-            limit,
-        } => ls_objects(cx, prefix.as_deref(), filter.as_deref(), *limit).await,
+        LsCmd::Objects { prefix, filter, limit } => ls_objects(cx, prefix.as_deref(), filter.as_deref(), *limit).await,
     }
 }
 
 async fn ls_verbs(cx: &Ctx<'_>, prefix: Option<&str>) -> Result<(), CliError> {
     let doc = read_discovery(cx.client).await?;
-    let shown: Vec<_> = doc
-        .verbs
-        .iter()
-        .filter(|v| prefix.is_none_or(|p| v.route.starts_with(p)))
-        .collect();
+    let shown: Vec<_> = doc.verbs.iter().filter(|v| prefix.is_none_or(|p| v.route.starts_with(p))).collect();
     let kind = |k: VerbKind| match k {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
@@ -706,21 +1023,9 @@ async fn ls_verbs(cx: &Ctx<'_>, prefix: Option<&str>) -> Result<(), CliError> {
     }
     let mut h = String::new();
     for v in shown {
-        let desc = v
-            .verb
-            .description
-            .as_deref()
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
+        let desc = v.verb.description.as_deref().unwrap_or("").lines().next().unwrap_or("");
         let desc: String = desc.chars().take(80).collect();
-        h.push_str(&format!(
-            "{}  {}  {}\n",
-            sanitize_line(&v.route),
-            kind(v.verb.kind),
-            sanitize_line(&desc)
-        ));
+        h.push_str(&format!("{}  {}  {}\n", sanitize_line(&v.route), kind(v.verb.kind), sanitize_line(&desc)));
     }
     out(&h);
     Ok(())
@@ -742,14 +1047,10 @@ async fn ls_objects(
         return Err(unsupported("this server does not advertise object-listing"));
     }
     if prefix.is_some() && !s.has_feature("object-listing-prefix") {
-        return Err(unsupported(
-            "this server does not advertise object-listing-prefix, so --prefix is not available",
-        ));
+        return Err(unsupported("this server does not advertise object-listing-prefix, so --prefix is not available"));
     }
     if filter.is_some() && !s.has_feature("object-query") {
-        return Err(unsupported(
-            "this server does not advertise object-query, so --filter is not available",
-        ));
+        return Err(unsupported("this server does not advertise object-query, so --filter is not available"));
     }
     let want = limit.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
     let mut entries: Vec<Value> = Vec::new();
@@ -770,7 +1071,7 @@ async fn ls_objects(
         if let Some(t) = &token {
             q.push(("pageToken".into(), t.clone()));
         }
-        let reply = cx.client.get(&with_query("/v1", &q)).await?;
+        let reply = cx.client.get(&with_query("/act", &q)).await?;
         total = total.saturating_add(reply.body.len() as u64);
         if total > cx.max_bytes {
             return Err(CliError::transport(format!(
@@ -778,21 +1079,11 @@ async fn ls_objects(
                 cx.max_bytes
             )));
         }
-        let page: Value = serde_json::from_slice(&reply.body).map_err(|_| {
-            CliError::transport(format!(
-                "{} did not return an object listing",
-                cx.client.base()
-            ))
+        let page: Value = serde_json::from_slice(&reply.body)
+            .map_err(|_| CliError::transport(format!("{} did not return an object listing", cx.client.base())))?;
+        let objs = page.get("objects").and_then(Value::as_array).ok_or_else(|| {
+            CliError::transport(format!("{} returned a listing without an objects array", cx.client.base()))
         })?;
-        let objs = page
-            .get("objects")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                CliError::transport(format!(
-                    "{} returned a listing without an objects array",
-                    cx.client.base()
-                ))
-            })?;
         entries.extend(objs.iter().cloned());
         if entries.len() > MAX_ENTRIES {
             return Err(CliError::transport(
@@ -805,9 +1096,7 @@ async fn ls_objects(
         match page.get("nextPageToken").and_then(Value::as_str) {
             Some(t) if !t.is_empty() => {
                 if seen.iter().any(|s| s == t) {
-                    return Err(CliError::transport(
-                        "the server repeated a page token; the listing does not end",
-                    ));
+                    return Err(CliError::transport("the server repeated a page token; the listing does not end"));
                 }
                 seen.push(t.to_string());
                 token = Some(t.to_string());
@@ -815,9 +1104,7 @@ async fn ls_objects(
             _ => break,
         }
         if seen.len() == MAX_PAGES {
-            return Err(CliError::transport(
-                "the listing has too many pages; narrow it with --prefix or --limit",
-            ));
+            return Err(CliError::transport("the listing has too many pages; narrow it with --prefix or --limit"));
         }
     }
     if let Some(w) = want {
@@ -864,42 +1151,168 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if let Some(v) = &a.if_match {
         header_ok("--if-match", v)?;
     }
+    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     let (body, ct) = match a.file.as_deref() {
-        None | Some("-") => (
-            read_stdin(cx.max_bytes)?,
-            default_content_type(None, a.content_type.as_deref()),
-        ),
-        Some(f) => (
-            read_file(f, cx.max_bytes)?,
-            default_content_type(Some(f), a.content_type.as_deref()),
-        ),
+        None | Some("-") => (read_stdin(cx.max_bytes)?, default_content_type(None, a.content_type.as_deref())),
+        Some(f) => (read_file(f, cx.max_bytes)?, default_content_type(Some(f), a.content_type.as_deref())),
     };
     let mut headers = vec![("Content-Type", ct)];
     if let Some(t) = &a.if_match {
         headers.push(("If-Match", t.clone()));
     }
-    let reply = cx
-        .client
-        .request(
-            "PUT",
-            &path,
-            Opts {
-                headers,
-                body: Some(body),
+    if let Some(v) = &scope {
+        headers.push(("Restact-Write-Scope", v.clone()));
+    }
+    let reply =
+        cx.client.request("PUT", &path, Opts { headers, body: Some(body), ..Default::default() }).await.map_err(
+            |e| {
+                if a.path.contains(':') {
+                    unsupported_on_absent(e, "a server may name verb properties differently")
+                } else {
+                    e
+                }
             },
-        )
-        .await
-        .map_err(|e| {
-            if a.path.contains(':') {
-                unsupported_on_absent(e, "a server may name verb properties differently")
-            } else {
-                e
-            }
-        })?;
+        )?;
+    print_warnings(&reply);
+    warn_missing_echo(&reply, &scope);
     if cx.json {
-        print_json(&json!({ "path": a.path, "status": reply.status }));
+        let mut doc = json!({ "path": a.path, "status": reply.status });
+        add_warnings(&mut doc, &reply);
+        print_json(&doc);
     }
     Ok(())
+}
+
+/// The flags of the options a redeploy of `route_path` would clear: those the verb's stored descriptor
+/// shows and this deploy leaves out. Any failed read, or a route nobody holds, answers `None` and the
+/// deploy goes on unwarned. The result is fixed flag names, never anything the host stored.
+async fn redeploy_cleared(
+    cx: &Ctx<'_>,
+    a: &DeployArgs,
+    route_path: &str,
+    doc: &mut Option<DiscoveryDoc>,
+) -> Option<Vec<&'static str>> {
+    let reply = cx.client.request("GET", &format!("{route_path}/meta"), Opts::default()).await.ok()?;
+    let body: Value = serde_json::from_slice(&reply.body).ok()?;
+    // /meta resolves up the ancestry, so a reply for another route is not a verb this deploy replaces.
+    if canonical_route(body.get("route")?.as_str()?) != canonical_route(&a.verb) {
+        return None;
+    }
+    let verb = body.get("verb")?;
+    let caps =
+        verb.get("capabilities").filter(|c| c.get("maxComputeUnits").is_some() || c.get("maxMemoryBytes").is_some());
+    // Limits count only when they differ from the advertised defaults; none advertised, none named. An
+    // operator ceiling below a default is stored as the ceiling, so it is named.
+    let defaults = match caps {
+        Some(_) if a.fuel.is_none() || a.mem_mb.is_none() || a.wall_ms.is_none() => {
+            if doc.is_none() {
+                *doc = read_discovery(cx.client).await.ok();
+            }
+            doc.as_ref().and_then(|d| d.service.default_capabilities.clone())
+        }
+        _ => None,
+    };
+    Some(cleared_flags(verb, defaults.as_ref(), a)).filter(|f| !f.is_empty())
+}
+
+/// A route spelled as the host renders it: empty path segments dropped, every `{name}` segment `{id}`.
+fn canonical_route(route: &str) -> String {
+    let (path, verb) = route.rsplit_once(':').unwrap_or((route, ""));
+    let segs: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.starts_with('{') && s.ends_with('}') { "{id}" } else { s })
+        .collect();
+    format!("{}:{verb}", segs.join("/"))
+}
+
+/// The deploy flags a stored descriptor sets and `a` leaves out (`defaults` is `service.defaultCapabilities`).
+fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<&'static str> {
+    let non_empty = |k: &str| match verb.get(k) {
+        Some(Value::Array(l)) => !l.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    };
+    let http = verb.get("httpVerb").filter(|h| h.is_object());
+    let listed = |k: &str| http.and_then(|h| h.get(k)).and_then(Value::as_array).filter(|l| !l.is_empty());
+    let own_produces = verb.get("produces").and_then(Value::as_str);
+    let extra_produces =
+        listed("produces").is_some_and(|l| l.iter().filter_map(Value::as_str).any(|m| Some(m) != own_produces));
+    let differs = |stored: Option<f64>, default: Option<f64>| matches!((stored, default), (Some(s), Some(d)) if s != d);
+    let limit = |caps_key: &str, to_ms: bool| -> (Option<f64>, Option<f64>) {
+        let num = |v: Option<&Value>| v.and_then(Value::as_f64).map(|n| if to_ms { (n * 1000.0).round() } else { n });
+        (num(verb.get("capabilities").and_then(|c| c.get(caps_key))), num(defaults.and_then(|d| d.get(caps_key))))
+    };
+    let (fuel, mem, wall) =
+        (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
+    // The host's default kind is action, so a stored function is lost without `--kind function`.
+    let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
+    // Grants are not listed: a redeploy that omits a grant flag keeps the stored grant.
+    // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
+    // --http; one that does replaces it and keeps only the gate.
+    let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
+    let checks: [(bool, bool, &'static str); 15] = [
+        (kind, a.kind.is_some(), "--kind"),
+        (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
+        (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
+        (non_empty("produces"), a.produces.is_some(), "--produces"),
+        (non_empty("description"), a.description.is_some(), "--description"),
+        (non_empty("inputSchema"), a.input_schema.is_some(), "--input-schema"),
+        (non_empty("outputSchema"), a.output_schema.is_some(), "--output-schema"),
+        (verb.get("runsAs").and_then(Value::as_str) == Some("owner"), a.runs_as.is_some(), "--runs-as"),
+        (differs(fuel.0, fuel.1), a.fuel.is_some(), "--fuel"),
+        (differs(mem.0, mem.1), a.mem_mb.is_some(), "--mem-mb"),
+        (differs(wall.0, wall.1), a.wall_ms.is_some(), "--wall-ms"),
+        (!gated && http.is_some(), a.http, "--http"),
+        (!gated && listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
+        (!gated && extra_produces, !a.http_produces.is_empty(), "--http-produces"),
+        (
+            !gated && http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
+            a.redirects.is_some(),
+            "--redirects",
+        ),
+    ];
+    let flags: Vec<&'static str> =
+        checks.iter().filter(|(set, given, _)| *set && !*given).map(|(_, _, flag)| *flag).collect();
+    flags
+}
+
+/// The host's own deploy `warnings` (a JSON array of strings in the reply body), one line each.
+fn print_deploy_warnings(reply: &Reply) {
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.body) else { return };
+    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(w) = w.as_str() {
+            eprintln!("warning: {}", sanitize_line(w));
+        }
+    }
+}
+
+/// A header field name: an RFC 9110 token.
+fn is_field_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'+-.^_`|~".contains(&b))
+}
+
+/// One media type: printable ASCII, a single `type/subtype`, no list.
+fn is_one_media_type(s: &str) -> bool {
+    let base = s.split(';').next().unwrap_or("");
+    s.bytes().all(|b| (0x20..0x7f).contains(&b))
+        && !s.contains(',')
+        && base.trim().matches('/').count() == 1
+        && !base.trim().starts_with('/')
+        && !base.trim().ends_with('/')
+}
+
+/// One `warning:` line per known `Restact-Warning` member; stdout and the exit status are untouched.
+fn print_warnings(reply: &Reply) {
+    for w in &reply.warnings {
+        eprintln!("warning: {}", w.text());
+    }
+}
+
+fn add_warnings(doc: &mut Value, reply: &Reply) {
+    if !reply.warnings.is_empty() {
+        doc["warnings"] = Value::Array(reply.warnings.iter().map(|w| w.json()).collect());
+    }
 }
 
 /// Refuse early when a confirmation could not be asked: the prompt goes to stderr and the answer
@@ -927,30 +1340,23 @@ pub(crate) fn ask(prompt: &str, declined: &str) -> Result<(), CliError> {
 
 pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let path = rm_url_path(&a.path).map_err(CliError::usage)?;
+    let scope = scope_for_object(cx, &a.scope, &a.path).await?;
     if !a.yes {
         need_terminal(format!(
             "refusing to remove {} without confirmation: pass --yes when stdin is not a terminal",
             sanitize_line(&a.path)
         ))?;
-        ask(
-            &format!("Remove {}?", sanitize_line(&a.path)),
-            "not confirmed; nothing was removed",
-        )?;
+        ask(&format!("Remove {}?", sanitize_line(&a.path)), "not confirmed; nothing was removed")?;
     }
-    let reply = cx
-        .client
-        .request("DELETE", &path, Opts::default())
-        .await
-        .map_err(|e| {
-            if a.path.contains(':') {
-                unsupported_on_absent(
-                    e,
-                    "the verb is not there, or the server names its code differently",
-                )
-            } else {
-                e
-            }
-        })?;
+    let headers = scope.iter().map(|v| ("Restact-Write-Scope", v.clone())).collect();
+    let reply = cx.client.request("DELETE", &path, Opts { headers, ..Default::default() }).await.map_err(|e| {
+        if a.path.contains(':') {
+            unsupported_on_absent(e, "the verb is not there, or the server names its code differently")
+        } else {
+            e
+        }
+    })?;
+    warn_missing_echo(&reply, &scope);
     if cx.json {
         print_json(&json!({ "removed": a.path, "status": reply.status }));
     }

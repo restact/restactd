@@ -1,0 +1,9 @@
+package rest-act:plugin@0.1.0;
+
+/// Minimal ambient host capability granted to every verb: structured logging.
+interface host {
+    use types.{log-level};
+
+    /// Emit a log record to the host. Subject to per-tenant rate limits.
+    log: func(level: log-level, message: string);
+}

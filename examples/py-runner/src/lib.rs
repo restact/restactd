@@ -45,6 +45,7 @@
 //!
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -54,20 +55,21 @@ mod bindings;
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::{log, LogLevel};
 #[cfg(not(test))]
-use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 use test_host::host::{log, LogLevel};
 #[cfg(test)]
-use test_host::{compose, event, identity, llm, object};
+use test_host::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 mod test_host;
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{MontyRun, RunProgress};
 use monty_types::{
-    unstable::{self, MontyNode}, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, RandomStart,
-    ResourceLimits, ResourceTracker, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
+    unstable::{self, MontyNode},
+    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid,
+    NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, ProcessTime, RandomStart, ResourceLimits,
+    ResourceTracker, SandboxTimeZone, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
 };
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -81,20 +83,22 @@ static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 struct Component;
 
-/// Frame prefix: ASCII "RA". Byte 2 is the mode (run vs. compile-only validate).
+/// Frame prefix: ASCII "RA". Byte 2 is the mode: run, compile-only validate, or the run of an HTTP verb.
 const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
 /// Run mode: evaluate the script and call its `invoke(input)`.
 const FRAME_RUN: u8 = 0x01;
 /// Validate mode: parse-only syntax check, no execution (ADR-0025).
 const FRAME_VALIDATE: u8 = 0x02;
+/// Run mode of a verb deployed with `http=true` (ADR-0161 D16).
+const FRAME_HTTP: u8 = 0x03;
 
 /// Heap memory cap set BELOW the host's 32 MiB Store limiter, so a runaway
 /// allocation faults catchably here before tripping the outer wasm memory trap.
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// Recursion cap (monty's default). Bounds deep recursion as a catchable
 /// `RecursionError` BEFORE the wasm guard page — a cleaner `script-error` than a
-/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (monty never
-/// reads the clock under `os_policy`), exactly as the JS runner relies on it.
+/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline, exactly as the
+/// JS runner relies on it.
 const MAX_RECURSION: usize = 1000;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
@@ -105,28 +109,25 @@ fn limits() -> ResourceTracker {
     // The soft limit is measured against a baseline: the allocator bytes live
     // when the run starts (the runner and its parsed script are not charged).
     BASELINE_MEMORY.store(LIVE_MEMORY.load(Ordering::Relaxed), Ordering::Relaxed);
-    ResourceTracker::new(
-        ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES).max_recursion_depth(MAX_RECURSION),
-    )
+    ResourceTracker::new(ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES).max_recursion_depth(MAX_RECURSION))
 }
 
-/// monty's default policy reads the system clock, OS entropy and sleeps inline.
-/// A verb gets none of that: every clock, sleep and random-seed read suspends to
-/// the host as an `OsCall`, which `run` refuses (wall-clock is owned by the host's
-/// epoch deadline; the runner stays free of ambient authority, restact#198).
+/// The clock and unseeded `random` read WASI, as QuickJS does (restactd#2199, ADR-0025); a sleep
+/// suspends as an `OsCall` that `run` refuses, since the host's deadline owns wall time.
 fn os_policy() -> OsPolicy {
     OsPolicy {
-        datetime: DateTimeSource::CallHost,
+        datetime: DateTimeSource::System,
         sleep: SleepMode::CallHost,
-        random_start: RandomStart::CallHost,
-        ..OsPolicy::default()
+        random_start: RandomStart::System,
+        timezone: SandboxTimeZone::utc(),
+        process_time: ProcessTime::Zero,
     }
 }
 
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below). Byte-for-byte identical to the JS runner.
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -154,7 +155,20 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// Wrap a host-capability error as a monty exception carrying the tagged code,
 /// to be raised into the script via `ExtFunctionResult::Error`.
 fn host_exc(code: &str, message: &str) -> MontyException {
-    MontyException::new(ExcType::RuntimeError, Some(format!("{HOST_ERR_TAG}{code}\u{1}{message}")))
+    let tagged = format!("{HOST_ERR_TAG}{code}\u{1}{message}");
+    if RUNNER_CODES.contains(&code) {
+        MINTED.with(|m| m.borrow_mut().insert(tagged.clone()));
+    }
+    MontyException::new(ExcType::RuntimeError, Some(tagged))
+}
+
+/// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
+
+thread_local! {
+    /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
+    /// itself is not mistaken for the host (ADR-0147).
+    static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
@@ -164,7 +178,13 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
         if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
             let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
-            return InvocationError { code: code.to_string(), message: message.to_string() };
+            if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
+                return InvocationError { code: code.to_string(), message: message.to_string() };
+            }
+            return err(
+                "invalid-input",
+                format!("the verb raised '{code}', a code only the host may raise: {message}"),
+            );
         }
     }
     err("script-error", e.to_string())
@@ -259,24 +279,26 @@ impl Serialize for Json<'_> {
                 if bi.bits() > 14_000 {
                     return Err(S::Error::custom("integer is too large to render"));
                 }
-                let n: serde_json::Number = bi
-                    .to_string()
-                    .parse()
-                    .map_err(|e| S::Error::custom(format!("failed to encode bigint: {e}")))?;
+                let n: serde_json::Number =
+                    bi.to_string().parse().map_err(|e| S::Error::custom(format!("failed to encode bigint: {e}")))?;
                 n.serialize(s)
             }
             MontyNode::Float(f) if f.is_finite() => s.serialize_f64(*f),
             MontyNode::Float(f) => {
-                let w = if f.is_nan() { "nan" } else if *f > 0.0 { "inf" } else { "-inf" };
+                let w = if f.is_nan() {
+                    "nan"
+                } else if *f > 0.0 {
+                    "inf"
+                } else {
+                    "-inf"
+                };
                 tagged(s, "$float", &w)
             }
             MontyNode::String(t) => s.serialize_str(t),
             MontyNode::List(_) => Seq(v.items().unwrap_or_default(), depth).serialize(s),
             MontyNode::Tuple(_) => tagged(s, "$tuple", &Seq(v.items().unwrap_or_default(), depth)),
             MontyNode::Set(_) => tagged(s, "$set", &Seq(v.items().unwrap_or_default(), depth)),
-            MontyNode::FrozenSet(_) => {
-                tagged(s, "$frozenset", &Seq(v.items().unwrap_or_default(), depth))
-            }
+            MontyNode::FrozenSet(_) => tagged(s, "$frozenset", &Seq(v.items().unwrap_or_default(), depth)),
             MontyNode::Bytes(b) => tagged(s, "$bytes", b),
             MontyNode::Dict(_) => {
                 let pairs = v.pairs().unwrap_or_default();
@@ -316,8 +338,7 @@ impl Serialize for Json<'_> {
             MontyNode::Time(d) => d.serialize(s),
             MontyNode::NamedTuple { type_name, field_names, .. } => {
                 let values = v.items().unwrap_or_default();
-                let fields: Vec<(&str, ObjectRef)> =
-                    field_names.iter().map(String::as_str).zip(values).collect();
+                let fields: Vec<(&str, ObjectRef)> = field_names.iter().map(String::as_str).zip(values).collect();
                 let mut m = s.serialize_map(Some(2))?;
                 m.serialize_entry("$namedtuple", &Fields(fields, depth))?;
                 m.serialize_entry("name", type_name)?;
@@ -327,11 +348,9 @@ impl Serialize for Json<'_> {
                 let type_str: &'static str = (*exc_type).into();
                 tagged(s, "$exception", &ExceptionBody { exc_type: type_str, arg: arg.as_deref() })
             }
-            MontyNode::FileHandle(f) => tagged(
-                s,
-                "$file",
-                &FileHandleBody { path: &f.path, mode: f.mode.as_str(), position: f.position },
-            ),
+            MontyNode::FileHandle(f) => {
+                tagged(s, "$file", &FileHandleBody { path: &f.path, mode: f.mode.as_str(), position: f.position })
+            }
             MontyNode::Type(t) => tagged(s, "$type", &t.to_string()),
             MontyNode::BuiltinFunction(f) => tagged(s, "$builtin", &f.to_string()),
             MontyNode::Function { name, .. } => tagged(s, "$function", name),
@@ -389,7 +408,9 @@ fn pv_to_monty(v: object::PropertyValue) -> Result<MontyObject, InvocationError>
         match v {
             J::Null => MontyObject::none(),
             J::Bool(b) => MontyObject::bool(b),
-            J::Number(n) => n.as_i64().map(MontyObject::int).unwrap_or_else(|| MontyObject::float(n.as_f64().unwrap_or(f64::NAN))),
+            J::Number(n) => {
+                n.as_i64().map(MontyObject::int).unwrap_or_else(|| MontyObject::float(n.as_f64().unwrap_or(f64::NAN)))
+            }
             J::String(s) => MontyObject::string(s),
             J::Array(a) => MontyObject::list(a.into_iter().map(conv)),
             J::Object(o) => MontyObject::dict(o.into_iter().map(|(k, v)| (MontyObject::string(k), conv(v)))),
@@ -442,15 +463,29 @@ fn check_pv(r: ObjectRef<'_>, depth: usize, budget: &mut usize) -> Result<(), St
         MontyNode::None | MontyNode::Bool(_) | MontyNode::String(_) => Ok(()),
         MontyNode::Int(i) if i.unsigned_abs() < 1u64 << 53 => Ok(()),
         MontyNode::Float(f) if f.is_finite() => Ok(()),
-        MontyNode::List(_) => r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1, budget)),
+        MontyNode::List(_) => {
+            r.items().unwrap_or_default().into_iter().try_for_each(|v| check_pv(v, depth + 1, budget))
+        }
         MontyNode::Dict(_) => r.pairs().unwrap_or_default().into_iter().try_for_each(|(k, v)| {
             if k.as_str().is_none() {
                 return Err("a property value's dict keys must be str".to_string());
             }
             check_pv(v, depth + 1, budget)
         }),
-        _ => Err("a property value may only be bool, int (within ±(2^53-1)), finite float, str, list or dict with str keys".to_string()),
+        _ => Err(
+            "a property value may only be bool, int (within ±(2^53-1)), finite float, str, list or dict with str keys"
+                .to_string(),
+        ),
     }
+}
+
+fn subject_kind_name() -> String {
+    use crate::bindings::rest_act::plugin::identity::SubjectForm;
+    match identity::subject_kind() {
+        SubjectForm::Real => "real",
+        SubjectForm::Pairwise => "pairwise",
+    }
+    .to_string()
 }
 
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
@@ -473,12 +508,16 @@ const USAGE_CLASS: u128 = 6;
 const QUERY_PAGE_CLASS: u128 = 7;
 const QUERY_ROW_CLASS: u128 = 8;
 const QUERY_CURSOR_CLASS: u128 = 9;
+const REQUEST_CLASS: u128 = 10;
+const RESPONSE_CLASS: u128 = 11;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
 const LLM_INSTANCE: u128 = 0x14;
 const COMPLETION_INSTANCE: u128 = 0x15;
 const USAGE_INSTANCE: u128 = 0x16;
+const REQUEST_INSTANCE: u128 = 0x17;
+const RESPONSE_INSTANCE: u128 = 0x18;
 
 fn host_class(name: &str, id: u128) -> MontyObject {
     MontyObject::class_type(name, MontyUuid::from_u128(id), true, true, [])
@@ -493,17 +532,23 @@ fn obj_dataclass() -> MontyObject {
 /// `caller` resolves to this host class instance; `caller.subject()` etc. then
 /// arrive as method-call `FunctionCall`s (ADR-0027), dispatched alongside `obj`'s.
 fn caller_dataclass() -> MontyObject {
-    MontyObject::class_instance(
-        host_class("Caller", CALLER_CLASS),
-        MontyUuid::from_u128(CALLER_INSTANCE),
-        [],
-    )
+    MontyObject::class_instance(host_class("Caller", CALLER_CLASS), MontyUuid::from_u128(CALLER_INSTANCE), [])
 }
 
 /// `llm` resolves to this host class instance; `llm.complete(..)` then arrives as a
 /// method-call `FunctionCall` (ADR-0095 D3).
 fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
+}
+
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+fn request_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
+}
+
+/// `response` resolves to this host class instance (ADR-0161 D6): the three setters.
+fn response_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Response", RESPONSE_CLASS), MontyUuid::from_u128(RESPONSE_INSTANCE), [])
 }
 
 fn int_of(v: u64) -> MontyObject {
@@ -666,7 +711,10 @@ fn query_page_to_monty(p: object::QueryPage) -> Result<MontyObject, InvocationEr
     let mut rows = Vec::with_capacity(p.objects.len());
     for row in p.objects {
         let props = MontyObject::dict(
-            row.properties.into_iter().map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o))).collect::<Result<Vec<_>, _>>()?,
+            row.properties
+                .into_iter()
+                .map(|(k, v)| pv_to_monty(v).map(|o| (MontyObject::string(k), o)))
+                .collect::<Result<Vec<_>, _>>()?,
         );
         rows.push(MontyObject::class_instance(
             host_class("QueryRow", QUERY_ROW_CLASS),
@@ -739,7 +787,9 @@ fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
     let text = |i: usize| -> Result<Option<String>, String> {
         match arg_or_kw(args, i, NAMES[i])? {
             None => Ok(None),
-            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{}` must be a string", NAMES[i])),
+            Some(v) => {
+                v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{}` must be a string", NAMES[i]))
+            }
         }
     };
     let prefix = text(0)?.unwrap_or_default();
@@ -754,10 +804,7 @@ fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
     };
     let limit = match arg_or_kw(args, 4, "limit")? {
         None => 0,
-        Some(v) => v
-            .as_int()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("`limit` must be a non-negative integer")?,
+        Some(v) => v.as_int().and_then(|n| u32::try_from(n).ok()).ok_or("`limit` must be a non-negative integer")?,
     };
     // The cursor is OPAQUE by contract: a verb threads back what it was handed. The host seals
     // it; one it did not issue for this exact query and caller fails with `invalid-input`.
@@ -786,7 +833,11 @@ fn query_call(args: &CallArgs) -> ExtFunctionResult {
 /// `set_at_if(path, name, value, expected=None)`, each given positionally or by keyword. The
 /// string parameters are strict; `value` is any non-None Python value; `expected` None or left
 /// out means "iff absent". A bad one is `invalid-input` (the host is never called).
-fn write_args(method: &str, args: &CallArgs, names: &[&str]) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
+fn write_args(
+    method: &str,
+    args: &CallArgs,
+    names: &[&str],
+) -> Result<(Vec<String>, object::PropertyValue, Option<object::PropertyValue>), String> {
     if args.args().len() > names.len() || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
         return Err(format!("`{method}` takes {}", names.join(", ")));
     }
@@ -831,9 +882,18 @@ fn set_call(method: &str, args: &CallArgs) -> ExtFunctionResult {
 /// mandatory; the rest may be left out (`None` in the result). A missing required one, a
 /// non-string (Python `None` included, for an optional one too), an extra positional or an
 /// unknown keyword is `invalid-input`. An empty `names` is a method that takes no arguments.
-fn strict_strs_opt<const N: usize>(method: &str, args: &CallArgs, names: [&str; N], required: usize) -> Result<[Option<String>; N], String> {
+fn strict_strs_opt<const N: usize>(
+    method: &str,
+    args: &CallArgs,
+    names: [&str; N],
+    required: usize,
+) -> Result<[Option<String>; N], String> {
     let takes = || {
-        if N == 0 { format!("`{method}` takes no arguments") } else { format!("`{method}` takes {}", names.join(", ")) }
+        if N == 0 {
+            format!("`{method}` takes no arguments")
+        } else {
+            format!("`{method}` takes {}", names.join(", "))
+        }
     };
     if args.args().len() > N || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
         return Err(takes());
@@ -926,19 +986,38 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             ExtFunctionResult::Return(MontyObject::none())
         }
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
-        "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| compose_result(compose::invoke(&v, i.as_bytes()))),
+        "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| {
+            compose_result(compose::invoke(&v, i.as_bytes()))
+        }),
         // publish(topic, name, data?) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
-        "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
+        "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| {
+            unit_result(event::publish(&t, &n, &d))
+        }),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| conv_result(opt_pv_to_obj(object::get(&n)))),
-        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| conv_result(opt_pv_to_obj(object::get_at(&p, &n)))),
+        "get" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| conv_result(opt_pv_to_obj(object::get(&n))))
+        }
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| {
+            conv_result(opt_pv_to_obj(object::get_at(&p, &n)))
+        }),
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
-        "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
+        "get_bytes_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p)))
+        }
         "set" if on(OBJ_INSTANCE) => set_call(function_name, args),
         // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
         "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
-        "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
+        "remove_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
+        }
+        // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
+        "set_subject" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n)))
+        }
+        "set_subject_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::set_subject_at(&p, &n)))
+        }
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
         "set_at" if on(OBJ_INSTANCE) => set_call(function_name, args),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
@@ -946,21 +1025,57 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "query" if on(OBJ_INSTANCE) => query_call(args),
         "set_at_if" if on(OBJ_INSTANCE) => set_call(function_name, args),
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
-        "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
+        "shape_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p))))
+        }
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
         "complete" if on(LLM_INSTANCE) => complete(args),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
-        "subject" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
-        "is_anonymous" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::bool(identity::is_anonymous()))),
+        "subject" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::subject())))
+        }
+        "is_anonymous" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(MontyObject::bool(identity::is_anonymous())))
+        }
         "roles" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::roles()))),
-        "scopes" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::scopes()))),
-        "groups" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::groups()))),
-        "claim" if on(CALLER_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n)))),
+        "scopes" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(string_list(identity::scopes())))
+        }
+        "groups" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(string_list(identity::groups())))
+        }
+        "claim" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n))))
+        }
         // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
-        "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
-        "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        "invoker" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker())))
+        }
+        "actor" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor())))
+        }
+        // caller.subject_kind() (ADR-0173 D6): "real" or "pairwise".
+        "subject_kind" if on(CALLER_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name())))
+        }
+        // request.method() / request.header(name) and response.set_status / set_header /
+        // set_content_type (ADR-0161 D6): the host validates each call.
+        "method" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method())))
+        }
+        "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
+            Ok(v) => ret(opt_string_to_obj(v)),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        }),
+        "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
+        "set_header" if on(RESPONSE_INSTANCE) => {
+            with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v)))
+        }
+        "set_content_type" if on(RESPONSE_INSTANCE) => {
+            with_strs(function_name, args, ["value"], |[v]| unit_result(response::set_content_type(&v)))
+        }
         other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
             ExcType::AttributeError,
             Some(format!("object has no attribute '{other}'")),
@@ -969,6 +1084,26 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
         )),
+    }
+}
+
+/// `response.set_status(status)`: one `int` in 0..=65535, positional or keyword. The host decides
+/// whether the status is allowed for this verb.
+fn set_status_call(args: &CallArgs) -> ExtFunctionResult {
+    if args.args().len() > 1 || args.kwargs().any(|(k, _)| k.as_str() != Some("status")) {
+        return invalid_input("`set_status` takes status");
+    }
+    let v = match arg_or_kw(args, 0, "status") {
+        Ok(Some(v)) => v,
+        Ok(None) => return invalid_input("`status` is required"),
+        Err(m) => return invalid_input(m),
+    };
+    match unstable::node(v) {
+        MontyNode::Int(i) => match u16::try_from(*i) {
+            Ok(s) => unit_result(response::set_status(s)),
+            Err(_) => invalid_input("`status` must be between 0 and 65535"),
+        },
+        _ => invalid_input("`status` must be an integer"),
     }
 }
 
@@ -984,24 +1119,164 @@ fn value_to_bytes(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
+/// The Python type D16 names for a returned value that is not a dict, with its article.
+fn type_word(v: &MontyObject) -> &'static str {
+    match unstable::root_node(v) {
+        MontyNode::String(_) => "a str",
+        MontyNode::Bytes(_) => "a bytes",
+        MontyNode::Bool(_) => "a bool",
+        MontyNode::Int(_) | MontyNode::BigInt(_) => "an int",
+        MontyNode::Float(_) => "a float",
+        MontyNode::List(_) => "a list",
+        MontyNode::Tuple(_) => "a tuple",
+        MontyNode::Set(_) => "a set",
+        MontyNode::FrozenSet(_) => "a frozenset",
+        _ => "an object",
+    }
+}
+
+/// A script-chosen key is echoed in a detail only when it is a short token (the host's rule for
+/// field names), so a huge or control-laden key cannot ride into the host's record of the refusal.
+fn printable_key(name: &str) -> &str {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(tchar) {
+        name
+    } else {
+        "(unprintable key)"
+    }
+}
+
+fn bad_return(detail: impl Into<String>) -> InvocationError {
+    err("invalid-verb-response", detail)
+}
+
+/// Apply what an HTTP verb's `handle` returned (ADR-0161 D16): `None` is `{}`, anything but a
+/// dict is refused, and the keys are `status`, `headers` and `body`. Everything is checked
+/// before the first setter runs; an absent member (or `None`) leaves earlier setter calls in
+/// force, a returned one replaces them, and a refused setter ends the call with its own error.
+fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    if matches!(unstable::root_node(&v), MontyNode::None) {
+        return Ok(Vec::new());
+    }
+    let root = v.as_ref();
+    let Some(pairs) = root.pairs().filter(|_| matches!(unstable::root_node(&v), MontyNode::Dict(_))) else {
+        return Err(bad_return(format!("handle returned {}; return {{status, headers, body}}", type_word(&v))));
+    };
+    let (mut status, mut headers, mut body) = (None, None, None);
+    for (k, val) in &pairs {
+        match k.as_str() {
+            Some("status") => status = Some(*val),
+            Some("headers") => headers = Some(*val),
+            Some("body") => body = Some(*val),
+            Some(other) => {
+                return Err(bad_return(format!(
+                    "handle returned '{}'; its keys are status, headers, body",
+                    printable_key(other)
+                )))
+            }
+            None => return Err(bad_return("handle returned a non-string key; its keys are status, headers, body")),
+        }
+    }
+    let status = match status.filter(|s| !is_none(*s)) {
+        None => None,
+        Some(s) => match unstable::node(s) {
+            MontyNode::Int(i) => {
+                Some(u16::try_from(*i).map_err(|_| bad_return("handle returned a status outside 0..=65535"))?)
+            }
+            MontyNode::BigInt(_) => return Err(bad_return("handle returned a status outside 0..=65535")),
+            _ => return Err(bad_return("handle returned a status that is not an int")),
+        },
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(h) = headers.filter(|h| !is_none(*h)) {
+        let Some(hp) = h.pairs().filter(|_| matches!(unstable::node(h), MontyNode::Dict(_))) else {
+            return Err(bad_return("handle returned headers that are not a dict of str to str"));
+        };
+        for (n, val) in hp {
+            match (n.as_str(), val.as_str()) {
+                (Some(n), Some(val)) => fields.push((n.to_string(), val.to_string())),
+                _ => return Err(bad_return("handle returned headers that are not a dict of str to str")),
+            }
+        }
+    }
+    let body = match body {
+        Some(b) => value_to_bytes(b.to_owned())?,
+        None => Vec::new(),
+    };
+    if let Some(s) = status {
+        response::set_status(s)?;
+    }
+    for (n, val) in &fields {
+        if n.eq_ignore_ascii_case("content-type") {
+            response::set_content_type(val)?;
+        } else {
+            response::set_header(n, val)?;
+        }
+    }
+    Ok(body)
+}
+
+/// The HTTP-mode tail's `(used_handle, value)`: a `handle` return is applied, an `invoke` return
+/// keeps its plain meaning (ADR-0161 D16).
+fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    let items = v.as_ref().items().unwrap_or_default();
+    match items.as_slice() {
+        [flag, value] => {
+            let value = value.to_owned();
+            coroutine_refusal(&value)?;
+            if flag.as_bool() == Some(true) {
+                finish_http(value)
+            } else {
+                value_to_bytes(value)
+            }
+        }
+        _ => Err(err("internal", "malformed HTTP-mode result")),
+    }
+}
+
+#[cfg(test)]
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Interpret `script` and call its `invoke(input)` with the request input.
 /// monty's module implicitly returns the value of its final expression, so a
 /// trailing `invoke(__restact_input)` makes `RunProgress::Complete` carry the
 /// return value directly.
+#[cfg(test)]
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    run_in(script, input, false)
+}
+
+/// `run`, or for an HTTP verb (`http`, ADR-0161 D16) the script's `handle` when it defines one,
+/// else `invoke`, with the return applied through `finish_http`.
+fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, InvocationError> {
+    // monty's heap baseline is a process-wide static; a run starting on another test thread would reset it (restactd#2172).
+    #[cfg(test)]
+    let _one_run_at_a_time = RUN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let user = String::from_utf8_lossy(script);
-    let source = format!("{user}\ninvoke(__restact_input)\n");
+    let source = if http {
+        format!(
+            "{user}\ntry:\n    __restact_entry = handle\n    __restact_is_handle = True\nexcept NameError:\n    __restact_entry = invoke\n    __restact_is_handle = False\n(__restact_is_handle, __restact_entry(__restact_input))\n"
+        )
+    } else {
+        format!("{user}\ninvoke(__restact_input)\n")
+    };
     let input = String::from_utf8_lossy(input).into_owned();
 
     let runner = MontyRun::new(source, "verb", vec!["__restact_input".to_string()], CompileOptions::default())
         .map_err(|e| exc_to_err(&e))?
         .with_os_policy(os_policy());
-    let mut progress = runner
-        .start(vec![MontyObject::string(input)], limits(), PrintWriter::Stdout)
-        .map_err(|e| exc_to_err(&e))?;
+    let mut progress =
+        runner.start(vec![MontyObject::string(input)], limits(), PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
     loop {
         match progress {
-            RunProgress::Complete(v) => return value_to_bytes(v),
+            RunProgress::Complete(v) => {
+                return if http {
+                    finish_entry(v)
+                } else {
+                    coroutine_refusal(&v)?;
+                    value_to_bytes(v)
+                };
+            }
             RunProgress::NameLookup(lookup) => {
                 // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
                 // lookup on a host object and is undefined (an `AttributeError`).
@@ -1013,6 +1288,10 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                     NameLookupResult::Value(llm_dataclass())
                 } else if lookup.name == "caller" {
                     NameLookupResult::Value(caller_dataclass())
+                } else if lookup.name == "request" {
+                    NameLookupResult::Value(request_dataclass())
+                } else if lookup.name == "response" {
+                    NameLookupResult::Value(response_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {
                     NameLookupResult::Value(MontyObject::function(lookup.name.clone(), None))
                 } else {
@@ -1032,9 +1311,8 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                     .resume_with(PrintWriter::Stdout, |f| ExtFunctionResult::Error(f.on_no_handler()))
                     .map_err(|e| exc_to_err(&e))?;
             }
-            // Every other OS call (filesystem, env, clocks, entropy, sleep, and any
-            // variant a later monty adds) is refused as an uncatchable abort; no
-            // fs/net/clocks are bridged. Async work is likewise a script fault.
+            // Every other OS call (filesystem, env, sleep, `os.urandom`, any later variant) is an
+            // uncatchable abort; the clock and seed never arrive here (`os_policy`). Async is a fault too.
             RunProgress::OsCall(_) => return Err(err("script-error", "unsupported operation (os/filesystem)")),
             RunProgress::ResolveFutures(_) => return Err(err("script-error", "unsupported operation (async)")),
         }
@@ -1047,19 +1325,174 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// on success, or a `syntax-error` the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let user = String::from_utf8_lossy(script).into_owned();
-    match MontyRun::new(user, "verb", Vec::new(), CompileOptions::default()) {
-        Ok(_) => Ok(Vec::new()), // parsed; deliberately not executed
-        Err(e) => Err(err("syntax-error", e.to_string())),
+    if let Err(e) = MontyRun::new(user.clone(), "verb", Vec::new(), CompileOptions::default()) {
+        return Err(err("syntax-error", e.to_string()));
+    }
+    // Parsed; deliberately not executed.
+    match async_entry(&user) {
+        Some(name) => Err(err(
+            "syntax-error",
+            format!("`async def {name}` is not an entry point: the host calls `{name}` directly, so it must be a plain def (drive coroutines with asyncio.run)"),
+        )),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// What the top-level statements of a script define, as far as the upload check needs.
+#[derive(Default)]
+struct TopLevel {
+    /// The last top-level binding of `invoke` is an undecorated `async def`.
+    async_invoke: bool,
+    /// The last top-level binding of `handle` is an undecorated `async def`.
+    async_handle: bool,
+    /// Any top-level `def`, `async def` or assignment of `invoke`.
+    binds_invoke: bool,
+    /// Any top-level `def`, `async def` or assignment of `handle`.
+    binds_handle: bool,
+}
+
+/// The entry point a final, undecorated top-level `async def` leaves unusable in every mode (restactd#2196). The check
+/// cannot see the mode, so what it lets through is caught when the entry point returns ([`coroutine_refusal`]).
+fn async_entry(src: &str) -> Option<&'static str> {
+    let t = top_level(src);
+    if t.async_invoke && (t.async_handle || !t.binds_handle) {
+        Some("invoke")
+    } else if t.async_handle && !t.binds_invoke {
+        Some("handle")
+    } else {
+        None
+    }
+}
+
+/// Scans source that parsed: a statement that starts at column 0 outside a string, a comment and any bracket is
+/// top-level.
+fn top_level(src: &str) -> TopLevel {
+    let b = src.as_bytes();
+    let mut t = TopLevel::default();
+    let (mut i, mut line_start, mut depth, mut decorated) = (0, true, 0usize, false);
+    while i < b.len() {
+        if line_start && depth == 0 && !matches!(b[i], b'\n' | b'\r' | b' ' | b'\t' | b'#') {
+            let s = &b[i..];
+            if s[0] == b'@' {
+                decorated = true;
+            } else {
+                if let Some(name) = def_name(s) {
+                    let is_async = s.starts_with(b"async");
+                    // The last top-level binding is the one the call sees.
+                    if name == "invoke" {
+                        t.binds_invoke = true;
+                        t.async_invoke = is_async && !decorated;
+                    } else {
+                        t.binds_handle = true;
+                        t.async_handle = is_async && !decorated;
+                    }
+                } else if assigns(s, b"invoke") {
+                    t.binds_invoke = true;
+                    t.async_invoke = false;
+                } else if assigns(s, b"handle") {
+                    t.binds_handle = true;
+                    t.async_handle = false;
+                }
+                decorated = false;
+            }
+        }
+        line_start = false;
+        match b[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // A line continuation, or an escape outside a string: the next line does not start a statement.
+            b'\\' => i += 2,
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            q @ (b'\'' | b'"') => i = string_end(b, i, q),
+            _ => i += 1,
+        }
+    }
+    t
+}
+
+/// The index just past the string literal whose opening quote `q` is at `start`; a backslash always takes the next byte
+/// with it, in raw strings too, so an escaped quote never ends one.
+fn string_end(b: &[u8], start: usize, q: u8) -> usize {
+    let triple = b[start..].starts_with(&[q, q, q]);
+    let mut i = start + if triple { 3 } else { 1 };
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == q && (!triple || b[i..].starts_with(&[q, q, q])) => return i + if triple { 3 } else { 1 },
+            b'\n' if !triple => return i,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// The count of spaces and tabs `s` starts with.
+fn blanks(s: &[u8]) -> usize {
+    s.iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+}
+
+/// `invoke` or `handle` when `s` starts `def NAME(` or `async def NAME(`, with any spaces or tabs between the words.
+fn def_name(s: &[u8]) -> Option<&'static str> {
+    let s = match s.strip_prefix(b"async") {
+        Some(rest) if blanks(rest) > 0 => &rest[blanks(rest)..],
+        _ => s,
+    };
+    let rest = s.strip_prefix(b"def")?;
+    let n = blanks(rest);
+    if n == 0 {
+        return None;
+    }
+    let rest = &rest[n..];
+    ["invoke", "handle"]
+        .into_iter()
+        .find(|name| rest.strip_prefix(name.as_bytes()).is_some_and(|after| after.get(blanks(after)) == Some(&b'(')))
+}
+
+/// Whether `s` starts an assignment to `name` (`name =` or `name: T =`), not a comparison.
+fn assigns(s: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = s.strip_prefix(name) else { return false };
+    let rest = &rest[blanks(rest)..];
+    match rest.first() {
+        Some(b'=') => rest.get(1) != Some(&b'='),
+        Some(b':') => true,
+        _ => false,
+    }
+}
+
+/// A call whose entry point returned a coroutine (or an `asyncio.gather` of them) is a script fault, not a `$repr`
+/// result (restactd#2196).
+fn coroutine_refusal(v: &MontyObject) -> Result<(), InvocationError> {
+    match unstable::root_node(v) {
+        MontyNode::Repr(t) if t.starts_with("<coroutine object ") || t.starts_with("<gather(") => Err(err(
+            "script-error",
+            "the entry point returned a coroutine: invoke and handle must be plain def functions (drive coroutines with asyncio.run)",
+        )),
+        _ => Ok(()),
     }
 }
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            FRAME_RUN => run(script, input),
+            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
+            FRAME_RUN | FRAME_HTTP => run_in(script, input, mode == FRAME_HTTP),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }
@@ -1092,76 +1525,296 @@ mod tests {
     }
 
     #[test]
-    fn parse_frame_roundtrips_run_and_validate() {
-        let run = frame(FRAME_RUN, b"code", b"in");
-        let (mode, script, input) = parse_frame(&run).unwrap();
-        assert_eq!(mode, FRAME_RUN);
-        assert_eq!(script, b"code");
-        assert_eq!(input, b"in");
+    fn frame_parsing_modes_and_runner_tag_forgery() {
+        // #1088: a payload the host would never build is a host fault, so the runner answers
+        // `internal` (the detail keeps saying which part failed), never a runner-private code.
+        // A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
+        // `handle`, so the mode is accepted and behaves as a run.
+        // Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
+        use super::{Component, Guest};
 
-        let val = frame(FRAME_VALIDATE, b"code", b"");
-        let (mode, script, input) = parse_frame(&val).unwrap();
+        // Roundtrip valid frames.
+        let run_f = frame(FRAME_RUN, b"code", b"in");
+        let (mode, script, input) = parse_frame(&run_f).unwrap();
+        assert_eq!((mode, script, input), (FRAME_RUN, b"code".as_slice(), b"in".as_slice()));
+
+        let val_f = frame(FRAME_VALIDATE, b"code", b"");
+        let (mode, script, input) = parse_frame(&val_f).unwrap();
         assert_eq!(mode, FRAME_VALIDATE);
         assert_eq!(script, b"code");
         assert!(input.is_empty());
 
-        let empty = frame(FRAME_RUN, b"", b"");
-        let (_, script, input) = parse_frame(&empty).unwrap();
+        let empty_f = frame(FRAME_RUN, b"", b"");
+        let (_, script, input) = parse_frame(&empty_f).unwrap();
         assert!(script.is_empty() && input.is_empty());
-    }
 
-    #[test]
-    fn parse_frame_fails_closed_on_bad_input() {
-        assert!(parse_frame(b"").is_err());
-        assert!(parse_frame(b"RA\x01\x00\x00\x00").is_err()); // 6 bytes
-        assert!(parse_frame(b"XX\x01\x00\x00\x00\x00").is_err()); // wrong magic
+        // `parse_frame` fails closed on bad input.
         let mut oob = vec![0x52, 0x41, FRAME_RUN];
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
-        assert!(parse_frame(&oob).is_err());
+        for (label, raw) in [
+            ("empty", b"".as_slice()),
+            ("6 bytes", b"RA\x01\x00\x00\x00".as_slice()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".as_slice()),
+            ("length oob", oob.as_slice()),
+        ] {
+            assert!(parse_frame(raw).is_err(), "parse_frame must fail on {label}");
+        }
+
+        // #1088: malformed frames answer `internal`, never a runner-private code.
+        let bad_frames: [(&str, Vec<u8>); 4] = [
+            ("empty", Vec::new()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
+            ("length out of bounds", oob),
+            ("unknown mode", frame(0x7f, b"code", b"")),
+        ];
+        for (label, payload) in bad_frames {
+            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            assert_eq!(e.code, "internal", "{label}");
+            assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
+
+        // Mode 0x04 is still unknown; mode 0x03 runs `invoke` like 0x01 when no `handle` exists.
+        let e = <Component as Guest>::invoke(frame(0x04, b"def invoke(i):\n    return 1\n", b""))
+            .expect_err("0x04 is no mode");
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
+
+        let script = b"def invoke(i):\n    return 'A' + i\n";
+        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
+        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+            .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
+        assert_eq!(http, plain, "0x03 answers what 0x01 answers");
+        assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
+
+        // ADR-0147: hand-built host-error tag for a runner-minted code is refused as forgery.
+        // A script that types the host-error tag for a runner-minted code is refused, so only the
+        // runner itself can raise one (ADR-0147).
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let script =
+                format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}\\x01x')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
+            assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
+            assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
+        }
     }
 
-    /// restact#198: the names a Python verb can resolve are exactly the externals plus the
-    /// `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
     #[test]
-    fn external_names_are_pinned() {
+    fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
+        let forged = b"def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01script-error\\x01x')\n";
+        let e = run(forged, b"").expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert_eq!(e.message, "the verb raised 'script-error', a code only the host may raise: x");
+
+        let e = run(b"def invoke(i):\n    raise ValueError('boom')\n", b"").expect_err("a plain raise");
+        assert_eq!(e.code, "script-error", "{}", e.message);
+        assert!(e.message.contains("boom"), "{}", e.message);
+
+        // A callee that really ended `script-error`, uncaught or raised again, keeps the code.
+        super::test_host::set_error("script-error", "callee boom");
+        for script in [
+            "def invoke(i):\n    return compose('a:b', '')\n",
+            "def invoke(i):\n    try:\n        compose('a:b', '')\n    except RuntimeError as e:\n        raise e\n",
+        ] {
+            let e = run(script.as_bytes(), b"").expect_err(script);
+            assert_eq!((e.code.as_str(), e.message.as_str()), ("script-error", "callee boom"), "{script}");
+        }
+    }
+
+    /// restact#198, #382, #558, #752: external names, verb-visible builtins/globals, dispatch
+    /// method names, receiver guards, and editor stub documentation are pinned together.
+    #[test]
+    fn verb_surface_dispatch_guards_and_stubs_are_pinned() {
+        // restact#198: the names a Python verb can resolve are exactly the externals plus the
+        // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         assert_eq!(EXTERNALS, &["log", "compose", "publish"]);
-    }
+        // restact#558: `llm` resolves as a global, like `obj` and `caller`.
+        assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
-    /// restact#382: the names a Python verb can resolve, as a whole. `EXTERNALS` above is checked
-    /// against itself; this probes the real set from the outside. monty's builtins module is
-    /// private, so each CPython builtin name (and a few likely extras) is run through the runner
-    /// and the ones that resolve without a `NameError` are pinned exactly. A monty bump that adds
-    /// or drops a name fails here, and the reviewer then decides whether the new name is safe
-    /// (an I/O or reflection builtin would widen what an untrusted verb can reach).
-    #[test]
-    fn verb_visible_names_are_exactly_the_pinned_set() {
+        // restact#382: the names a Python verb can resolve, as a whole. `EXTERNALS` above is checked
+        // against itself; this probes the real set from the outside. monty's builtins module is
+        // private, so each CPython builtin name (and a few likely extras) is run through the runner
+        // and the ones that resolve without a `NameError` are pinned exactly. A monty bump that adds
+        // or drops a name fails here, and the reviewer then decides whether the new name is safe
+        // (an I/O or reflection builtin would widen what an untrusted verb can reach).
         const PROBED: &[&str] = &[
-            "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup",
-            "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError",
-            "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
-            "DeprecationWarning", "EOFError", "Ellipsis", "EncodingWarning", "EnvironmentError", "Exception",
-            "ExceptionGroup", "False", "FileExistsError", "FileNotFoundError", "FloatingPointError",
-            "FutureWarning", "GeneratorExit", "IOError", "ImportError", "ImportWarning", "IndentationError",
-            "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
-            "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "None", "NotADirectoryError",
-            "NotImplemented", "NotImplementedError", "OSError", "OverflowError", "PendingDeprecationWarning",
-            "PermissionError", "ProcessLookupError", "PythonFinalizationError", "RecursionError",
-            "ReferenceError", "ResourceWarning", "RuntimeError", "RuntimeWarning", "StopAsyncIteration",
-            "StopIteration", "SyntaxError", "SyntaxWarning", "SystemError", "SystemExit", "TabError",
-            "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
-            "UnicodeEncodeError", "UnicodeError", "UnicodeTranslateError", "UnicodeWarning", "UserWarning",
-            "ValueError", "Warning", "ZeroDivisionError", "_IncompleteInputError", "__build_class__",
-            "__debug__", "__doc__", "__import__", "__loader__", "__name__", "__package__", "__spec__", "abs",
-            "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
-            "callable", "chr", "classmethod", "compile", "complex", "copyright", "credits", "delattr", "dict",
-            "dir", "divmod", "enumerate", "eval", "exec", "exit", "filter", "float", "format", "frozenset",
-            "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
-            "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview", "min",
-            "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit", "range", "repr",
-            "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
-            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller",
-            "__builtins__", "__file__", "os", "sys", "json", "re", "math", "time", "datetime", "typing",
+            "ArithmeticError",
+            "AssertionError",
+            "AttributeError",
+            "BaseException",
+            "BaseExceptionGroup",
+            "BlockingIOError",
+            "BrokenPipeError",
+            "BufferError",
+            "BytesWarning",
+            "ChildProcessError",
+            "ConnectionAbortedError",
+            "ConnectionError",
+            "ConnectionRefusedError",
+            "ConnectionResetError",
+            "DeprecationWarning",
+            "EOFError",
+            "Ellipsis",
+            "EncodingWarning",
+            "EnvironmentError",
+            "Exception",
+            "ExceptionGroup",
+            "False",
+            "FileExistsError",
+            "FileNotFoundError",
+            "FloatingPointError",
+            "FutureWarning",
+            "GeneratorExit",
+            "IOError",
+            "ImportError",
+            "ImportWarning",
+            "IndentationError",
+            "IndexError",
+            "InterruptedError",
+            "IsADirectoryError",
+            "KeyError",
+            "KeyboardInterrupt",
+            "LookupError",
+            "MemoryError",
+            "ModuleNotFoundError",
+            "NameError",
+            "None",
+            "NotADirectoryError",
+            "NotImplemented",
+            "NotImplementedError",
+            "OSError",
+            "OverflowError",
+            "PendingDeprecationWarning",
+            "PermissionError",
+            "ProcessLookupError",
+            "PythonFinalizationError",
+            "RecursionError",
+            "ReferenceError",
+            "ResourceWarning",
+            "RuntimeError",
+            "RuntimeWarning",
+            "StopAsyncIteration",
+            "StopIteration",
+            "SyntaxError",
+            "SyntaxWarning",
+            "SystemError",
+            "SystemExit",
+            "TabError",
+            "TimeoutError",
+            "True",
+            "TypeError",
+            "UnboundLocalError",
+            "UnicodeDecodeError",
+            "UnicodeEncodeError",
+            "UnicodeError",
+            "UnicodeTranslateError",
+            "UnicodeWarning",
+            "UserWarning",
+            "ValueError",
+            "Warning",
+            "ZeroDivisionError",
+            "_IncompleteInputError",
+            "__build_class__",
+            "__debug__",
+            "__doc__",
+            "__import__",
+            "__loader__",
+            "__name__",
+            "__package__",
+            "__spec__",
+            "abs",
+            "aiter",
+            "all",
+            "anext",
+            "any",
+            "ascii",
+            "bin",
+            "bool",
+            "breakpoint",
+            "bytearray",
+            "bytes",
+            "callable",
+            "chr",
+            "classmethod",
+            "compile",
+            "complex",
+            "copyright",
+            "credits",
+            "delattr",
+            "dict",
+            "dir",
+            "divmod",
+            "enumerate",
+            "eval",
+            "exec",
+            "exit",
+            "filter",
+            "float",
+            "format",
+            "frozenset",
+            "getattr",
+            "globals",
+            "hasattr",
+            "hash",
+            "help",
+            "hex",
+            "id",
+            "input",
+            "int",
+            "isinstance",
+            "issubclass",
+            "iter",
+            "len",
+            "license",
+            "list",
+            "locals",
+            "map",
+            "max",
+            "memoryview",
+            "min",
+            "next",
+            "object",
+            "oct",
+            "open",
+            "ord",
+            "pow",
+            "print",
+            "property",
+            "quit",
+            "range",
+            "repr",
+            "reversed",
+            "round",
+            "set",
+            "setattr",
+            "slice",
+            "sorted",
+            "staticmethod",
+            "str",
+            "sum",
+            "super",
+            "tuple",
+            "type",
+            "vars",
+            "zip",
+            "llm",
+            "compose",
+            "publish",
+            "log",
+            "obj",
+            "caller",
+            "request",
+            "response",
+            "__builtins__",
+            "__file__",
+            "os",
+            "sys",
+            "json",
+            "re",
+            "math",
+            "time",
+            "datetime",
+            "typing",
         ];
         let mut resolved: Vec<&str> = PROBED
             .iter()
@@ -1188,36 +1841,18 @@ mod tests {
         );
         // The runner's own names are a subset of the pin; `llm` (ADR-0095 D3, restact#558) is the
         // third host dataclass beside `obj` and `caller`.
-        for n in EXTERNALS.iter().chain(["obj", "caller", "llm"].iter()) {
+        for n in EXTERNALS.iter().chain(["obj", "caller", "llm", "request", "response"].iter()) {
             assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
         }
         assert!(PINNED_NAMES.contains(&"llm"), "the py-runner binds the llm global");
-    }
 
-    /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
-    const PINNED_NAMES: &[&str] = &[
-        "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "Ellipsis", "Exception",
-        "False", "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError",
-        "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError",
-        "None", "NotADirectoryError", "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
-        "PermissionError", "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemExit",
-        "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
-        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__file__", "__name__",
-        "__package__", "__spec__", "abs", "all", "any", "bin", "bool", "bytes", "chr", "complex", "dict",
-        "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
-        "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
-        "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
-        "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-        "obj", "caller", "llm", "log", "compose", "publish",
-    ];
-
-    /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
-    /// call reaches a host import; the pin reads its method arms from the source, so adding a
-    /// method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
-    /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
-    #[test]
-    fn dataclass_method_names_are_exactly_the_pinned_set() {
+        // Pin dispatch method names and receiver guards.
+        // restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
+        // call reaches a host import; the pin reads its method arms from the source, so adding a
+        // method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
+        // `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
+        // restact#752: each method arm names the one receiver it answers to. Widening a guard (or
+        // dropping it) would let a method run on another host object, so the pairs are pinned.
         const SRC: &str = include_str!("lib.rs");
         let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
         let body = body.split("\n}\n").next().expect("dispatch body");
@@ -1237,25 +1872,48 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
-            .iter()
-            .chain(EXTERNALS.iter())
-            .map(|s| s.to_string())
-            .collect();
-        expected.sort();
+        let mut expected_names: Vec<String> = [
+            "actor",
+            "claim",
+            "complete",
+            "get",
+            "get_at",
+            "get_bytes",
+            "get_bytes_at",
+            "groups",
+            "header",
+            "invoker",
+            "is_anonymous",
+            "method",
+            "path",
+            "query",
+            "remove",
+            "remove_at",
+            "roles",
+            "scopes",
+            "set",
+            "set_at",
+            "set_at_if",
+            "set_content_type",
+            "set_header",
+            "set_status",
+            "set_subject",
+            "set_subject_at",
+            "shape",
+            "shape_at",
+            "subject",
+            "subject_kind",
+        ]
+        .iter()
+        .chain(EXTERNALS.iter())
+        .map(|s| s.to_string())
+        .collect();
+        expected_names.sort();
         assert_eq!(
-            names, expected,
+            names, expected_names,
             "the dispatch arm set changed: review the new name's authority, then update this pin"
         );
-    }
 
-    /// restact#752: each method arm names the one receiver it answers to. Widening a guard (or
-    /// dropping it) would let a method run on another host object, so the pairs are pinned.
-    #[test]
-    fn dispatch_arm_receivers_are_pinned() {
-        const SRC: &str = include_str!("lib.rs");
-        let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
-        let body = body.split("\n}\n").next().expect("dispatch body");
         let mut pairs: Vec<(String, String)> = body
             .lines()
             .map(str::trim_start)
@@ -1267,7 +1925,7 @@ mod tests {
             })
             .collect();
         pairs.sort();
-        let mut expected: Vec<(String, String)> = [
+        let mut expected_pairs: Vec<(String, String)> = [
             ("actor", "on(CALLER_INSTANCE)"),
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
@@ -1277,9 +1935,11 @@ mod tests {
             ("get_bytes", "on(OBJ_INSTANCE)"),
             ("get_bytes_at", "on(OBJ_INSTANCE)"),
             ("groups", "on(CALLER_INSTANCE)"),
+            ("header", "on(REQUEST_INSTANCE)"),
             ("invoker", "on(CALLER_INSTANCE)"),
             ("is_anonymous", "on(CALLER_INSTANCE)"),
             ("log", "bare"),
+            ("method", "on(REQUEST_INSTANCE)"),
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
@@ -1290,31 +1950,165 @@ mod tests {
             ("set", "on(OBJ_INSTANCE)"),
             ("set_at", "on(OBJ_INSTANCE)"),
             ("set_at_if", "on(OBJ_INSTANCE)"),
+            ("set_content_type", "on(RESPONSE_INSTANCE)"),
+            ("set_header", "on(RESPONSE_INSTANCE)"),
+            ("set_status", "on(RESPONSE_INSTANCE)"),
+            ("set_subject", "on(OBJ_INSTANCE)"),
+            ("set_subject_at", "on(OBJ_INSTANCE)"),
             ("shape", "on(OBJ_INSTANCE)"),
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
+            ("subject_kind", "on(CALLER_INSTANCE)"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-        expected.sort();
-        assert_eq!(pairs, expected, "a dispatch arm's receiver guard changed: review it, then update this pin");
+        expected_pairs.sort();
+        assert_eq!(pairs, expected_pairs, "a dispatch arm's receiver guard changed: review it, then update this pin");
+
+        // Editor stubs document `handle`, its three keys and the globals.
+        const PYI: &str = include_str!("../../../sdk/python/restact.pyi");
+        const BUILTINS: &str = include_str!("../../../sdk/python/__builtins__.pyi");
+        for needle in [
+            "def handle",
+            "status",
+            "headers",
+            "body",
+            "set_status",
+            "set_header",
+            "set_content_type",
+            "def method",
+            "def header",
+        ] {
+            assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
+        }
+        for g in ["request", "response"] {
+            assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
+        }
     }
 
+    /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
+    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
+    const PINNED_NAMES: &[&str] = &[
+        "ArithmeticError",
+        "AssertionError",
+        "AttributeError",
+        "BaseException",
+        "Ellipsis",
+        "Exception",
+        "False",
+        "FileExistsError",
+        "FileNotFoundError",
+        "ImportError",
+        "IndexError",
+        "IsADirectoryError",
+        "KeyError",
+        "KeyboardInterrupt",
+        "LookupError",
+        "MemoryError",
+        "ModuleNotFoundError",
+        "NameError",
+        "None",
+        "NotADirectoryError",
+        "NotImplemented",
+        "NotImplementedError",
+        "OSError",
+        "OverflowError",
+        "PermissionError",
+        "RecursionError",
+        "RuntimeError",
+        "StopIteration",
+        "SyntaxError",
+        "SystemExit",
+        "TimeoutError",
+        "True",
+        "TypeError",
+        "UnboundLocalError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "ValueError",
+        "ZeroDivisionError",
+        "__debug__",
+        "__doc__",
+        "__file__",
+        "__name__",
+        "__package__",
+        "__spec__",
+        "abs",
+        "all",
+        "any",
+        "bin",
+        "bool",
+        "bytes",
+        "chr",
+        "complex",
+        "dict",
+        "divmod",
+        "enumerate",
+        "eval",
+        "exec",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "getattr",
+        "hasattr",
+        "hash",
+        "hex",
+        "id",
+        "int",
+        "isinstance",
+        "iter",
+        "len",
+        "list",
+        "locals",
+        "map",
+        "max",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "open",
+        "ord",
+        "pow",
+        "print",
+        "property",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "setattr",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "zip",
+        "obj",
+        "caller",
+        "llm",
+        "log",
+        "compose",
+        "publish",
+        "request",
+        "response",
+    ];
+
     /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
-    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
-    /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
-    /// that its call log is empty, and the valid rows assert the exact call that reached it.
+    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Also pins
+    /// `check_pv` node budgeting.
     #[test]
-    fn check_pv_charges_one_budget_unit_per_node() {
+    fn check_pv_and_malformed_object_calls() {
+        // malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
+        // `cfg(test)` the imports are a recording double, so "before any import" is an assertion
+        // that its call log is empty, and the valid rows assert the exact call that reached it.
         let v = MontyObject::list((0..4).map(MontyObject::int));
         assert!(check_pv(v.as_ref(), 0, &mut 5).is_ok());
         let err = check_pv(v.as_ref(), 0, &mut 4).unwrap_err();
         assert_eq!(err, "value is too large");
-    }
 
-    #[test]
-    fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
             ("limit_neg", "obj.query(limit=-1)"),
             ("limit_huge", "obj.query(limit=2**40)"),
@@ -1523,6 +2317,9 @@ mod tests {
             ("groups", "caller.groups()", call("identity::groups", &[])),
             ("invoker", "caller.invoker()", call("identity::invoker", &[])),
             ("actor", "caller.actor()", call("identity::actor", &[])),
+            ("subject_kind", "caller.subject_kind()", call("identity::subject_kind", &[])),
+            ("set_subject", "obj.set_subject('k')", call("object::set_subject", &["k"])),
+            ("set_subject_at", "obj.set_subject_at('p', 'k')", call("object::set_subject_at", &["p", "k"])),
             ("compose", "compose('v', 'i')", call("compose::invoke", &["v", "i"])),
             ("compose_verb_only", "compose('v')", call("compose::invoke", &["v", ""])),
             ("compose_kwargs", "compose(verb='v', input='i')", call("compose::invoke", &["v", "i"])),
@@ -1540,34 +2337,36 @@ mod tests {
         }
     }
 
-    /// The double's canned values reach the script, so a valid call's result is checked too.
+    /// Host double canned values/errors and typed `json` property-value parsing/round-trip (#859).
     #[test]
-    fn the_host_double_returns_its_canned_values_and_errors() {
-        use super::test_host::{set_error, set_text};
+    fn host_double_and_json_property_values() {
+        use super::test_host::{set_error, set_json, set_text};
+        // restact#859: `query_page_to_monty` converts both row property-values and the row's
+        // order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
+        // `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
+        use super::{object, query_page_to_monty};
+
+        // Canned values from host double.
+        // The double's canned values reach the script, so a valid call's result is checked too.
         set_text(Some("hello"));
         let out = run(b"def invoke(i):\n    return obj.get('k') + caller.claim('c')\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "hellohello");
         assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("identity::claim", &["c"])]);
-        set_error("forbidden", "no");
-        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
-        assert_eq!(e.code, "forbidden", "{e:?}");
-        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
-    }
+        set_text(None);
 
-    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
-    /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
-    /// (which a read-modify-write would store back as a string). The host never emits one today,
-    /// so the double supplies it verbatim.
-    #[test]
-    fn an_unparsable_json_property_value_raises_invalid_input() {
-        use super::test_host::set_json;
+        // #859: unparsable `json` property-value raises invalid-input (uncaught and caught).
+        // restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
+        // runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
+        // (which a read-modify-write would store back as a string). The host never emits one today,
+        // so the double supplies it verbatim.
         for (label, bad) in [("truncated", "{\"a\":"), ("garbage", "not json"), ("empty", "")] {
             for read in ["obj.get('k')", "obj.get_at('p', 'k')"] {
                 set_json(Some(bad));
                 take_calls();
                 // Uncaught: the invocation fails with the code.
                 let src = format!("def invoke(i):\n    return {read}\n");
-                let e = run(src.as_bytes(), b"").expect_err(&format!("{label} {read}: returned a value instead of failing"));
+                let e = run(src.as_bytes(), b"")
+                    .expect_err(&format!("{label} {read}: returned a value instead of failing"));
                 assert_eq!(e.code, "invalid-input", "{label} {read}: {e:?}");
                 // Caught: the script sees an exception naming the code, not a str.
                 let src = format!(
@@ -1577,29 +2376,20 @@ mod tests {
                 assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label} {read}: {out}");
             }
         }
-        set_json(None);
-    }
 
-    /// restact#859: reading an unparsable `json` value and writing it back must fail before any
-    /// `set`, so the JSON text is never stored back as a string.
-    #[test]
-    fn a_read_modify_write_of_an_unparsable_json_value_never_writes() {
-        use super::test_host::set_json;
+        // #859: read-modify-write of unparsable json never reaches `object::set`.
+        // restact#859: reading an unparsable `json` value and writing it back must fail before any
+        // `set`, so the JSON text is never stored back as a string.
         set_json(Some("{\"a\":"));
         take_calls();
-        let e = run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
+        let e =
+            run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
         assert_eq!(e.code, "invalid-input", "{e:?}");
         let calls = take_calls();
         assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
         set_json(None);
-    }
 
-    /// restact#859: `query_page_to_monty` converts both row property-values and the row's
-    /// order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
-    /// `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
-    #[test]
-    fn a_query_page_with_an_unparsable_json_value_raises_invalid_input() {
-        use super::{object, query_page_to_monty};
+        // #859: query_page_to_monty rejects unparsable json in row properties and order-value.
         let page = |props: &str, order: &str| object::QueryPage {
             objects: vec![crate::bindings::rest_act::plugin::object::QueryObject {
                 path: "p/1".into(),
@@ -1616,26 +2406,37 @@ mod tests {
         }
         // Control: valid json in both converts.
         assert!(query_page_to_monty(page("{\"a\":1}", "2")).is_ok());
-    }
 
-    /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
-    /// `text` value stays a `str`.
-    #[test]
-    fn a_valid_json_property_value_still_round_trips() {
-        use super::test_host::{set_json, set_text};
+        // Valid json and text round-trip.
+        // Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
+        // `text` value stays a `str`.
         set_json(Some("{\"b\":true,\"l\":[1,2],\"n\":5}"));
         take_calls();
-        let out = run(b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n", b"").unwrap();
+        let out = run(
+            b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n",
+            b"",
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "[true,true,2]");
         take_calls();
         run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").unwrap();
-        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("object::set", &["k", "json:{\"b\":true,\"l\":[1,2],\"n\":5}"])]);
+        assert_eq!(
+            take_calls(),
+            vec![call("object::get", &["k"]), call("object::set", &["k", "json:{\"b\":true,\"l\":[1,2],\"n\":5}"])]
+        );
         set_json(None);
         set_text(Some("plain"));
         take_calls();
         let out = run(b"def invoke(i):\n    return obj.get('k')\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "plain");
         set_text(None);
+
+        // Canned error propagation (kept last since `set_error` is sticky on this thread).
+        take_calls();
+        set_error("forbidden", "no");
+        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
+        assert_eq!(e.code, "forbidden", "{e:?}");
+        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
     }
 
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
@@ -1678,6 +2479,21 @@ mod tests {
             ("caller_dot_obj", "caller.obj"),
             ("obj_dot_caller", "obj.caller"),
             ("caller_dot_compose", "caller.compose('v')"),
+            // Each method answers only on its own receiver. Negative: another host object cannot be made
+            // to call the setters, and `request`/`response` expose nothing else.
+            ("obj_set_status", "obj.set_status(201)"),
+            ("caller_set_header", "caller.set_header('a', 'b')"),
+            ("llm_set_content_type", "llm.set_content_type('a')"),
+            ("request_set_status", "request.set_status(201)"),
+            ("response_method", "response.method()"),
+            ("response_header", "response.header('a')"),
+            ("request_set_header", "request.set_header('a', 'b')"),
+            ("request_get", "request.get('a')"),
+            ("response_set", "response.set('a', 'b')"),
+            ("obj_method", "obj.method()"),
+            ("caller_header", "caller.header('a')"),
+            ("request_dot_response", "request.response"),
+            ("response_dot_request", "response.request"),
         ];
         for (label, call) in cases {
             take_calls();
@@ -1692,6 +2508,11 @@ mod tests {
             assert!(e.message.contains("AttributeError"), "{label}: {e:?}");
             assert_eq!(take_calls(), vec![], "{label}: an import was reached");
         }
+        // `scan` is the host-call name behind `os.scandir`, not a Python Path method.
+        let e = run_body("from pathlib import Path\nreturn Path('/').scan()").expect_err("no such method");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("AttributeError"), "{e:?}");
+
         // The same methods on their own receiver do reach the import.
         let valid: &[(&str, &str, Call)] = &[
             ("obj_get", "obj.get('a')", call("object::get", &["a"])),
@@ -1707,23 +2528,22 @@ mod tests {
         }
     }
 
-    /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
+    /// restact#198: ambient-authority builtins, sleep, OS/fs calls (including monty 1.4
+    /// additions) are refused as uncatchable aborts; unknown module imports raise a catchable
+    /// `ModuleNotFoundError`.
     #[test]
-    fn ambient_authority_names_and_imports_are_refused() {
+    fn sandbox_os_and_import_refusals() {
+        // restact#198: ambient-authority builtins and imports are refused (never reach the host). The clock and
+        // unseeded random are not ambient authority: they read the guest's WASI clock and entropy (restactd#2199).
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
             // monty 1.4.0 implements eval/exec inside the VM (below), but what they
             // compile gets no more reach than the script itself.
             "return eval(\"open('/etc/passwd')\")",
-            "exec('import time')\n    return str(time.time())",
             "exec('import socket')\n    return 'x'",
             "return eval(\"__import__('os')\")",
-            "import time\n    return str(time.time())",
-            "import time\n    return str(time.monotonic())",
             "import time\n    time.sleep(0)\n    return 'x'",
-            "import datetime\n    return str(datetime.datetime.now())",
-            "import random\n    return str(random.random())",
             "import socket\n    return 'x'",
             "import subprocess\n    return 'x'",
         ] {
@@ -1739,14 +2559,88 @@ mod tests {
         assert!(e.message.contains("NameError"), "{e:?}");
         // Positive control: the same entry shape works when the script is benign.
         assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
+
+        // A sleep inside `exec` with a dict namespace is refused by the OS policy (a real refusal, not a NameError);
+        // the clock and unseeded random work there as at the top level (restactd#2199), and an explicit seed too.
+        let script =
+            b"def invoke(i):\n    d = {}\n    exec('import time\\ntime.sleep(0)', d)\n    return str(d.get('r'))\n";
+        let e = run(script, b"").expect_err("a sleep in exec must be refused");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert_eq!(e.message, "unsupported operation (os/filesystem)");
+        let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
+        assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+        for snippet in ["import time\\nr = time.time() > 0", "import random\\nr = 0 <= random.random() < 1"] {
+            let script =
+                format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
+            assert_eq!(run(script.as_bytes(), b"").unwrap(), b"True", "{snippet}");
+        }
+
+        // Filesystem, env, entropy and monty 1.4 OS calls are refused as uncatchable aborts.
+        // The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
+        // expanduser/expandvars, open's newline, tomllib.load) are refused the same way.
+        assert_refused_as_uncatchable_abort(&[
+            "return open('/etc/passwd').read()",
+            "from pathlib import Path\nreturn Path('/etc/passwd').read_text()",
+            "import os\nreturn str(os.listdir('/'))",
+            "from pathlib import Path\nreturn str(list(Path('/').iterdir()))",
+            "import os\nreturn str(os.getenv('HOME'))",
+            "import os\nreturn str(os.environ)",
+            "import os\nreturn str(os.urandom(8))",
+            "import json\nreturn str(json.load(open('/x')))",
+            "return open('/etc/passwd', newline='').read()",
+            "import os\nreturn str(os.scandir('/'))",
+            "import os\nreturn str(list(os.walk('/')))",
+            "from pathlib import Path\nreturn str(list(Path('/').glob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').rglob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').walk()))",
+            "import os\nreturn str(os.path.exists('/etc/passwd'))",
+            "import os\nreturn str(os.path.isfile('/etc/passwd'))",
+            "import os\nreturn str(os.path.isdir('/etc/passwd'))",
+            "import os\nreturn str(os.path.islink('/etc/passwd'))",
+            "import os\nreturn str(os.path.getsize('/etc/passwd'))",
+            "import os\nreturn os.path.realpath('/etc/../etc')",
+            "import os\nreturn os.path.expanduser('~')",
+            "import os\nreturn os.path.expandvars('$HOME')",
+            "import tomllib\nreturn str(tomllib.load(open('/x', 'rb')))",
+        ]);
+
+        // Unknown module imports raise a catchable `ModuleNotFoundError`; built-in modules still import.
+        // An unknown module is a catchable `ModuleNotFoundError` (the only OS call the runner
+        // answers), so the optional-import idiom works. Importing never yields a module.
+        for module in ["socket", "importlib", "subprocess"] {
+            let e = run_body(&format!("import {module}\nreturn 'x'")).expect_err(module);
+            assert_eq!(e.code, "script-error", "{module}: {e:?}");
+            assert!(e.message.contains(&format!("ModuleNotFoundError: No module named '{module}'")), "{module}: {e:?}");
+            let caught =
+                format!("try:\n    import {module}\nexcept ImportError:\n    return 'caught'\nreturn 'imported'");
+            assert_eq!(run_body(&caught).unwrap(), b"caught", "{module}");
+        }
+        let e = run_body("exec('import socket')\nreturn 'x'").expect_err("exec import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'socket'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    exec('import socket')\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        let e = run_body("from numpy import x\nreturn 'x'").expect_err("from-import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'numpy'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    from numpy import x\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        // The built-in modules still import (positive control).
+        assert_eq!(run_body("import json\nreturn json.dumps([1])").unwrap(), b"[1]");
     }
 
-    /// The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
-    /// above). The one-shot case is also caught by monty's own pre-allocation size check,
-    /// so it passes without the allocator; the gradual case below only trips when the
-    /// allocator feeds the live-byte count.
+    /// Memory limits (list one-shot, gradual string growth, `json.dumps` past heap cap, and
+    /// `decimal` precision bound) raise catchable `MemoryError`s.
     #[test]
-    fn memory_limit_is_enforced() {
+    fn memory_and_resource_limits_are_enforced() {
+        // The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
+        // above). The one-shot case is also caught by monty's own pre-allocation size check,
+        // so it passes without the allocator; the gradual case below only trips when the
+        // allocator feeds the live-byte count.
         let e = run(b"def invoke(i):\n    x = [0] * 50000000\n    return str(len(x))\n", b"")
             .expect_err("a 50M-element list is over the 24 MiB heap cap");
         assert_eq!(e.code, "script-error", "{e:?}");
@@ -1759,91 +2653,148 @@ mod tests {
         .expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
         assert_eq!(e.code, "script-error", "{e:?}");
         assert!(e.message.contains("MemoryError"), "{e:?}");
+
+        // A ~60 MB `json.dumps` structure exceeds the 24 MiB heap cap: it must raise `MemoryError` (as
+        // `[0] * 10**9` does) instead of building the string.
+        // json.dumps past heap cap (#454).
+        // Root cause (fixed in monty 1.4): 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
+        let small = run(b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n", b"")
+            .expect("control: a small json.dumps must work");
+        assert_eq!(String::from_utf8(small).unwrap(), "320");
+        let msg = catchable_error("import json\ndef invoke(i):\n    return len(json.dumps([[0] * 1000] * 20000))\n");
+        assert!(msg.contains("MemoryError"), "wanted a MemoryError, got: {msg}");
+
+        // decimal arithmetic, $repr rendering, and memory bound.
+        // decimal (monty 1.4): arithmetic works, a returned Decimal renders as `$repr`, and a
+        // precision past the heap cap raises `MemoryError` rather than allocating.
+        let out = run_body("import decimal\nreturn decimal.Decimal(1) / decimal.Decimal(3)").unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(r#"{"$repr":"Decimal('0.3333"#), "{out}");
+        let e = run_body("import decimal\ndecimal.getcontext().prec = 10**9\nreturn str(decimal.Decimal(2).sqrt())")
+            .expect_err("a 10**9-digit sqrt is over the heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
     }
 
-    /// The natural-form JSON rendering of a returned value: every shape the former
-    /// `JsonMontyObject` mapping produced.
+    /// restactd#2172: a run that starts on another thread must not hide what this one already holds, so the
+    /// over-cap script is refused every time while a second thread keeps starting runs.
     #[test]
-    fn return_values_render_as_natural_json() {
+    fn heap_cap_holds_while_another_thread_starts_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::sync::Arc;
+        /// Stops the background loop when dropped, so a panic below cannot leave it running.
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, O::Relaxed);
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let guard = Stop(stop.clone());
+        let other = std::thread::spawn(move || {
+            while !stop.load(O::Relaxed) {
+                let _ = run(b"def invoke(i):\n    return 'x'\n", b"");
+                std::thread::yield_now();
+            }
+        });
+        let script = b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n";
+        for _ in 0..8 {
+            let e = run(script, b"").expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
+            assert!(e.message.contains("MemoryError"), "{e:?}");
+        }
+        drop(guard);
+        other.join().expect("the second thread must not panic");
+    }
+
+    /// Natural-form JSON return rendering, pure Python stdlib surface, validate rules, and dataclasses.
+    #[test]
+    fn return_rendering_validation_and_pure_python_surface() {
         let j = |pre: &str, body: &str| {
             let script = format!("{pre}\ndef invoke(i):\n    return {body}\n");
             String::from_utf8(run(script.as_bytes(), b"").unwrap()).unwrap()
         };
         let p = |body: &str| j("", body);
         let dt = "import datetime";
-        assert_eq!(p("{'b': [1, 2.5, True, None], 'a': 'x'}"), r#"{"b":[1,2.5,true,null],"a":"x"}"#);
-        assert_eq!(p("(1, 2)"), r#"{"$tuple":[1,2]}"#);
-        assert_eq!(p("{1: 'a'}"), r#"{"$dict":[[1,"a"]]}"#);
-        assert_eq!(p("{1, 2}"), r#"{"$set":[1,2]}"#);
-        assert_eq!(p("frozenset([1])"), r#"{"$frozenset":[1]}"#);
-        assert_eq!(p("float('nan')"), r#"{"$float":"nan"}"#);
-        assert_eq!(p("float('-inf')"), r#"{"$float":"-inf"}"#);
-        assert_eq!(p("b'hi'"), "hi");
-        assert_eq!(p("[b'hi']"), r#"[{"$bytes":[104,105]}]"#);
-        assert_eq!(p("2 ** 70"), "1180591620717411303424");
-        assert_eq!(p("...") , r#"{"$ellipsis":"..."}"#);
-        assert_eq!(j(dt, "datetime.date(2024, 1, 2)"), r#"{"year":2024,"month":1,"day":2}"#);
-        assert_eq!(
-            j(dt, "{'d': datetime.date(2024, 1, 2)}"),
-            r#"{"d":{"year":2024,"month":1,"day":2}}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)"),
-            r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.timedelta(days=1, seconds=2, microseconds=3)"),
-            r#"{"days":1,"seconds":2,"microseconds":3}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.timezone(datetime.timedelta(hours=1))"),
-            r#"{"offset_seconds":3600,"name":null}"#
-        );
-        assert_eq!(p("ValueError('bad')"), r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#);
-        assert_eq!(p("int"), r#"{"$type":"int"}"#);
-        assert_eq!(p("len"), r#"{"$builtin":"len"}"#);
-        assert_eq!(p("log"), r#"{"$function":"log"}"#);
-        assert_eq!(
-            j("from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])", "Pt(1, 2)"),
-            r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#
-        );
-        assert_eq!(j("a = []\na.append(a)", "a"), r#"[{"$cycle":"[...]"}]"#);
-        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
-        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
-    }
-
-    /// A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
-    /// by the OS policy (a real refusal, not a NameError), while an explicit seed works.
-    #[test]
-    fn exec_clock_and_unseeded_random_are_refused() {
-        for snippet in [
-            "import time\\nr = str(time.time())",
-            "import time\\ntime.sleep(0)",
-            "import datetime\\nr = str(datetime.datetime.now())",
-            "import random\\nr = str(random.random())",
-        ] {
-            let script = format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
-            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {snippet}"));
-            assert_eq!(e.code, "script-error", "{snippet}: {e:?}");
-            assert_eq!(e.message, "unsupported operation (os/filesystem)", "{snippet}");
+        let cases: &[(&str, &str, &str)] = &[
+            ("", "{'b': [1, 2.5, True, None], 'a': 'x'}", r#"{"b":[1,2.5,true,null],"a":"x"}"#),
+            ("", "(1, 2)", r#"{"$tuple":[1,2]}"#),
+            ("", "{1: 'a'}", r#"{"$dict":[[1,"a"]]}"#),
+            ("", "{1, 2}", r#"{"$set":[1,2]}"#),
+            ("", "frozenset([1])", r#"{"$frozenset":[1]}"#),
+            ("", "float('nan')", r#"{"$float":"nan"}"#),
+            ("", "float('-inf')", r#"{"$float":"-inf"}"#),
+            ("", "b'hi'", "hi"),
+            ("", "[b'hi']", r#"[{"$bytes":[104,105]}]"#),
+            ("", "2 ** 70", "1180591620717411303424"),
+            ("", "...", r#"{"$ellipsis":"..."}"#),
+            (dt, "datetime.date(2024, 1, 2)", r#"{"year":2024,"month":1,"day":2}"#),
+            (dt, "{'d': datetime.date(2024, 1, 2)}", r#"{"d":{"year":2024,"month":1,"day":2}}"#),
+            (
+                dt,
+                "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)",
+                // The natural-form JSON rendering of a returned value: every shape the former
+                // `JsonMontyObject` mapping produced.
+                r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#,
+            ),
+            (dt, "datetime.timedelta(days=1, seconds=2, microseconds=3)", r#"{"days":1,"seconds":2,"microseconds":3}"#),
+            (dt, "datetime.timezone(datetime.timedelta(hours=1))", r#"{"offset_seconds":3600,"name":null}"#),
+            ("", "ValueError('bad')", r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#),
+            ("", "int", r#"{"$type":"int"}"#),
+            ("", "len", r#"{"$builtin":"len"}"#),
+            ("", "log", r#"{"$function":"log"}"#),
+            (
+                "from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])",
+                "Pt(1, 2)",
+                r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#,
+            ),
+            ("a = []\na.append(a)", "a", r#"[{"$cycle":"[...]"}]"#),
+        ];
+        for (pre, body, want) in cases {
+            let got = if pre.is_empty() { p(body) } else { j(pre, body) };
+            assert_eq!(got, *want, "{body}");
         }
-        let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
-        assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+
+        // validate accepts class and match, refuses yield.
+        // `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
+        assert!(validate(b"class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
+        assert!(validate(b"def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").is_ok());
+        let y = validate(b"def invoke(i):\n    yield 1\n").expect_err("yield");
+        assert_eq!(y.code, "syntax-error");
+
+        // Pure stdlib surface (monty 1.4).
+        let out = |body: &str| String::from_utf8(run_body(body).unwrap()).unwrap();
+        assert_eq!(
+            out("import hashlib\nreturn hashlib.sha256(b'abc').hexdigest()"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        for absent in ["file_digest", "scrypt"] {
+            let e = run_body(&format!("import hashlib\nreturn str(hashlib.{absent})")).expect_err(absent);
+            assert!(e.message.contains("AttributeError"), "{absent}: {e:?}");
+        }
+        assert_eq!(out("import csv\nreturn str(list(csv.reader(['a,b', 'c,d'])))"), "[['a', 'b'], ['c', 'd']]");
+        assert_eq!(out("import bisect\nreturn str(bisect.bisect_left([1, 3, 5], 3))"), "1");
+        assert_eq!(out("import tomllib\nreturn str(tomllib.loads('a = 1')['a'])"), "1");
+        assert_eq!(out("match 2:\n    case 1:\n        return 'one'\n    case 2:\n        return 'two'"), "two");
+        assert_eq!(out("import os\nreturn os.path.join('a', 'b')"), "a/b");
+        assert_eq!(out("import os\nreturn os.getcwd()"), "/");
+
+        // Dataclass field default and default_factory.
+        // A script may define its own dataclass with `field(default=...)` and
+        // `field(default_factory=list)`; each instance gets its own factory-made list.
+        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
+        assert_eq!(run(d, b"").unwrap(), b"5");
+        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
+        assert_eq!(run(f, b"").unwrap(), b"[][1]");
     }
 
-    /// restact#558: `llm` resolves as a global, like `obj` and `caller`.
+    /// restact#558: `llm.complete` argument validation (malformed fields, None optionals, non-dict/arity)
+    /// and valid dispatch forms.
     #[test]
-    fn llm_global_resolves() {
-        assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
-    }
-
-    /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
-    /// `invalid-input` code and names the field, before any host call (the host
-    /// double records any call that gets through, so its log must stay empty). Same rules
-    /// as the JavaScript binding's `read_completion_request`.
-    #[test]
-    fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
+    fn llm_complete_argument_validation_and_dispatch() {
+        // restact#558: `llm.complete`'s argument reader refuses a malformed request with the
+        // `invalid-input` code and names the field, before any host call (the host
+        // double records any call that gets through, so its log must stay empty). Same rules
+        // as the JavaScript binding's `read_completion_request`.
         let good = r#"[{"role": "user", "content": "hi"}]"#;
         let c = r#""connector": "ws/1/connectors/c""#;
         for (req, field) in [
@@ -1864,6 +2815,10 @@ mod tests {
             (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": "x"}}"#), "max_output_tokens"),
             (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": -1}}"#), "max_output_tokens"),
             (format!(r#"{{{c}, "messages": {good}, "temperature": "hot"}}"#), "temperature"),
+            // `None` counts as left out, so a request whose optional members are all `None` fails on the first
+            // genuinely missing member (the reader checks `connector`, then the optionals, then `messages`), not on a
+            // type complaint about a `None`.
+            (r#"{"connector": "ws/1/connectors/c", "system": None, "model": None, "max_output_tokens": None, "temperature": None}"#.to_string(), "messages"),
         ] {
             let script = format!("def invoke(i):\n    return llm.complete({req})\n");
             let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {req}"));
@@ -1871,25 +2826,10 @@ mod tests {
             assert!(e.message.contains(field), "{req}: the detail must name `{field}`: {e:?}");
             assert_eq!(take_calls(), vec![], "{req}: reached the host");
         }
-    }
 
-    /// restact#558: `None` counts as left out, so a request whose optional members are all
-    /// `None` fails on the first genuinely missing member, not on a type complaint about a
-    /// `None` (the reader checks `connector`, then the optionals, then `messages`).
-    #[test]
-    fn llm_complete_treats_none_as_left_out() {
-        let script = "def invoke(i):\n    return llm.complete({\"connector\": \"ws/1/connectors/c\", \"system\": None, \"model\": None, \"max_output_tokens\": None, \"temperature\": None})\n";
-        let e = run(script.as_bytes(), b"").expect_err("messages is still required");
-        assert_eq!(e.code, "invalid-input", "{e:?}");
-        assert!(e.message.contains("messages"), "{e:?}");
-        assert_eq!(take_calls(), vec![], "reached the host");
-    }
-
-    /// restact#558: a call that is not one dict argument never reaches the host either, and an
-    /// extra positional, an unknown keyword or the argument given twice is refused too. The
-    /// keyword is the WIT name, `req`.
-    #[test]
-    fn llm_complete_refuses_a_non_dict_argument() {
+        // restact#558: a call that is not one dict argument never reaches the host either, and an
+        // extra positional, an unknown keyword or the argument given twice is refused too. The
+        // keyword is the WIT name, `req`.
         let ok = r#"{"connector": "ws/1/connectors/c", "messages": [{"role": "user", "content": "hi"}]}"#;
         for src in [
             "llm.complete()".to_string(),
@@ -1917,16 +2857,18 @@ mod tests {
         }
     }
 
+    /// ADR-0126: `binary_result` maps Some -> BinaryValue, None -> None, prefix tag -> catchable
+    /// memory-limit refusal, non-prefix tag -> plain value.
     /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
     const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
         (a quarter of the 24 MiB script heap); read it from a compiled verb";
     const TAG: &str = "\u{1}restact-host-error\u{1}";
 
-    /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
-    /// so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
-    /// `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
     #[test]
-    fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
+    fn binary_result_mapping_and_tagged_refusal() {
+        // A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
+        // so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
+        // `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];
         match super::binary_result(Some(("image/png".to_string(), bytes.clone()))) {
             super::ExtFunctionResult::Return(v) => {
@@ -1944,20 +2886,12 @@ mod tests {
             super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
             _ => panic!("an empty value must be returned"),
         }
-    }
-
-    #[test]
-    fn no_value_is_none() {
         match super::binary_result(None) {
             super::ExtFunctionResult::Return(v) => assert_eq!(v, MontyObject::none()),
             _ => panic!("none must be returned as None"),
         }
-    }
-
-    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
-    /// the code and detail the tag carries; it is never returned as a value.
-    #[test]
-    fn a_tagged_refusal_is_raised_as_a_memory_limit_error() {
+        // A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+        // the code and detail the tag carries; it is never returned as a value.
         match super::binary_result(Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]))) {
             super::ExtFunctionResult::Error(e) => {
                 // The message carries the tag, so a script can test `"memory-limit" in str(e)` ...
@@ -1970,11 +2904,7 @@ mod tests {
             }
             _ => panic!("a refusal must be raised, not returned"),
         }
-    }
-
-    /// The tag is recognised at the START of the content type only.
-    #[test]
-    fn the_tag_is_recognised_only_as_a_prefix() {
+        // The tag is recognised at the START of the content type only.
         let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
         match super::binary_result(Some((ct, vec![1, 2]))) {
             super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
@@ -1982,14 +2912,31 @@ mod tests {
         }
     }
 
-    /// `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
+    /// restactd#2199: the clock and an unseeded `random` work, in UTC (sleep and `os.urandom` stay in the refusal test). This runs
+    /// natively, so it reads the OS clock and entropy; `py_clock_entropy_tests` in the host runs it over WASI.
     #[test]
-    fn validate_accepts_match_and_class_but_refuses_yield() {
-        let ok = |src: &str| validate(src.as_bytes());
-        assert!(ok("class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
-        assert!(ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").is_ok());
-        let y = ok("def invoke(i):\n    yield 1\n").expect_err("yield");
-        assert_eq!(y.code, "syntax-error");
+    fn the_clock_and_unseeded_random_work_in_utc() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let text = |body: &str| String::from_utf8(run_body(body).unwrap_or_else(|e| panic!("{body}: {e:?}"))).unwrap();
+        let t: f64 = text("import time\nreturn str(time.time())").parse().unwrap();
+        assert!((t - now).abs() < 120.0, "time.time() {t} is not the clock's {now}");
+        let ns: f64 = text("import time\nreturn str(time.time_ns())").parse().unwrap();
+        assert!((ns / 1e9 - now).abs() < 120.0, "time.time_ns() {ns}");
+        assert_eq!(text("import time\nreturn str(time.monotonic() > 0)"), "True");
+        let year = text("import datetime\nreturn str(datetime.datetime.now().year)");
+        let utc_year = text("import datetime\nreturn str(datetime.datetime.now(datetime.timezone.utc).year)");
+        assert_eq!(year, utc_year, "naive now() is UTC");
+        let zone = "import time, datetime\nreturn str((time.timezone, time.tzname[0], datetime.datetime.now().astimezone().tzname(), time.process_time()))";
+        assert_eq!(text(zone), "(0, 'UTC', 'UTC', 0.0)");
+        assert!(year.parse::<i32>().unwrap() >= 2026, "{year}");
+        assert_eq!(text("import datetime\nreturn str(datetime.date.today().year)"), year);
+        // Unseeded random, the module generator and a fresh instance, draws a fresh state per run.
+        let draw = "import random\nreturn str(random.random()) + ' ' + str(random.Random().getrandbits(64))";
+        let (a, b) = (text(draw), text(draw));
+        assert_ne!(a, b, "two runs must not share an unseeded state");
+        assert_eq!(text("import random\nx = random.random()\nreturn str(0 <= x < 1)"), "True");
+        // An explicit seed gives CPython's sequence.
+        assert_eq!(text("import random\nrandom.seed(1)\nreturn str(random.random())"), "0.13436424411240122");
     }
 
     /// Run `body` as the whole of `invoke(i)`, indented.
@@ -2019,121 +2966,10 @@ mod tests {
         assert!(bad.is_empty(), "{} snippet(s) not refused as an abort:\n{}", bad.len(), bad.join("\n"));
     }
 
-    /// Filesystem, environment and entropy reads monty already suspends on are refused.
-    #[test]
-    fn filesystem_env_and_entropy_are_refused_as_an_uncatchable_abort() {
-        assert_refused_as_uncatchable_abort(&[
-            "return open('/etc/passwd').read()",
-            "from pathlib import Path\nreturn Path('/etc/passwd').read_text()",
-            "import os\nreturn str(os.listdir('/'))",
-            "from pathlib import Path\nreturn str(list(Path('/').iterdir()))",
-            "import os\nreturn str(os.getenv('HOME'))",
-            "import os\nreturn str(os.environ)",
-            "import os\nreturn str(os.urandom(8))",
-            "import json\nreturn str(json.load(open('/x')))",
-        ]);
-    }
-
-    /// The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
-    /// expanduser/expandvars, open's newline, tomllib.load) are refused the same way.
-    #[test]
-    fn the_os_calls_added_in_monty_1_4_are_refused_as_an_uncatchable_abort() {
-        assert_refused_as_uncatchable_abort(&[
-            "return open('/etc/passwd', newline='').read()",
-            "import os\nreturn str(os.scandir('/'))",
-            "import os\nreturn str(list(os.walk('/')))",
-            "from pathlib import Path\nreturn str(list(Path('/').glob('*')))",
-            "from pathlib import Path\nreturn str(list(Path('/').rglob('*')))",
-            "from pathlib import Path\nreturn str(list(Path('/').walk()))",
-            "import os\nreturn str(os.path.exists('/etc/passwd'))",
-            "import os\nreturn str(os.path.isfile('/etc/passwd'))",
-            "import os\nreturn str(os.path.isdir('/etc/passwd'))",
-            "import os\nreturn str(os.path.islink('/etc/passwd'))",
-            "import os\nreturn str(os.path.getsize('/etc/passwd'))",
-            "import os\nreturn os.path.realpath('/etc/../etc')",
-            "import os\nreturn os.path.expanduser('~')",
-            "import os\nreturn os.path.expandvars('$HOME')",
-            "import tomllib\nreturn str(tomllib.load(open('/x', 'rb')))",
-        ]);
-    }
-
-    /// `scan` is the host-call name behind `os.scandir`, not a Python method.
-    #[test]
-    fn path_has_no_scan_method() {
-        let e = run_body("from pathlib import Path\nreturn Path('/').scan()").expect_err("no such method");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("AttributeError"), "{e:?}");
-    }
-
-    /// An unknown module is a catchable `ModuleNotFoundError` (the only OS call the runner
-    /// answers), so the optional-import idiom works. Importing never yields a module.
-    #[test]
-    fn unknown_imports_raise_a_catchable_module_not_found_error() {
-        for module in ["socket", "importlib", "subprocess"] {
-            let e = run_body(&format!("import {module}\nreturn 'x'")).expect_err(module);
-            assert_eq!(e.code, "script-error", "{module}: {e:?}");
-            assert!(
-                e.message.contains(&format!("ModuleNotFoundError: No module named '{module}'")),
-                "{module}: {e:?}"
-            );
-            let caught = format!("try:\n    import {module}\nexcept ImportError:\n    return 'caught'\nreturn 'imported'");
-            assert_eq!(run_body(&caught).unwrap(), b"caught", "{module}");
-        }
-        let e = run_body("exec('import socket')\nreturn 'x'").expect_err("exec import");
-        assert!(e.message.contains("ModuleNotFoundError: No module named 'socket'"), "{e:?}");
-        assert_eq!(
-            run_body("try:\n    exec('import socket')\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
-                .unwrap(),
-            b"caught"
-        );
-        let e = run_body("from numpy import x\nreturn 'x'").expect_err("from-import");
-        assert!(e.message.contains("ModuleNotFoundError: No module named 'numpy'"), "{e:?}");
-        assert_eq!(
-            run_body("try:\n    from numpy import x\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
-                .unwrap(),
-            b"caught"
-        );
-        // The built-in modules still import (positive control).
-        assert_eq!(run_body("import json\nreturn json.dumps([1])").unwrap(), b"[1]");
-    }
-
-    /// The accepted pure surface of monty 1.4.
-    #[test]
-    fn the_wider_pure_surface_is_available() {
-        let out = |body: &str| String::from_utf8(run_body(body).unwrap()).unwrap();
-        assert_eq!(
-            out("import hashlib\nreturn hashlib.sha256(b'abc').hexdigest()"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        for absent in ["file_digest", "scrypt"] {
-            let e = run_body(&format!("import hashlib\nreturn str(hashlib.{absent})")).expect_err(absent);
-            assert!(e.message.contains("AttributeError"), "{absent}: {e:?}");
-        }
-        assert_eq!(out("import csv\nreturn str(list(csv.reader(['a,b', 'c,d'])))"), "[['a', 'b'], ['c', 'd']]");
-        assert_eq!(out("import bisect\nreturn str(bisect.bisect_left([1, 3, 5], 3))"), "1");
-        assert_eq!(out("import tomllib\nreturn str(tomllib.loads('a = 1')['a'])"), "1");
-        assert_eq!(out("match 2:\n    case 1:\n        return 'one'\n    case 2:\n        return 'two'"), "two");
-        assert_eq!(out("import os\nreturn os.path.join('a', 'b')"), "a/b");
-        assert_eq!(out("import os\nreturn os.getcwd()"), "/");
-    }
-
-    /// decimal (monty 1.4): arithmetic works, a returned Decimal renders as `$repr`, and a
-    /// precision past the heap cap raises `MemoryError` rather than allocating.
-    #[test]
-    fn decimal_works_renders_as_repr_and_is_memory_bounded() {
-        let out = run_body("import decimal\nreturn decimal.Decimal(1) / decimal.Decimal(3)").unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with(r#"{"$repr":"Decimal('0.3333"#), "{out}");
-        let e = run_body("import decimal\ndecimal.getcontext().prec = 10**9\nreturn str(decimal.Decimal(2).sqrt())")
-            .expect_err("a 10**9-digit sqrt is over the heap cap");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("MemoryError"), "{e:?}");
-    }
-
     // restact#454: the runner's own limits must stop these two on a native build, where there is
     // no wasm Store limiter or stack guard behind them. Under wasm the outer limits trap both;
     // these pin that the runner reports a catchable Python error instead of relying on them.
-
+    /// The error text of a run that must fail.
     /// The error text of a run that must fail, with the controls that make the failure mean
     /// something: the same shape of script with small inputs succeeds.
     fn catchable_error(script: &str) -> String {
@@ -2146,28 +2982,11 @@ mod tests {
         }
     }
 
-    /// `json.dumps` of a ~60 MB structure exceeds the 24 MiB heap cap: it must raise
-    /// `MemoryError` (as `[0] * 10**9` does) instead of building the string.
-    #[test]
-    // Root cause (fixed in monty 1.4): 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
-    fn json_dumps_past_the_heap_cap_raises_memory_error() {
-        let small = run(
-            b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
-            b"",
-        )
-        .expect("control: a small json.dumps must work");
-        assert_eq!(String::from_utf8(small).unwrap(), "320");
-        let msg = catchable_error(
-            "import json\ndef invoke(i):\n    return len(json.dumps([[0] * 1000] * 20000))\n",
-        );
-        assert!(msg.contains("MemoryError"), "wanted a MemoryError, got: {msg}");
-    }
-
     /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
     /// or `SyntaxError`), not overflow the native stack in the parser.
+    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     #[test]
     #[ignore = "first seen on monty 1.1.0 (restact#454); not re-run on 1.4.0 because the run aborts with a stack overflow"]
-    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
         let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
         assert_eq!(String::from_utf8(small).unwrap(), "2");
@@ -2180,13 +2999,320 @@ mod tests {
         );
     }
 
-    /// A script may define its own dataclass with `field(default=...)` and
-    /// `field(default_factory=list)`; each instance gets its own factory-made list.
+    // ---- HTTP-shaped verbs: frame mode 0x03, `handle`, `request` and `response` (ADR-0161 D16) ----
+
+    const FRAME_HTTP: u8 = 0x03;
+
+    /// Run `script` as the runner would for an HTTP verb (`0x03`) or any other verb (`0x01`),
+    /// through the component entry point, so the frame's mode is what decides.
+    fn framed(mode: u8, script: &str, input: &str) -> Result<Vec<u8>, super::InvocationError> {
+        use super::{Component, Guest};
+        take_calls();
+        <Component as Guest>::invoke(frame(mode, script.as_bytes(), input.as_bytes()))
+    }
+
+    fn http(script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        framed(FRAME_HTTP, script, "")
+    }
+
+    /// The recorded calls with header names folded, in a stable order: the order a runner applies
+    /// the members in is not part of the contract.
+    fn applied() -> Vec<(String, Vec<String>)> {
+        let mut v: Vec<(String, Vec<String>)> = take_calls()
+            .into_iter()
+            .map(|c| {
+                let mut a = c.args;
+                if c.func == "response::set_header" {
+                    a[0] = a[0].to_ascii_lowercase();
+                }
+                (c.func.to_string(), a)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn pair(func: &str, args: &[&str]) -> (String, Vec<String>) {
+        (func.to_string(), args.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// HTTP `handle` dispatch, mode 0x01/0x03 selection, setter application, case-insensitive
+    /// headers, absent/`None` members, and body rendering.
     #[test]
-    fn dataclass_field_default_and_default_factory_work() {
-        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
-        assert_eq!(run(d, b"").unwrap(), b"5");
-        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
-        assert_eq!(run(f, b"").unwrap(), b"[][1]");
+    fn http_handle_dispatch_and_response_application() {
+        // Lead cell: status + Location + Content-Type + body.
+        // The lead cell: the returned members reach the host's setters and the body is the payload.
+        // `content-type` goes to the content-type setter, never to `set_header`.
+        let out = http(
+            "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x', 'Content-Type': 'text/csv'}, 'body': 'ok'}\n",
+        )
+        .unwrap();
+        assert_eq!(out, b"ok");
+        assert_eq!(
+            applied(),
+            vec![
+                pair("response::set_content_type", &["text/csv"]),
+                pair("response::set_header", &["location", "/x"]),
+                pair("response::set_status", &["201"]),
+            ]
+        );
+
+        // Case-insensitive CONTENT-TYPE header.
+        // Header names match case-insensitively: `CONTENT-TYPE` is the content type too.
+        http("def handle(i):\n    return {'headers': {'CONTENT-TYPE': 'text/csv'}}\n").unwrap();
+        assert_eq!(applied(), vec![pair("response::set_content_type", &["text/csv"])]);
+
+        // `handle` gets the request input, and `invoke` is not called in this mode.
+        // Mode 0x03 runs `handle` with input, not `invoke`.
+        let both = "def handle(i):\n    return {'body': 'h:' + i}\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(FRAME_HTTP, both, "in").unwrap(), b"h:in");
+
+        // Mode 0x01 never calls `handle`.
+        let both_plain = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(super::FRAME_RUN, both_plain, "").unwrap(), b"invoke");
+        // Mode `0x01` never looks for `handle`.
+        let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
+        assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
+
+        // Implicit/explicit None applies only prior setter calls.
+        for s in [
+            "def handle(i):\n    response.set_status(201)\n",
+            "def handle(i):\n    response.set_status(201)\n    return None\n",
+        ] {
+            // `None` counts as `{}`, with or without an explicit return: only the setter calls apply.
+            let out = http(s).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(applied(), vec![pair("response::set_status", &["201"])]);
+        }
+
+        // Absent or None members leave prior setter calls in force.
+        for s in [
+            "def handle(i):\n    response.set_status(202)\n    return {'body': 'x'}\n",
+            "def handle(i):\n    response.set_status(202)\n    return {'status': None, 'headers': None, 'body': 'x'}\n",
+        ] {
+            let out = http(s).unwrap();
+            // An absent member applies nothing of its own, so an earlier setter call stays in force.
+            // A member that is `None` is absent (D16 reads `None` as `undefined`), so an earlier setter stays.
+            assert_eq!(out, b"x");
+            assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
+        }
+
+        // Returned `body` follows `invoke`'s rendering rules.
+        assert_eq!(http("def handle(i):\n    return {'body': 'text'}\n").unwrap(), b"text");
+        assert_eq!(http("def handle(i):\n    return {'body': b'raw'}\n").unwrap(), b"raw");
+        assert_eq!(http("def handle(i):\n    return {'body': None}\n").unwrap(), b"");
+        let v: serde_json::Value =
+            serde_json::from_slice(&http("def handle(i):\n    return {'body': {'a': 1}}\n").unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"a": 1}));
+
+        // With no `handle`, `invoke` in mode 0x03 returns a plain JSON body, running no setters.
+        // With no `handle`, `invoke` runs in mode 0x03 and a response-shaped dict is only a JSON body.
+        let out = http("def invoke(i):\n    return {'status': 201, 'note': 1}\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}));
+        assert_eq!(applied(), vec![], "no setter ran");
+    }
+
+    /// HTTP `handle` return validation: unknown keys, non-dict returns, key sanitization, and
+    /// grammatical wording.
+    #[test]
+    fn http_handle_return_validation_and_wording() {
+        // Unknown key refused before any setter runs.
+        // An unknown key is `invalid-verb-response` with D16's text, before any setter is applied.
+        let e = http("def handle(i):\n    return {'status': 201, 'status_code': 201}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert!(
+            e.message.contains("handle returned 'status_code'; its keys are status, headers, body"),
+            "{}",
+            e.message
+        );
+        assert_eq!(applied(), vec![], "a refused return applies none of its members");
+
+        // Non-dict return refused naming its type.
+        for (ret, ty) in [("'text'", "str"), ("[1]", "list"), ("7", "int"), ("True", "bool"), ("1.5", "float")] {
+            let e = http(&format!("def handle(i):\n    return {ret}\n")).unwrap_err();
+            assert_eq!(e.code, "invalid-verb-response", "{ret}: {e:?}");
+            assert!(
+                e.message.contains("handle returned a")
+                    && e.message.contains(ty)
+                    && e.message.contains("return {status, headers, body}"),
+                "{ret}: {}",
+                e.message
+            );
+        }
+
+        // Key echoing sanitized for oversized / control-char keys; plain token echoed verbatim.
+        // A key the script chose is echoed only when it is a short token: a megabyte key, or one with
+        // a newline or control character, reads "(unprintable key)", while a plain one is verbatim.
+        let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert!(e.message.len() < 200, "{} bytes", e.message.len());
+        assert!(e.message.contains("(unprintable key)"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'a\\'b\\n\\x01': 1}\n").unwrap_err();
+        assert!(
+            e.message.contains("(unprintable key)") && !e.message.contains('\u{1}') && !e.message.contains('\n'),
+            "{:?}",
+            e.message
+        );
+        let e = http("def handle(i):\n    return {'statusCode': 1}\n").unwrap_err();
+        assert!(
+            e.message.contains("handle returned 'statusCode'; its keys are status, headers, body"),
+            "{}",
+            e.message
+        );
+
+        // Grammatical articles and out-of-range big-int status wording.
+        // The type word carries its article, and an out-of-range big int status is not called a non-int.
+        let e = http("def handle(i):\n    return 7\n").unwrap_err();
+        assert!(e.message.contains("handle returned an int; return {status, headers, body}"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 2**70}\n").unwrap_err();
+        assert!(e.message.contains("outside 0..=65535") && !e.message.contains("not an int"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 'x'}\n").unwrap_err();
+        assert!(e.message.contains("not an int"), "{}", e.message);
+    }
+
+    /// `request`/`response` globals: reach host in both modes, shadowing, strict argument checks,
+    /// and host error propagation.
+    #[test]
+    fn http_request_and_response_globals_and_errors() {
+        use super::test_host::{set_error, set_text};
+
+        // Both globals exist in both modes and make exactly the call written.
+        set_text(Some("PATCH"));
+        // A module-level assignment shadows the global in both modes, and no host call is made.
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "def invoke(i):\n    response.set_status(201)\n    response.set_header('Location', '/x')\n    response.set_content_type('text/csv')\n    return request.method() + '/' + str(request.header('x-a'))\n\ndef handle(i):\n    return {'body': invoke(i)}\n";
+            let out = framed(mode, s, "").unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "PATCH/PATCH", "mode {mode}");
+            assert_eq!(
+                take_calls(),
+                vec![
+                    call("response::set_status", &["201"]),
+                    call("response::set_header", &["Location", "/x"]),
+                    call("response::set_content_type", &["text/csv"]),
+                    call("request::method", &[]),
+                    call("request::header", &["x-a"]),
+                ],
+                "mode {mode}"
+            );
+        }
+        set_text(None);
+
+        // Module-level assignment shadows globals in both modes without hitting host.
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "response = 'mine'\nrequest = 'also'\n\ndef invoke(i):\n    return response + request\n\ndef handle(i):\n    return {'body': response + request}\n";
+            assert_eq!(framed(mode, s, "").unwrap(), b"minealso", "mode {mode}");
+            assert_eq!(take_calls(), vec![], "mode {mode}");
+        }
+
+        // Strict argument checks raise `invalid-input` before any import.
+        for (label, call_src) in [
+            // Arguments are read as strictly as every other host method: a wrong call raises
+            // `invalid-input` before any import is reached.
+            ("status_str", "response.set_status('201')"),
+            ("status_none", "response.set_status(None)"),
+            ("status_negative", "response.set_status(-1)"),
+            ("status_too_big", "response.set_status(70000)"),
+            ("status_none_args", "response.set_status()"),
+            ("status_two", "response.set_status(201, 202)"),
+            ("header_one", "response.set_header('a')"),
+            ("header_int", "response.set_header('a', 1)"),
+            ("ctype_none", "response.set_content_type(None)"),
+            ("ctype_two", "response.set_content_type('a', 'b')"),
+            ("req_header_none", "request.header()"),
+            ("req_header_int", "request.header(1)"),
+            ("req_method_arg", "request.method(1)"),
+        ] {
+            take_calls();
+            let e = run(format!("def invoke(i):\n    {call_src}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: no import was reached");
+        }
+
+        // Host error propagation for setters and request.header (kept last since `set_error` is sticky).
+        // A refused setter reaches the caller with its own code and the host's detail verbatim, so the
+        // spelling the host chose (`response.set_status`) is what the caller sees (M-8).
+        set_error("invalid-verb-response", "response.set_status(401): not allowed");
+        let e = http("def handle(i):\n    response.set_status(401)\n    return {'body': 'x'}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+        // The same refusal through a returned member.
+        let e = http("def handle(i):\n    return {'status': 401}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+
+        // An error from `request.header` (an undeclared name) reaches the caller with its code.
+        set_error("invalid-input", "request.header('x-b') needs request_headers");
+        let e = run(b"def invoke(i):\n    return request.header('x-b')\n", b"").unwrap_err();
+        assert_eq!(e.code, "invalid-input");
+        assert_eq!(e.message, "request.header('x-b') needs request_headers");
+    }
+
+    /// restactd#2196: an `async def` entry point is refused at upload, and a coroutine that reaches the entry
+    /// point another way fails the call; neither answers a coroutine's repr.
+    #[test]
+    fn an_async_entry_point_is_refused() {
+        for src in [
+            "async def invoke(i):\n    return 1\n",
+            "async def handle(req):\n    return {}\n",
+            "import asyncio\n\nasync  def   invoke (i):\n    return 1\n",
+            "x = 1  # a comment\nasync def invoke(i): return 1\n",
+            // Both entries async: whichever mode runs, it answers a coroutine.
+            "async def invoke(i):\n    return 1\nasync def handle(r):\n    return {}\n",
+            // `handle ==` is a comparison, not a binding.
+            "handle == 1\nasync def invoke(i):\n    return 1\n",
+            // A later async def replaces a plain one.
+            "def invoke(i):\n    return 1\nasync def invoke(i):\n    return 2\n",
+            "def handle(r):\n    return {}\nasync def handle(r):\n    return {}\n",
+        ] {
+            let e = validate(src.as_bytes()).expect_err(src);
+            assert_eq!(e.code, "syntax-error", "{src}");
+            assert!(e.message.contains("async def"), "{src}: {}", e.message);
+            assert!(e.message.contains("plain def"), "{src}: {}", e.message);
+            assert!(e.message.contains("asyncio.run"), "{src}: {}", e.message);
+        }
+        for src in [
+            "import asyncio\nasync def work(i):\n    return i\ndef invoke(i):\n    return asyncio.run(work(i))\n",
+            "class C:\n    async def invoke(self, i):\n        return 1\ndef invoke(i):\n    return 1\n",
+            "DOC = '''\nasync def invoke(i):\n'''\ndef invoke(i):\n    return DOC\n",
+            "DOC = \"\"\"\nasync def handle(r):\n\"\"\"\ndef invoke(i):\n    return DOC\n",
+            "def invoke(i):\n    return 'async def invoke(i):'\n",
+            "async def invoker(i):\n    return 1\ndef invoke(i):\n    return 1\n",
+            // A decorator may wrap it into a plain function; the call decides.
+            "@sync\nasync def invoke(i):\n    return 1\n",
+            "@sync\n# a comment\n\nasync def invoke(i):\n    return 1\n",
+            // An HTTP verb's handle wins over an async invoke helper, and a plain verb's invoke over an async handle helper.
+            "async def invoke(i):\n    return 1\ndef handle(r):\n    return {}\n",
+            "async def handle(x):\n    return x\ndef invoke(i):\n    return 1\n",
+            "async def invoke(i):\n    return 1\nhandle = make_handler()\n",
+            "async def handle(r):\n    return {}\ninvoke: object = make_invoke()\n",
+            // A later binding is the one the call sees.
+            "async def invoke(i):\n    return 1\ninvoke = to_sync(invoke)\n",
+            "async def invoke(i):\n    return 1\ndef invoke(i):\n    return 2\n",
+            "async def handle(r):\n    return {}\nhandle = to_sync(handle)\n",
+            "async def handle(r):\n    return {}\ndef handle(r):\n    return {}\n",
+        ] {
+            assert!(validate(src.as_bytes()).is_ok(), "{src}: {:?}", validate(src.as_bytes()));
+        }
+        // An entry point bound to a coroutine function at run time fails the call, in both modes.
+        let late = b"async def work(i):\n    return 1\ninvoke = work\n";
+        assert!(validate(late).is_ok());
+        for http in [false, true] {
+            let e = super::run_in(late, b"", http).expect_err("a coroutine is not a result");
+            assert_eq!(e.code, "script-error", "http={http}");
+            assert!(e.message.contains("coroutine") && e.message.contains("asyncio.run"), "http={http}: {}", e.message);
+        }
+        let e = super::run_in(b"async def work(r):\n    return {}\nhandle = work\n", b"", true).expect_err("handle");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("coroutine"), "{}", e.message);
+        // An asyncio.gather future is refused the same way.
+        let gather = b"import asyncio\nasync def one():\n    return 1\ndef invoke(i):\n    return asyncio.gather(one(), one())\n";
+        for http in [false, true] {
+            let e = super::run_in(gather, b"", http).expect_err("a gather is not a result");
+            assert_eq!(e.code, "script-error", "http={http}");
+        }
+        // A coroutine inside a returned value is still only a repr.
+        let out = run(b"async def work():\n    return 1\ndef invoke(i):\n    return [work()]\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"[{"$repr":"<coroutine object work>"}]"#);
     }
 }

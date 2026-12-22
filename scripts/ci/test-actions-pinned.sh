@@ -15,7 +15,7 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 guard="$here/check-actions-pinned.sh"
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-actions-pinned.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
@@ -297,10 +297,6 @@ lock_case fail "a hash that is not 64 hex"                  "attrs==25.4.0"     
 lock_check "$root/scripts/ci/requirements.txt" > "$tmp/reallock.out" 2>&1; RC=$?
 if [ "$RC" -eq 0 ]; then ok "scripts/ci/requirements.txt is a hashed lock with its transitive dependencies"
 else bad "scripts/ci/requirements.txt is not a complete hashed lock: $(head -3 "$tmp/reallock.out" | tr '\n' '|')"; fi
-
-lock_check "$root/scripts/ci/build-requirements.txt" setuptools cython > "$tmp/buildlock.out" 2>&1; RC=$?
-if [ "$RC" -eq 0 ]; then ok "scripts/ci/build-requirements.txt is a hashed lock of setuptools and cython (PyYAML's sdist build tools)"
-else bad "scripts/ci/build-requirements.txt is not a hashed lock of setuptools + cython: $(head -3 "$tmp/buildlock.out" | tr '\n' '|')"; fi
 
 # The real tree.
 run "$root"

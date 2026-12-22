@@ -14,7 +14,8 @@
 # With --release (the release image, release/image.Dockerfile) it also asserts: no /app, site, docs, spec or
 # examples tree; /usr/local/share/restactd/runners holds exactly js_runner.wasm, py_runner.wasm and SHA256SUMS;
 # the binary and the runners are root-owned and not writable by group or other; the OCI source, version and
-# revision labels exist (the revision is a full commit hash).
+# revision labels exist (the revision is a full commit hash); /usr/local/share/restactd/types holds the four editor
+# type files, root-owned, not group- or other-writable, in directories the runtime user can enter.
 # Exit 0 when every assertion holds, 1 when any fails, 2 on a usage or docker error.
 set -u
 REL=0
@@ -24,7 +25,7 @@ IMAGE="$1"
 command -v docker >/dev/null 2>&1 || { echo "docker not found" >&2; exit 2; }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "no such image: $IMAGE" >&2; exit 2; }
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/image-structure.XXXXXX")"
 CID=""
 cleanup() { [ -n "$CID" ] && docker rm -f "$CID" >/dev/null 2>&1; rm -rf "$tmp"; }
 trap cleanup EXIT
@@ -90,6 +91,7 @@ case "$dline" in
 esac
 
 if [ "$REL" = 1 ]; then
+  # Negative checks: the host serves no website (ADR-0194) and no image ships `site` or the other trees, so a release image must not carry one.
   for t in app site docs spec examples openapi wit conformance; do
     if has "$t" || has "usr/local/share/restactd/$t"; then bad "release: /$t is present in the image"; else ok "release: no /$t"; fi
   done
@@ -100,7 +102,8 @@ if [ "$REL" = 1 ]; then
     || bad "release: $rdir must hold exactly SHA256SUMS js_runner.wasm py_runner.wasm, got: $got"
   # The runtime user must be able to enter the directories (a 0644 directory hides the runners), yet neither own
   # them nor be able to write them (it could swap a runner file for its own): root-owned, no group/other write.
-  for d in usr/local/share/restactd usr/local/share/restactd/runners; do
+  tdir=usr/local/share/restactd/types
+  for d in usr/local/share/restactd usr/local/share/restactd/runners $tdir $tdir/js $tdir/python; do
     dl="$(awk -v d="$d/" '$6==d {print $1, $2}' "$tmp/list.txt" | head -1)"
     case "$dl" in
       d??????r?x" "*) ok "release: directory /$d is enterable by the runtime user" ;;
@@ -120,12 +123,21 @@ if [ "$REL" = 1 ]; then
       *) bad "release: /$f must be root-owned (0/*) and not group/other-writable: $line" ;;
     esac
   done
+  # The editor type files: all four present, root-owned and not writable by the runtime user.
+  for f in $tdir/js/restact.d.ts $tdir/js/restact-web.d.ts $tdir/python/restact.pyi $tdir/python/__builtins__.pyi; do
+    line="$(awk -v f="$f" '$6==f {print $1, $2}' "$tmp/list.txt" | head -1)"
+    case "$line" in
+      "") bad "release: /$f is missing" ;;
+      -????-??-?" 0/"*) ok "release: /$f is root-owned and not writable by the runtime user" ;;
+      *) bad "release: /$f must be root-owned (0/*) and not group/other-writable: $line" ;;
+    esac
+  done
   for k in source version revision; do
     v="$(docker image inspect --format "{{index .Config.Labels \"org.opencontainers.image.$k\"}}" "$IMAGE")"
     case "$k:$v" in
       *:""|*:"<no value>") bad "release: label org.opencontainers.image.$k is missing" ;;
-      source:https://github.com/stackumi/restactd*) ok "release: source label is the public repository" ;;
-      source:*) bad "release: source label is '$v', want https://github.com/stackumi/restactd" ;;
+      source:https://github.com/restact/restactd*) ok "release: source label is the public repository" ;;
+      source:*) bad "release: source label is '$v', want https://github.com/restact/restactd" ;;
       revision:*) if [[ "$v" =~ ^[0-9a-f]{40}$ ]]; then ok "release: revision label is a full commit hash"; else bad "release: revision label '$v' is not a 40-hex commit hash"; fi ;;
       *) ok "release: label $k is $v" ;;
     esac

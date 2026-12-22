@@ -1,12 +1,14 @@
 ---
 status: accepted
 summary: >-
-  A server-wide `RESTACT_OBJECT_BINDING` mode (advertised as `service.objectBinding`) couples verbs to
-  objects: `implicit` (independent planes), `auto-create` (deploy mints a caller-owned object) or `strict`
-  (deploy on a missing object is `409`). Default: `strict` with authentication configured, else `implicit`.
-  Coupled modes require owning the object, and `DELETE /v1/<obj>` cascades fail-closed.
+  A server-wide `RESTACT_OBJECT_BINDING` mode (`service.objectBinding`) couples verbs to objects:
+  `implicit` (independent planes), `auto-create` (deploy mints a caller-owned object) or `strict`
+  (a missing object is `409`). Default: `strict` with authentication, else `implicit`.
+  Coupled modes require owning and being authorized to write the object, and `DELETE /v1/<obj>` cascades fail-closed.
 ---
 # ADR-0030 — Server-configurable object-binding modes
+
+Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so the modes are `implicit` and `strict`, "coupled" means `strict`, and the first-deploy exemption and the `404` for an upload no longer apply.
 
 ## Context
 
@@ -16,7 +18,7 @@ registry. The object index (`objects.json`, populated only by `put_attrs`) and t
 never reconciled, so you can deploy and invoke `zzz:yyy` on an object that `GET /v1/zzz` 404s and
 `GET /v1` never lists — a "ghost object."
 
-The protocol text ([draft §Conformance](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)) explicitly allows this:
+The protocol text ([draft §Conformance](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) explicitly allows this:
 "verb existence … is independent of whether the server stores object data." That is correct for a
 function-as-a-service deployment, where a verb is a free-standing program and the object an addressing
 handle. It is wrong for the object-oriented lineage REST:ACT draws on — a **MOO**, where you create an
@@ -87,7 +89,7 @@ Design points:
   state of each removed definition. Deleting the last verb
   never deletes the object. Object-DELETE is **owner-gated**. The cascade is **fail-closed**: before
   removing anything, `object_delete` verifies the caller may delete *every* bound verb (the same
-  `write` authority a direct `DELETE :verb/code` requires) and refuses the whole delete (`403`)
+  `manage` authority a direct `DELETE :verb/code` requires, see the 2026-11-11 amendment) and refuses the whole delete (`403`)
   otherwise, so it never escalates past per-verb policy. The check, the cascade and the data delete
   run under the object's per-key lock, so the decision can't race a concurrent mutation. `Store`
   gains `delete_attrs` (both backends; `FsStore` prunes `objects.json`).
@@ -119,8 +121,8 @@ Design points:
   mode.
 - The frozen WIT contract is untouched — an HTTP/storage policy, not a guest capability.
 - Advertised in discovery (`service.objectBinding` + `object-binding`), enumerated in the x-restact
-  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the draft (§Object
-  binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
+  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the Objects draft (§Object
+  Binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
 
 ## Alternatives considered
 
@@ -150,3 +152,25 @@ The coupled-mode `DELETE` cascade lists the definitions anchored at the object f
 registry, so a verb another node deployed is removed and checked by the fail-closed precheck
 before this node has loaded it. Detail: [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)'s
 2026-10-27 amendment.
+
+## Amendment (2026-11-11, restact#1382): the cascade needs `manage`, not `write`
+
+The fail-closed precheck asks for `manage` on each anchored definition, the owner-only authority
+[ADR-0060](0060-verb-redeploy-write-acl.md) D3 puts on a direct `DELETE :verb/code`. Asking for `write`
+let a `write` grantee of a verb remove it by deleting the object, which direct removal refuses. The
+design point above is corrected to `manage`.
+
+## Amendment (2026-11-30, restactd#1834): ownership and the object's write decision
+
+Approved by Chris Byrd, 2026-11-30.
+
+A coupled mode now requires two things before a verb is defined, replaced or removed on an existing
+object: the caller owns the object, and the caller may write it. The write decision is the one the
+data plane makes for a write of that object: the effective `$policy.write`, a governing anchor's
+under [ADR-0062](0062-prefix-inherited-object-policy.md), and the principal's path-scope confinement. The
+two differ when an owner's own `$policy` leaves the owner out of `write`, or when a reduced
+credential for the owner's subject does not cover writing the object. Either one is refused `403`
+`forbidden`, without naming the owner, as the Objects draft requires. A fault reading the policy
+is `503`, like a fault reading the owner. Rollback keeps its exemption from the ownership
+requirement ([ADR-0089](0089-verb-deployment-history.md)) and gets no write check either: it can only
+rebind code already recorded in the route's history.

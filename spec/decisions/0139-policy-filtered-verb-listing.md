@@ -9,7 +9,9 @@ summary: >-
 ---
 # ADR-0139 — Discovery lists only the verbs a caller may read or invoke (restactd#834)
 
-**Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is stackumi/restact#47.
+Amended by [ADR-0206](0206-verb-meta-body-and-head.md): `meta` is no longer a fuller descriptor than discovery's: its `verb` equals the entry's, and a data property's `default` and `acl` are read at `…:verb/props` (amended 2026-12-19).
+
+**Status.** Proposed 2026-11-02; accepted 2026-11-03, with the reversal of ADR-0138 P4 (D8), the Standard text with its two registry rows, and the WIT comment. **Origin.** restactd#834; the spec side is restact/restact#47.
 ADR-0108 made verbs private by default and left listing open ("Filtering discovery by policy is not
 decided here"). **Feature token:** none (D9).
 
@@ -28,7 +30,7 @@ decided here"). **Feature token:** none (D9).
   never answered as absent (D8).
 
 **Standard changes**, each needing a maintainer's approval: the draft text under "Standard text",
-including the reversal of the §Resolution sentence that stackumi/restact#35 added; two rows of
+including the reversal of the §Resolution sentence that restact/restact#35 added; two rows of
 `registries/feature-tokens.md`; and the doc comment on `object-shape.verbs` in `wit/object.wit` and
 its copies (ADR-0116). The x-restact schema is unchanged.
 
@@ -41,13 +43,13 @@ its copies (ADR-0116). The x-restact schema is unchanged.
 - **What a caller learns.** For every verb: route, kind, binding, capabilities, call graph,
   `runsAs`, `invoker`, `produces`, description, schemas and data-property names. Since ADR-0108 most
   verbs on an authenticated host are owner-only, yet all are listed to anonymous callers. Elsewhere
-  `…/meta` (the full descriptor) is gated by `read`, invocation by `execute`, policy writes by owner.
+  `…/meta` (then the full descriptor, now the entry's plus named members, ADR-0206) is gated by `read`, invocation by `execute`, policy writes by owner.
 - **A route can be confirmed by name today.** `OPTIONS` takes no principal (a CORS preflight carries
   no credential). An invocation is refused `401`/`403` rather than answered `404 verb-not-deployed`.
   A `meta` read is refused rather than `404`. The deploy-time function-purity check names a deployed
   action callee, and a call-graph edge's `kind` is resolved against the registry. None of these
   enumerates: each needs the route first.
-- **ADR-0138 P4**, now in the draft's §Resolution through stackumi/restact#35: a server that
+- **ADR-0138 P4**, now in the draft's §Resolution through restact/restact#35: a server that
   withholds a deployed verb from a caller's discovery "MUST answer that caller's invocations of it,
   direct or composed, as for an absent verb". The reference host withheld none, so it never applied.
 
@@ -91,13 +93,13 @@ verb. No capability is added, and run-as-caller is untouched.
 
 ### D2 — Authentication
 
-Both handlers call `crate::authenticate_in_span(&state, &headers)` (`lib.rs`). That is the helper
+Both handlers call `crate::authenticate_in_span(&state, &headers)` (`edge_auth.rs`). That is the helper
 every new call site must use, pinned by `spans_tests.rs`. `grants.rs` and `registrations.rs` call it
 the same way. No credential is the anonymous caller. A credential that fails (bad or expired HS256,
 failed OIDC, a refused trusted-header subject, a delegated token where delegation is not advertised)
 returns that helper's `401` unchanged. The `service` object is the same for every principal. The
 router-level layer that marks delegation as recognised already covers both routes. The handlers
-gain a `HeaderMap` argument and return `Response`, so their route lines in `lib.rs` do not change.
+gain a `HeaderMap` argument and return `Response`, so their route lines in `server/router.rs` do not change.
 
 ### D3 — What a listed entry carries
 
@@ -130,6 +132,7 @@ host import, so no runner code changes.
 - **`Vary`** goes on every `200`, `304` and `401` from both endpoints, appended to any a CORS layer
   sets. It names `Authorization`, the OIDC header when configured to another name, and each
   configured trusted identity, roles, scopes and groups header (`state.trusted_headers`).
+- (ADR-0191 amends this for discovery: the anonymous document carries `Cache-Control: no-cache` too, as it holds per-caller markers.)
 - **`Cache-Control: private, no-cache`** goes on a response computed for a non-anonymous principal.
   That is the function-response rule (draft §Invocation, `invoke.rs` MOD-S1). A cache in front of an
   identity proxy never sees the header the proxy adds, so `Vary` alone cannot key it. The anonymous
@@ -141,7 +144,8 @@ host import, so no runner code changes.
 ### D6 — The `/mcp` facet
 
 `list_verbs` takes the principal `call_tool_impl` has already authenticated and uses the same
-filter; sub-tokens and delegated tokens are refused before it, as today. `tools/list` stays fixed and
+filter; sub-tokens are refused before it, as today, and a delegated token gets the subject's view, as in discovery
+([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D4). `tools/list` stays fixed and
 identical for every caller (ADR-0093 D4). The tool description becomes: "Lists the verbs you may read
 or invoke: each one's route, kind (function/action) and descriptor, as GET /.well-known/restact
 returns them to you, as data." `invoke_verb` keeps unfiltered kind resolution, so a hidden verb gets
@@ -197,7 +201,7 @@ which Mem, Fs and PostgreSQL already answer alike. Every test cell below runs on
 
 ## Standard text
 
-For stackumi/restact#47, against the draft on `main`:
+For restact/restact#47, against the draft on `main`:
 
 1. **§Discovery**, first paragraph: "and the available verbs" becomes "and the verbs available to
    the caller". After the bullet list, a new paragraph:
@@ -293,7 +297,6 @@ For stackumi/restact#47, against the draft on `main`:
 
 ## Channel reach
 
-Per stackumi ADR-0052:
 - **HTTP API**: filtered listing, `Vary`/`private`, `401` on a bad credential.
 - **Host `/mcp` facet**: `list_verbs` filtered; `tools/list` unchanged.
 - **`restact mcp` bridge**: `tools/list` is built from discovery fetched with the request's bearer,
@@ -361,7 +364,7 @@ Where:
 
 Each step's brief carries the CLAUDE.md context-hygiene block. Steps 2 and 3 run in parallel.
 
-1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a stackumi/restact PR for
+1. **Approval** (orchestrator): the maintainer accepts this ADR, the Standard text (a restact/restact PR for
    #47), the registry rows and the WIT comment.
 2. **Host and conformance tests** (test-engineer): the cargo cells, the `http_tests.rs` flip and the
    conformance checks. Done when each fails for the right reason on today's host.
@@ -390,9 +393,9 @@ caller", with a comment citing this ADR.
 
 ## References
 
-restactd#834, #460, #511; stackumi/restact#47, #35; ADR-0033, ADR-0044, ADR-0054, ADR-0055,
+restactd#834, #460, #511; restact/restact#47, #35; ADR-0033, ADR-0044, ADR-0054, ADR-0055,
 ADR-0084, ADR-0092, ADR-0093, ADR-0102, ADR-0108, ADR-0109, ADR-0111, ADR-0116, ADR-0137, ADR-0138.
 Code in `host/src/`: `discovery.rs`, `openapi_doc.rs`, `mcp_facet.rs`, `registry.rs`, `policy.rs`,
-`executors.rs` (`ExecutorReaders`), `process_exec.rs`, `wasm_exec/data.rs` (`shape`), `lib.rs`
+`executors.rs` (`ExecutorReaders`), `process_exec.rs`, `wasm_exec/data.rs` (`shape`), `edge_auth.rs`
 (`authenticate_in_span`), `invoke.rs` (MOD-S1); `cli/src/mcp/bridge.rs` (`refresh_catalog`,
 `list_tools`); `conformance/src/main.rs` (`authz_checks`).

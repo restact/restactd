@@ -50,6 +50,25 @@ pub(crate) fn get_or_create(dir: &Path, name: &str, fresh: &[u8; 32]) -> Result<
     Err("cannot create the key".to_string())
 }
 
+/// Write `<dir>/<name>` from `key` whatever is there: a 0600 temporary file renamed over it, so a reader
+/// sees the old key or the new, never a partial one. Returns the key as read back through the checks.
+pub(crate) fn replace(dir: &Path, name: &str, key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(key)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        crate::store::sync_dir(dir)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot replace the key: {e}"));
+    }
+    read_checked(&path)
+}
+
 /// Read `<dir>/<name>` if it is there. Absent is `Ok(None)`; nothing is ever created.
 pub(crate) fn read_if_present(dir: &Path, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
     let path = dir.join(name);

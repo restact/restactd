@@ -16,9 +16,14 @@ sources:
   - path: spec/decisions/0022-review-hardening-decisions.md
   - path: spec/decisions/0023-object-data-capability.md
   - path: spec/decisions/0044-runs-as-owner.md
+  - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
+  - path: spec/decisions/0197-lent-authority-reaches-only-owners-its-lender-chose.md
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
+  - path: host/src/identity.rs
+  - path: host/src/write_scope.rs
+  - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
 # Capability confinement: a verb never exceeds its caller
@@ -27,22 +32,26 @@ The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb
 (ADR-0008): effective authority is the caller's authority intersected with the verb's declared
 capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
-`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
+`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch). Before that writer check, a lent frame refuses a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`CallerCtx.pinned_owner`, read from `DeploymentRecord.call_owners` when the calling verb was written, or from `RegistrationRecord.target_owner` for a firing's root), so a `*:` pattern or a shadowing definition never runs a stranger's code on lent authority (ADR-0197).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
-`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read` / `buffered_prop_write_check` / `object_get_at` in
+`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
-(`object_read_allowed`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
+(`object_read_allowed_checked` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
-`read_object` / `write_object_props`. The write-authorization core is factored once:
+`read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
+`HostState::get_at_bound` answers a `get-at` of the bound object's own path (a literal comparison, as `set-at` makes) from the invocation's buffer for the names it wrote or removed, through the bound `get`'s read gate, and from a fresh store read for every other name (ADR-0080 amendment).
+An inherited value follows the call's own writes: a write to another object drops every remembered value, the bound `get` and `get-at` walk the holders with the call's buffered writes in place of the stored records, under the same holder checks, and a successful `set-at-if` of the bound object's path replaces the loaded value and any buffered write of that name; the first such swap on an object loaded as absent also loads the stored row, owner included, and ends the pending create (ADR-0080 amendment).
 A change to authorization belongs in that shared core, never in one caller of it.
+One rule is deliberately applied at every call site instead, through one helper: the invocation write scope (ADR-0187). It is not authorization of the caller, it is a deny-only bound the caller sets on one request, and it must also cover writes the shared core never sees (`event.publish`, the `runs_as` switch, a typed connector call). `write_scope_refusal`, beside `write_stateless_refusal` in `data.rs`, is the single predicate for a write by path: every write import and `publish` ask it. The `runs_as` switch in `invoke_core` and the connector call ask `TreeWriteScope::admits_owner` instead, since they decide on the owner of the verb or connector, not a path. The commit re-asks `write_scope_refusal` for each written object as a backstop. A new write function added without the call is unscoped, so the per-function cells in `scripts/verb-contract-test.sh` are its guard.
 Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
 state: `object.set`/`set-at`/`remove`/`remove-at` and `event.publish` refuse with `403 forbidden-side-effect`, and
-`compose.invoke` refuses a function→action edge. Deploy-time, `validate_function_call_edges`
+`compose.invoke` refuses a function→action edge, judged by the kind recorded for the edge when the caller was written
+(`DeploymentRecord.action_calls`, ADR-0043). Deploy-time, `validate_function_call_edges`
 (`wasm_exec/deploy.rs`) rejects a function whose declared call list names a deployed action, and
 `call_allowed` (`wasm_exec/types.rs`) evaluates declared calls including `*:<verb>` patterns
 (ADR-0043; actions only).
@@ -51,3 +60,12 @@ The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
 property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
+
+**Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the
+frame's runs-as subject and the verb OWNER: `identity::Host` (in `host/src/wasm_exec.rs`; `host/src/identity.rs` holds the derivation, key id and settings) returns an HMAC-SHA-256 name, the
+same for every verb of one owner, unless the operator discloses (`RESTACT_IDENTITY_DISCLOSE_REAL`, feature
+`identity-real`). `actor()` needs no key and reads the fixed string `delegated`. `claim()` is withheld except operator-listed names; roles, scopes and groups stay real. The
+authorization matchers above still compare the real subject, and `set-subject`/`set-subject-at` (feature
+`object-set-subject`, `object` capability) are how a verb stores the real subject for `prop:` matchers. On a pairwise host they are refused unless the caller's credential carries the `identity:disclose` scope and the frame has no delegation actor; a frame on a chain rooted in its verb's owner (`runs_as=owner`, hooks, a registrant's own verb, and the owner's own verbs composed below those) is exempt, delegated or not, while a third party's verb composing the owner's verb is not. No refusal text
+built in the engine names a principal. The llm budget keys its per-caller entries by the same rule, through
+`IdentityConfig::visible_subject` for the budget's owner (ADR-0174).

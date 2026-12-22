@@ -75,6 +75,10 @@ package rest-act:plugin@0.1.0 {
 
     get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
 
+    set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
     query: func(prefix: string, order-by: option<string>, descending: bool, predicate: option<tuple<string, string>>, limit: u32, cursor: option<query-cursor>) -> query-page;
   }
   interface compose {

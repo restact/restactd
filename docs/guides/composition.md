@@ -1,6 +1,6 @@
 # Compose verbs
 
-One verb can call another and use its result. The host runs the whole call tree under one shared budget, with the original caller's authority at every step, and turns a failure anywhere in the tree into a defined response.
+One verb can call another and use its result. The call tree shares a compute budget and a deadline. Each verb inherits the current caller’s permissions by default.
 
 This guide builds a small chain, then shows how the budget, the caller's identity and failures travel through it.
 
@@ -16,7 +16,7 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
-     'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript'
+     'localhost:8080/act/modules?verb=util:shout&kind=function&lang=text/javascript&produces=text/plain'
    ```
 
 2. Deploy the caller. It calls `compose(verb, input)`, and `calls=` declares the edge.
@@ -24,13 +24,13 @@ This guide builds a small chain, then shows how the budget, the caller's identit
    ```sh
    curl -gX POST -H 'Content-Type: text/javascript' \
      --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
-     'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout'
+     'localhost:8080/act/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout&produces=text/plain'
    ```
 
 3. Call the outer verb.
 
    ```sh
-   curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+   curl -g 'localhost:8080/act/util:greetLoud?input=ada'
    ```
 
    ```text
@@ -47,8 +47,8 @@ def invoke(input):
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
-  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout'
-curl -gX POST --data-binary ada localhost:8080/v1/py:loud       # HELLO ADA!
+  'localhost:8080/act/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout&produces=text/plain'
+curl -gX POST --data-binary ada localhost:8080/act/py:loud       # HELLO ADA!
 ```
 
 In a Rust verb built with the SDK's `compose` feature, the call is `restact_sdk::compose("util:shout", &input)?`; see [Write verbs in Rust](rust.md#compose-another-verb).
@@ -60,8 +60,8 @@ The call graph is part of the deployment. A verb that calls something it did not
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("util:shout", i); }' \
-  'localhost:8080/v1/modules?verb=util:sneaky&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/util:sneaky?input=ada'
+  'localhost:8080/act/modules?verb=util:sneaky&kind=function&lang=text/javascript&produces=text/plain'
+curl -g 'localhost:8080/act/util:sneaky?input=ada'
 ```
 
 ```json
@@ -73,10 +73,10 @@ Functions and actions follow different rules. A function has no side effects, so
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return "side effect"; }' \
-  'localhost:8080/v1/modules?verb=eff:act&kind=action&lang=text/javascript'
+  'localhost:8080/act/modules?verb=eff:act&kind=action&lang=text/javascript&produces=text/plain'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("eff:act", ""); }' \
-  'localhost:8080/v1/modules?verb=eff:fn&kind=function&lang=text/javascript&calls=eff:act'
+  'localhost:8080/act/modules?verb=eff:fn&kind=function&lang=text/javascript&calls=eff:act&produces=text/plain'
 ```
 
 ```json
@@ -85,22 +85,24 @@ curl -gX POST -H 'Content-Type: text/javascript' \
 
 An action may declare calls to both kinds. This is what keeps `GET` safe: a function's whole tree is free of side effects.
 
+The kind of each edge is recorded when the caller is written (a deploy, a code replacement or a rollback). An edge to a function stays a function call even if that verb is later redeployed as an action, and a call over it is refused `403` `forbidden-side-effect` until the caller is written again. A policy, properties, owner or restore write leaves the recorded kinds as they are. So when a callee changes kind, redeploy the verbs that call it. When both an exact edge and a `*:<verb>` pattern match a call, the exact edge decides.
+
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute and the same wall-clock deadline, so a request cannot get more of either by splitting work across verbs. Memory is different: each verb instance has its own memory cap. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. A frame that traps is charged to the quota for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
 
 This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ let s=0; for(let k=0;k<Number(i);k++){ s+=k } return s; }' \
-  'localhost:8080/v1/modules?verb=bud:burn&kind=function&lang=text/javascript'
+  'localhost:8080/act/modules?verb=bud:burn&kind=function&lang=text/javascript'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ let t=0; for(let k=0;k<4;k++){ t += Number(compose("bud:burn", i)); } return t; }' \
-  'localhost:8080/v1/modules?verb=bud:tree&kind=function&lang=text/javascript&calls=bud:burn'
+  'localhost:8080/act/modules?verb=bud:tree&kind=function&lang=text/javascript&calls=bud:burn'
 
-curl -g 'localhost:8080/v1/bud:burn?input=20000'      # 199990000
-curl -g 'localhost:8080/v1/bud:tree?input=20000'      # 429
+curl -g 'localhost:8080/act/bud:burn?input=20000'      # 199990000
+curl -g 'localhost:8080/act/bud:tree?input=20000'      # 429
 ```
 
 ```json
@@ -111,12 +113,12 @@ One `burn` call at 20000 fits in the budget. Four of them in one tree do not. Th
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' \
-  'localhost:8080/v1/modules?verb=fan:leaf&kind=function&lang=text/javascript'
+  'localhost:8080/act/modules?verb=fan:leaf&kind=function&lang=text/javascript&produces=text/plain'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ for(let k=0;k<Number(i);k++){ compose("fan:leaf",""); } return i; }' \
-  'localhost:8080/v1/modules?verb=fan:many&kind=function&lang=text/javascript&calls=fan:leaf'
-curl -g 'localhost:8080/v1/fan:many?input=16'      # 16
-curl -g 'localhost:8080/v1/fan:many?input=17'
+  'localhost:8080/act/modules?verb=fan:many&kind=function&lang=text/javascript&calls=fan:leaf&produces=text/plain'
+curl -g 'localhost:8080/act/fan:many?input=16'      # 16
+curl -g 'localhost:8080/act/fan:many?input=17'
 ```
 
 ```json
@@ -127,20 +129,38 @@ curl -g 'localhost:8080/v1/fan:many?input=17'
 
 ## The caller's identity follows the chain
 
-Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not.
+By default, a helper runs as the principal that called it. The host checks that principal’s permission to execute the helper. If the helper uses `runs_as=owner`, it then switches to its own owner’s subject. Its calls inherit that identity by default. For ordinary invocations, the original caller pays for the tree.
+[Verified webhook deliveries](webhooks.md#what-a-delivery-costs) count against
+the verb owner’s separate webhook account.
 
-An authenticated host uses strict binding, so create the parents first:
+When a helper uses [lent authority](../concepts/identity-and-authority.md#lent-authority), the host checks who saved its code and whether the lender approved its owner. For example, if Alice’s owner-run action needs a helper that Bob owns, declare the exact route in `calls=` and save the action while that route resolves to Bob’s helper. A `*:name` pattern records no owner, so it cannot lend Alice’s permissions to Bob’s uploaded code.
+
+If a call fails under lent authority, the error doesn't identify the helper.
+Check `ownedByCaller` in discovery and `deployedBy` and `deployedVia` in
+`GET /act/<route>/history`. A value of `false` for `ownedByCaller` on a verb
+you own is a clue. Other owners’ verbs also show `false`, and these records
+can miss a transfer back to the writer or an agent saving unchanged code.
+
+Before saving any verb again, check who owns the helper at each exact route.
+If a more specific definition redirects a call to another principal’s verb,
+change the route. Adding that definition to `calls` or saving the caller while
+the route points there would lend it your authority. Once you’ve verified the
+targets, review and save the affected code with your own full credential.
+If you’re unsure which helper failed, do this for each verb you own in the chain.
+
+The example below keeps the original caller throughout. Authenticated hosts
+use strict binding by default, so create the parents first.
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/vault
-curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/api
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/act/vault
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/act/api
 ```
 
 Then store an object only its owner can read:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  --data '{"body":"launch codes","$policy":{"read":["owner"]}}' localhost:8080/v1/vault/1
+  --data '{"body":"launch codes","$policy":{"read":["owner"]}}' localhost:8080/act/vault/1
 ```
 
 Deploy a reader and two layers above it. `exec=public` lets any caller run them. Save the three functions below as `vault-read.js`, `via-read.js` and `outer.js`:
@@ -164,7 +184,7 @@ Deploy them as Alice:
 ```sh
 deploy() { curl -gs -o /dev/null -w "%{http_code}\n" -X POST -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: text/javascript' --data-binary @"$1" \
-  "localhost:8080/v1/modules?verb=$2&kind=function&lang=text/javascript&exec=public$3"; }
+  "localhost:8080/act/modules?verb=$2&kind=function&lang=text/javascript&exec=public$3"; }
 deploy vault-read.js vault:read
 deploy via-read.js api:viaRead '&calls=vault:read'
 deploy outer.js api:outer '&calls=api:viaRead'
@@ -173,18 +193,18 @@ deploy outer.js api:outer '&calls=api:viaRead'
 Call `api:outer` as the owner, as another user, and with no credentials:
 
 ```sh
-curl -g -H "Authorization: Bearer $ALICE" localhost:8080/v1/api:outer
-curl -g -H "Authorization: Bearer $BOB"   localhost:8080/v1/api:outer
-curl -g                                    localhost:8080/v1/api:outer
+curl -g -H "Authorization: Bearer $ALICE" localhost:8080/act/api:outer
+curl -g -H "Authorization: Bearer $BOB"   localhost:8080/act/api:outer
+curl -g                                    localhost:8080/act/api:outer
 ```
 
 ```json
-{"outer":"alice","inner":{"subject":"alice","saw":"launch codes"}}
-{"outer":"bob","inner":{"subject":"bob","saw":null}}
+{"outer":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","inner":{"subject":"1J8viswsNSSCYUrSU14W6OvcC4JB5jimYl6Eg-QqT90","saw":"launch codes"}}
+{"outer":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","inner":{"subject":"UWQnw3Z5sWC6F5Nr5Ht3WzTst1AndbzP9RWkG56E-Bs","saw":null}}
 {"inner":{"saw":null}}
 ```
 
-The innermost verb reports the same subject as the outermost, and it reads the vault only for the person who could read it. The permission check happens at each hop, so composing verbs never widens what a caller can do.
+Subjects are pairwise by default. These illustrative values differ across hosts. All three verbs belong to Alice, so each sees the same identifier for a given caller. A helper owned by someone else would see a different identifier. Only Alice can read the vault, so Bob and the anonymous caller both get `null`.
 
 ## What happens when a callee fails
 
@@ -197,7 +217,7 @@ function invoke(i) {
   if (b === 0) throw new Error("divide by zero");
   return String(a / b);
 }
-// calc:safe (calls=calc:div): recover with a fallback
+// calc:safe (calls=calc:div, produces=text/plain): recover with a fallback
 function invoke(i) {
   try { return compose("calc:div", i); }
   catch (e) { return "fallback: " + e.message.split("\u0001").pop(); }
@@ -207,8 +227,8 @@ function invoke(i) { return compose("calc:div", i); }
 ```
 
 ```sh
-curl -g -G --data-urlencode 'input=[1,0]' localhost:8080/v1/calc:safe
-curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/v1/calc:strict
+curl -g -G --data-urlencode 'input=[1,0]' localhost:8080/act/calc:safe
+curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/act/calc:strict
 ```
 
 ```text

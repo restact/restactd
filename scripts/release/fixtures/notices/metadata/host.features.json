@@ -1,0 +1,407 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/host#restactd@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/host/Cargo.toml",
+   "name": "restactd",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "path+file://@ROOT@/host/cwasm#restact-cwasm@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/host/cwasm/Cargo.toml",
+   "name": "restact-cwasm",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/tokio-1.40.0/Cargo.toml",
+   "name": "tokio",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "1.40.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10",
+   "license": "MIT",
+   "manifest_path": "@REG@/tokio-util-0.7.10/Cargo.toml",
+   "name": "tokio-util",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.7.10"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0",
+   "license": "MIT OR Apache-2.0",
+   "manifest_path": "@REG@/landlock-0.4.0/Cargo.toml",
+   "name": "landlock",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.4.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200",
+   "license": "MIT OR Apache-2.0",
+   "manifest_path": "@REG@/serde-1.0.200/Cargo.toml",
+   "name": "serde",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "1.0.200"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150",
+   "license": "MIT OR Apache-2.0",
+   "manifest_path": "@REG@/libc-0.2.150/Cargo.toml",
+   "name": "libc",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.2.150"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0",
+   "license": "Apache-2.0 WITH LLVM-exception",
+   "manifest_path": "@REG@/wasmtime-internal-core-40.0.0/Cargo.toml",
+   "name": "wasmtime-internal-core",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "40.0.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0",
+   "license": "GPL-2.0-only OR BSD-3-Clause",
+   "manifest_path": "@REG@/ittapi-0.4.0/Cargo.toml",
+   "name": "ittapi",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.4.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0",
+   "license": "GPL-2.0-only OR BSD-3-Clause",
+   "manifest_path": "@REG@/ittapi-sys-0.4.0/Cargo.toml",
+   "name": "ittapi-sys",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.4.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/openbao-fixture-0.1.0/Cargo.toml",
+   "name": "openbao-fixture",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/devonly-1.0.0/Cargo.toml",
+   "name": "devonly",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "1.0.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0",
+     "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10",
+     "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200",
+     "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150",
+     "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0",
+     "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0",
+     "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "tokio",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "tokio-util",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "landlock",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "serde",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "libc",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "wasmtime-internal-core",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "ittapi",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "ittapi-sys",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "openbao-fixture",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": "dev",
+        "target": null
+       }
+      ],
+      "name": "devonly",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/host#restactd@0.1.0"
+   },
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0",
+     "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10",
+     "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200",
+     "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150",
+     "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0",
+     "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0",
+     "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0",
+     "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "tokio",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "tokio-util",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "landlock",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "serde",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "libc",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "wasmtime-internal-core",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "ittapi",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "ittapi-sys",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "openbao-fixture",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": "dev",
+        "target": null
+       }
+      ],
+      "name": "devonly",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/host/cwasm#restact-cwasm@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.40.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#tokio-util@0.7.10"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#landlock@0.4.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.200"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.150"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#wasmtime-internal-core@40.0.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#ittapi@0.4.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#ittapi-sys@0.4.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#openbao-fixture@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#devonly@1.0.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/host#restactd@0.1.0",
+  "path+file://@ROOT@/host/cwasm#restact-cwasm@0.1.0"
+ ]
+}

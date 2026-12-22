@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0120 — Event and hook integrity (restact#311, restact#307, restact#310)
 
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): the `onDelete` hook gate (D8) admits the registrant against the read set carried with the delete, not a live walk of the anchors after unlock.
+
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
 The direction: options (b) and (c) of #311, the hook skip of #307, and #310's single draft-wide
 rule. Accepted 2026-10-18, with the five rulings recorded under Rulings. Amends ADR-0039 (hooks
@@ -27,7 +29,7 @@ publish any name with any payload onto any addressable topic, including `onCreat
 `onDelete`, the names the host uses for its own auto-published lifecycle events. Nothing on the
 wire tells the two apart. An SSE frame is `id`, `event` and `data`; a subscription delivery is the
 host-built `{event, topic, data, seq, subscription}`. A subscriber that reacts to `onDelete` by
-dropping its copy of an object, or a stackumi view that reads the payload's `object` member to
+dropping its copy of an object, or an embedder's view that reads the payload's `object` member to
 refresh one node, acts on a forgery exactly as on the real event. ADR-0110 D3 already skips a
 forged `onDelete` for verb subscriptions (it carries no pre-delete snapshot), so the read gate is
 not widened, but ADR-0110 residual 3 records that an exact-topic SSE subscriber still receives it.
@@ -59,13 +61,12 @@ the rule for none of them (restact#310). The reference host is deny-free, so thi
 can read must therefore travel inside `data`. The `id` line is the replay cursor and cannot carry
 anything else.
 
-**Downstream.** stackumi publishes `onChange` itself, on anchor topics, to tell its live views that
-a collection changed: about 85 `publish(…, "onChange", …)` calls in 57 files under `verbs/` and
-`scenarios/` (stackumi `main`, 2026-10-18). The presentation draft recommends exactly that idiom
-(§Relationship to other REST:ACT features, the Events/SSE bullet), and the `page.subscribe` row of
-the catalog registry lists the names a client re-invokes on: `onCreate`, `onChange`, `onDelete` and
-`gap`. Ruling (b) turns every one of those calls into a 403. stackumi deploys no lifecycle hooks
-(`scripts/smoke-h2-presence.sh` asserts that), so #307's gate does not touch it.
+**Downstream.** At least one embedder publishes `onChange` itself from its verbs, on anchor topics,
+to tell its live views that a collection changed. The presentation draft recommends exactly that
+idiom (§Relationship to other REST:ACT features, the Events/SSE bullet), and the `page.subscribe`
+row of the catalog registry lists the names a client re-invokes on: `onCreate`, `onChange`,
+`onDelete` and `gap`. Ruling (b) turns every one of those calls into a 403. #307's gate does not
+touch an embedder that deploys no lifecycle hooks.
 
 ## Decisions
 
@@ -78,7 +79,7 @@ sentence that quotes nothing the guest supplied. It applies to every verb tier, 
 native alike, because they all reach the one `publish` implementation.
 
 The first three names are the ruling. `gap` is added because it is the other name the host puts on
-the wire (the lagging-subscriber signal of §event-sse) and the presentation client treats it as an
+the wire (the lagging-subscriber signal of Events draft §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
 `gap`. This extends the ruling (Rulings, item 1).
@@ -234,7 +235,7 @@ and still interprets nothing else about the event.
 Rejected: re-invoking on any event (alternative O), and reusing a lifecycle name (ruled out by D1).
 Rulings, item 2 settles the name and the catalog amendment.
 
-stackumi migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
+An embedder migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
 Its client can add `invalidate` to the names it listens for and its verbs can switch names against
 the current host, which accepts both, so the migration needs no flag day.
 
@@ -312,12 +313,12 @@ which is what an SSE subscription on those objects would give it.
 
 ### D9 — Attenuation never escapes a `deny` rule, everywhere
 
-The clause ADR-0110 D2 put into §Verb subscriptions moves to §Authorization as one rule for every
+The clause ADR-0110 D2 put into Events draft §Verb subscriptions moves to §Authorization as one rule for every
 authority the draft synthesizes by dropping a principal's roles, groups, scopes and claims:
 server-initiated invocation under a registrant (subscriptions, schedules), lifecycle hooks,
 runs-as-owner verbs and path-scoped sub-tokens. On a server that accepts `deny` rules, a `deny`
 whose matcher depends on a role, group, scope or claim matches every such attenuated principal,
-wherever it is evaluated, including the read gates of §Verb subscriptions and D8. §Verb
+wherever it is evaluated, including the read gates of Events draft §Verb subscriptions and D8. §Verb
 subscriptions keeps a one-sentence cross-reference. Delegated tokens are not in the list: their
 bounds are added denials, not stripped attributes. The reference host is deny-free, so this changes
 no code and has no test; restact#221 tracks deny support.
@@ -339,7 +340,7 @@ updated to describe the new contract, and this ADR records the departure (Ruling
 ## Rulings
 
 The acceptance on 2026-10-18 settled the five points the draft left open (recorded on PR #410 and
-stackumi/restact-specs#13):
+restact/restact#13):
 
 1. `gap` is reserved along with the three lifecycle names (D1).
 2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
@@ -395,12 +396,12 @@ stackumi/restact-specs#13):
 
 - **Breaking for verbs.** A verb that publishes `onCreate`, `onChange`, `onDelete` or `gap` gets
   403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets `invalid-input` (422). Known
-  callers: stackumi's anchor publishes, about 85 (brief 0). No shipped verb
+  callers: embedders' anchor publishes (brief 0). No shipped verb
   or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
   an object. Three host tests publish `onChange` from a JavaScript guest
   (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
 - **Breaking for SSE clients that parse `gap` data as a number.** It becomes an object with
-  `missed`. stackumi's client listens for the name and does not parse the count.
+  `missed`. A client that listens for the name and does not parse the count is unaffected.
 - **Breaking for hook authors** whose hooks fire on objects they cannot read. Those hooks stop
   firing. The draft already told hook authors that firing is best-effort.
 - **Cost.** One JSON parse of each verb-published payload (bounded by the verb's memory limit). One
@@ -448,7 +449,7 @@ the `plugins/` skills. Edits:
 
 ## Draft and registry text
 
-stackumi/restact-specs#13 carries the exact text. In summary:
+restact/restact#13 carries the exact text. In summary:
 
 - §Events, the lifecycle-hooks bullet: "invoke that object's matching hook if one resolves" gains
   "and its registrant may read the object", and new sentences in the same bullet state D8's gate,
@@ -542,10 +543,9 @@ Black-box:
 
 Each brief is test-engineer first, then the implementer, then code-reviewer, on both backends.
 
-0. **stackumi, before brief 2 merges.** Add `invalidate` to the client's
-   `EVENT_NAMES` (`client/src/subscribe.ts`), switch every verb's anchor `publish(…, "onChange", …)`
-   to `invalidate`, and update `docs/cookbook.md` and `docs/catalog-patterns.md`. It works against
-   today's host, so it can land first.
+0. **Embedders, before brief 2 merges.** Add `invalidate` to the event names the client listens
+   for, switch every verb's anchor `publish(…, "onChange", …)` to `invalidate`, and update any docs
+   that teach the old idiom. It works against today's host, so it can land first.
 1. **restact#408** (host-engineer; `wasm_exec.rs`, `lib.rs`). The D2 name rule at publish and the
    total SSE writers. Tests 3 and 10's unframeable case. Independent of the other briefs.
 2. **Publish integrity** (host-engineer; `wasm_exec.rs`, `wasm_exec/native.rs`, `events.rs`,
@@ -584,14 +584,14 @@ The byte bounds on published events (restact#645) settled these points in D3's l
   among them, each within the data cap plus its topic, and all together within the across-topic budget.
   The worker's error detail is cut to a fixed size, and its stdout is read up to a limit derived from the
   verb memory ceiling and these caps. A reply over the limit is a failed worker, and the root verb is
-  charged its whole fuel limit, as for a kill.
+  charged its whole fuel limit; a kill is charged that limit plus the forfeits the worker reported (ADR-0180, amendment 2026-12-08).
 
 ## References
 
 restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221.
 ADR-0011, ADR-0039, ADR-0045, ADR-0066, ADR-0083, ADR-0100, ADR-0108, ADR-0109, ADR-0110, ADR-0111,
-ADR-0116, ADR-0118. Draft §Events, §Publishing events, §Delivering events to clients (SSE), §Verb
-subscriptions, §Authorization, §Execution identity, §Path-scoped sub-tokens, §Security
+ADR-0116, ADR-0118. Events draft §Events, Triggers, and Scheduling, §Publishing events, §Delivering events to clients (SSE), §Verb
+subscriptions; Delegation draft §Path-scoped sub-tokens; draft §Authorization, §Execution identity; Events draft §Security
 Considerations; the presentation draft §Relationship to other REST:ACT features;
 `registries/feature-tokens.md`; `registries/ui-catalog-nodes.md` (`page`). WHATWG HTML
 §Server-sent events (the `EventSource` field rules).

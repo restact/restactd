@@ -1,0 +1,59 @@
+{
+ "crates": [
+  {
+   "license": "Apache-2.0",
+   "package": {
+    "id": "path+file://@ROOT@/examples/py-runner#py-runner@0.1.0",
+    "license": "Apache-2.0",
+    "manifest_path": "@ROOT@/examples/py-runner/Cargo.toml",
+    "name": "py-runner",
+    "source": null,
+    "version": "0.1.0"
+   }
+  },
+  {
+   "license": "MIT",
+   "package": {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0",
+    "license": "MIT",
+    "manifest_path": "@REG@/monty-1.4.0/Cargo.toml",
+    "name": "monty",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "1.4.0"
+   }
+  }
+ ],
+ "licenses": [
+  {
+   "first_of_kind": true,
+   "id": "MIT",
+   "name": "MIT",
+   "source_path": null,
+   "text": "MIT License\nCANONICAL-MIT-FIXTURE (no copyright line)\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#monty@1.4.0",
+      "license": "MIT",
+      "manifest_path": "@REG@/monty-1.4.0/Cargo.toml",
+      "name": "monty",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.4.0"
+     },
+     "path": null
+    }
+   ]
+  }
+ ],
+ "overview": [
+  {
+   "count": 1,
+   "id": "fixture",
+   "indices": [
+    0
+   ],
+   "name": "fixture",
+   "text": "MIT License\nCANONICAL-MIT-FIXTURE (no copyright line)\n"
+  }
+ ]
+}

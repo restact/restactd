@@ -15,7 +15,7 @@ This guide covers the first path. The demo embedder route `POST /demo/egress` ex
 
 - A restactd binary built from source (see [Install](../start/install.md)).
 - `curl`, `openssl` and `python3`.
-- A shell variable `SECRET` holding the signing secret for test tokens. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
+- A signing secret for test tokens in a shell variable: run `SECRET=$(openssl rand -base64 48); echo "$SECRET"` in the terminal that starts the host, and run `SECRET='<the value it printed>'` in the terminal you use for the later steps. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
 
 ## 1. Start a local origin
 
@@ -62,7 +62,7 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` | The secrets backend, and the object-path pattern where secrets are written, for example `ws/{ws}/secrets/{name}`. Both must be set together. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
-An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`.
+An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`. On the in-memory store that host also logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`, because [webhook verification](webhooks.md) is on by default and keeps its replay guard in the store; the line is harmless here and goes away with `RESTACT_DATA_DIR` (as in section 3) or `RESTACT_WEBHOOK_VERIFICATION=off`.
 
 Each of these refusals is easy to reproduce. Create an empty secrets file the host can use, then start the host three ways:
 
@@ -108,8 +108,7 @@ The third case matters in production as well as in tests. Private and loopback a
 For this guide the origin is on loopback, so the acknowledgement is set:
 
 ```sh
-export SECRET=replace-with-at-least-32-random-bytes
-RESTACT_JWT_SECRET=$SECRET \
+RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=./data \
 RESTACT_DEMO_NATIVE=1 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
@@ -132,24 +131,30 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 
 ## 4. Store a secret
 
-Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
+Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)). The value is written by the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb). The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A `PUT` binds the secret to the connector:
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes     # the value the host was started with
-TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
-  http://localhost:8080/v1/ws/1/secrets/key
+export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
+export RESTACT_TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
+export RESTACT_URL=http://localhost:8080
+TOKEN=$RESTACT_TOKEN
+printf 'sk-live-EXAMPLE-0123456789abcdef' > key.txt     # stands in for your credential file
+
+# expect "application/x-native": the mount's own seal, not a verb someone deployed
+cargo run -q -p restact -- discover --raw |
+  jq '.verbs[] | select(.route == "ws/{id}/secrets/{id}:seal") | .verb.sourceMediaType'
+
+jq -Rs '{value: rtrimstr("\n")}' < key.txt | cargo run -q -p restact -- call ws/1/secrets/key:seal -
 
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"connectors":"[\"ws/1/connectors/api\"]"}' \
-  http://localhost:8080/v1/ws/1/secrets/key
+  http://localhost:8080/act/ws/1/secrets/key
 ```
 
-Both answer `204`. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Reading the secret back returns metadata only:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
 ```
 
 ```json
@@ -157,6 +162,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key
 ```
 
 No request returns the value. Another user asking for the same path gets `404`.
+
+A reference is born owner-only. A creating `PUT` at the mount may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty `read` list falls back to the public default, so it counts as broader; an `inherit` mark is not judged. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
 
 ## 5. Create a connector
 
@@ -172,10 +179,10 @@ A connector is an object under the connector prefix that names a destination, th
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d @connector.json http://localhost:8080/v1/ws/1/connectors/api
+  -d @connector.json http://localhost:8080/act/ws/1/connectors/api
 ```
 
-The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
+The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
 
 ```json
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}
@@ -245,13 +252,25 @@ These answers are the host working as intended:
 | A connector whose destination is not in `RESTACT_EGRESS_ALLOW` | `egress-not-allowed`: `the destination example.org:9999 is not in RESTACT_EGRESS_ALLOW` |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 
+## Who a budget bills
+
+An `llm` call spends from a budget the connector's owner holds, and the budget keeps a tally for each caller. Those entries (`totals.bySubject`, each open reservation's `principal` and each ledger row's `principal`) are named by the caller id a verb owned by the budget's owner reads from `identity.subject()`: the pairwise id by default, or the real subject when the host runs with `RESTACT_IDENTITY_DISCLOSE_REAL`. An anonymous caller shows as `anonymous`. The id is the same in every budget that owner holds, on every node and across restarts.
+
+To cap one caller, wait for its first spend, copy its key from `totals.bySubject`, and put that key in `subCeilings`. A verb of yours can also read the id from `identity.subject()`. There is no way to cap a caller by name before it has spent. A `subCeilings` key that is a real subject binds nobody on a host that does not disclose real identities.
+
+Replacing the identity key (`restactd identity-key create --replace`), changing `RESTACT_IDENTITY_DISCLOSE_REAL`, or reassigning the budget to another owner (an admin reown) changes every pairwise id, so each `subCeilings` entry keyed by one stops binding until you set it again from the new `bySubject` keys. The root ceiling keeps binding throughout.
+
+A verb owned by someone else that spends through your connector, and can read the budget's `state`, can see which entry its call changed and so match your id for its caller with its own. Keep `read` on the budget's `state` to yourself if that matters.
+
+The real caller is in the host's log. The `llm-audit:` line carries `principal=` (the verb's runs-as principal) and `invoker=` (the caller the call is billed to), then the connector's provider, model, budget and ledger sequence number.
+
 ## Limits and quotas
 
 Hard ceilings apply to every call. A connector can only lower them.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `egress-busy`. |
+| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `503` `unavailable`. |
 | `RESTACT_EGRESS_MAX_REQUEST_BYTES` | 1 MiB | Request body ceiling. |
 | `RESTACT_EGRESS_MAX_RESPONSE_BYTES` | 2 MiB | Response body ceiling. |
 | `RESTACT_EGRESS_MAX_WALL_MS` | `30000` | Wall-clock ceiling for one call. |

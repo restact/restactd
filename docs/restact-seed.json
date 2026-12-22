@@ -1,0 +1,85 @@
+{
+  "restact_seed": 1,
+  "entries": [
+    {
+      "object": "docs/README",
+      "text": {
+        "document": "README.md"
+      },
+      "members": {
+        "title": "REST:ACT documentation — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/architecture",
+      "text": {
+        "document": "architecture.md"
+      },
+      "members": {
+        "title": "Architecture — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/authoring-verbs",
+      "text": {
+        "document": "authoring-verbs.md"
+      },
+      "members": {
+        "title": "Authoring verbs — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/building-applications",
+      "text": {
+        "document": "building-applications.md"
+      },
+      "members": {
+        "title": "Embed restactd in a Rust app — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/cli",
+      "text": {
+        "document": "cli.md"
+      },
+      "members": {
+        "title": "The restact command line — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/configuration",
+      "text": {
+        "document": "configuration.md"
+      },
+      "members": {
+        "title": "Configuration — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/development",
+      "text": {
+        "document": "development.md"
+      },
+      "members": {
+        "title": "Development — REST:ACT"
+      },
+      "optional": true
+    },
+    {
+      "object": "docs/http-api",
+      "text": {
+        "document": "http-api.md"
+      },
+      "members": {
+        "title": "HTTP API — REST:ACT"
+      },
+      "optional": true
+    }
+  ]
+}

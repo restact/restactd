@@ -1,0 +1,55 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/examples/netizen#fx-netizen@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/examples/netizen/Cargo.toml",
+   "name": "fx-netizen",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0",
+   "license": "MIT OR Apache-2.0 WITH LLVM-exception",
+   "manifest_path": "@REG@/wit-bindgen-rt-0.39.0/Cargo.toml",
+   "name": "wit-bindgen-rt",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.39.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "wit-bindgen-rt",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/netizen#fx-netizen@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/examples/netizen#fx-netizen@0.1.0"
+ ]
+}

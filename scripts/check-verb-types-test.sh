@@ -9,7 +9,7 @@ t=""
 
 mkfix() {
   t="$base/$1"; rm -rf "$t"
-  mkdir -p "$t/wit" "$t/sdk/js" "$t/sdk/python" "$t/examples/js-runner/src" "$t/examples/py-runner/src"
+  mkdir -p "$t/wit" "$t/sdk/js" "$t/sdk/python" "$t/examples/js-runner/src/web" "$t/examples/py-runner/src"
   cat > "$t/wit/world.wit" <<'W'
 package fx:plugin@0.1.0;
 interface types { record e { code: string } }
@@ -18,8 +18,11 @@ interface host {
     log: func(message: string);
 }
 interface object {
-    get: func(name: string) -> option<string>;
-    get-at: func(path: string, name: string) -> option<string>;
+    variant property-value { text(string), json(string) }
+    record query-object { path: string, properties: list<tuple<string, property-value>>, order-value: property-value }
+    get: func(name: string) -> option<property-value>;
+    get-at: func(path: string, name: string) -> option<property-value>;
+    set: func(name: string, value: property-value);
     record shape { properties: list<string> }
     query: func(prefix: string) -> option<string>;
 }
@@ -33,21 +36,34 @@ W
 {"version": 1,
  "functions": {
   "host.log": {"js": "log", "py": "log"},
-  "object.get": {"js": "obj.get", "py": "obj.get"},
-  "object.get-at": {"js": "obj.getAt", "py": "obj.get_at"},
+  "object.get": {"js": "obj.get", "py": "obj.get", "value_return": true},
+  "object.get-at": {"js": "obj.getAt", "py": "obj.get_at", "value_return": true},
+  "object.set": {"js": "obj.set", "py": "obj.set", "value_params": ["value"]},
   "object.query": {"js": "obj.query", "py": null, "exempt": {"py": {"issue": 321}}},
   "identity.subject": {"js": "caller.subject", "py": "caller.subject"},
   "identity.is-anonymous": {"js": "caller.isAnonymous", "py": "caller.is_anonymous"}
  },
- "extras": {"js": ["console.log"], "py": []}}
+ "value_types": {"js": "RestactValue", "py": "PropertyValue"},
+ "value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],
+ "extras": {"js": ["console.log"], "py": []},
+ "web": {"js": ["URL", "atob", "self"], "engine": ["atob"]}}
 J
   cat > "$t/sdk/js/restact.d.ts" <<'D'
+// Property values are typed JSON values; verb input is a string.
+type RestactValue = string | number | boolean | null | RestactValue[] | { [key: string]: RestactValue };
+interface RestactQueryRow {
+  path: string;
+  properties: { [name: string]: RestactValue };
+  orderValue: RestactValue;
+}
 /** Log a line. */
 declare function log(message: string): void;
 declare const console: { log(message: string): void };
 interface ObjectApi {
-  get(name: string): string | null;
-  getAt(path: string, name: string): string | null;
+  get(name: string): RestactValue | null;
+  getAt(path: string, name: string): RestactValue | null;
+  set(name: string, value: RestactValue): void;
   query(req: { prefix: string; limit?: number }): { objects: unknown[] };
 }
 declare const obj: ObjectApi;
@@ -56,13 +72,29 @@ declare namespace caller {
   function isAnonymous(): boolean;
 }
 declare function invoke(input: string): string;
+declare function handle(input: string): object | undefined;
+D
+  cat > "$t/sdk/js/restact-web.d.ts" <<'D'
+/** The WHATWG URL class. */
+declare class URL {
+  constructor(url: string, base?: string);
+  href: string;
+}
+declare const self: typeof globalThis;
+declare function atob(data: string): string;
 D
   cat > "$t/sdk/python/restact.pyi" <<'P'
-from typing import Optional
+"""Property values are typed JSON values; verb input is a string."""
+from typing import Any, Optional, Union
+PropertyValue = Union[str, int, float, bool, list[Any], dict[str, Any]]
+class QueryRow:
+    properties: dict[str, PropertyValue]
+    order_value: PropertyValue
 def log(message: str) -> None: ...
 class _Obj:
-    def get(self, name: str) -> Optional[str]: ...
-    def get_at(self, path: str, name: str) -> Optional[str]: ...
+    def get(self, name: str) -> Optional[PropertyValue]: ...
+    def get_at(self, path: str, name: str) -> Optional[PropertyValue]: ...
+    def set(self, name: str, value: PropertyValue) -> None: ...
 class _Caller:
     def subject(self) -> Optional[str]: ...
     def is_anonymous(self) -> bool: ...
@@ -84,6 +116,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         f,
     )?;
     obj.set("query", f)?;
+    obj.set("set", f)?;
     g.set("obj", obj)?;
     caller.set("subject", f)?;
     caller.set("isAnonymous", f)?;
@@ -91,6 +124,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 fn other() { obj.set("notThisOne", f); }
+#[cfg(test)]
+mod tests {
+    const PINNED_GLOBALS: &[&str] = &[
+        "URL",
+        "atob",
+        "caller",
+        "console",
+        "log",
+        "obj",
+        "self",
+    ];
+}
+R
+  cat > "$t/examples/js-runner/src/web/mod.rs" <<'R'
+static GLOBALS: [Lazy; 1] = [
+    Lazy { name: c"URL", init: url::url },
+];
+pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
+    global.prop("self", Property::from(global.clone()).writable().configurable())?;
+    Ok(())
+}
 R
   cat > "$t/examples/py-runner/src/lib.rs" <<'R'
 const EXTERNALS: &[&str] = &["log"];
@@ -98,6 +152,7 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
     match function_name {
         "log" if !method_call => {}
         "get" if method_call => X,
+        "set" if method_call => X,
         "get_at" if method_call => {
         }
         "subject" if method_call => X,
@@ -147,10 +202,10 @@ mkfix ex-bydesign; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"by_design": "
 ok "a by_design exemption"
 
 # JS types
-mkfix js-missing; edit "$t/sdk/js/restact.d.ts" "  getAt(path: string, name: string): string | null;
+mkfix js-missing; edit "$t/sdk/js/restact.d.ts" "  getAt(path: string, name: string): RestactValue | null;
 " ""
 bad "a member missing from the d.ts" "restact.d.ts does not declare obj.getAt"
-mkfix js-extra; edit "$t/sdk/js/restact.d.ts" "  get(name: string): string | null;" "  get(name: string): string | null;
+mkfix js-extra; edit "$t/sdk/js/restact.d.ts" "  get(name: string): RestactValue | null;" "  get(name: string): RestactValue | null;
   invented(): void;"
 bad "an extra member in the d.ts" "restact.d.ts declares obj.invented"
 mkfix js-rename; edit "$t/sdk/js/restact.d.ts" "getAt(" "get_at("
@@ -162,13 +217,15 @@ bad "an extra namespace member in the d.ts" "restact.d.ts declares caller.actor"
 mkfix js-global-extra; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare function fetch(u: string): string;
 declare function invoke"
 bad "an extra global in the d.ts" "restact.d.ts declares fetch"
+mkfix js-nohandle; edit "$t/sdk/js/restact.d.ts" "declare function handle(input: string): object | undefined;" ""
+bad "a d.ts that does not document handle" "restact.d.ts does not document handle"
 mkfix js-nofile; rm "$t/sdk/js/restact.d.ts"
 bad "a missing d.ts" "sdk/js/restact.d.ts is missing"
 mkfix js-params; edit "$t/sdk/js/restact.d.ts" "log(message: string): void };" "log(message: string, extra: number): void };"
 ok "parameters are not members"
 
 # Python types
-mkfix py-missing; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[str]: ..." ""
+mkfix py-missing; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[PropertyValue]: ..." ""
 bad "a method missing from the pyi" "restact.pyi does not declare obj.get_at"
 mkfix py-extra; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "    def set_at_if(self) -> None: ...
 obj: _Obj"
@@ -259,9 +316,9 @@ bad "a declared class" "restact.d.ts declares Foo"
 mkfix js-extends; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { sneaky(): void }
 interface ObjectApi extends Base {"
 bad "a member inherited through extends" "restact.d.ts declares obj.sneaky"
-mkfix js-extends-ok; edit "$t/sdk/js/restact.d.ts" "  get(name: string): string | null;
+mkfix js-extends-ok; edit "$t/sdk/js/restact.d.ts" "  get(name: string): RestactValue | null;
 " ""
-edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { get(name: string): string | null }
+edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { get(name: string): RestactValue | null }
 interface ObjectApi extends Base {"
 ok "a listed member inherited through extends"
 mkfix js-global; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare global { var sneaky: number }
@@ -273,9 +330,9 @@ mkfix py-base; edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
     def sneaky(self) -> None: ...
 class _Obj(_Base):"
 bad "a method inherited from a base class" "restact.pyi declares obj.sneaky"
-mkfix py-base-ok; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[str]: ..." ""
+mkfix py-base-ok; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[PropertyValue]: ..." ""
 edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
-    def get_at(self, path: str, name: str) -> Optional[str]: ...
+    def get_at(self, path: str, name: str) -> Optional[PropertyValue]: ...
 class _Obj(_Base):"
 ok "a listed method inherited from a base class"
 mkfix py-if; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "import sys
@@ -303,6 +360,95 @@ bad "an empty by_design" "needs an integer issue or a by_design reason"
 mkfix ex-bool; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"issue": true}'
 bad "a boolean issue" "needs an integer issue or a by_design reason"
 
+# property value types: every position the table marks must use the tier's alias, never a string
+subst() { python3 -I - "$1" "$2" "$3" <<'E'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p).read()
+assert a in s, f"fixture substitution target not found: {a!r} in {p}"
+open(p, "w").write(s.replace(a, b))
+E
+}
+mkfix val-js-param; edit "$t/sdk/js/restact.d.ts" "set(name: string, value: RestactValue)" "set(name: string, value: string)"
+bad "a string-typed value parameter in the d.ts" "restact.d.ts: obj.set parameter \`value\` is typed \`string\`"
+mkfix val-js-return; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): string | null;"
+bad "a string-typed value return in the d.ts" "restact.d.ts: obj.get return is typed \`string | null\`"
+mkfix val-js-mixed; edit "$t/sdk/js/restact.d.ts" "set(name: string, value: RestactValue)" "set(name: string, value: string | RestactValue)"
+bad "a value parameter that still allows a string" "which still allows a plain string"
+mkfix val-js-map; edit "$t/sdk/js/restact.d.ts" "properties: { [name: string]: RestactValue }" "properties: { [name: string]: string }"
+bad "a string-valued row properties map in the d.ts" "restact.d.ts: RestactQueryRow.properties is typed"
+mkfix val-js-order; edit "$t/sdk/js/restact.d.ts" "orderValue: RestactValue" "orderValue: string"
+bad "a string-typed row order value in the d.ts" "restact.d.ts: RestactQueryRow.orderValue is typed"
+mkfix val-js-noalias; edit "$t/sdk/js/restact.d.ts" "type RestactValue = string | number | boolean | null | RestactValue[] | { [key: string]: RestactValue };" ""
+bad "a d.ts that never declares the value alias" "restact.d.ts does not declare the RestactValue type"
+mkfix val-js-aliasstr; edit "$t/sdk/js/restact.d.ts" "type RestactValue = string | number | boolean | null | RestactValue[] | { [key: string]: RestactValue };" "type RestactValue = string;"
+bad "a value alias that is only a string" "declares RestactValue without a number member"
+mkfix val-js-rename; subst "$t/sdk/js/restact.d.ts" RestactValue Json; subst "$t/sdk/bindings.json" '"RestactValue"' '"Json"'
+ok "a value alias under another name"
+mkfix val-js-stale; edit "$t/sdk/js/restact.d.ts" "// Property values are typed JSON values; verb input is a string." "// Property values and verb input are strings."
+bad "a d.ts header that still says property values are strings" "restact.d.ts still says property values are strings"
+mkfix val-js-header-ok; edit "$t/sdk/js/restact.d.ts" "// Property values are typed JSON values; verb input is a string." "// Property values are strings or JSON values."
+ok "a header that names both kinds of value"
+mkfix val-js-noparam; edit "$t/sdk/bindings.json" '"value_params": ["value"]' '"value_params": ["payload"]'
+bad "a table row naming a parameter the d.ts lacks" "restact.d.ts: obj.set has no parameter \`payload\`"
+mkfix val-js-nofield; edit "$t/sdk/bindings.json" '"RestactQueryRow.orderValue"' '"RestactQueryRow.gone"'
+bad "a table field the d.ts lacks" "restact.d.ts: cannot find the field RestactQueryRow.gone"
+
+mkfix val-py-param; edit "$t/sdk/python/restact.pyi" "def set(self, name: str, value: PropertyValue)" "def set(self, name: str, value: str)"
+bad "a str-typed value parameter in the pyi" "restact.pyi: obj.set parameter \`value\` is typed \`str\`"
+mkfix val-py-return; edit "$t/sdk/python/restact.pyi" "def get(self, name: str) -> Optional[PropertyValue]" "def get(self, name: str) -> Optional[str]"
+bad "a str-typed value return in the pyi" "restact.pyi: obj.get return is typed \`Optional[str]\`"
+mkfix val-py-mixed; edit "$t/sdk/python/restact.pyi" "def set(self, name: str, value: PropertyValue)" "def set(self, name: str, value: Union[str, PropertyValue])"
+bad "a pyi value parameter that still allows a str" "which still allows a plain string"
+mkfix val-py-map; edit "$t/sdk/python/restact.pyi" "properties: dict[str, PropertyValue]" "properties: dict[str, str]"
+bad "a str-valued row properties dict in the pyi" "restact.pyi: QueryRow.properties is typed"
+mkfix val-py-order; edit "$t/sdk/python/restact.pyi" "order_value: PropertyValue" "order_value: str"
+bad "a str-typed row order value in the pyi" "restact.pyi: QueryRow.order_value is typed"
+mkfix val-py-noalias; edit "$t/sdk/python/restact.pyi" "PropertyValue = Union[str, int, float, bool, list[Any], dict[str, Any]]" ""
+bad "a pyi that never declares the value alias" "restact.pyi does not declare the PropertyValue type"
+mkfix val-py-aliasstr; edit "$t/sdk/python/restact.pyi" "PropertyValue = Union[str, int, float, bool, list[Any], dict[str, Any]]" "PropertyValue = str"
+bad "a value alias that is only a str" "declares PropertyValue without an int member"
+mkfix val-py-rename; subst "$t/sdk/python/restact.pyi" PropertyValue Json; subst "$t/sdk/bindings.json" '"PropertyValue"' '"Json"'
+ok "a value alias under another name"
+mkfix val-py-stale; edit "$t/sdk/python/restact.pyi" "Property values are typed JSON values; verb input is a string." "Property values and verb input are strings."
+bad "a pyi docstring that still says property values are strings" "restact.pyi still says property values are strings"
+mkfix val-py-noparam; edit "$t/sdk/bindings.json" '"value_params": ["value"]' '"value_params": ["payload"]'
+bad "a table row naming a parameter the pyi lacks" "restact.pyi: obj.set has no parameter \`payload\`"
+
+# the value positions are read from the wit, so no table entry can be deleted to silence the type check
+mkfix wit-nofields; subst "$t/sdk/bindings.json" '"value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],' '"value_fields": [],'
+bad "a table with no value_fields" "value_fields (js) lists [], but wit carries ['orderValue', 'properties'] as property-value"
+mkfix wit-nofields-key; subst "$t/sdk/bindings.json" '"value_fields": [{"js": "RestactQueryRow.properties", "py": "QueryRow.properties"},
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}],' ''
+bad "a table without the value_fields key" "value_fields (py) lists [], but wit carries ['order_value', 'properties'] as property-value"
+mkfix wit-onefield; subst "$t/sdk/bindings.json" ',
+                  {"js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value"}' ''
+bad "a table that lists one of the two value fields" "value_fields (js) lists ['properties']"
+mkfix wit-noparams; edit "$t/sdk/bindings.json" ', "value_params": ["value"]' ''
+bad "an object.set row without its value_params" "row object.set: value_params is [], but wit carries ['value'] as property-value"
+mkfix wit-noreturn; edit "$t/sdk/bindings.json" '"object.get": {"js": "obj.get", "py": "obj.get", "value_return": true}' '"object.get": {"js": "obj.get", "py": "obj.get"}'
+bad "an object.get row without its value_return" "row object.get: value_return is False, but wit says True"
+mkfix wit-extraparam; edit "$t/sdk/bindings.json" '"value_params": ["value"]' '"value_params": ["value", "name"]'
+bad "a row marking a parameter the wit does not type as a value" "row object.set: value_params is ['value', 'name'], but wit carries ['value']"
+mkfix wit-extrareturn; edit "$t/sdk/bindings.json" '"identity.subject": {"js": "caller.subject", "py": "caller.subject"}' '"identity.subject": {"js": "caller.subject", "py": "caller.subject", "value_return": true}'
+bad "a row marking a return the wit does not type as a value" "row identity.subject: value_return is True, but wit says False"
+mkfix wit-newvalue; edit "$t/wit/world.wit" "subject: func() -> option<string>;" "subject: func() -> option<property-value>;"
+bad "a wit return that became a value, with no table entry" "row identity.subject: value_return is False, but wit says True"
+mkfix wit-newfield; edit "$t/wit/world.wit" "record query-object { path: string," "record query-object { extra: property-value, path: string,"
+bad "a wit record field that became a value, with no table entry" "value_fields (js) lists ['orderValue', 'properties'], but wit carries ['extra', 'orderValue', 'properties']"
+
+# a type continued on the next line is read whole
+mkfix val-js-wrap-lead; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue | null
+    | string;"
+bad "a value return whose string arm starts the next line" "restact.d.ts: obj.get return is typed"
+mkfix val-js-wrap-trail; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue |
+    string;"
+bad "a value return whose string arm ends the next line" "which still allows a plain string"
+mkfix val-js-wrap-ok; edit "$t/sdk/js/restact.d.ts" "get(name: string): RestactValue | null;" "get(name: string): RestactValue
+    | null;"
+ok "a value return wrapped before its null arm"
+
 # cannot run (exit 2)
 cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }
 mkfix no-install; edit "$t/examples/js-runner/src/lib.rs" "fn install_globals" "fn install_other"
@@ -313,6 +459,8 @@ mkfix no-dispatch; edit "$t/examples/py-runner/src/lib.rs" "fn dispatch" "fn oth
 cant "a py runner without dispatch"
 mkfix ver2; edit "$t/sdk/bindings.json" '"version": 1' '"version": 2'
 cant "a bindings.json version other than 1"
+mkfix no-valuetypes; edit "$t/sdk/bindings.json" '"value_types": {"js": "RestactValue", "py": "PropertyValue"},' ''
+cant "a bindings.json without value_types"
 mkfix ver-missing; edit "$t/sdk/bindings.json" '"version": 1,' ''
 cant "a bindings.json without a version"
 
@@ -320,5 +468,60 @@ cant "a bindings.json without a version"
 mkfix no-table; rm "$t/sdk/bindings.json"
 rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "selftest: a missing bindings.json must exit 2 (got $rc)" >&2; exit 1; }
+
+# web globals (restactd#2198): the d.ts, the pinned list, the lazy registry and the engine list agree
+mkfix web-ok; ok "a consistent web list"
+mkfix web-nodecl; edit "$t/sdk/js/restact-web.d.ts" "declare class URL {
+  constructor(url: string, base?: string);
+  href: string;
+}" ""
+bad "a web global with no declaration" "restact-web.d.ts does not declare URL"
+mkfix web-extra; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare function fetch(u: string): string;
+declare function atob"
+bad "a declaration the web list lacks" "restact-web.d.ts declares fetch, which sdk/bindings.json does not list under web"
+mkfix web-nested; edit "$t/sdk/js/restact-web.d.ts" "  href: string;" "  href: string;
+  toJSON(): string;"
+ok "members of a web class are not names"
+mkfix web-unpinned; edit "$t/examples/js-runner/src/lib.rs" '        "URL",
+' ''
+bad "a web global the runner's pinned list lacks" "web global URL is not in PINNED_GLOBALS"
+mkfix web-unpinned-engine; edit "$t/examples/js-runner/src/lib.rs" '        "atob",
+' ''
+bad "an engine web global the pinned list lacks" "web global atob is not in PINNED_GLOBALS"
+mkfix web-lazy-unlisted; edit "$t/examples/js-runner/src/web/mod.rs" 'Lazy { name: c"URL", init: url::url },' 'Lazy { name: c"URL", init: url::url },
+    Lazy { name: c"TextEncoder", init: text::encoder },'
+bad "a lazy global the web list lacks" "web/mod.rs registers TextEncoder, which sdk/bindings.json does not list under web"
+mkfix web-lazy-gone; edit "$t/examples/js-runner/src/web/mod.rs" 'Lazy { name: c"URL", init: url::url },' ''
+bad "a web global nothing registers" "web list names URL, which web/mod.rs does not register and the engine list does not name"
+mkfix web-engine-lazy; edit "$t/sdk/bindings.json" '"engine": ["atob"]' '"engine": ["atob", "URL"]'
+bad "an engine name that web/mod.rs registers too" "web engine list names URL, which web/mod.rs registers"
+mkfix web-engine-unlisted; edit "$t/sdk/bindings.json" '"engine": ["atob"]' '"engine": ["atob", "performance"]'
+bad "an engine name the web list lacks" "web engine list names performance, which the web list does not"
+mkfix web-noself; edit "$t/examples/js-runner/src/web/mod.rs" 'global.prop("self"' 'global.prop("selves"'
+bad "a self the install does not define" "web/mod.rs does not install self"
+mkfix web-self-unlisted; edit "$t/sdk/bindings.json" '"URL", "atob", "self"' '"URL", "atob"'
+bad "a self the web list lacks" "web/mod.rs installs self, which sdk/bindings.json does not list under web"
+mkfix web-nofile; rm "$t/sdk/js/restact-web.d.ts"
+bad "a missing web d.ts" "sdk/js/restact-web.d.ts is missing"
+mkfix web-nomod; rm "$t/examples/js-runner/src/web/mod.rs"
+bad "a missing web/mod.rs" "examples/js-runner/src/web/mod.rs is missing"
+mkfix web-global-form; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare global { var sneaky: number }
+declare function atob"
+bad "declare global in the web d.ts" "restact-web.d.ts: `declare global`"
+mkfix web-overlap; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare function atob(data: string): string;
+declare function invoke"
+bad "a web name declared in restact.d.ts too" "restact.d.ts declares atob"
+mkfix web-overlap-web; edit "$t/sdk/js/restact-web.d.ts" "declare function atob" "declare function log(m: string): void;
+declare function atob"
+bad "a restact.d.ts name declared in the web d.ts" "restact-web.d.ts declares log, which sdk/bindings.json does not list under web"
+mkfix web-nokey; python3 -I - "$t/sdk/bindings.json" <<'E'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p)); del d["web"]
+open(p, "w").write(json.dumps(d))
+E
+cant "a bindings.json without the web key"
+mkfix web-nopin; edit "$t/examples/js-runner/src/lib.rs" "PINNED_GLOBALS" "RENAMED_GLOBALS"
+cant "a JS runner without PINNED_GLOBALS"
 
 echo "check-verb-types-test: ok"

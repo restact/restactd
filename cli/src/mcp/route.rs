@@ -3,7 +3,7 @@
 //! The rules live in `restact::route` (the client core re-checks them at the last step, so a
 //! path that skips a tool-level check still cannot reach the wire). This module adds what is
 //! MCP-specific: `invalid_params` errors that name the bridge's dedicated tools, and the
-//! `invoke_verb` facet refusal. Every tool that puts an object path or a verb route in a URL
+//! generic invokers' facet refusal. Every tool that puts an object path or a verb route in a URL
 //! goes through here.
 
 use rmcp::ErrorData as McpError;
@@ -16,8 +16,9 @@ const VERB_FACETS: [&str; 6] = ["meta", "code", "history", "policy", "props", "r
 
 /// What the model should use instead of a facet-shaped path or route.
 const DEDICATED_TOOLS: &str = "get_verb (descriptor, source, policy), verb_history, \
-     rollback_verb, set_verb_policy, set_verb_props, deploy_verb, delete_verb or invoke_verb \
-     for a verb, and get_policy for an object's access policy";
+     rollback_verb, set_verb_policy, set_verb_props, deploy_verb, delete_verb, \
+     call_function or call_action \
+     for a verb, get_policy for an object's access policy, get_provenance for who changed it and get_access for the caller's own access";
 
 /// The validated route for a tool's `object` + `verb` arguments: `<object>:<verb>` with the
 /// object's empty segments dropped. `invalid_params` (nothing sent) for anything
@@ -28,16 +29,16 @@ pub(crate) fn verb_route(object: &str, verb: &str) -> Result<String, McpError> {
     Ok(route)
 }
 
-/// The validated route for `invoke_verb`'s single `route` argument. A route ending in a verb
-/// facet (`demo:shout/policy`) is refused naming the dedicated tools: `invoke_verb` invokes,
+/// The validated route for the single `route` argument of `call_function` and `call_action`. A route ending in a verb
+/// facet (`demo:shout/policy`) is refused naming the dedicated tools: these two invoke,
 /// it never reaches a verb's code, policy, props, history or rollback.
 pub(crate) fn invoke_route(route: &str) -> Result<String, McpError> {
     if let Some((before, tail)) = route.rsplit_once('/') {
         if VERB_FACETS.contains(&tail) && before.contains(':') {
             return Err(McpError::invalid_params(
                 format!(
-                    "'{route}' ends in the '/{tail}' verb facet, which invoke_verb does not \
-                     reach: invoke_verb only invokes a verb. Use {DEDICATED_TOOLS}"
+                    "'{route}' ends in the '/{tail}' verb facet, which call_function and \
+                     call_action do not reach: they only invoke a verb. Use {DEDICATED_TOOLS}"
                 ),
                 None,
             ));
@@ -52,8 +53,7 @@ pub(crate) fn invoke_route(route: &str) -> Result<String, McpError> {
 /// channel, so the refusal names the tool that reaches it; `%`, `\\`, control characters and
 /// dot segments are refused as unaddressable. `field` names the argument in the message.
 pub(crate) fn data_path(field: &str, path: &str) -> Result<(), McpError> {
-    check_data_path(field, path, DEDICATED_TOOLS)
-        .map_err(|message| McpError::invalid_params(message, None))
+    check_data_path(field, path, DEDICATED_TOOLS).map_err(|message| McpError::invalid_params(message, None))
 }
 
 /// The object path a blob tool may address: everything `data_path` refuses, plus any non-ASCII
@@ -68,10 +68,7 @@ mod tests {
 
     #[test]
     fn verb_route_drops_empty_segments_and_refuses_a_colon_in_the_object() {
-        assert_eq!(
-            verb_route("/demo//x/", "v").ok().as_deref(),
-            Some("demo/x:v")
-        );
+        assert_eq!(verb_route("/demo//x/", "v").ok().as_deref(), Some("demo/x:v"));
         assert!(verb_route("a:b", "v").is_err());
         assert!(verb_route("demo", "v/policy").is_err());
     }
@@ -89,10 +86,7 @@ mod tests {
 
     #[test]
     fn data_path_refuses_facets_and_unsafe_characters() {
-        for p in [
-            "a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b",
-            "a\nb",
-        ] {
+        for p in ["a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b", "a\nb"] {
             assert!(data_path("path", p).is_err(), "{p}");
         }
         for p in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a", "ws/"] {

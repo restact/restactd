@@ -28,6 +28,8 @@ JS_RUNNER_WASM="${JS_RUNNER_WASM:-$REPO_ROOT/examples/js-runner/target/wasm32-wa
 
 PASS=0
 FAIL=0
+SKIP=0
+HOST_BOOTS=0
 HOST_PID=""
 DATA_DIR=""
 RC=""
@@ -71,6 +73,9 @@ mint() {
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
 
+# mint_sub <subject> -> a token with a day's lifetime; the host refuses an HS256 token with no exp or one past its cap.
+mint_sub() { mint "{\"sub\":\"$1\",\"exp\":$(( $(date +%s) + 86400 ))}"; }
+
 # --- plain curl helpers against the REST:ACT host (seeding + direct HTTP assertions) ----------
 
 # req <METHOD> <URL> [DATA] [BEARER] -> sets RC (status) and BODY.
@@ -88,10 +93,10 @@ req() {
 is_2xx() { case "$RC" in 2??) return 0;; *) return 1;; esac; }
 
 # deploy_js <route> <kind> <calls-csv|""> <bearer|""> <js-source> -> sets RC/BODY.
-# POST /v1/modules?verb=<route>&kind=<kind>&lang=text/javascript[&calls=<calls>]
+# POST /act/modules?verb=<route>&kind=<kind>&lang=text/javascript[&calls=<calls>]
 deploy_js() {
   local route="$1" kind="$2" calls="$3" bearer="$4" src="$5"
-  local url="$BASE/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
+  local url="$BASE/act/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
   [ -n "$calls" ] && url="$url&calls=$calls"
   # -g (globoff) is required: without it curl treats {}/[] in the URL as its own glob syntax
   # and silently strips them, corrupting entity-bound routes like `docs/{id}:wordCount`.
@@ -105,60 +110,51 @@ deploy_js() {
 
 # --- host lifecycle (mktemp data dir, background, poll /healthz) -----------------------------
 
-# start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir.
+# start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir; every call boots a new host.
 start_host() {
-  # Defensive check: if a previous round's host is still answering /healthz (e.g. stop_host
-  # was skipped, or a prior run leaked), launching another one on the same $BASE would just
-  # bind-fail while the OLD host keeps answering healthz — the caller would then run its
-  # whole round against stale state and either pass for the wrong reason or fail confusingly
-  # far from the real cause. Fail loudly here instead.
+  [ -n "$HOST_PID" ] && force_stop_host
+  # Fail loudly if an unrelated host is already holding $BASE: a bind failure would otherwise leave the
+  # round running against that host's state.
   if curl -fsS "$BASE/healthz" >/dev/null 2>&1; then
     echo "stale host already answering $BASE/healthz before start_host; a previous round didn't stop cleanly"
     return 1
   fi
+  HOST_BOOTS=$((HOST_BOOTS + 1))
   DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lib.XXXXXX")
   # `env` so caller-supplied `KEY=VALUE` operands (e.g. RESTACT_JWT_SECRET=... via "$@") are
   # parsed as environment assignments rather than as a command word.
   env \
     RESTACT_DATA_DIR="$DATA_DIR" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
+    RESTACT_SEED_DIRS= \
     "$@" "$HOST_BIN" >"$DATA_DIR/host.log" 2>&1 &
   HOST_PID=$!
-  for _ in $(seq 1 150); do
+  for _ in $(seq 1 300); do
     curl -fsS "$BASE/healthz" >/dev/null 2>&1 && return 0
-    sleep 0.1
+    sleep 0.05
   done
   echo "host failed to start; log:"
   cat "$DATA_DIR/host.log"
   return 1
 }
 
-# stop_host: kill the host and block until BOTH the process has exited AND the port has been
-# released, before clearing HOST_PID/DATA_DIR.
-#
-# WHY: `kill` only requests termination; it does not wait for the process to actually exit or
-# for the kernel to release the listening socket. Without waiting, the next start_host() in the
-# same suite (often with different env, e.g. a fresh RESTACT_JWT_SECRET for the auth round) can
-# launch while the host port is still held by the dying host. The new host then fails to bind, but
-# the healthz poll in start_host happily succeeds anyway — against the OLD host, which is still
-# accepting connections during its teardown window. The suite proceeds to assert against a host
-# that was never configured with the new round's env, producing failures far from the real
-# cause (this bit the auth round specifically, since it's the first round to pass an env
-# override to start_host). Waiting for both process exit and a confirmed-dead /healthz makes
-# the port-free postcondition explicit rather than assumed.
-stop_host() {
+# force_stop_host: always kill the host and wait until it exits and releases the port.
+force_stop_host() {
   if [ -n "$HOST_PID" ]; then
-    kill "$HOST_PID" 2>/dev/null
-    wait "$HOST_PID" 2>/dev/null
-    for _ in $(seq 1 50); do
+    kill "$HOST_PID" 2>/dev/null || true
+    wait "$HOST_PID" 2>/dev/null || true
+    for _ in $(seq 1 100); do
       curl -fsS "$BASE/healthz" >/dev/null 2>&1 || break
-      sleep 0.1
+      sleep 0.05
     done
   fi
   [ -n "$DATA_DIR" ] && rm -rf "$DATA_DIR"
   HOST_PID=""
   DATA_DIR=""
 }
+
+# stop_host: kill the host and wait until it exits and releases the port.
+stop_host() { force_stop_host; }
 
 # --- MCP-over-stdio client: one bridge session = one bash coproc -----------------------------
 #
@@ -260,8 +256,8 @@ mcp_wait_notification() {
       return 0
     fi
   done
-  local deadline=$((SECONDS + secs)) line
-  while [ "$SECONDS" -lt "$deadline" ]; do
+  local deadline=$(( $(mono_s) + secs )) line
+  while [ "$(mono_s)" -lt "$deadline" ]; do
     if read -r -t 1 -u "${MCP[0]}" line; then
       NOTIFS+=("$line")
       if printf '%s' "$line" | jq -e --arg m "$method" '.method == $m' >/dev/null 2>&1; then
@@ -288,11 +284,59 @@ mcp_stop() {
   MCP_STDERR_LOG=""
 }
 
+# refusal_text -> the JSON-RPC error message plus every tool-result text of BODY.
+refusal_text() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
+
+# refused_as <tool|params> <ERE> -> 0 only when BODY is that KIND of refusal (a tool result with
+# isError, or a JSON-RPC -32602 invalid-params error) AND its text matches the expected wording, so a
+# protocol error (-32601, -32603) or an unrelated refusal can never satisfy a row.
+refused_as() {
+  local kind="$1" re="$2" expr
+  case "$kind" in
+    tool) expr='.result.isError == true' ;;
+    params) expr='.error.code == -32602' ;;
+    *) return 2 ;;
+  esac
+  printf '%s' "$BODY" | jq -e "$expr" >/dev/null 2>&1 || return 1
+  refusal_text | grep -Eiq -- "$re"
+}
+
+# result_ok -> 0 when BODY is a tool result that is not an error.
+result_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
+
+# skip <why> -> counts a row the host's advertised features make inapplicable. Under CI (CI set) the
+# reference host advertises everything these suites exercise, so a skip is a failure there.
+skip() {
+  if [ -n "${CI:-}" ]; then bad "skipped under CI: $1"; return 0; fi
+  SKIP=$((SKIP + 1)); printf '  skip : %s\n' "$1"
+}
+
+# section_done <name> -> a section calls this when it ran to its end; summary requires every name in
+# MCP_SECTIONS, so a section that aborted or never ran fails the suite.
+MCP_DONE=" "
+section_done() { MCP_DONE="$MCP_DONE$1 "; }
+
+# summary: MCP_SECTIONS lists the sections that must have finished and MCP_EXPECT_ROWS is the suite's
+# exact count of ok + FAIL rows, so a silently missing or extra row changes the total and fails.
 summary() {
-  printf '\n--- %d passed, %d failed ---\n' "$PASS" "$FAIL"
+  printf '\n--- %d passed, %d failed, %d skipped (%d host boots) ---\n' "$PASS" "$FAIL" "$SKIP" "$HOST_BOOTS"
+  local s missing=""
+  for s in ${MCP_SECTIONS:-}; do
+    case "$MCP_DONE" in *" $s "*) ;; *) missing="$missing $s" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    printf 'FAIL : sections that did not finish:%s\n' "$missing"
+    return 1
+  fi
+  # A host that lacks a feature runs fewer rows by design (and CI turns a skip into a failure), so the exact
+  # total binds only when nothing was skipped.
+  if [ -n "${MCP_EXPECT_ROWS:-}" ] && [ "$SKIP" -eq 0 ] && [ $((PASS + FAIL)) -ne "$MCP_EXPECT_ROWS" ]; then
+    printf 'FAIL : %d rows ran, the suite commits exactly %d (a section did not run or a row changed)\n' "$((PASS + FAIL))" "$MCP_EXPECT_ROWS"
+    return 1
+  fi
   [ "$FAIL" -eq 0 ]
 }
 
 # Belt-and-suspenders cleanup: any suite that sources this lib gets both the coproc and the
 # host torn down on exit, even if it dies partway through (a failed assertion, a stray `exit`).
-trap 'mcp_stop; stop_host' EXIT
+trap 'mcp_stop; force_stop_host' EXIT

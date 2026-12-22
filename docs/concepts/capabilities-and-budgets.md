@@ -11,21 +11,21 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 | Interface | Kind | What it lets a verb do |
 |---|---|---|
 | `host` (`log`) | ambient | Write a structured log record. Rate limited per tenant. |
-| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`. It grants no authority the verb does not already have. |
-| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values, run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
+| `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor` and `subject-kind`; `subject` is pairwise by default and `claim` is none unless the operator lists the name. `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
+| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values (and write them, from a compiled verb), run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |
 | `llm` | gated | Request one bounded text completion through a connector object, a stored record that names the endpoint and a secret. The model credential never reaches the verb. |
 
 Outbound HTTP follows the same rule. A verb has no network access of its own. The only outbound paths are host-mediated calls, such as the `llm` interface, where the host holds the credential, checks the destination against an operator allowlist and sends the request itself. See [Outbound calls and secrets](../guides/egress.md).
 
-A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. It is granted `llm`, and so reports `networkAccess: "outbound"`, only when it is deployed with `POST /v1/modules` while the server offers `llm-connector`. To grant it after enabling the connector, deploy the verb again that way; code and policy writes keep the stored grant.
+A JavaScript or Python verb lists only the interfaces it holds, in discovery and in the deploy response. `object` and `compose` are granted unless the deploy says `deny`. `event`, `llm` and `webhook` are granted only when the deploy says `allow`, for a compiled verb as for a script, because they spend money, send data out or reach subscribers; the deploy response names each one withheld because its flag was left out. A verb holds `llm`, and so reports `networkAccess: "outbound"`, only when it is deployed with `llm=allow` on a server that offers `llm-connector` (elsewhere `llm=allow` is refused `400`). A redeploy that omits a flag keeps the stored grant, and code and policy writes change none.
 
 Which worlds exist, and which Cargo feature or language global exposes each interface, is in [Authoring reference](../authoring-verbs.md#the-worlds). Whether a given server offers an interface is advertised in discovery; see [Discovery and optional features](discovery.md).
 
 ### Gated does not mean broader than the caller
 
-Gating decides whether a verb can call an interface at all. It does not widen what a call can do. The `object` capability applies the same read and write rules as `GET` and `PUT /v1/<obj>`, evaluated for the caller. A verb bound to someone else's object reads and writes only what the caller could through the HTTP API. The write check for other objects is the same code the data plane uses. Function purity works the same way: a function that calls `object.set`, `event.publish` or an action is refused at runtime, and a function that declares a call to a deployed action is rejected at deploy with `400 invalid-call-graph`.
+Gating decides whether a verb can call an interface at all. It does not widen what a call can do. The `object` capability applies the same read and write rules as `GET` and `PUT /act/<obj>`, evaluated for the caller. A verb bound to someone else's object reads and writes only what the caller could through the HTTP API. The write check for other objects is the same code the data plane uses. Function purity works the same way: a function that calls `object.set`, `event.publish` or an action is refused at runtime, and a function that declares a call to a deployed action is rejected at deploy with `400 invalid-call-graph`.
 
 Script verbs are in the same position, with one difference. The JavaScript and Python runners are single shared components, so their capability set is not a per-verb import list. The host enforces the same call graph, object rules and policy at runtime. See [Language tiers](language-tiers.md).
 
@@ -36,20 +36,20 @@ Each invocation runs under three limits, enforced by Wasmtime:
 | Resource | Mechanism | When it runs out |
 |---|---|---|
 | CPU | Fuel, a deterministic instruction count | `429` |
-| Wall clock | Epoch interruption, a deadline in milliseconds | `408` |
+| Wall clock | Epoch interruption, a deadline in milliseconds; a sleep or WASI clock wait is cut at the same deadline | `504` |
 | Memory | A cap on guest linear memory | `507` |
 
-A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. It may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
+A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. The memory limit bounds the total across all of the verb's linear memories, not each one, and a verb's tables together hold at most 100,000 elements (`RESTACT_WASM_MAX_TABLE_ELEMENTS`) and its store at most 10,000 live component handles, the runtime's own included (`RESTACT_WASI_MAX_HANDLES`). A verb's `wasi:random` call returns at most 64 KiB (`RESTACT_WASI_MAX_RANDOM_BYTES`). A `wasi:io` stream write carries at most 64 KiB (`RESTACT_WASI_MAX_STREAM_WRITE_BYTES`) and a blocking write 4096 bytes (`RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES`), and a `poll` over more than 10,000 pollables is refused (`RESTACT_WASI_MAX_POLL_LIST`); a larger `wasi:random` request, write or poll list traps. The values shown are the defaults. Fuel and wall-clock time are shared across a composition: the whole call tree runs within the root verb's wall-clock limit, and a composed verb runs in what remains of it (its own smaller limit still applies). The memory limit applies to each verb separately. A verb may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
 
-A JavaScript or Python verb is parsed again on every call, and the parse uses part of the run fuel before the verb's own code starts. A large source can use up the default 200,000,000 units on loading alone and answer `429`. Roughly, depending on the source, Python hits this at about 73 KB and JavaScript at about 185 KB; both are accepted at upload up to 256 KiB. Deploy a large source with a higher `?fuel=`, up to the operator's ceiling.
+A JavaScript or Python verb is parsed again on every call, and the parse uses part of the run fuel before the verb's own code starts. A large source can use up the default 200,000,000 units on loading alone and answer `429`. Roughly, depending on the source, Python hits this at about 73 KB and JavaScript at about 185 KB; both are accepted at upload up to 256 KiB. Deploy a large source with a higher `?fuel=`, up to the operator's ceiling. A deploy of a JavaScript source over 163,840 bytes or a Python source over 65,536 bytes with no `fuel=` warns in the response.
 
-Beyond the per-invocation limits, operators can set per-tenant quotas on cumulative fuel, call count and stored bytes, optionally over a rolling window. A tenant over quota gets `429` and, for a windowed quota, an accurate `Retry-After`. See [Configuration](../configuration.md).
+Beyond the per-invocation limits, operators can set per-tenant quotas on cumulative fuel and call count, optionally over a rolling window, and a cap on the bytes each owner holds in binary values, which is never windowed. A tenant over quota gets `429` and, for a windowed quota, an accurate `Retry-After`. See [Configuration](../configuration.md).
 
 ## One budget under composition
 
 A verb in a composing world can call other verbs with `compose.invoke`. Each call must be listed in the calling verb's declared call graph (`?calls=a,b` at deploy), and the host refuses an undeclared edge before anything runs. An action may also declare a pattern like `*:audit`, which names a verb of that name on any object. A function that declares a pattern is rejected at deploy with `400 invalid-call-graph`.
 
-The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, never more. Functions chain freely, and a function may call only functions.
+The whole call tree draws on a single pool. The host debits the pool at each call boundary, so a tree of depth eight does not get eight budgets. A frame that traps is the one exception: its tenant quota is also charged for the fuel it could have burned, up to 120 fuel per nanosecond of its own run time and never more than its grant. The host also bounds depth (8) and fan-out (16 calls per frame) and detects cycles. A callee gets at most the caller's authority, unless it is deployed to run as its owner. Functions chain freely, and a function may call only functions.
 
 ## What a caller sees
 
@@ -60,11 +60,11 @@ Budget failures are ordinary HTTP errors with an RFC 9457 problem body.
 | Wrong method for the verb kind | `405` | `method-not-allowed` |
 | Out of fuel, or shared budget exhausted | `429` | `cpu-budget` |
 | Tenant quota exceeded | `429` | `quota` |
-| Wall-clock deadline reached | `408` | `timeout` |
+| Wall-clock deadline reached | `504` | `timeout` |
 | Memory limit reached | `507` | `memory-limit` |
 | Composition cycle, depth or fan-out limit | `508` | `composition-cycle` |
 | Call to a verb outside the declared call graph | `403` | `not-declared` |
-| A function attempting a side effect | `403` | `forbidden-side-effect` |
+| A function attempting a side effect, or a call over an edge recorded as a function call to a verb that is now an action | `403` | `forbidden-side-effect` |
 
 ```json
 {
@@ -77,4 +77,4 @@ Budget failures are ordinary HTTP errors with an RFC 9457 problem body.
 }
 ```
 
-The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` commits at the call. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.
+The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` commits at the call, except in an HTTP verb, which holds it until it returns. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.

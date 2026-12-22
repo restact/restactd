@@ -26,14 +26,15 @@
 //!   is rejected, never accepted on stale-but-absent keys).
 //!
 //! The blocking HTTPS fetch sits behind the `JwksProvider` seam so the crypto +
-//! claim logic is fully unit-testable offline (a static provider), and the live
-//! fetch is driven from `authenticate_request` via `spawn_blocking` so it never
-//! stalls the async reactor. Like HS256/trusted-header auth this is
+//! claim logic is fully unit-testable offline (a static provider). The fetch runs
+//! detached on the blocking pool; a request waits for it on the async side, so
+//! neither stalls the reactor nor holds a pool thread. Like HS256/trusted-header auth this is
 //! **deployment config, not a protocol capability**: it is not advertised in the
 //! discovery document and there is no conformance change.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,8 +46,9 @@ use crate::auth::Principal;
 
 /// Clock-skew tolerance (seconds) for `nbf`/`iat`. Applied only in the *lenient*
 /// direction (accepting a token whose clock is slightly off); `exp` stays strict
-/// and un-leewayed, mirroring the HS256 path's fail-closed expiry.
-const LEEWAY_SECS: u64 = 60;
+/// and un-leewayed, mirroring the HS256 path's fail-closed expiry. The HS256 verifier shares it
+/// for `nbf` and for the lifetime cap.
+pub(crate) const LEEWAY_SECS: u64 = 60;
 
 /// Cap on a fetched JWKS document, so a hostile/oversized `jwks_url` can't stream
 /// unbounded memory into the host.
@@ -58,6 +60,10 @@ pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3600;
 /// Minimum seconds between JWKS (re)fetch attempts. Bounds the unknown-`kid`
 /// refetch path so attacker-supplied bogus `kid`s can't amplify into a fetch DoS.
 const MIN_REFETCH_SECS: u64 = 60;
+/// The JWKS fetch's overall deadline; a waiter's own deadline is the same, so none outlives its fetch.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// The most requests that may wait on one JWKS fetch; one more is refused with `KeysBusy`.
+pub(crate) const MAX_FETCH_WAITERS: usize = 256;
 
 /// Static OIDC verifier configuration, parsed from `RESTACT_OIDC_*` env vars.
 #[derive(Clone, Debug)]
@@ -89,11 +95,11 @@ impl OidcConfig {
 
 /// Why a JWKS lookup failed (network/parse). Distinct from a *missing* key, which
 /// is `Ok(None)`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct JwksError(pub String);
 
-/// Why an OIDC token was rejected. Mapped to a 401 at the HTTP layer; messages
-/// are coarse on purpose (no token internals).
+/// Why an OIDC token was rejected. Mapped to a 401 at the HTTP layer, except `KeysBusy` (503);
+/// messages are coarse on purpose (no token internals).
 #[derive(Debug)]
 pub(crate) enum OidcError {
     /// The token isn't a well-formed JWT (or its header won't decode).
@@ -113,6 +119,11 @@ pub(crate) enum OidcError {
     Time(String),
     /// The configured subject claim is absent or empty.
     MissingSubject,
+    /// A verified token whose `aud` names `restact-delegated` (#1092): delegated tokens are
+    /// HS256-only on this host, so an OIDC credential naming that audience is never valid.
+    DelegatedAudience,
+    /// Too many requests already wait on the fetch in flight: answered `503`, never a fall-through.
+    KeysBusy,
 }
 
 impl OidcError {
@@ -137,6 +148,8 @@ impl std::fmt::Display for OidcError {
             OidcError::Verify(m) => write!(f, "verification failed: {m}"),
             OidcError::Time(m) => write!(f, "{m}"),
             OidcError::MissingSubject => write!(f, "token has no usable subject claim"),
+            OidcError::DelegatedAudience => write!(f, "delegated tokens are not accepted by this server"),
+            OidcError::KeysBusy => write!(f, "too many requests wait for the identity provider's keys"),
         }
     }
 }
@@ -149,14 +162,51 @@ pub(crate) trait JwksProvider: Send + Sync {
     /// the key is genuinely absent; `Err` means the source itself failed (the
     /// caller fails closed either way).
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError>;
+
+    /// The key for `kid` if it is held now, never fetching: the pre-permit classifier's lookup, so a
+    /// slow key endpoint cannot hold an unclassified connection (ADR-0170 D2). A source that holds
+    /// no keys itself keeps this default and so never classifies anyone.
+    fn cached_jwk_for_kid(&self, _kid: &str, _now: u64) -> Option<Jwk> {
+        None
+    }
+
+    /// What the caller does next for `kid`, decided without I/O or waiting, so the async chain can wait
+    /// for a fetch without holding a blocking thread. A source that answers only by blocking keeps this
+    /// default and is asked on the blocking pool.
+    fn begin(&self, _kid: &str, _now: u64) -> KeyStep {
+        KeyStep::Blocking
+    }
+}
+
+/// What a caller does next for a key lookup.
+pub(crate) enum KeyStep {
+    /// The answer, with nothing to wait for.
+    Ready(Result<Option<Jwk>, JwksError>),
+    /// A fetch is running and the key is not held: wait for it, then ask again.
+    Wait(FetchWait),
+    /// This caller owns the fetch: run it on the blocking pool, then ask again.
+    Fetch(FetchClaim),
+    /// A fetch is running, the key is not held and the most callers already wait.
+    Busy,
+    /// The source answers only by blocking: ask `jwk_for_kid` on the blocking pool.
+    Blocking,
 }
 
 /// HTTPS-backed JWKS provider with a TTL cache and throttled refetch.
 pub(crate) struct HttpJwksProvider {
+    shared: Arc<Shared>,
+}
+
+/// The provider's state, shared with every claim and waiter.
+struct Shared {
     url: String,
     ttl: u64,
     agent: ureq::Agent,
+    /// The fetch's overall deadline, and so every waiter's.
+    fetch_timeout: Duration,
     cache: Mutex<JwksCache>,
+    /// Counts finished fetches; a waiter subscribed while one runs sees the bump.
+    done: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -167,6 +217,99 @@ struct JwksCache {
     fetched_at: u64,
     /// When a fetch was last *attempted* (Unix secs) — for refetch throttling.
     last_attempt: u64,
+    /// The last attempt's failure, kept until a fetch succeeds, so a throttled caller reports "jwks
+    /// unavailable" rather than "no signing key matches" when the source is what is wrong.
+    last_error: Option<JwksError>,
+    /// A fetch is running.
+    fetching: bool,
+    /// Which fetch `waiters` and `deadline` belong to, so a waiter of a finished fetch returns no place.
+    fetch_id: u64,
+    /// Requests waiting on the running fetch.
+    waiters: usize,
+    /// When the running fetch gives up (and so its waiters do).
+    deadline: Option<std::time::Instant>,
+}
+
+/// A place among the requests waiting on the fetch in flight; dropping it returns the place.
+pub(crate) struct FetchWait {
+    shared: Arc<Shared>,
+    rx: tokio::sync::watch::Receiver<u64>,
+    fetch_id: u64,
+    deadline: std::time::Instant,
+}
+
+impl FetchWait {
+    /// Resolves when the fetch this waiter joined ends.
+    pub(crate) async fn changed(&mut self) {
+        let _ = self.rx.changed().await;
+    }
+
+    /// When the fetch this waiter joined gives up.
+    fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self.deadline)
+    }
+}
+
+impl Drop for FetchWait {
+    fn drop(&mut self) {
+        let mut c = self.shared.lock();
+        if c.fetch_id == self.fetch_id {
+            c.waiters = c.waiters.saturating_sub(1);
+        }
+    }
+}
+
+/// The right to run the fetch. Dropped, run or not, it clears `fetching` and wakes every waiter, so a
+/// claim that panics or is never run (runtime shutdown) cannot leave the cache stuck.
+pub(crate) struct FetchClaim {
+    shared: Arc<Shared>,
+    now: u64,
+}
+
+impl FetchClaim {
+    /// The blocking fetch and cache update; the outcome is for whoever asks next.
+    pub(crate) fn run(self) {
+        let shared = self.shared.clone();
+        let _ = self.run_with("", || shared.fetch());
+    }
+
+    /// [`Self::run`] with the fetch injected, answering for `kid` (the inline path and the unit tests).
+    fn run_with<F>(self, kid: &str, fetch: F) -> Result<Option<Jwk>, JwksError>
+    where
+        F: FnOnce() -> Result<JwkSet, JwksError>,
+    {
+        // Fetch outside the lock (blocking I/O). On error, fail closed: propagate
+        // the JwksError (the caller rejects the token) — never serve absent keys.
+        let set = match fetch() {
+            Ok(set) => set,
+            Err(e) => {
+                self.shared.lock().last_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let mut keys = HashMap::new();
+        for jwk in set.keys {
+            if let Some(id) = jwk.common.key_id.clone() {
+                keys.insert(id, jwk);
+            }
+        }
+        let found = keys.get(kid).cloned();
+        {
+            let mut c = self.shared.lock();
+            c.keys = keys;
+            c.fetched_at = self.now;
+            c.last_error = None;
+        }
+        Ok(found)
+    }
+}
+
+impl Drop for FetchClaim {
+    fn drop(&mut self) {
+        self.shared.lock().fetching = false;
+        // After `fetching` clears, so a waiter that subscribed under the lock always sees the bump.
+        self.shared.done.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 /// The operator-facing text of a failed JWKS request: the URL (the caller redacts
@@ -185,29 +328,37 @@ fn fetch_error_text(url: &str, e: &ureq::Error) -> String {
 
 impl HttpJwksProvider {
     pub(crate) fn new(url: String, ttl: u64) -> Self {
+        Self::build(url, ttl, FETCH_TIMEOUT)
+    }
+
+    fn build(url: String, ttl: u64, fetch_timeout: Duration) -> Self {
         // Tight timeouts bound how long a hung/slow JWKS endpoint can occupy a
         // blocking-pool thread (the refetch throttle already caps it to one fetch
         // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
         // every read, so a slow-drip response cannot outlast it.
         //
-        // F1 item 6: never follow a redirect. `secure_jwks_url` (`lib.rs`)
+        // F1 item 6: never follow a redirect. `secure_jwks_url` (`boot.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
         // redirect; a 3xx is refused outright by the explicit status check
         // in `fetch()` below (fail-closed), never silently followed or
         // accidentally accepted as success.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = crate::ureq_tls::agent_config()
             .max_redirects(0)
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
             .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(8)))
+            .timeout_global(Some(fetch_timeout))
             .build()
             .into();
-        Self { url, ttl, agent, cache: Mutex::new(JwksCache::default()) }
+        let (done, _) = tokio::sync::watch::channel(0u64);
+        let shared = Shared { url, ttl, agent, fetch_timeout, cache: Mutex::new(JwksCache::default()), done };
+        Self { shared: Arc::new(shared) }
     }
+}
 
+impl Shared {
     /// Recover the guard even if a prior holder panicked (poisoned): the cache is
     /// best-effort and the panic path is unreachable here, but the lints forbid
     /// `unwrap`, and proceeding fail-closed beats taking down the auth path.
@@ -245,11 +396,7 @@ impl HttpJwksProvider {
             .as_reader()
             .take(MAX_JWKS_BYTES)
             .read_to_string(&mut body)
-            .map_err(|e| {
-                JwksError(
-                    crate::telemetry::redact_url_in(&format!("read: {e}"), &self.url).into_owned(),
-                )
-            })?;
+            .map_err(|e| JwksError(crate::telemetry::redact_url_in(&format!("read: {e}"), &self.url).into_owned()))?;
         serde_json::from_str(&body).map_err(|e| {
             // ADR-0100 D10: a `Category::Data` error
             // (e.g. `{"keys":"…"}`) Displays the offending JWKS body content
@@ -257,11 +404,7 @@ impl HttpJwksProvider {
             // F-2/`secrets.rs`'s `read_map`. `Category::Syntax`/`Category::Eof`
             // never quote input, so those keep serde's own text.
             if e.classify() == serde_json::error::Category::Data {
-                JwksError(format!(
-                    "parse: invalid JWKS shape at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                JwksError(format!("parse: invalid JWKS shape at line {} column {}", e.line(), e.column()))
             } else {
                 JwksError(format!("parse: {e}"))
             }
@@ -270,55 +413,100 @@ impl HttpJwksProvider {
 }
 
 impl HttpJwksProvider {
-    /// The cache/throttle/refetch logic with the network fetch injected, so the
-    /// stateful behavior (TTL freshness, the MIN_REFETCH throttle, fail-closed on
-    /// fetch error) is unit-testable without a real `ureq::Agent`. The trait impl
-    /// passes `self.fetch`.
+    /// The cache/throttle/refetch decision with no I/O and no waiting: under one lock so concurrent
+    /// callers don't stampede the network. A fresh cached key returns at once; a held key is served
+    /// while a fetch runs; only a key not held is worth waiting for one, so a detached refresh never
+    /// leaves the identity chain with a throttled miss for a key that is about to land. Otherwise
+    /// exactly one caller per MIN_REFETCH window claims the fetch (by stamping `last_attempt`) and
+    /// the rest serve what's cached.
+    fn step(&self, kid: &str, now: u64) -> KeyStep {
+        let mut c = self.shared.lock();
+        let fresh = now.saturating_sub(c.fetched_at) < self.shared.ttl;
+        if fresh {
+            if let Some(j) = c.keys.get(kid) {
+                return KeyStep::Ready(Ok(Some(j.clone())));
+            }
+        }
+        if c.fetching {
+            // A held key is served as the throttled branch does.
+            if let Some(j) = c.keys.get(kid) {
+                return KeyStep::Ready(Ok(Some(j.clone())));
+            }
+            if c.waiters >= MAX_FETCH_WAITERS {
+                return KeyStep::Busy;
+            }
+            c.waiters += 1;
+            // Subscribed under the lock, before the fetch can settle.
+            return KeyStep::Wait(FetchWait {
+                shared: self.shared.clone(),
+                rx: self.shared.done.subscribe(),
+                fetch_id: c.fetch_id,
+                deadline: c.deadline.unwrap_or_else(std::time::Instant::now),
+            });
+        }
+        if now.saturating_sub(c.last_attempt) < MIN_REFETCH_SECS {
+            // Throttled: don't hit the network. Serve a cached key if we have
+            // one; else repeat the last failure, else the caller sees unknown-kid.
+            return KeyStep::Ready(match (c.keys.get(kid), &c.last_error) {
+                (Some(j), _) => Ok(Some(j.clone())),
+                (None, Some(e)) => Err(e.clone()),
+                (None, None) => Ok(None),
+            });
+        }
+        c.last_attempt = now;
+        c.fetching = true;
+        c.fetch_id += 1;
+        c.waiters = 0;
+        c.deadline = Some(std::time::Instant::now() + self.shared.fetch_timeout);
+        KeyStep::Fetch(FetchClaim { shared: self.shared.clone(), now })
+    }
+
+    /// Fetch + parse the JWKS, size-capped.
+    fn fetch(&self) -> Result<JwkSet, JwksError> {
+        self.shared.fetch()
+    }
+
+    /// The blocking lookup with the network fetch injected, so the stateful behavior (TTL freshness,
+    /// the MIN_REFETCH throttle, fail-closed on fetch error) is unit-testable without a real
+    /// `ureq::Agent`. It fetches inline when it owns the fetch and otherwise answers what is held,
+    /// never waiting, so no blocking thread waits on another caller's fetch.
     fn jwk_for_kid_with<F>(&self, kid: &str, now: u64, fetch: F) -> Result<Option<Jwk>, JwksError>
     where
         F: FnOnce() -> Result<JwkSet, JwksError>,
     {
-        // Fast path + throttle decision under one lock so concurrent callers
-        // don't stampede the network: a fresh cached key returns immediately;
-        // otherwise exactly one caller per MIN_REFETCH window claims the fetch
-        // slot (by stamping `last_attempt`) and the rest serve what's cached.
-        {
-            let mut c = self.lock();
-            let fresh = now.saturating_sub(c.fetched_at) < self.ttl;
-            if fresh {
-                if let Some(j) = c.keys.get(kid) {
-                    return Ok(Some(j.clone()));
-                }
-            }
-            if now.saturating_sub(c.last_attempt) < MIN_REFETCH_SECS {
-                // Throttled: don't hit the network. Serve a cached key if we have
-                // one; otherwise the caller treats `None` as unknown-kid.
-                return Ok(c.keys.get(kid).cloned());
-            }
-            c.last_attempt = now;
+        match self.step(kid, now) {
+            KeyStep::Ready(r) => r,
+            KeyStep::Fetch(claim) => claim.run_with(kid, fetch),
+            KeyStep::Wait(_) | KeyStep::Busy | KeyStep::Blocking => Ok(None),
         }
-        // Fetch outside the lock (blocking I/O). On error, fail closed: propagate
-        // the JwksError (the caller rejects the token) — never serve absent keys.
-        let set = fetch()?;
-        let mut keys = HashMap::new();
-        for jwk in set.keys {
-            if let Some(id) = jwk.common.key_id.clone() {
-                keys.insert(id, jwk);
-            }
-        }
-        let found = keys.get(kid).cloned();
-        {
-            let mut c = self.lock();
-            c.keys = keys;
-            c.fetched_at = now;
-        }
-        Ok(found)
+    }
+}
+
+#[cfg(test)]
+impl HttpJwksProvider {
+    /// Requests now waiting on the fetch in flight.
+    pub(crate) fn fetch_waiters(&self) -> usize {
+        self.shared.lock().waiters
+    }
+
+    /// As `new`, with the fetch timeout (and so every waiter's deadline) set to `timeout`.
+    pub(crate) fn with_fetch_timeout(url: String, ttl: u64, timeout: Duration) -> Self {
+        Self::build(url, ttl, timeout)
     }
 }
 
 impl JwksProvider for HttpJwksProvider {
+    fn cached_jwk_for_kid(&self, kid: &str, now: u64) -> Option<Jwk> {
+        let c = self.shared.lock();
+        (now.saturating_sub(c.fetched_at) < self.shared.ttl).then(|| c.keys.get(kid).cloned()).flatten()
+    }
+
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError> {
         self.jwk_for_kid_with(kid, now, || self.fetch())
+    }
+
+    fn begin(&self, kid: &str, now: u64) -> KeyStep {
+        self.step(kid, now)
     }
 }
 
@@ -335,6 +523,8 @@ pub(crate) struct OidcVerifier {
     subject_claim: String,
     header: String,
     provider: Arc<dyn JwksProvider>,
+    /// A detached refresh is running (see [`Self::refresh_detached`]).
+    refreshing: Arc<AtomicBool>,
     /// Parsed keys by `kid`, each stored with the exact JWK it was built from. A cached key is
     /// reused only while the provider still returns an identical JWK, so a rotated or replaced
     /// key is never served stale and a removed one is never reached (the provider is asked first).
@@ -350,6 +540,7 @@ impl OidcVerifier {
             subject_claim: cfg.subject_claim.clone(),
             header: cfg.header.to_ascii_lowercase(),
             provider,
+            refreshing: Arc::new(AtomicBool::new(false)),
             keys: Mutex::new(std::collections::HashMap::new()),
             rs256: build_validation(Algorithm::RS256, &cfg.issuer, &cfg.audience),
             es256: build_validation(Algorithm::ES256, &cfg.issuer, &cfg.audience),
@@ -420,33 +611,153 @@ impl OidcVerifier {
         }
     }
 
-    /// Verify a token to a `Principal`. `now` is Unix seconds (0 ⇒ clock
-    /// unavailable, fail-closed). This is synchronous + may block on a JWKS
-    /// fetch via the provider, so callers run it off the reactor.
+    /// Verify a token to a `Principal`, blocking on a fetch this call owns. `now` is Unix seconds (0 ⇒
+    /// clock unavailable, fail-closed). Synchronous, so callers run it off the reactor; the request
+    /// path uses [`Self::verify_async`].
+    #[cfg(test)]
     pub(crate) fn verify(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, false)
+    }
+
+    /// [`Self::verify`] for the request path. A key the host does not hold while a fetch runs is
+    /// awaited on the async side, so no blocking thread waits and a request that goes away stops waiting
+    /// (the fetch itself runs detached and fills the cache regardless). The outer `Err` is a failed
+    /// blocking task.
+    pub(crate) async fn verify_async(
+        self: Arc<Self>,
+        token: String,
+        now: u64,
+    ) -> Result<Result<Principal, OidcError>, tokio::task::JoinError> {
+        let header = match decode_header(&token) {
+            Ok(h) => h,
+            Err(e) => return Ok(Err(OidcError::Malformed(e.to_string()))),
+        };
+        let Some(kid) = header.kid else { return Ok(Err(OidcError::MissingKid)) };
+        let found = match self.resolve_key(&kid, now).await? {
+            Ok(found) => found,
+            Err(e) => return Ok(Err(e)),
+        };
+        // A key the source no longer carries needs no CPU work: answered here, not on a pool thread.
+        if found.is_none() {
+            self.forget_key(&kid);
+            return Ok(Err(OidcError::UnknownKid));
+        }
+        // Signature and claims are microseconds of CPU, kept off the reactor.
+        tokio::task::spawn_blocking(move || self.verify_with_jwk(&token, &kid, found, now, true)).await
+    }
+
+    /// The key for `kid`, waiting at most once for a fetch that is running.
+    async fn resolve_key(&self, kid: &str, now: u64) -> Result<Result<Option<Jwk>, OidcError>, tokio::task::JoinError> {
+        let mut waited = false;
+        loop {
+            match self.provider.begin(kid, now) {
+                KeyStep::Ready(r) => return Ok(r.map_err(|e| OidcError::Jwks(e.0))),
+                KeyStep::Blocking => {
+                    let (provider, kid) = (self.provider.clone(), kid.to_string());
+                    let r = tokio::task::spawn_blocking(move || provider.jwk_for_kid(&kid, now)).await?;
+                    return Ok(r.map_err(|e| OidcError::Jwks(e.0)));
+                }
+                // Detached: the fetch fills the cache whether or not this request outlives it.
+                KeyStep::Fetch(claim) => drop(tokio::task::spawn_blocking(move || claim.run())),
+                KeyStep::Wait(mut w) => {
+                    if waited {
+                        return Ok(Ok(None));
+                    }
+                    waited = true;
+                    // Ending at the fetch's own deadline leaves the held keys to decide.
+                    let _ = tokio::time::timeout_at(w.deadline(), w.changed()).await;
+                }
+                KeyStep::Busy => return Ok(if waited { Ok(None) } else { Err(OidcError::KeysBusy) }),
+            }
+        }
+    }
+
+    /// Ask the key source for `token`'s `kid` on a blocking-pool task nobody awaits, so a cold, stale
+    /// or rotated cache heals without the caller waiting. One refresh runs at a time and the source's
+    /// own throttle bounds the fetches (ADR-0170 D2). Dropping the handle does not cancel the task.
+    pub(crate) fn refresh_detached(&self, token: &str, now: u64) {
+        let Some(kid) = decode_header(token).ok().and_then(|h| h.kid) else { return };
+        match self.provider.begin(&kid, now) {
+            // The blocking thread only fetches; a caller already waiting on another's fetch needs nothing.
+            KeyStep::Fetch(claim) => {
+                drop(tokio::task::spawn_blocking(move || claim.run()));
+                return;
+            }
+            KeyStep::Blocking => {}
+            KeyStep::Ready(_) | KeyStep::Wait(_) | KeyStep::Busy => return,
+        }
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (provider, flag) = (self.provider.clone(), self.refreshing.clone());
+        drop(tokio::task::spawn_blocking(move || {
+            // Cleared however the lookup ends, a panic included, or no refresh would ever start again.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(flag);
+            // The outcome is the chain's to report; a failure is recorded by the source.
+            let _ = provider.jwk_for_kid(&kid, now);
+        }));
+    }
+
+    /// [`Self::verify`] against the keys held now, never fetching (see `cached_jwk_for_kid`).
+    pub(crate) fn verify_cached(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, true)
+    }
+
+    fn verify_with(&self, token: &str, now: u64, cached_only: bool) -> Result<Principal, OidcError> {
         let header = decode_header(token).map_err(|e| OidcError::Malformed(e.to_string()))?;
         let kid = header.kid.ok_or(OidcError::MissingKid)?;
-        let jwk = self
-            .provider
-            .jwk_for_kid(&kid, now)
-            .map_err(|e| OidcError::Jwks(e.0))?
-            .ok_or_else(|| {
-                // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
-                if let Ok(mut g) = self.keys.lock() {
-                    g.remove(&kid);
-                }
-                OidcError::UnknownKid
-            })?;
+        let found = if cached_only {
+            self.provider.cached_jwk_for_kid(&kid, now)
+        } else {
+            self.provider.jwk_for_kid(&kid, now).map_err(|e| OidcError::Jwks(e.0))?
+        };
+        self.verify_with_jwk(token, &kid, found, now, !cached_only)
+    }
+
+    /// The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+    fn forget_key(&self, kid: &str) {
+        if let Ok(mut g) = self.keys.lock() {
+            g.remove(kid);
+        }
+    }
+
+    /// Signature and claims against the key the source returned. `evict_absent` drops a parsed key
+    /// the source no longer carries (the classifier's cached lookup leaves the parsed keys alone).
+    fn verify_with_jwk(
+        &self,
+        token: &str,
+        kid: &str,
+        found: Option<Jwk>,
+        now: u64,
+        evict_absent: bool,
+    ) -> Result<Principal, OidcError> {
+        let jwk = found.ok_or_else(|| {
+            if evict_absent {
+                self.forget_key(kid);
+            }
+            OidcError::UnknownKid
+        })?;
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;
-        let key = self.decoding_key(&kid, &jwk)?;
+        let key = self.decoding_key(kid, &jwk)?;
 
         let data = decode::<serde_json::Value>(token, &key, self.validation_for(alg))
             .map_err(|e| OidcError::Verify(e.to_string()))?;
         let claims = data.claims;
 
         verify_time(&claims, now)?;
+        // #1092: refuse a delegated audience unconditionally (after signature/aud verification, so
+        // only a token the issuer really signed is classified). Never a benign fall-through.
+        if crate::auth::aud_names_delegated(&claims) {
+            return Err(OidcError::DelegatedAudience);
+        }
         self.principal_from_claims(&claims)
     }
 
@@ -526,30 +837,25 @@ fn pin_algorithm(jwk: &Jwk) -> Result<Algorithm, OidcError> {
         // variants (`OctetKey`/`OctetKeyPair`/`Other`) carry raw key material
         // (`k`, oct or numeric) in their own `Debug` — never Debug-dump `other`
         // itself. Name only the variant KIND; no key bytes ever reach the log.
-        AlgorithmParameters::OctetKey(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: oct (symmetric), no key material logged".to_string(),
-        )),
-        AlgorithmParameters::OctetKeyPair(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: OKP, no key material logged".to_string(),
-        )),
-        AlgorithmParameters::Other(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: unrecognized, no key material logged".to_string(),
-        )),
+        AlgorithmParameters::OctetKey(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: oct (symmetric), no key material logged".to_string()))
+        }
+        AlgorithmParameters::OctetKeyPair(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: OKP, no key material logged".to_string()))
+        }
+        AlgorithmParameters::Other(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: unrecognized, no key material logged".to_string()))
+        }
         // `AlgorithmParameters` is `#[non_exhaustive]` upstream; a future
         // added variant falls here. Same rule: name the kind, never `{:?}`.
-        _ => Err(OidcError::UnsupportedKey(
-            "unsupported key type: unrecognized, no key material logged".to_string(),
-        )),
+        _ => Err(OidcError::UnsupportedKey("unsupported key type: unrecognized, no key material logged".to_string())),
     }
 }
 
 /// Validate `exp`/`nbf`/`iat` against `now`. `exp` is required (enforced by
 /// `required_spec_claims`), so a zero clock always fails closed (SEC-M3).
 fn verify_time(claims: &serde_json::Value, now: u64) -> Result<(), OidcError> {
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| OidcError::Time("token missing exp".into()))?;
+    let exp = claims.get("exp").and_then(|v| v.as_u64()).ok_or_else(|| OidcError::Time("token missing exp".into()))?;
     if now == 0 {
         return Err(OidcError::Time("clock unavailable; cannot verify token freshness".into()));
     }
@@ -602,6 +908,10 @@ impl JwksProvider for StaticJwksProvider {
     fn jwk_for_kid(&self, kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
         Ok(self.keys.get(kid).cloned())
     }
+
+    fn cached_jwk_for_kid(&self, kid: &str, _now: u64) -> Option<Jwk> {
+        self.keys.get(kid).cloned()
+    }
 }
 
 /// Deterministic OIDC test fixtures, shared by these unit tests and the HTTP
@@ -624,6 +934,7 @@ pub(crate) const TEST_NOW: u64 = 1_500_000_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_support::TlsListener;
 
     // Re-export the shared fixtures under the names these tests use.
     const JWKS: &str = TEST_JWKS;
@@ -646,101 +957,134 @@ mod tests {
         OidcVerifier::new(&cfg(), Arc::new(StaticJwksProvider::from_jwks_json(JWKS)))
     }
 
+    /// `custom_subject_claim_remaps_and_numeric_subject_stringifies`: Remapping the subject to a present claim succeeds (only the *absent*
+    /// case was covered elsewhere); a numeric claim is stringified.
     #[test]
-    fn rs256_token_verifies_to_principal() {
-        let p = verifier().verify(RS256_TOKEN, NOW).expect("valid");
+    fn rs256_and_es256_verification_and_claims_mapping() {
+        let v = verifier();
+        let p = v.verify(RS256_TOKEN, NOW).expect("valid RS256");
         assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
         assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
         assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
-    }
 
-    #[test]
-    fn es256_token_verifies_to_principal() {
-        let p = verifier().verify(ES256_TOKEN, NOW).expect("valid");
+        let p_ec = v.verify(ES256_TOKEN, NOW).expect("valid ES256");
+        // The claim→principal mapping, exercised directly (no signed token needed)
+        // — guards the `groups` extraction the signed fixtures don't carry.
+        assert_eq!(p_ec.subject.as_deref(), Some("alice@example.com"));
+
+        // Direct claim→principal mapping including groups and minimal claims.
+        let claims = serde_json::json!({
+            "sub": "alice@example.com",
+            "scope": "read write",
+            "roles": ["editor", "admin"],
+            "groups": ["platform", "oncall"],
+            "dept": "eng"
+        });
+        let p = v.principal_from_claims(&claims).expect("principal");
         assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
+        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
+        assert_eq!(p.groups, vec!["platform".to_string(), "oncall".to_string()]);
+        // absent roles/groups → empty (not an error).
+        assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
+        let p2 = v.principal_from_claims(&serde_json::json!({"sub": "bob"})).expect("minimal principal");
+        assert!(p2.roles.is_empty() && p2.groups.is_empty() && p2.scopes.is_empty());
+
+        // Custom subject claim remapping (string and numeric stringification).
+        for (claim, want) in [("dept", "eng"), ("level", "7")] {
+            let mut c = cfg();
+            c.subject_claim = claim.into();
+            let v_custom = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
+            assert_eq!(
+                v_custom.verify(RS256_TOKEN, NOW).unwrap().subject.as_deref(),
+                Some(want),
+                "subject_claim={claim}"
+            );
+        }
     }
 
+    /// `expired_token_rejected`: now past exp (2000000000).
+    ///
+    /// `zero_clock_fails_closed`: an exp-bearing token must not validate with now == 0.
+    ///
+    /// `not_yet_valid_rejected`: now before nbf (1000000000), beyond the leeway.
     #[test]
-    fn expired_token_rejected() {
-        // now past exp (2000000000).
-        assert!(verifier().verify(RS256_TOKEN, 2_000_000_001).is_err());
-    }
+    fn verification_rejections_and_error_classification() {
+        let v = verifier();
+        assert!(v.verify(RS256_TOKEN, 2_000_000_001).is_err(), "expired");
+        assert!(matches!(v.verify(RS256_TOKEN, 0), Err(OidcError::Time(_))), "zero clock");
+        assert!(v.verify(RS256_TOKEN, 1_000_000_000 - LEEWAY_SECS - 1).is_err(), "not yet valid");
 
-    #[test]
-    fn zero_clock_fails_closed() {
-        // SEC-M3 parity: an exp-bearing token must not validate with now == 0.
-        assert!(matches!(verifier().verify(RS256_TOKEN, 0), Err(OidcError::Time(_))));
-    }
+        // Wrong audience & wrong issuer.
+        let mut bad_aud = cfg();
+        bad_aud.audience = "someone-else".into();
+        let v_aud = OidcVerifier::new(&bad_aud, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
+        assert!(matches!(v_aud.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))), "wrong aud");
 
-    #[test]
-    fn not_yet_valid_rejected() {
-        // now before nbf (1000000000), beyond the leeway.
-        assert!(verifier().verify(RS256_TOKEN, 1_000_000_000 - LEEWAY_SECS - 1).is_err());
-    }
+        let mut bad_iss = cfg();
+        bad_iss.issuer = "https://evil.test/".into();
+        let v_iss = OidcVerifier::new(&bad_iss, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
+        assert!(matches!(v_iss.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))), "wrong iss");
 
-    #[test]
-    fn wrong_audience_rejected() {
-        let mut c = cfg();
-        c.audience = "someone-else".into();
-        let v = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))));
-    }
+        // Unknown kid.
+        let v_empty = OidcVerifier::new(&cfg(), Arc::new(StaticJwksProvider::from_jwks_json(r#"{"keys":[]}"#)));
+        assert!(matches!(v_empty.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)), "unknown kid");
 
-    #[test]
-    fn wrong_issuer_rejected() {
-        let mut c = cfg();
-        c.issuer = "https://evil.test/".into();
-        let v = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))));
-    }
+        // Tampered signature, on a verifier whose key cache is cold: the refusal must come from the first
+        // signature check, not from a key a previous verification already built (the warm-cache refusal is
+        // pinned with the key cache cases).
+        let mut tampered = RS256_TOKEN.to_string();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(matches!(verifier().verify(&tampered, NOW), Err(OidcError::Verify(_))), "tampered sig, cold key cache");
 
-    #[test]
-    fn unknown_kid_rejected() {
-        // Empty JWKS → no key matches the token's kid.
-        let v = OidcVerifier::new(&cfg(), Arc::new(StaticJwksProvider::from_jwks_json(r#"{"keys":[]}"#)));
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)));
-    }
-
-    #[test]
-    fn tampered_signature_rejected() {
-        // Flip the last character of the signature segment.
-        let mut t = RS256_TOKEN.to_string();
-        let last = t.pop().unwrap();
-        t.push(if last == 'a' { 'b' } else { 'a' });
-        assert!(matches!(verifier().verify(&t, NOW), Err(OidcError::Verify(_))));
-    }
-
-    #[test]
-    fn alg_confusion_token_without_kid_rejected() {
+        // Alg-confusion token without kid -> MissingKid.
+        let h =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","typ":"JWT"}"#);
         // A token whose header omits kid can't select a JWK → MissingKid (this
         // is also the shape an HS256 service token takes, so it falls through to
         // the HS256 path at the call site).
-        let h = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            r#"{"alg":"HS256","typ":"JWT"}"#,
-        );
         let p = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
             r#"{"sub":"attacker","exp":2000000000,"iss":"https://issuer.test/","aud":"restact-test"}"#,
         );
-        let token = format!("{h}.{p}.");
-        assert!(matches!(verifier().verify(&token, NOW), Err(OidcError::MissingKid)));
-    }
+        assert!(matches!(v.verify(&format!("{h}.{p}."), NOW), Err(OidcError::MissingKid)), "missing kid");
 
-    #[test]
-    fn malformed_token_rejected() {
-        assert!(matches!(verifier().verify("not-a-jwt", NOW), Err(OidcError::Malformed(_))));
-    }
+        // Malformed token.
+        assert!(matches!(v.verify("not-a-jwt", NOW), Err(OidcError::Malformed(_))), "malformed");
 
-    #[test]
-    fn missing_subject_claim_rejected() {
-        let mut c = cfg();
-        c.subject_claim = "preferred_username".into(); // not present in the fixture
-        let v = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::MissingSubject)));
+        // Missing subject claim.
+        let mut missing_sub = cfg();
+        missing_sub.subject_claim = "preferred_username".into();
+        let v_sub = OidcVerifier::new(&missing_sub, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
+        assert!(matches!(v_sub.verify(RS256_TOKEN, NOW), Err(OidcError::MissingSubject)), "missing subject");
+
+        // JWKS provider failure maps to OidcError::Jwks.
+        // End-to-end: a provider that fails to supply keys → verify() returns
+        // OidcError::Jwks (fail-closed), NOT UnknownKid or a success.
+        struct ErrProvider;
+        impl JwksProvider for ErrProvider {
+            fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                Err(JwksError("issuer unreachable".into()))
+            }
+        }
+        let v_err = OidcVerifier::new(&cfg(), Arc::new(ErrProvider));
+        assert!(matches!(v_err.verify(RS256_TOKEN, NOW), Err(OidcError::Jwks(_))), "jwks error");
+
+        // is_benign_fallthrough classification.
+        // Benign = "wasn't an OIDC token" (likely an HS256 service token) → not
+        // logged as a failure on fall-through. Everything else is a real decline.
+        assert!(OidcError::MissingKid.is_benign_fallthrough());
+        assert!(OidcError::Malformed("x".into()).is_benign_fallthrough());
+        assert!(!OidcError::UnknownKid.is_benign_fallthrough());
+        assert!(!OidcError::Jwks("down".into()).is_benign_fallthrough());
+        assert!(!OidcError::Verify("bad sig".into()).is_benign_fallthrough());
+        assert!(!OidcError::Time("expired".into()).is_benign_fallthrough());
+        assert!(!OidcError::MissingSubject.is_benign_fallthrough());
+        assert!(!OidcError::UnsupportedKey("ed25519".into()).is_benign_fallthrough());
     }
 
     #[test]
@@ -781,98 +1125,34 @@ mod tests {
         assert_eq!(v2.extract_bearer(&hc).as_deref(), Some("raw.jwt.token"));
     }
 
-    #[test]
-    fn principal_from_claims_extracts_roles_groups_scopes() {
-        // The claim→principal mapping, exercised directly (no signed token needed)
-        // — guards the `groups` extraction the signed fixtures don't carry.
-        let v = verifier();
-        let claims = serde_json::json!({
-            "sub": "alice@example.com",
-            "scope": "read write",
-            "roles": ["editor", "admin"],
-            "groups": ["platform", "oncall"],
-            "dept": "eng"
-        });
-        let p = v.principal_from_claims(&claims).expect("principal");
-        assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
-        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
-        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
-        assert_eq!(p.groups, vec!["platform".to_string(), "oncall".to_string()]);
-        assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
-        // absent roles/groups → empty (not an error).
-        let minimal = serde_json::json!({"sub": "bob"});
-        let p2 = v.principal_from_claims(&minimal).expect("principal");
-        assert!(p2.roles.is_empty() && p2.groups.is_empty() && p2.scopes.is_empty());
-    }
-
-    #[test]
-    fn custom_subject_claim_remaps_and_numeric_subject_stringifies() {
-        // Remapping the subject to a present claim succeeds (only the *absent*
-        // case was covered elsewhere); a numeric claim is stringified.
-        let mut c = cfg();
-        c.subject_claim = "dept".into(); // fixture: dept="eng"
-        let v = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-        assert_eq!(v.verify(RS256_TOKEN, NOW).unwrap().subject.as_deref(), Some("eng"));
-
-        let mut c2 = cfg();
-        c2.subject_claim = "level".into(); // fixture: level=7 (a JSON number)
-        let v2 = OidcVerifier::new(&c2, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-        assert_eq!(v2.verify(RS256_TOKEN, NOW).unwrap().subject.as_deref(), Some("7"));
-    }
-
-    #[test]
-    fn is_benign_fallthrough_classifies_variants() {
-        // Benign = "wasn't an OIDC token" (likely an HS256 service token) → not
-        // logged as a failure on fall-through. Everything else is a real decline.
-        assert!(OidcError::MissingKid.is_benign_fallthrough());
-        assert!(OidcError::Malformed("x".into()).is_benign_fallthrough());
-        assert!(!OidcError::UnknownKid.is_benign_fallthrough());
-        assert!(!OidcError::Jwks("down".into()).is_benign_fallthrough());
-        assert!(!OidcError::Verify("bad sig".into()).is_benign_fallthrough());
-        assert!(!OidcError::Time("expired".into()).is_benign_fallthrough());
-        assert!(!OidcError::MissingSubject.is_benign_fallthrough());
-        assert!(!OidcError::UnsupportedKey("ed25519".into()).is_benign_fallthrough());
-    }
-
     // ---- verify_time: deterministic time logic, no crypto -------------------
 
     fn timed(claims: serde_json::Value, now: u64) -> Result<(), OidcError> {
         verify_time(&claims, now)
     }
 
+    /// `verify_time_accepts_within_window`: exp only (nbf/iat optional).
+    ///
+    /// `verify_time_missing_exp_is_rejected`: exp is required by the verifier; verify_time also rejects its absence
+    /// (defense in depth) rather than treating the token as non-expiring.
+    ///
+    /// `verify_time_zero_clock_fails_closed`: an exp-bearing token must not validate with the clock unavailable.
     #[test]
-    fn verify_time_accepts_within_window() {
-        assert!(timed(serde_json::json!({"exp": 2000, "nbf": 1000, "iat": 1000}), 1500).is_ok());
-        // exp only (nbf/iat optional).
-        assert!(timed(serde_json::json!({"exp": 2000}), 1500).is_ok());
-    }
+    fn verify_time_window_clock_zero_and_leeway() {
+        assert!(timed(serde_json::json!({"exp": 2000, "nbf": 1000, "iat": 1000}), 1500).is_ok(), "within window");
+        assert!(timed(serde_json::json!({"exp": 2000}), 1500).is_ok(), "exp only");
+        // Within leeway, nbf/iat skew is tolerated.
+        assert!(timed(serde_json::json!({"exp": 9999, "nbf": 5000, "iat": 5000}), 5000 - 1).is_ok(), "within leeway");
 
-    #[test]
-    fn verify_time_missing_exp_is_rejected() {
-        // exp is required by the verifier; verify_time also rejects its absence
-        // (defense in depth) rather than treating the token as non-expiring.
-        assert!(matches!(timed(serde_json::json!({"nbf": 1000}), 1500), Err(OidcError::Time(_))));
-    }
-
-    #[test]
-    fn verify_time_zero_clock_fails_closed() {
-        // SEC-M3: an exp-bearing token must not validate with the clock unavailable.
-        assert!(matches!(timed(serde_json::json!({"exp": 2000}), 0), Err(OidcError::Time(_))));
-    }
-
-    #[test]
-    fn verify_time_rejects_expired_nbf_and_future_iat() {
-        assert!(matches!(timed(serde_json::json!({"exp": 1000}), 1000), Err(OidcError::Time(_)))); // now>=exp
-        assert!(matches!(
-            timed(serde_json::json!({"exp": 9999, "nbf": 5000}), 5000 - LEEWAY_SECS - 1),
-            Err(OidcError::Time(_))
-        ));
-        assert!(matches!(
-            timed(serde_json::json!({"exp": 9999, "iat": 5000}), 5000 - LEEWAY_SECS - 1),
-            Err(OidcError::Time(_))
-        ));
-        // within leeway, nbf/iat skew is tolerated.
-        assert!(timed(serde_json::json!({"exp": 9999, "nbf": 5000, "iat": 5000}), 5000 - 1).is_ok());
+        for (label, claims, now) in [
+            ("missing exp", serde_json::json!({"nbf": 1000}), 1500),
+            ("zero clock", serde_json::json!({"exp": 2000}), 0),
+            ("now == exp", serde_json::json!({"exp": 1000}), 1000),
+            ("nbf beyond leeway", serde_json::json!({"exp": 9999, "nbf": 5000}), 5000 - LEEWAY_SECS - 1),
+            ("iat beyond leeway", serde_json::json!({"exp": 9999, "iat": 5000}), 5000 - LEEWAY_SECS - 1),
+        ] {
+            assert!(matches!(timed(claims, now), Err(OidcError::Time(_))), "case: {label}");
+        }
     }
 
     // ---- HttpJwksProvider cache / throttle / fail-closed (injected fetch) ---
@@ -882,75 +1162,190 @@ mod tests {
     }
 
     #[test]
-    fn http_provider_throttles_refetch_within_window() {
-        let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
-        let calls = std::cell::Cell::new(0u32);
-        let fetch = || {
-            calls.set(calls.get() + 1);
-            Ok(test_jwkset())
-        };
-        // First miss fetches and finds the key.
-        assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
-        assert_eq!(calls.get(), 1);
-        // A bogus kid 1s later is within MIN_REFETCH → throttled, no fetch, None.
-        assert!(p.jwk_for_kid_with("bogus", 1_001, fetch).unwrap().is_none());
-        assert_eq!(calls.get(), 1, "must not refetch within the throttle window");
-        // After MIN_REFETCH_SECS an unknown kid may refetch (still absent → None).
-        assert!(p.jwk_for_kid_with("bogus", 1_000 + MIN_REFETCH_SECS, fetch).unwrap().is_none());
-        assert_eq!(calls.get(), 2);
+    fn http_provider_cache_throttle_ttl_and_failure() {
+        // Throttles refetch within window.
+        {
+            let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+            let calls = std::cell::Cell::new(0u32);
+            let fetch = || {
+                calls.set(calls.get() + 1);
+                Ok(test_jwkset())
+            };
+            // First miss fetches and finds the key.
+            assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
+            assert_eq!(calls.get(), 1);
+            // A bogus kid 1s later is within MIN_REFETCH → throttled, no fetch, None.
+            assert!(p.jwk_for_kid_with("bogus", 1_001, fetch).unwrap().is_none());
+            assert_eq!(calls.get(), 1, "must not refetch within the throttle window");
+            // After MIN_REFETCH_SECS an unknown kid may refetch (still absent → None).
+            assert!(p.jwk_for_kid_with("bogus", 1_000 + MIN_REFETCH_SECS, fetch).unwrap().is_none());
+            assert_eq!(calls.get(), 2);
+        }
+
+        // Serves fresh cache without refetch.
+        {
+            let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+            let calls = std::cell::Cell::new(0u32);
+            let fetch = || {
+                calls.set(calls.get() + 1);
+                Ok(test_jwkset())
+            };
+            assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
+            // A known kid within TTL is served from cache — no second fetch.
+            assert!(p.jwk_for_kid_with("test-rsa-1", 2_000, fetch).unwrap().is_some());
+            assert_eq!(calls.get(), 1);
+        }
+
+        // Refetches after TTL expiry.
+        {
+            let ttl = 100;
+            let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), ttl);
+            let calls = std::cell::Cell::new(0u32);
+            let fetch = || {
+                calls.set(calls.get() + 1);
+                Ok(test_jwkset())
+            };
+            assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
+            // Past TTL (and past the refetch throttle) → refetch even for a known kid.
+            let later = 1_000 + ttl + MIN_REFETCH_SECS;
+            assert!(p.jwk_for_kid_with("test-rsa-1", later, fetch).unwrap().is_some());
+            assert_eq!(calls.get(), 2);
+        }
+
+        // Fetch failure fails closed.
+        {
+            // A fetch error propagates as JwksError (the caller rejects the token) —
+            // it is never swallowed into Ok(None)/an accept path.
+            let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+            let res = p.jwk_for_kid_with("test-rsa-1", 1_000, || Err(JwksError("boom".into())));
+            assert!(matches!(res, Err(JwksError(_))));
+        }
     }
 
+    /// `http_provider_blocking_lookup_never_waits_on_another_claim`: Another caller's claim is held unrun: the blocking lookup answers what it holds at once rather
+    /// than waiting, so no pool thread ever waits on a fetch.
+    ///
+    /// `http_provider_a_stale_waiter_does_not_return_a_newer_fetchs_place`: A waiter of a finished fetch returns no place of the fetch that replaced it.
     #[test]
-    fn http_provider_serves_fresh_cache_without_refetch() {
-        let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
-        let calls = std::cell::Cell::new(0u32);
-        let fetch = || {
-            calls.set(calls.get() + 1);
-            Ok(test_jwkset())
-        };
-        assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
-        // A known kid within TTL is served from cache — no second fetch.
-        assert!(p.jwk_for_kid_with("test-rsa-1", 2_000, fetch).unwrap().is_some());
-        assert_eq!(calls.get(), 1);
+    fn http_provider_concurrency_claim_blocking_and_stale_waiter() {
+        // Blocking lookup never waits on another claim.
+        {
+            let p = Arc::new(HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS));
+            let claim = match p.begin("held-by-claim", 1_000) {
+                KeyStep::Fetch(c) => c,
+                _ => panic!("a cold cache hands the first caller the fetch"),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let q = p.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(q.jwk_for_kid("other", 1_001).map(|k| k.is_some()));
+            });
+            let got =
+                rx.recv_timeout(Duration::from_secs(2)).expect("the blocking lookup waited on another caller's fetch");
+            assert!(matches!(got, Ok(false)), "nothing is held, so the answer is a miss");
+            drop(claim);
+        }
+
+        // A stale waiter of a finished fetch returns no place of the fetch that replaced it.
+        {
+            let p = HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+            let claim1 = match p.begin("k", 1_000) {
+                KeyStep::Fetch(c) => c,
+                _ => panic!("a cold cache hands the first caller the fetch"),
+            };
+            let w1 = match p.begin("k", 1_000) {
+                KeyStep::Wait(w) => w,
+                _ => panic!("a second caller waits on the fetch in flight"),
+            };
+            drop(claim1);
+            let claim2 = match p.begin("k", 1_000 + MIN_REFETCH_SECS) {
+                KeyStep::Fetch(c) => c,
+                _ => panic!("the throttle window reopened, so the next caller owns a new fetch"),
+            };
+            let _w2 = match p.begin("k", 1_000 + MIN_REFETCH_SECS) {
+                KeyStep::Wait(w) => w,
+                _ => panic!("a caller waits on the new fetch"),
+            };
+            drop(w1);
+            assert_eq!(p.fetch_waiters(), 1, "the old fetch's waiter returned the new fetch's place");
+            drop(claim2);
+        }
     }
 
+    /// A claim dropped unrun or a fetch that panics clears `fetching` and wakes subscribed waiters.
+    ///
+    /// `http_provider_a_claim_dropped_unrun_wakes_its_waiters`: A claim dropped without running clears `fetching` and wakes a subscribed waiter.
+    ///
+    /// `http_provider_a_panicking_fetch_wakes_its_waiters`: A fetch that panics clears `fetching` and wakes a subscribed waiter.
+    #[tokio::test]
+    async fn http_provider_waiter_wakeup_on_dropped_claim_and_panicking_fetch() {
+        // Case 1: claim dropped without running.
+        {
+            let p = HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS);
+            let claim = match p.begin("k", 1_000) {
+                KeyStep::Fetch(c) => c,
+                _ => panic!("a cold cache hands the first caller the fetch"),
+            };
+            let mut waiter = match p.begin("k", 1_000) {
+                KeyStep::Wait(w) => w,
+                _ => panic!("a second caller waits on the fetch in flight"),
+            };
+            drop(claim);
+            tokio::time::timeout(Duration::from_secs(2), waiter.changed()).await.expect("the waiter was never woken");
+            drop(waiter);
+            assert!(
+                !matches!(p.begin("k", 1_001), KeyStep::Wait(_) | KeyStep::Busy),
+                "the dropped claim left `fetching` set"
+            );
+        }
+
+        // Case 2: panicking fetch.
+        {
+            let p = Arc::new(HttpJwksProvider::new("http://unused.invalid/jwks".into(), DEFAULT_JWKS_TTL_SECS));
+            let (claimed_tx, claimed_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let q = p.clone();
+            let t = std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = q.jwk_for_kid_with("k", 1_000, || {
+                        let _ = claimed_tx.send(());
+                        let _ = go_rx.recv();
+                        panic!("the fetch panicked")
+                    });
+                }));
+            });
+            claimed_rx.recv_timeout(Duration::from_secs(2)).expect("the fetch never started");
+            let mut waiter = match p.begin("k", 1_000) {
+                KeyStep::Wait(w) => w,
+                _ => panic!("a caller waits on the fetch in flight"),
+            };
+            go_tx.send(()).unwrap();
+            t.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), waiter.changed()).await.expect("the waiter was never woken");
+            drop(waiter);
+            assert!(!matches!(p.begin("k", 1_001), KeyStep::Wait(_) | KeyStep::Busy), "the panic left `fetching` set");
+        }
+    }
+
+    /// A refresh that owns the fetch runs it and stops: no second blocking task queues behind it.
     #[test]
-    fn http_provider_refetches_after_ttl_expiry() {
-        let ttl = 100;
-        let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), ttl);
-        let calls = std::cell::Cell::new(0u32);
-        let fetch = || {
-            calls.set(calls.get() + 1);
-            Ok(test_jwkset())
-        };
-        assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
-        // Past TTL (and past the refetch throttle) → refetch even for a known kid.
-        let later = 1_000 + ttl + MIN_REFETCH_SECS;
-        assert!(p.jwk_for_kid_with("test-rsa-1", later, fetch).unwrap().is_some());
-        assert_eq!(calls.get(), 2);
+    fn a_refresh_that_owns_the_fetch_starts_no_second_task() {
+        // The endpoint accepts at the TCP level and never answers, so the fetch holds its one thread.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/jwks", l.local_addr().unwrap());
+        let provider =
+            Arc::new(HttpJwksProvider::with_fetch_timeout(url, DEFAULT_JWKS_TTL_SECS, Duration::from_secs(1)));
+        let v = OidcVerifier::new(&cfg(), provider);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { v.refresh_detached(RS256_TOKEN, NOW) });
+        assert!(!v.refreshing.load(Ordering::Acquire), "the refresh queued a second task behind the fetch it owns");
+        rt.shutdown_background();
     }
-
-    #[test]
-    fn http_provider_fetch_failure_fails_closed() {
-        // A fetch error propagates as JwksError (the caller rejects the token) —
-        // it is never swallowed into Ok(None)/an accept path.
-        let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
-        let res = p.jwk_for_kid_with("test-rsa-1", 1_000, || Err(JwksError("boom".into())));
-        assert!(matches!(res, Err(JwksError(_))));
-    }
-
-    // ---- F1 item 6: the JWKS fetch must not follow redirects ----------------
-    //
-    // `jwks_url_is_secure` (`lib.rs`) only ever validates the CONFIGURED URL —
-    // the first hop. If the HTTP client itself followed redirects, a
-    // secure-looking `https://` (or loopback `http://`) JWKS URL could 302 to
-    // an attacker-controlled, unvalidated target and the secure-URL check
-    // would never see it. This stub proves the fetch does NOT follow a 302:
-    // it serves `/jwks` with a redirect to `/jwks-redirected`, and the LATTER
-    // path serves a perfectly valid JWKS body -- so a client that (wrongly)
-    // followed the redirect would succeed and this test would go undetected
-    // as a false green. `redirect_target_hit` records whether that second
-    // path was ever actually requested.
 
     /// A tiny loopback HTTP stub, modeled on `http_tests.rs`'s `LlmStub`
     /// (duplicated, not shared -- sibling private test modules, no common
@@ -983,13 +1378,7 @@ mod tests {
                     continue;
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("");
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
                 if path.starts_with("/jwks-redirected") {
                     hit_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     let body = TEST_JWKS;
@@ -1005,19 +1394,13 @@ mod tests {
                 }
                 let _ = sock.flush();
             });
-            Self {
-                addr,
-                redirect_target_hit,
-                handle: Some(handle),
-                stop,
-            }
+            Self { addr, redirect_target_hit, handle: Some(handle), stop }
         }
         fn jwks_url(&self) -> String {
             format!("http://{}/jwks", self.addr)
         }
         fn redirect_target_was_requested(&self) -> bool {
-            self.redirect_target_hit
-                .load(std::sync::atomic::Ordering::SeqCst)
+            self.redirect_target_hit.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
     impl Drop for RedirectStub {
@@ -1031,58 +1414,58 @@ mod tests {
         }
     }
 
+    // The JWKS fetch must not follow redirects. `jwks_url_is_secure` (`boot.rs`) only validates the CONFIGURED URL, the
+    // first hop: a client that followed a 302 would let a secure-looking `https://` (or loopback `http://`) JWKS URL
+    // reach an attacker-controlled, unvalidated target the check never saw. The stub serves `/jwks` with a redirect
+    // and the target path with a perfectly valid JWKS body, so a client that wrongly followed would succeed and go
+    // undetected as a false green; `redirect_target_hit` records whether that second path was ever requested.
     #[test]
-    fn http_provider_fetch_does_not_follow_a_redirect() {
-        let stub = RedirectStub::start();
-        let p = HttpJwksProvider::new(stub.jwks_url(), DEFAULT_JWKS_TTL_SECS);
-        let result = p.fetch();
-        assert!(
-            result.is_err(),
-            "a JWKS fetch that gets redirected must fail closed, not silently follow to an \
-             unvalidated second URL: {result:?}"
-        );
-        assert!(
-            !stub.redirect_target_was_requested(),
-            "the redirect target must NEVER be requested -- jwks_url_is_secure only validated \
-             the configured URL, so following a redirect would fetch keys from a URL that was \
-             never checked"
-        );
+    fn http_provider_fetch_refuses_redirects_and_non_200_statuses() {
+        // Redirect must not be followed.
+        {
+            let stub = RedirectStub::start();
+            let p = HttpJwksProvider::new(stub.jwks_url(), DEFAULT_JWKS_TTL_SECS);
+            let result = p.fetch();
+            assert!(result.is_err(), "a JWKS fetch that gets redirected must fail closed: {result:?}");
+            assert!(!stub.redirect_target_was_requested(), "the redirect target must NEVER be requested");
+        }
+
+        // Non-200 status (302 even with a valid JWKS JSON body) must be refused.
+        {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("addr");
+            std::thread::spawn(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf);
+                    // A minimal but perfectly VALID (if empty) JWKS body.
+                    let body = r#"{"keys":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            });
+            let p = HttpJwksProvider::new(format!("http://{addr}/jwks"), DEFAULT_JWKS_TTL_SECS);
+            let result = p.fetch();
+            assert!(result.is_err(), "a non-200 status (302 with valid JWKS body) must be refused: {result:?}");
+        }
     }
 
-    // --- F1 round 3 item 2 (R2-m1): a non-200 status must never be accepted ---
-    //
-    // With `.max_redirects(0)` in place, ureq returns a 3xx as `Ok`, not `Err`
-    // (only status >= 400 is ever an `Err`) -- so without an EXPLICIT status
-    // check, a JWKS endpoint that answers 302 with a body shaped like a
-    // real (even empty) key set would be silently accepted as the real
-    // key set.
-
+    // ureq gets no default provider from its features, so an agent without one panics on `https`.
     #[test]
-    fn http_provider_fetch_refuses_a_non_200_status() {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf);
-                // A minimal but perfectly VALID (if empty) JWKS body.
-                let body = r#"{"keys":[]}"#;
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes());
-            }
-        });
-        let p = HttpJwksProvider::new(format!("http://{addr}/jwks"), DEFAULT_JWKS_TTL_SECS);
-        let result = p.fetch();
-        assert!(
-            result.is_err(),
-            "a non-200 status (here 302, even with a body that parses as a valid, if empty, key \
-             set) must be refused, never silently accepted as success: {result:?}"
-        );
+    fn an_https_jwks_fetch_reports_a_certificate_error() {
+        let origin = TlsListener::start("localhost");
+        let p = HttpJwksProvider::new(format!("https://localhost:{}/jwks", origin.port), DEFAULT_JWKS_TTL_SECS);
+        let e = p.fetch().expect_err("a self-signed certificate must be refused");
+        assert!(e.0.contains("certificate"), "not a certificate error: {e:?}");
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
     // ---- restact#202: the parsed DecodingKey is cached per JWKS key ------------
@@ -1091,76 +1474,108 @@ mod tests {
         DECODING_KEY_BUILDS.with(|c| c.get())
     }
 
-    /// A second verification with the same `kid` must not parse the JWK again. RED today:
-    /// `verify` calls `DecodingKey::from_jwk` on every call.
-    #[test]
-    fn a_repeat_verification_with_the_same_kid_builds_no_new_key() {
-        let v = verifier();
-        let before = key_builds();
-        v.verify(RS256_TOKEN, NOW).expect("first verification");
-        let first = key_builds() - before;
-        assert_eq!(first, 1, "the first verification of a kid builds its key once");
-        v.verify(RS256_TOKEN, NOW).expect("second verification");
-        v.verify(RS256_TOKEN, NOW).expect("third verification");
-        assert_eq!(key_builds() - before, first, "repeat verifications of the same kid must reuse the key");
-        // A different kid is a different key: it builds once, then is reused too.
-        v.verify(ES256_TOKEN, NOW).expect("another kid");
-        v.verify(ES256_TOKEN, NOW).expect("another kid again");
-        assert_eq!(key_builds() - before, first + 1, "one build per distinct kid");
-    }
-
-    /// Caching the key must not cache the verdict: with a warm cache a tampered signature is
+    /// `a_repeat_verification_with_the_same_kid_builds_no_new_key`: A second verification with the same `kid` must not parse the JWK again:
+    /// `verify` reuses the parsed key instead of calling `DecodingKey::from_jwk` on every call.
+    ///
+    /// `a_warm_key_cache_still_refuses_tampered_and_expired_tokens`: Caching the key must not cache the verdict: with a warm cache a tampered signature is
     /// still refused, and an expired token is still refused (the time check runs per call).
-    #[test]
-    fn a_warm_key_cache_still_refuses_tampered_and_expired_tokens() {
-        let v = verifier();
-        v.verify(RS256_TOKEN, NOW).expect("warm the cache");
-        let mut t = RS256_TOKEN.to_string();
-        let last = t.pop().unwrap();
-        t.push(if last == 'a' { 'b' } else { 'a' });
-        assert!(matches!(v.verify(&t, NOW), Err(OidcError::Verify(_))), "tampered signature");
-        assert!(v.verify(RS256_TOKEN, 2_000_000_001).is_err(), "expired");
-        assert!(v.verify(RS256_TOKEN, NOW).is_ok(), "and the genuine token still verifies");
-    }
-
-    /// A key the provider REPLACES under the same `kid` (rotation, or a hostile JWKS change) must
+    ///
+    /// `a_key_replaced_under_the_same_kid_is_not_served_stale`: A key the provider REPLACES under the same `kid` (rotation, or a hostile JWKS change) must
     /// take effect on the very next verification: a cached parse of the old key may not outlive
     /// it. The replacement is a DIFFERENT RSA key (same algorithm, so the pinned algorithm alone
     /// cannot refuse it): the token signed by the old key must now be refused, and the new JWK
     /// must have been parsed once.
-    #[test]
-    fn a_key_replaced_under_the_same_kid_is_not_served_stale() {
-        struct Swappable(Mutex<Jwk>);
-        impl JwksProvider for Swappable {
-            fn jwk_for_kid(&self, kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
-                Ok((kid == "test-rsa-1").then(|| self.0.lock().unwrap().clone()))
-            }
-        }
-        let set: JwkSet = serde_json::from_str(JWKS).unwrap();
-        let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
-        let mut other = rsa.clone();
-        match &mut other.algorithm {
-            AlgorithmParameters::RSA(r) => r.n = r.n.replacen('o', "p", 1),
-            _ => unreachable!("the fixture key is RSA"),
-        }
-        assert_ne!(other, rsa);
-        let provider = Arc::new(Swappable(Mutex::new(rsa)));
-        let v = OidcVerifier::new(&cfg(), provider.clone());
-        v.verify(RS256_TOKEN, NOW).expect("the original key verifies");
-        v.verify(RS256_TOKEN, NOW).expect("and again, from cache");
-        let before = key_builds();
-        *provider.0.lock().unwrap() = other;
-        assert!(
-            matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))),
-            "after the provider replaced the key, a token signed by the old key must be refused"
-        );
-        assert_eq!(key_builds() - before, 1, "the replacement JWK is parsed once");
-    }
-
-    /// A kid the JWKS dropped is forgotten: the next verification reports it unknown and the
+    ///
+    /// `a_kid_the_jwks_dropped_is_evicted_from_the_key_cache`: A kid the JWKS dropped is forgotten: the next verification reports it unknown and the
     /// cached parse is gone (restoring the key parses it again).
     #[test]
-    fn a_kid_the_jwks_dropped_is_evicted_from_the_key_cache() {
+    fn key_cache_reuse_warm_refusals_rotation_and_sync_eviction() {
+        // Repeat verifications reuse the parsed key; distinct kids build once each.
+        {
+            let v = verifier();
+            let before = key_builds();
+            v.verify(RS256_TOKEN, NOW).expect("first verification");
+            let first = key_builds() - before;
+            assert_eq!(first, 1, "the first verification of a kid builds its key once");
+            v.verify(RS256_TOKEN, NOW).expect("second verification");
+            v.verify(RS256_TOKEN, NOW).expect("third verification");
+            assert_eq!(key_builds() - before, first, "repeat verifications of the same kid must reuse the key");
+            // A different kid is a different key: it builds once, then is reused too.
+            v.verify(ES256_TOKEN, NOW).expect("another kid");
+            v.verify(ES256_TOKEN, NOW).expect("another kid again");
+            assert_eq!(key_builds() - before, first + 1, "one build per distinct kid");
+        }
+
+        // Warm key cache still refuses tampered and expired tokens.
+        {
+            let v = verifier();
+            v.verify(RS256_TOKEN, NOW).expect("warm the cache");
+            // Flip the last character of the signature segment.
+            let mut t = RS256_TOKEN.to_string();
+            let last = t.pop().unwrap();
+            t.push(if last == 'a' { 'b' } else { 'a' });
+            assert!(matches!(v.verify(&t, NOW), Err(OidcError::Verify(_))), "tampered signature");
+            assert!(v.verify(RS256_TOKEN, 2_000_000_001).is_err(), "expired");
+            assert!(v.verify(RS256_TOKEN, NOW).is_ok(), "and the genuine token still verifies");
+        }
+
+        // Key replaced under the same kid is not served stale.
+        {
+            struct Swappable(Mutex<Jwk>);
+            impl JwksProvider for Swappable {
+                fn jwk_for_kid(&self, kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                    Ok((kid == "test-rsa-1").then(|| self.0.lock().unwrap().clone()))
+                }
+            }
+            let set: JwkSet = serde_json::from_str(JWKS).unwrap();
+            let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
+            let mut other = rsa.clone();
+            match &mut other.algorithm {
+                AlgorithmParameters::RSA(r) => r.n = r.n.replacen('o', "p", 1),
+                _ => unreachable!("the fixture key is RSA"),
+            }
+            assert_ne!(other, rsa);
+            let provider = Arc::new(Swappable(Mutex::new(rsa)));
+            let v = OidcVerifier::new(&cfg(), provider.clone());
+            v.verify(RS256_TOKEN, NOW).expect("the original key verifies");
+            v.verify(RS256_TOKEN, NOW).expect("and again, from cache");
+            let before = key_builds();
+            *provider.0.lock().unwrap() = other;
+            assert!(
+                matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))),
+                "replaced key must refuse old token"
+            );
+            assert_eq!(key_builds() - before, 1, "the replacement JWK is parsed once");
+        }
+
+        // Kid dropped by JWKS is evicted from the key cache.
+        {
+            struct Dropping(Mutex<Option<Jwk>>);
+            impl JwksProvider for Dropping {
+                fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                    Ok(self.0.lock().unwrap().clone())
+                }
+            }
+            let set: JwkSet = serde_json::from_str(JWKS).unwrap();
+            let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
+            let provider = Arc::new(Dropping(Mutex::new(Some(rsa.clone()))));
+            let v = OidcVerifier::new(&cfg(), provider.clone());
+            v.verify(RS256_TOKEN, NOW).expect("verifies");
+            assert_eq!(v.keys.lock().unwrap().len(), 1);
+            // Empty JWKS → no key matches the token's kid.
+            *provider.0.lock().unwrap() = None;
+            assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)));
+            assert!(v.keys.lock().unwrap().is_empty(), "the dropped kid's parsed key must be evicted");
+            *provider.0.lock().unwrap() = Some(rsa);
+            let before = key_builds();
+            v.verify(RS256_TOKEN, NOW).expect("restored key verifies");
+            assert_eq!(key_builds() - before, 1);
+        }
+    }
+
+    /// The request path forgets a dropped kid too: `verify_async` answers it unknown and evicts the parse.
+    #[tokio::test]
+    async fn a_kid_the_jwks_dropped_is_evicted_on_the_async_path() {
         struct Dropping(Mutex<Option<Jwk>>);
         impl JwksProvider for Dropping {
             fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
@@ -1169,30 +1584,13 @@ mod tests {
         }
         let set: JwkSet = serde_json::from_str(JWKS).unwrap();
         let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
-        let provider = Arc::new(Dropping(Mutex::new(Some(rsa.clone()))));
-        let v = OidcVerifier::new(&cfg(), provider.clone());
-        v.verify(RS256_TOKEN, NOW).expect("verifies");
+        let provider = Arc::new(Dropping(Mutex::new(Some(rsa))));
+        let v = Arc::new(OidcVerifier::new(&cfg(), provider.clone()));
+        v.clone().verify_async(RS256_TOKEN.to_string(), NOW).await.unwrap().expect("verifies");
         assert_eq!(v.keys.lock().unwrap().len(), 1);
         *provider.0.lock().unwrap() = None;
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)));
+        let r = v.clone().verify_async(RS256_TOKEN.to_string(), NOW).await.unwrap();
+        assert!(matches!(r, Err(OidcError::UnknownKid)));
         assert!(v.keys.lock().unwrap().is_empty(), "the dropped kid's parsed key must be evicted");
-        *provider.0.lock().unwrap() = Some(rsa);
-        let before = key_builds();
-        v.verify(RS256_TOKEN, NOW).expect("restored key verifies");
-        assert_eq!(key_builds() - before, 1);
-    }
-
-    #[test]
-    fn verify_maps_jwks_failure_to_oidc_jwks_error() {
-        // End-to-end: a provider that fails to supply keys → verify() returns
-        // OidcError::Jwks (fail-closed), NOT UnknownKid or a success.
-        struct ErrProvider;
-        impl JwksProvider for ErrProvider {
-            fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
-                Err(JwksError("issuer unreachable".into()))
-            }
-        }
-        let v = OidcVerifier::new(&cfg(), Arc::new(ErrProvider));
-        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Jwks(_))));
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: restact-publish-verbs
-description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Deploys with the restact CLI; includes JS/Python verb templates.
+description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /act/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Deploys with the restact CLI; includes JS/Python verb templates.
 ---
 
 # Publishing verbs to a REST:ACT server
@@ -22,13 +22,27 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > and `set_verb_props` take `if_match`, and `deploy_verb` takes
 > `if_none_match: "*"` (create-only). `get_verb` then also returns
 > `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
-> segment is refused, never encoded. The HTTP workflow below is the
-> fallback for Codex/Cursor and other MCP-less environments.
+> segment is refused, never encoded. `deploy_verb` also takes `runs_as`
+> (`owner` or `caller`; offered only with `RESTACT_MCP_ALLOW_VERB_ADMIN`) and, on a
+> host advertising `verb-http-handler`, `http`, `request_headers`, `http_produces`
+> and `redirects` for an HTTP verb (own status, `Location`, header fields), and `verify` and
+> `verify_secret` for a signed webhook receiver (feature `webhook-verification`; `references/verifiers.md`;
+> the deploy result says it is reachable by signed deliveries only). A
+> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
+> An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
+> at `structuredContent.body`; a status of 400 or more is a tool error. The
+> `restact-mcp:guide/authoring` resource has an HTTP section. The HTTP workflow
+> below is the fallback for Codex/Cursor and other MCP-less environments.
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` →
 > `service.acceptedSourceLanguages` is the list of upload `Content-Type`s that
 > won't `415`. No `text/javascript` there = this host has no JS tier; no
 > `text/x-python` = no Python tier. `application/wasm` is always accepted.
+
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
 
 > **Then read the OpenAPI document before writing a new verb.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource) — an already-
@@ -41,8 +55,12 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
 > `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
 > (never on the command line). If `restact` is not on `PATH`, install it with
-> `cargo install --git https://github.com/stackumi/restactd restact`; the
-> plugin's MCP bootstrap caches the same binary under `~/.cache/restact/restact/`.
+> `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restact`. The
+> plugin's MCP bootstrap caches the same build under `~/.cache/restact/restact/`.
+
+> On a grant context, a deploy answers `403` `delegation-bound` while the grant is read-only. Ask the user to run
+> `restact grant set AGENT --write` in their own terminal; the agent never runs `restact grant` commands
+> (see `restact-auth-tokens`).
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
@@ -51,7 +69,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 ## Workflow
 
 1. **Check the language** (above) and `service.objectBinding` — under `strict`,
-   create the object first (`PUT /v1/<obj>`), then deploy, or you get `409`.
+   create the object first (`PUT /act/<obj>`), then deploy, or you get `409`.
 2. **Write the verb** — one file, one entry point: `function invoke(input)` /
    `def invoke(input)`. Start from a template in `references/templates/`
    (`hello`, `counter`, `whoami` in both JS and Python). The contract and
@@ -67,19 +85,23 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
    restact deploy ./sum.js --verb docs:summarize \
-       --calls docs:wordCount --produces application/json
+       --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
+
+   A script verb answers `application/json` unless it declares another `--produces` type; a verb that returns text sets `--produces text/plain`.
 
    The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
    extension is refused locally. Set the server with `--url <base-url>` or
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
    `--input-schema FILE`, `--output-schema FILE` (JSON Schema 2020-12, host feature
-   `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner`,
-   `--deny <cap>`, `--create-only`. `--update` replaces only the code and takes no other option except `--lib`.
+   `verb-schemas`), `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner|caller`,
+   `--allow <cap>` (needed for `event`, `llm`, `webhook`), `--deny <cap>`, `--create-only`, and for an HTTP-shaped verb `--http`,
+   `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`. A deploy of an existing route without `--update` resets every option it leaves out (the policy, the data-property declarations and the capability grants are kept); `restact deploy` warns on stderr, naming the flags, before it does.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose=deny`, `event/llm/webhook=allow`, and the
+   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the
@@ -97,6 +119,15 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 6. **Iterate / manage** via the `:verb/{code,policy,meta,props}` properties —
    read-back, replace, delete, effective limits: `references/management-plane.md`.
 
+## HTTP-shaped verbs
+
+Deploy with `http` (CLI `--http`; host feature `verb-http-handler`) when the caller needs a `201` with a
+`Location`, a `404`/`422` that says why, a redirect or a download name. A script defines `handle(input)` and
+returns `{status, headers, body}`; the status table, header rules and `request_headers`/`http_produces`/
+`redirects` are in `references/script-verb-contract.md` and `references/publish-options.md`. A refused response
+is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /act/modules` redeploy that omits `http`
+(or the bridge's `http: false`) drops it.
+
 ## Choosing kind and declaring calls
 
 - `--kind function` = pure, GET-invoked, cacheable, composable freely — and
@@ -104,7 +135,10 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
   forbidden-side-effect` at runtime. Default is `action` (POST, side effects).
 - Composition edges must be declared at deploy (`--calls a,b`); an undeclared
   `compose()` call is `403` at runtime. A function may only declare calls to
-  functions (`400 invalid-call-graph` otherwise).
+  functions (`400 invalid-call-graph` otherwise). Each edge's kind is recorded when the
+  verb is written: after a callee changes kind, redeploy its callers, or a call over a
+  stale function edge is `403 forbidden-side-effect`. Encode each `calls` entry
+  and join with a raw `,` (a `,` inside a route is `%2C`; `restact deploy` does this).
 
 ## Deploy failures at a glance
 
@@ -112,7 +146,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 |---|---|
 | `401` | mutations need a token once auth is on — `restact-auth-tokens` skill |
 | `403` | not the route owner / wasm `disallowed-import` |
-| `409` | strict binding: `PUT /v1/<obj>` first (own the object) |
+| `409` | strict binding: `PUT /act/<obj>` first (own the object) |
 | `415` | language not in `acceptedSourceLanguages` |
 | `422` | syntax error — read `detail`, fix, redeploy |
 

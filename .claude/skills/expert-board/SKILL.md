@@ -16,7 +16,8 @@ the open *before* a maintainer rules; a board that converges without friction ha
 the member's lens and standing conduct rules; your dispatch briefs carry the per-phase
 protocol, reading list, and output paths. No expert is ever run on Fable (Chris's 2026-09-08 ruling:
 Fable is the main session only); the facilitator carries Fable-grade judgment itself. Every
-member runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25).
+voting expert runs at `effort: xhigh` (set in its agent file; Chris, 2026-09-25); the
+researcher runs on sonnet at the default effort (Chris, 2026-11-17).
 
 **Cost note:** a full board run is seven-plus dispatches on high model tiers. Convene it for
 documents that deserve it (a phase proposal, a new capability or feature family, an ADR with teeth, a normative spec change) — not
@@ -27,8 +28,9 @@ for routine reviews, which `code-reviewer` owns.
 1. Identify the **target document** and the **supporting materials** (for a research-backed
    proposal, the sibling research notes; always include `CLAUDE.md` and anything the target
    cites as load-bearing).
-2. Create the board directory next to the target: `<target-dir>/board/` (if occupied by a
-   prior run, `board-YYYY-MM-DD/`).
+2. Create the board directory in the untracked scratch area: `.superpowers/board/<target-slug>/`
+   (never beside the target; board transcripts are not committed). All `board/` paths below are
+   relative to it. If occupied by a prior run, add `-YYYY-MM-DD` to the slug.
 3. Write `board/charge.md`: the target and materials list; the **motions** — the discrete
    decisions actually up for a vote (draw them from the target's key decisions and open
    items; 5–12 motions is the workable range; number them M1, M2, …); any questions the maintainer

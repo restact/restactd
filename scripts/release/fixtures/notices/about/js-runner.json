@@ -1,0 +1,123 @@
+{
+ "crates": [
+  {
+   "license": "Apache-2.0",
+   "package": {
+    "id": "path+file://@ROOT@/examples/js-runner#js-runner@0.1.0",
+    "license": "Apache-2.0",
+    "manifest_path": "@ROOT@/examples/js-runner/Cargo.toml",
+    "name": "js-runner",
+    "source": null,
+    "version": "0.1.0"
+   }
+  },
+  {
+   "license": "MIT",
+   "package": {
+    "id": "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0",
+    "license": "MIT",
+    "manifest_path": "@ROOT@/examples/js-runner/quickjs/rquickjs-sys/Cargo.toml",
+    "name": "rquickjs-sys",
+    "source": null,
+    "version": "0.14.0"
+   }
+  },
+  {
+   "license": "MIT",
+   "package": {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0",
+    "license": "MIT",
+    "manifest_path": "@REG@/rquickjs-0.14.0/Cargo.toml",
+    "name": "rquickjs",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.14.0"
+   }
+  },
+  {
+   "license": "MIT",
+   "package": {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0",
+    "license": "MIT",
+    "manifest_path": "@REG@/rquickjs-core-0.14.0/Cargo.toml",
+    "name": "rquickjs-core",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.14.0"
+   }
+  }
+ ],
+ "licenses": [
+  {
+   "first_of_kind": true,
+   "id": "MIT",
+   "name": "MIT",
+   "source_path": "@ROOT@/examples/js-runner/quickjs/rquickjs-sys/quickjs/LICENSE",
+   "text": "QuickJS Javascript Engine\nQUICKJS-MIT-FIXTURE by Fabrice Bellard\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0",
+      "license": "MIT",
+      "manifest_path": "@ROOT@/examples/js-runner/quickjs/rquickjs-sys/Cargo.toml",
+      "name": "rquickjs-sys",
+      "source": null,
+      "version": "0.14.0"
+     },
+     "path": null
+    }
+   ]
+  },
+  {
+   "first_of_kind": true,
+   "id": "MIT",
+   "name": "MIT",
+   "source_path": "@REG@/rquickjs-0.14.0/LICENSE",
+   "text": "Copyright (c) rquickjs authors\nRQUICKJS-MIT-FIXTURE\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0",
+      "license": "MIT",
+      "manifest_path": "@REG@/rquickjs-0.14.0/Cargo.toml",
+      "name": "rquickjs",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.14.0"
+     },
+     "path": null
+    }
+   ]
+  },
+  {
+   "first_of_kind": true,
+   "id": "MIT",
+   "name": "MIT",
+   "source_path": null,
+   "text": "MIT License\nCANONICAL-MIT-FIXTURE (no copyright line)\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0",
+      "license": "MIT",
+      "manifest_path": "@REG@/rquickjs-core-0.14.0/Cargo.toml",
+      "name": "rquickjs-core",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.14.0"
+     },
+     "path": null
+    }
+   ]
+  }
+ ],
+ "overview": [
+  {
+   "count": 3,
+   "id": "fixture",
+   "indices": [
+    0,
+    1,
+    2
+   ],
+   "name": "fixture",
+   "text": "QuickJS Javascript Engine\nQUICKJS-MIT-FIXTURE by Fabrice Bellard\n"
+  }
+ ]
+}

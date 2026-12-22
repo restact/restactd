@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone D — authentication & authorization test (ADR-0017, ADR-0026).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir, mints test
@@ -23,13 +24,16 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 SECRET="test-secret-$$-padding-to-32-bytes"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-auth.log"
+run_dir_init auth
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+# A verb reads a principal as a pairwise identifier, not the real subject (ADR-0173 D4): relations, not literals.
+is_pw() { [[ "$2" =~ ^[A-Za-z0-9_-]{43}$ ]] && ok "$1" || bad "$1 — '$2' is not a pairwise identifier"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -52,14 +56,14 @@ mint_claims() { # mint_claims <extra-json> -> HS256 JWT with {sub:"svc",exp,<ext
 
 start_host() {
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 start_host_trusted() { # like start_host, plus a trusted forwarded-identity header (ADR-0026)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -68,7 +72,7 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
   # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_OBJECT_BINDING=strict \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -92,13 +96,13 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -107,15 +111,15 @@ AH=(-H "Authorization: Bearer $ALICE")
 BH=(-H "Authorization: Bearer $BOB")
 
 say "Public verb (exec=public opt-in; born policy is owner-only, ADR-0108)"
-code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=pub:op&exec=public&$WALL"
-code "anonymous invokes public"     200 -X POST --data-binary 'echo hi' "$B/v1/pub:op"
-code "invalid token -> 401"         401 -H "Authorization: Bearer not.a.jwt" -X POST --data-binary 'echo hi' "$B/v1/pub:op"
+code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=pub:op&exec=public&$WALL"
+code "anonymous invokes public"     200 -X POST --data-binary 'echo hi' "$B/act/pub:op"
+code "invalid token -> 401"         401 -H "Authorization: Bearer not.a.jwt" -X POST --data-binary 'echo hi' "$B/act/pub:op"
 
 say "Owner-only verb (execute=owner, owner=alice)"
-code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner&$WALL"
-code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=secret:op&exec=owner&$WALL"
+code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
 
 say "Canonical verb-policy matchers (ADR-0007 / ADR-0032): role:/group: OR-lists"
 EDITOR="$(mint_claims '"roles":["editor"]')"
@@ -124,20 +128,20 @@ VIEWER="$(mint_claims '"roles":["viewer"]')"
 GROUP="$(mint_claims '"groups":["platform"]')"
 EDH=(-H "Authorization: Bearer $EDITOR"); ADH=(-H "Authorization: Bearer $ADMIN")
 VWH=(-H "Authorization: Bearer $VIEWER"); GPH=(-H "Authorization: Bearer $GROUP")
-code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rich:op&$WALL"
+code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rich:op&$WALL"
 # Re-policy execute to an OR-list of role matchers (alice owns write).
 code "PUT policy execute=[role:editor,role:admin] -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":["role:editor","role:admin"]}' "$B/v1/rich:op/policy"
-code "editor invokes -> 200"        200 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "admin invokes -> 200"         200 "${ADH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "viewer (wrong role) -> 403"   403 "${VWH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "owner w/o role -> 403"        403 "${AH[@]}"  -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-body "GET policy shows the list"    "role:editor" "${AH[@]}" -X GET "$B/v1/rich:op/policy"
+  -H 'Content-Type: application/json' --data-binary '{"execute":["role:editor","role:admin"]}' "$B/act/rich:op/policy"
+code "editor invokes -> 200"        200 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "admin invokes -> 200"         200 "${ADH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "viewer (wrong role) -> 403"   403 "${VWH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "owner w/o role -> 403"        403 "${AH[@]}"  -X POST --data-binary 'echo hi' "$B/act/rich:op"
+body "GET policy shows the list"    "role:editor" "${AH[@]}" -X GET "$B/act/rich:op/policy"
 # group: matcher — a group member may invoke.
 code "PUT policy execute=group:platform -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":"group:platform"}' "$B/v1/rich:op/policy"
-code "group member invokes -> 200"  200 "${GPH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "non-member (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+  -H 'Content-Type: application/json' --data-binary '{"execute":"group:platform"}' "$B/act/rich:op/policy"
+code "group member invokes -> 200"  200 "${GPH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "non-member (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
 # MIN-17: the remaining canonical matchers — scope: (space-delimited `scope` claim),
 # claim:<k>=<v> (a scalar claim equals a value), and sub:<id> (a specific subject).
 SCOPED="$(mint_claims '"scope":"verbs:run verbs:read"')"
@@ -145,93 +149,96 @@ TIER="$(mint_claims '"tier":"gold"')"
 SCH=(-H "Authorization: Bearer $SCOPED"); TIH=(-H "Authorization: Bearer $TIER")
 # scope: matcher — a token bearing the OAuth scope may invoke.
 code "PUT policy execute=scope:verbs:run -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":"scope:verbs:run"}' "$B/v1/rich:op/policy"
-code "scoped token invokes -> 200"  200 "${SCH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "no-scope (editor) -> 403"     403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+  -H 'Content-Type: application/json' --data-binary '{"execute":"scope:verbs:run"}' "$B/act/rich:op/policy"
+code "scoped token invokes -> 200"  200 "${SCH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "no-scope (editor) -> 403"     403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
 # claim:<k>=<v> matcher — a scalar claim equals a value.
 code "PUT policy execute=claim:tier=gold -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":"claim:tier=gold"}' "$B/v1/rich:op/policy"
-code "matching claim invokes -> 200" 200 "${TIH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "wrong claim (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+  -H 'Content-Type: application/json' --data-binary '{"execute":"claim:tier=gold"}' "$B/act/rich:op/policy"
+code "matching claim invokes -> 200" 200 "${TIH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "wrong claim (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
 # sub:<id> matcher — a specific subject.
 code "PUT policy execute=sub:bob -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":"sub:bob"}' "$B/v1/rich:op/policy"
-code "bob (sub matches) invokes -> 200" 200 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
-code "alice (wrong sub) -> 403"         403 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+  -H 'Content-Type: application/json' --data-binary '{"execute":"sub:bob"}' "$B/act/rich:op/policy"
+code "bob (sub matches) invokes -> 200" 200 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
+code "alice (wrong sub) -> 403"         403 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/act/rich:op"
 # Strict parse: an unknown matcher or empty list is a 400.
 code "PUT policy bad matcher -> 400" 400 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":["team:x"]}' "$B/v1/rich:op/policy"
+  -H 'Content-Type: application/json' --data-binary '{"execute":["team:x"]}' "$B/act/rich:op/policy"
 code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/v1/rich:op/policy"
+  -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/act/rich:op/policy"
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
-body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
-body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
-body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
-body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/act/modules?verb=who:me&exec=public&$WALL"
+WA="$(curl -gs "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"; WB="$(curl -gs "${BH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
+is_pw "alice sees a pairwise subject" "$WA"
+is_pw "bob sees a pairwise subject" "$WB"
+[ "$WA" != "$WB" ] && ok "alice and bob read different identifiers" || bad "alice and bob read the same identifier '$WA'"
+body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/act/who:me"
+body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/act/who:me"
+body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/act/who:me"
 # identity.groups() (ADR-0027 addendum): the JWT `groups` claim is verb-visible.
-body "group token sees its groups"  "platform"  "${GPH[@]}" -X POST --data-binary 'groups' "$B/v1/who:me"
+body "group token sees its groups"  "platform"  "${GPH[@]}" -X POST --data-binary 'groups' "$B/act/who:me"
 # Forwarded-identity precedence is covered in the trusted-header section below.
 
 say "Management plane: read public, write owner-gated (F-1)"
-code "anonymous GET code (born read owner-only) -> 401" 401 -X GET "$B/v1/secret:op/code"
-code "alice GET code (owner) -> 200" 200 "${AH[@]}" -X GET "$B/v1/secret:op/code"
-code "anonymous PUT code -> 401"    401 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
-code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
-code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
+code "anonymous GET code (born read owner-only) -> 401" 401 -X GET "$B/act/secret:op/code"
+code "alice GET code (owner) -> 200" 200 "${AH[@]}" -X GET "$B/act/secret:op/code"
+code "anonymous PUT code -> 401"    401 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/secret:op/code"
+code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/secret:op/code"
+code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/secret:op/code"
 
 say "Redeploy honors the write ACL (ADR-0060)"
-code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
-code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
+code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
+code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
 code "alice opens write to sub:bob -> 204" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/redeploy:op/policy"
-code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
-body "policy GET still owner alice"  "\"owner\":\"alice\"" "${AH[@]}" -X GET "$B/v1/redeploy:op/policy"
+  --data-binary '{"write":["owner","sub:bob"]}' "$B/act/redeploy:op/policy"
+code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=redeploy:op&$WALL"
+body "policy GET still owner alice"  "\"owner\":\"alice\"" "${AH[@]}" -X GET "$B/act/redeploy:op/policy"
 code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"execute":"public"}' "$B/v1/redeploy:op/policy"
-code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B/v1/redeploy:op/code"
+  --data-binary '{"execute":"public"}' "$B/act/redeploy:op/policy"
+code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B/act/redeploy:op/code"
 
 # PR #71 security review item 12: the draft's MUST-level text for
 # :verb/history and :verb/rollback needs black-box auth coverage, not just
 # in-crate tests — mirroring ADR-0060's own precedent (its "Redeploy honors
 # the write ACL" section immediately above this one).
 say "Verb deployment history and rollback (ADR-0089)"
-code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hist:op&$WALL"
+code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hist:op&$WALL"
 DEMO_SHA="$(shasum -a 256 "$DEMO" | awk '{print $1}')"
 code "alice PUT code v2 (identity-probe) -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/hist:op/code"
-code "anonymous GET history -> 401"        401 -X GET "$B/v1/hist:op/history"
-code "bob GET history (write-gated, no grant) -> 403" 403 "${BH[@]}" -X GET "$B/v1/hist:op/history"
-body "alice GET history names the superseded sha256" "$DEMO_SHA" "${AH[@]}" -X GET "$B/v1/hist:op/history"
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/hist:op/code"
+code "anonymous GET history -> 401"        401 -X GET "$B/act/hist:op/history"
+code "bob GET history (write-gated, no grant) -> 403" 403 "${BH[@]}" -X GET "$B/act/hist:op/history"
+body "alice GET history names the superseded sha256" "$DEMO_SHA" "${AH[@]}" -X GET "$B/act/hist:op/history"
 code "anonymous POST rollback -> 401"      401 -X POST -H 'Content-Type: application/json' \
-  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/act/hist:op/rollback"
 code "bob POST rollback (no write grant) -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/act/hist:op/rollback"
 STALE="$(printf '0%.0s' $(seq 1 64))"
 code "stale echo (not a ring entry) -> 409" 409 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary "{\"sha256\":\"$STALE\"}" "$B/v1/hist:op/rollback"
+  --data-binary "{\"sha256\":\"$STALE\"}" "$B/act/hist:op/rollback"
 code "alice POST rollback (valid echo) -> 204" 204 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
-code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/v1/hist:op/code"
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/act/hist:op/rollback"
+code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/act/hist:op/code"
 
 # Black-box coverage for the new mint endpoint + enforcement gate, mirroring
 # the verb-history section's own precedent immediately above (real host
 # binary + curl, not just in-crate tests).
 say "Path-scoped sub-tokens (ADR-0092)"
 command -v jq >/dev/null 2>&1 || { echo "this section needs jq to parse the mint response"; exit 2; }
-code "alice creates tok/ws1 (default policy: public read)" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/v1/tok/ws1"
-code "alice creates tok/ws2, owner-only read" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/v1/tok/ws2"
+code "alice creates tok/ws1 (default policy: public read)" 201 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/act/tok/ws1"
+code "alice creates tok/ws2, owner-only read" 201 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/act/tok/ws2"
 code "anonymous mint -> 401"        401 -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
+  --data-binary '{"prefix":"tok/ws1"}' "$B/act/tokens/sub"
 code "bob mint for alice's owner-only ws2 -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"prefix":"tok/ws2"}' "$B/v1/tokens/sub"
+  --data-binary '{"prefix":"tok/ws2"}' "$B/act/tokens/sub"
 code "bob mint for a never-created prefix -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"prefix":"tok/never"}' "$B/v1/tokens/sub"
+  --data-binary '{"prefix":"tok/never"}' "$B/act/tokens/sub"
 SUBTOK_JSON="$(curl -gs "${AH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub")"
+  --data-binary '{"prefix":"tok/ws1"}' "$B/act/tokens/sub")"
 SUBTOK="$(printf '%s' "$SUBTOK_JSON" | jq -r '.token')"
 case "$SUBTOK_JSON" in
   *'"read_only":true'*) ok "mint response is read_only:true";;
@@ -239,92 +246,97 @@ case "$SUBTOK_JSON" in
 esac
 [ -n "$SUBTOK" ] && [ "$SUBTOK" != "null" ] && ok "mint returned a token" || bad "no token in $SUBTOK_JSON"
 SH=(-H "Authorization: Bearer $SUBTOK")
-code "sub-token reads in-scope tok/ws1 -> 200"      200 "${SH[@]}" -X GET "$B/v1/tok/ws1"
-code "sub-token reads OUTSIDE its scope -> 403"     403 "${SH[@]}" -X GET "$B/v1/tok/ws2"
+code "sub-token reads in-scope tok/ws1 -> 200"      200 "${SH[@]}" -X GET "$B/act/tok/ws1"
+code "sub-token reads OUTSIDE its scope -> 403"     403 "${SH[@]}" -X GET "$B/act/tok/ws2"
 code "sub-token WRITE, even in-scope -> 403"        403 "${SH[@]}" -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"name":"changed"}' "$B/v1/tok/ws1"
-code "sub-token DELETE, even in-scope -> 403"       403 "${SH[@]}" -X DELETE "$B/v1/tok/ws1"
+  --data-binary '{"name":"changed"}' "$B/act/tok/ws1"
+code "sub-token DELETE, even in-scope -> 403"       403 "${SH[@]}" -X DELETE "$B/act/tok/ws1"
 code "sub-token cannot deploy a verb -> 403"        403 "${SH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=tok/ws1:op&$WALL"
+  "$B/act/modules?verb=tok/ws1:op&$WALL"
 code "sub-token cannot mint a further sub-token -> 403" 403 "${SH[@]}" -X POST -H 'Content-Type: application/json' \
-  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
-code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/v1"
+  --data-binary '{"prefix":"tok/ws1"}' "$B/act/tokens/sub"
+code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/act"
 # The underlying object is untouched by every refused sub-token mutation.
-body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "$B/v1/tok/ws1"
+body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "$B/act/tok/ws1"
 
 # ---- v1 amendment: security fix pass (post-merge adversarial review) ------
 # The findings below close a structural gap: the ORIGINAL enforcement gate
 # checked only HTTP method + object-path prefix, so verb invocation and the
 # management plane (which live BELOW that gate) were never confined at all.
 code "alice deploys tok/ws1:echo as a FUNCTION" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=tok/ws1:echo&kind=function&$WALL"
-code "alice invokes tok/ws1:echo -> 200 (sanity)" 200 "${AH[@]}" -X GET "$B/v1/tok/ws1:echo?input=echo%20hi"
+  "$B/act/modules?verb=tok/ws1:echo&kind=function&$WALL"
+code "alice invokes tok/ws1:echo -> 200 (sanity)" 200 "${AH[@]}" -X GET "$B/act/tok/ws1:echo?input=echo%20hi"
 code "C1: sub-token CANNOT invoke a verb, even in-scope, even GET" 403 "${SH[@]}" -X GET \
-  "$B/v1/tok/ws1:echo?input=echo%20hi"
-code "H3: sub-token cannot read :verb/history, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1:echo/history"
-code "L14: sub-token cannot read :verb/code, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1:echo/code"
-code "L13: sub-token cannot read ?meta=policy, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1?meta=policy"
+  "$B/act/tok/ws1:echo?input=echo%20hi"
+code "H3: sub-token cannot read :verb/history, even in-scope" 403 "${SH[@]}" -X GET "$B/act/tok/ws1:echo/history"
+code "L14: sub-token cannot read :verb/code, even in-scope" 403 "${SH[@]}" -X GET "$B/act/tok/ws1:echo/code"
+code "L13: sub-token cannot read ?meta=policy, even in-scope" 403 "${SH[@]}" -X GET "$B/act/tok/ws1?meta=policy"
 code "sub-token cannot read :verb/policy either, even in-scope" 403 "${SH[@]}" -X GET \
-  "$B/v1/tok/ws1:echo/policy"
-code "L11: sub-token in-scope HEAD -> 200" 200 "${SH[@]}" -X HEAD "$B/v1/tok/ws1"
-code "L11: sub-token out-of-scope HEAD -> 403" 403 "${SH[@]}" -X HEAD "$B/v1/tok/ws2"
-code "ordinary HEAD -> 200" 200 "${AH[@]}" -X HEAD "$B/v1/tok/ws1"
+  "$B/act/tok/ws1:echo/policy"
+code "L11: sub-token in-scope HEAD -> 200" 200 "${SH[@]}" -X HEAD "$B/act/tok/ws1"
+code "L11: sub-token out-of-scope HEAD -> 403" 403 "${SH[@]}" -X HEAD "$B/act/tok/ws2"
+code "ordinary HEAD -> 200" 200 "${AH[@]}" -X HEAD "$B/act/tok/ws1"
 
 # M4: a sibling that merely shares a byte prefix (tok/ws1 vs tok/ws10) must
 # NOT be admitted by a scope minted for tok/ws1 — a plain `starts_with` would
 # leak it.
-code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"name":"ten"}' "$B/v1/tok/ws10"
-code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}" -X GET "$B/v1/tok/ws10"
+code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 201 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"name":"ten"}' "$B/act/tok/ws10"
+code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}" -X GET "$B/act/tok/ws10"
 
 # M7: an ORDINARY bearer whose `aud` claim is a spec-legal ARRAY (RFC 7519
 # §4.1.3) must still authenticate — a scalar-only `aud` type previously 401ed
 # it outright, unrelated to sub-tokens entirely.
 ARRAY_AUD_TOK="$(mint_claims '"aud":["api","other-service"]')"
-code "M7: ordinary bearer with ARRAY aud still authenticates -> 204" 204 \
+code "M7: ordinary bearer with ARRAY aud still authenticates -> 201" 201 \
   -H "Authorization: Bearer $ARRAY_AUD_TOK" -H 'Content-Type: application/json' \
-  -X PUT --data-binary '{"k":"v"}' "$B/v1/arrayaud/1"
+  -X PUT --data-binary '{"k":"v"}' "$B/act/arrayaud/1"
 stop_host
 
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
 start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
-code "alice creates rbstrict/one (strict binding needs the object first)" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/v1/rbstrict/one"
+code "alice creates rbstrict/one (strict binding needs the object first)" 201 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/act/rbstrict/one"
 code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=rbstrict/one:v&kind=action&$WALL"
+  "$B/act/modules?verb=rbstrict/one:v&kind=action&$WALL"
 code "alice PUT code v2 (identity-probe), giving history an entry -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/rbstrict/one:v/code"
 code "alice grants bob an ordinary (non-public) write grant on the verb -> 204" 204 "${AH[@]}" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/rbstrict/one:v/policy"
+  -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/act/rbstrict/one:v/policy"
 # A live-confirmed finding: bob owns neither the
 # object nor the verb, but holds a write grant — rollback must succeed under
 # strict object-binding, not 403 on the ancestor-ownership check.
 code "bob POST rollback (write-granted, non-owner, strict binding) -> 204" 204 "${BH[@]}" -X POST \
-  -H 'Content-Type: application/json' --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/rbstrict/one:v/rollback"
+  -H 'Content-Type: application/json' --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/act/rbstrict/one:v/rollback"
 # The exemption must NOT leak to a real deploy on the same verb/caller.
 code "bob PUT code (write-granted, non-owner, strict binding) still -> 403" 403 "${BH[@]}" -X PUT \
-  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/rbstrict/one:v/code"
 stop_host
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
 start_host || { echo "host did not restart; see $LOG"; exit 2; }
-code "after restart anonymous -> 401" 401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "after restart alice -> 200"     200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "after restart anonymous -> 401" 401 -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "after restart alice -> 200"     200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
 stop_host
 
 say "Trusted forwarded-identity header (ADR-0026, Phase 1): X-Forwarded-User"
 start_host_trusted || { echo "host did not restart with trusted header; see $LOG"; exit 2; }
 FU=(-H "X-Forwarded-User: alice")     # the perimeter proxy forwards the subject
 FUB=(-H "X-Forwarded-User: bob")
-code "forwarded alice (owner) -> 200"        200 "${FU[@]}"  -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "forwarded bob (not owner) -> 403"      403 "${FUB[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "no identity header -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "forwarded alice (owner) -> 200"        200 "${FU[@]}"  -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "forwarded bob (not owner) -> 403"      403 "${FUB[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "no identity header -> 401"             401 -X POST --data-binary 'echo hi' "$B/act/secret:op"
 # Precedence (ADR-0026): the trusted header is consulted before the bearer path,
 # so it wins even when a valid token for a different subject is also presented.
-code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
-code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
+code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/act/secret:op"
 # The forwarded-header principal also flows into the ambient caller identity.
-body "forwarded alice sees subject"          "alice" "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+F1="$(curl -gs "${FU[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
+F2="$(curl -gs "${FU[@]}" "${BH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
+F3="$(curl -gs "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'whoami' "$B/act/who:me")"
+is_pw "forwarded alice sees a pairwise subject" "$F1"
+[ "$F1" = "$F2" ] && ok "the forwarded subject wins over a bearer for another: the same identifier" || bad "forwarded alice + bearer bob read '$F2', not '$F1'"
+[ "$F1" != "$F3" ] && ok "forwarded bob + bearer alice reads another identifier" || bad "forwarded bob + bearer alice read forwarded alice's '$F1'"
 stop_host
 
 # ---- Reserved external subjects (restact#325) -----------------------------------
@@ -333,7 +345,7 @@ stop_host
 # everywhere; a bad value of either variable stops the host at boot. Run in-process
 # and under process isolation.
 start_host_rxs() { # start_host_rxs <extra VAR=val ...>
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -342,24 +354,26 @@ start_host_rxs() { # start_host_rxs <extra VAR=val ...>
 }
 rxs_put() { # rxs_put <path> <curl-args...> -> HTTP status
   local p="$1"; shift
-  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$@" "$B/v1/$p"
+  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$@" "$B/act/$p"
 }
 rxs_block() { # rxs_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
+  # a fresh data dir per block, so each block's first PUT is a create (201), not a replace (204)
+  find "$DATA" -mindepth 1 -delete 2>/dev/null
   say "Reserved external subjects ($lbl): trusted header, prefix agent:"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" "$@" || { echo "host did not start for the reserved-subject block; see $LOG"; exit 2; }
   grep -qE 'reserved.*agent:|agent:.*reserved' "$LOG" && ok "$lbl: boot line states the reserved prefix" || bad "$lbl: no boot line naming the reserved prefix"
-  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 204 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
+  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 201 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
   for v in 'agent:ws:slug' 'repo:o/r:x' 'alice smith'; do
     c="$(rxs_put rxs/refused -H "X-Forwarded-User: $v")"
     [ "$c" = 401 ] && ok "$lbl: header '$v' -> 401" || bad "$lbl: header '$v' wanted 401, got $c"
   done
-  code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/v1/rxs/refused"
+  code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/act/rxs/refused"
   c="$(rxs_put rxs/agent -H "Authorization: Bearer $(mint agent:ws:slug)")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 204, got $c"
-  body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/v1/rxs/agent?meta=provenance"
+  [ "$c" = 201 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 201, got $c"
+  body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/act/rxs/agent?meta=provenance"
   c="$(rxs_put rxs/spaced -H "Authorization: Bearer $(mint 'alice smith')")"
-  [ "$c" = 204 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 201, got $c"
   c="$(rxs_put rxs/ctl -H "Authorization: Bearer $(mint 'al\u0000ice')")"
   [ "$c" = 401 ] && ok "$lbl: HS256 control character -> 401" || bad "$lbl: HS256 NUL subject wanted 401, got $c"
   grep -q 'reserved-prefix' "$LOG" && ok "$lbl: refusal log names the rule class" || bad "$lbl: no refusal log line with the rule class"
@@ -369,7 +383,7 @@ rxs_block() { # rxs_block <label> <extra VAR=val ...>
   say "Reserved external subjects ($lbl): RESTACT_EXTERNAL_SUBJECT_ALLOW=colon"
   start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon "$@" || { echo "host did not start (allow=colon); see $LOG"; exit 2; }
   c="$(rxs_put rxs/repo -H 'X-Forwarded-User: repo:o/r:x')"
-  [ "$c" = 204 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 204, got $c"
+  [ "$c" = 201 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 201, got $c"
   c="$(rxs_put rxs/refused2 -H 'X-Forwarded-User: agent:ws:slug')"
   [ "$c" = 401 ] && ok "$lbl: allow=colon keeps the reserved prefix" || bad "$lbl: allow=colon, agent:ws:slug wanted 401, got $c"
   c="$(rxs_put rxs/refused3 -H 'X-Forwarded-User: alice smith')"
@@ -398,9 +412,9 @@ OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PYR=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 DISC_DATA=
-DISC_BASE="${TMPDIR:-/tmp}/restact-auth-base.$$.json"
+DISC_BASE="$RUN_DIR/auth-base.json"
 disc_data_rm() { [ -n "$DISC_DATA" ] && rm -rf "$DISC_DATA"; DISC_DATA=; }
-disc_cleanup() { disc_data_rm; rm -f "$DISC_BASE"; }
+disc_cleanup() { disc_data_rm; }
 trap 'cleanup; disc_cleanup' EXIT
 
 # The operator base documents alice's private verb and a route nothing ever deploys, with the same
@@ -408,9 +422,9 @@ trap 'cleanup; disc_cleanup' EXIT
 cat >"$DISC_BASE" <<'JSON'
 {"openapi":"3.1.0","info":{"title":"base","version":"1"},
  "paths":{
-  "/v1/dpriv:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
-  "/v1/dnever:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
-  "/v1/dpub:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}}}}
+  "/act/dpriv:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
+  "/act/dnever:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}},
+  "/act/dpub:op":{"post":{"summary":"operator documentation","responses":{"200":{"description":"ok"}}}}}}
 JSON
 
 disc_wait() { # disc_wait -> 0 once the host answers /healthz, 1 if it exits first
@@ -419,13 +433,13 @@ disc_wait() { # disc_wait -> 0 once the host answers /healthz, 1 if it exits fir
 }
 start_host_disc() { # start_host_disc [VAR=val ...] -> an HS256 host on a fresh data dir, the base merged
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" \
-    RESTACT_EXAMPLES=0 RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" \
+    RESTACT_SEED_DIRS= RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 start_host_open() { # a host with no authentication configured
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_SEED_DIRS= ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 
@@ -441,12 +455,12 @@ disc_hides() { local d="$1" r="$2" l; shift 2; l="$(routes "$@")"
   else ok "$d"; fi; }
 oapi_paths() { curl -gs "$@" "$B/openapi.json" | jq -r '(.paths // {}) | keys[]' 2>/dev/null | sort; }
 oapi_lists() { local d="$1" r="$2" l; shift 2; l="$(oapi_paths "$@")"
-  if printf '%s\n' "$l" | grep -qxF "/v1/$r"; then ok "$d"; else bad "$d: /v1/$r not in the openapi paths"; fi; }
+  if printf '%s\n' "$l" | grep -qxF "/act/$r"; then ok "$d"; else bad "$d: /act/$r not in the openapi paths"; fi; }
 oapi_hides() { local d="$1" r="$2" l; shift 2; l="$(oapi_paths "$@")"
   if [ -z "$l" ]; then bad "$d: no openapi paths came back"
-  elif printf '%s\n' "$l" | grep -qxF "/v1/$r"; then bad "$d: /v1/$r leaked into the openapi paths"
+  elif printf '%s\n' "$l" | grep -qxF "/act/$r"; then bad "$d: /act/$r leaked into the openapi paths"
   else ok "$d"; fi; }
-oapi_item() { local r="$1"; shift; curl -gs "$@" "$B/openapi.json" | jq -S -c --arg p "/v1/$r" '.paths[$p] // null' 2>/dev/null; }
+oapi_item() { local r="$1"; shift; curl -gs "$@" "$B/openapi.json" | jq -S -c --arg p "/act/$r" '.paths[$p] // null' 2>/dev/null; }
 headers() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk '{ i=index($0,":"); if (i>0) $0=tolower(substr($0,1,i-1)) substr($0,i); print }'; }
 vary_has() { local d="$1" w="$2" v; shift 2
   v="$(headers "$@" | sed -n 's/^vary: *//p' | tr 'A-Z' 'a-z' | tr -d ' ' | tr '\n' ',')"
@@ -488,15 +502,15 @@ disc_block() { # disc_block <label> [VAR=val ...]
   local BADH=(-H "Authorization: Bearer $BADSIG") EXH=(-H "Authorization: Bearer $EXPIRED")
 
   # Fixtures, all alice's. A verb is born owner-only; each policy below admits one more principal.
-  code "[$lbl] deploy dpub:op (execute public)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpub:op&exec=public&$WALL"
-  code "[$lbl] deploy dpriv:op (born private)"   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
-  code "[$lbl] deploy dexec:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dexec:op&$WALL"
-  code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/v1/dexec:op/policy"
-  code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dread:op&$WALL"
-  code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/v1/dread:op/policy"
-  code "[$lbl] object dr/1 readable by carol"    204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/v1/dr/1"
-  code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dcar:op&$WALL"
-  code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/v1/dcar:op/policy"
+  code "[$lbl] deploy dpub:op (execute public)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&exec=public&$WALL"
+  code "[$lbl] deploy dpriv:op (born private)"   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&$WALL"
+  code "[$lbl] deploy dexec:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dexec:op&$WALL"
+  code "[$lbl] dexec:op executable by dave only" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"sub:dave"}' "$B/act/dexec:op/policy"
+  code "[$lbl] deploy dread:op"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dread:op&$WALL"
+  code "[$lbl] dread:op readable by erin only"   204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"read":"sub:erin"}' "$B/act/dread:op/policy"
+  code "[$lbl] object dr/1 readable by carol"    201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["sub:carol"]}}' "$B/act/dr/1"
+  code "[$lbl] deploy dcar:op"                   201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dcar:op&$WALL"
+  code "[$lbl] dcar:op executable by readers of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"readers:dr/1"}' "$B/act/dcar:op/policy"
 
   say "[$lbl] Discovery lists the verbs the caller may read or invoke (check 1)"
   disc_lists "[$lbl] anonymous sees the public verb"      dpub:op
@@ -513,7 +527,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
   disc_hides "[$lbl] erin does not see dexec:op"          dexec:op "${EH[@]}"
   disc_lists "[$lbl] carol (readers:dr/1) sees dcar:op"   dcar:op "${CH[@]}"
   disc_hides "[$lbl] bob does not see dcar:op"            dcar:op "${BH[@]}"
-  code "[$lbl] alice revokes carol's read of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["owner"]}}' "$B/v1/dr/1"
+  code "[$lbl] alice revokes carol's read of dr/1" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v","$policy":{"read":["owner"]}}' "$B/act/dr/1"
   disc_hides "[$lbl] carol no longer sees dcar:op at the next request" dcar:op "${CH[@]}"
   disc_lists "[$lbl] alice still sees dcar:op"            dcar:op "${AH[@]}"
   # A forwarded identity is a principal like any other (the trusted-header leg).
@@ -524,6 +538,47 @@ disc_block() { # disc_block <label> [VAR=val ...]
   SANON="$(curl -gs "$B/.well-known/restact" | jq -S -c '.service')"; SA="$(curl -gs "${AH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"; SB="$(curl -gs "${BH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"
   if [ -n "$SANON" ] && [ "$SANON" != null ] && [ "$SANON" = "$SA" ] && [ "$SA" = "$SB" ]; then ok "[$lbl] the service object is identical for anonymous, alice and bob"; else bad "[$lbl] the service object differs between callers"; fi
 
+  say "[$lbl] The discovery ownership marker (verb-owned-by-caller)"
+  code "[$lbl] deploy own/{id}:render (alice, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=own/{id}:render&kind=action&exec=public&$WALL"
+  code "[$lbl] bob creates own/b1"                            201 "${BH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/own/b1"
+  code "[$lbl] deploy own/b1:render (bob's shadow, execute public)" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=own/b1:render&kind=action&exec=public&$WALL"
+  local who
+  for who in alice bob anonymous; do
+    local WH=(); case "$who" in alice) WH=("${AH[@]}");; bob) WH=("${BH[@]}");; esac
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.service.features | index("verb-owned-by-caller") != null')" = true ]; then ok "[$lbl] $who: the token is advertised"; else bad "[$lbl] $who: verb-owned-by-caller not advertised"; fi
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '[.verbs[] | select(.ownedByCaller | type != "boolean")] | length')" = 0 ] \
+       && [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.verbs | length > 0')" = true ]; then ok "[$lbl] $who: every entry carries a boolean ownedByCaller"; else bad "[$lbl] $who: an entry lacks a boolean ownedByCaller"; fi
+  done
+  owned_of() { local r="$1"; shift; curl -gs "$@" "$B/.well-known/restact" | jq -r --arg r "$r" '[.verbs[] | select(.route == $r)] | if length == 1 then (.[0].ownedByCaller | tostring) else "entries:\(length)" end'; }
+  owned_is() { local d="$1" want="$2" r="$3" got; shift 3; got="$(owned_of "$r" "$@")"; if [ "$got" = "$want" ]; then ok "$d"; else bad "$d: ownedByCaller for $r is '$got', wanted $want"; fi; }
+  owned_is "[$lbl] alice owns her template"                 true  'own/{id}:render' "${AH[@]}"
+  owned_is "[$lbl] alice does not own bob's shadow"         false 'own/b1:render'   "${AH[@]}"
+  owned_is "[$lbl] bob does not own alice's template"       false 'own/{id}:render' "${BH[@]}"
+  owned_is "[$lbl] bob owns his shadow"                     true  'own/b1:render'   "${BH[@]}"
+  owned_is "[$lbl] anonymous owns neither (template)"       false 'own/{id}:render'
+  owned_is "[$lbl] anonymous owns neither (shadow)"         false 'own/b1:render'
+  owned_is "[$lbl] bob: alice's public verb dpub:op is not his"   false dpub:op "${BH[@]}"
+  owned_is "[$lbl] dave (execute only) does not own dexec:op"      false dexec:op "${DH[@]}"
+  owned_is "[$lbl] erin (read only) does not own dread:op"         false dread:op "${EH[@]}"
+  owned_is "[$lbl] forwarded alice owns dpriv:op"           true  dpriv:op -H "X-Forwarded-User: alice"
+  owned_is "[$lbl] forwarded bob lists dpub:op as not his"  false dpub:op -H "X-Forwarded-User: bob"
+  # The marker is the entry's: meta and openapi never carry it.
+  case "$(curl -gs "${AH[@]}" "$B/act/dpub:op/meta")" in *ownedByCaller*) bad "[$lbl] :verb/meta carries ownedByCaller";; *) ok "[$lbl] :verb/meta does not carry ownedByCaller";; esac
+  case "$(curl -gs "${AH[@]}" "$B/openapi.json")" in *ownedByCaller*) bad "[$lbl] /openapi.json carries ownedByCaller";; *) ok "[$lbl] /openapi.json does not carry ownedByCaller";; esac
+  # A delegated or forged marker cannot be injected through a request: the member is server-computed.
+  owned_is "[$lbl] a request header cannot set the marker" false dpub:op -H "X-Owned-By-Caller: true" "${BH[@]}"
+
+  # The marker needs the owner's own code in place: a write grantee's replacement turns it false, and only
+  # the owner's own deployment turns it back (implicit binding lets the grantee act on this unbound route).
+  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&exec=public&$WALL"
+  code "[$lbl] alice opens write to sub:bob"            204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/act/ownw:op/policy"
+  owned_is "[$lbl] alice owns ownw:op before bob writes" true ownw:op "${AH[@]}"
+  code "[$lbl] bob PUT code on ownw:op (write grantee)" 204 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/ownw:op/code"
+  owned_is "[$lbl] alice reads false after bob replaced the code" false ownw:op "${AH[@]}"
+  owned_is "[$lbl] bob does not own it either"            false ownw:op "${BH[@]}"
+  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ownw:op&$WALL"
+  owned_is "[$lbl] alice reads true after her own redeploy" true ownw:op "${AH[@]}"
+
   say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
   code "[$lbl] discovery, bad signature -> 401"  401 "${BADH[@]}" "$B/.well-known/restact"
   code "[$lbl] discovery, expired token -> 401"  401 "${EXH[@]}"  "$B/.well-known/restact"
@@ -532,7 +587,7 @@ disc_block() { # disc_block <label> [VAR=val ...]
 
   say "[$lbl] A path-scoped sub-token reaches no verb route (check 1)"
   local ST SUB
-  ST="$(curl -gs "${AH[@]}" -X POST -H 'Content-Type: application/json' --data-binary '{"prefix":"dr/1"}' "$B/v1/tokens/sub" | jq -r '.token')"
+  ST="$(curl -gs "${AH[@]}" -X POST -H 'Content-Type: application/json' --data-binary '{"prefix":"dr/1"}' "$B/act/tokens/sub" | jq -r '.token')"
   SUB=(-H "Authorization: Bearer $ST")
   if [ "$(curl -gs "${SUB[@]}" "$B/.well-known/restact" | jq -c '.verbs')" = '[]' ]; then ok "[$lbl] a sub-token's discovery has verbs: []"; else bad "[$lbl] a sub-token's discovery lists verbs"; fi
   if [ "$(curl -gs "${SUB[@]}" "$B/.well-known/restact" | jq -S -c '.service')" = "$SANON" ]; then ok "[$lbl] and the full service object"; else bad "[$lbl] a sub-token's service object differs"; fi
@@ -576,12 +631,12 @@ disc_block() { # disc_block <label> [VAR=val ...]
   cc_has   "[$lbl] openapi alice's 304 is private" private yes "${AH[@]}" -H "If-None-Match: $TA" "$B/openapi.json"
 
   say "[$lbl] A verb's shape lists the verbs its frame principal may see (check 7)"
-  local SHP="$B/v1/shp/1"
-  code "[$lbl] alice creates shp/1"       204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
-  code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
-  code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
-  code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"
-  code "[$lbl] deploy shp/{id}:secv (born private)"          201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=shp/{id}:secv&kind=action&$WALL"
+  local SHP="$B/act/shp/1"
+  code "[$lbl] alice creates shp/1"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$SHP"
+  code "[$lbl] deploy shp/{id}:probe (Wasm, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=shp/{id}:probe&kind=action&exec=public&$WALL"
+  code "[$lbl] deploy shp/{id}:oprobe (Wasm, runs as owner)" 201 "${AH[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=shp/{id}:oprobe&kind=action&exec=public&runs_as=owner&$WALL"
+  code "[$lbl] deploy shp/{id}:pubv (execute public)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=shp/{id}:pubv&kind=action&exec=public&$WALL"
+  code "[$lbl] deploy shp/{id}:secv (born private)"          201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=shp/{id}:secv&kind=action&$WALL"
   shape_cell "[$lbl] wasm: bob's shape lists the public verb"     wasm in  pubv "${BH[@]}" -X POST --data-binary shape "$SHP:probe"
   shape_cell "[$lbl] wasm: bob's shape omits alice's private verb" wasm out secv "${BH[@]}" -X POST --data-binary shape "$SHP:probe"
   shape_cell "[$lbl] wasm: alice's shape lists her private verb"   wasm in  secv "${AH[@]}" -X POST --data-binary shape "$SHP:probe"
@@ -589,14 +644,14 @@ disc_block() { # disc_block <label> [VAR=val ...]
   shape_cell "[$lbl] wasm: shape-at omits the verb for bob too"    wasm out secv "${BH[@]}" -X POST --data-binary "shapeat shp/1" "$SHP:probe"
 
   if [ -f "$JSR" ]; then
-    code "[$lbl] deploy shp/{id}:jsprobe (JS)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.shape().verbs); }' "$B/v1/modules?verb=shp/{id}:jsprobe&kind=action&exec=public&lang=text/javascript&$WALL"
+    code "[$lbl] deploy shp/{id}:jsprobe (JS)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return JSON.stringify(obj.shape().verbs); }' "$B/act/modules?verb=shp/{id}:jsprobe&kind=action&exec=public&lang=text/javascript&$WALL"
     shape_cell "[$lbl] js: bob's shape lists the public verb"      js in  pubv "${BH[@]}" -X POST --data-binary x "$SHP:jsprobe"
     shape_cell "[$lbl] js: bob's shape omits alice's private verb" js out secv "${BH[@]}" -X POST --data-binary x "$SHP:jsprobe"
     shape_cell "[$lbl] js: alice's shape lists her private verb"   js in  secv "${AH[@]}" -X POST --data-binary x "$SHP:jsprobe"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$lbl] JS runner missing ($JSR) but RESTACT_REQUIRE_JS=1: build it with scripts/build-js-runner.sh"
   else say "[$lbl] skip: JS runner not built ($JSR)"; fi
   if [ -f "$PYR" ]; then
-    code "[$lbl] deploy shp/{id}:pyprobe (Python)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$B/v1/modules?verb=shp/{id}:pyprobe&kind=action&exec=public&lang=text/x-python&$WALL"
+    code "[$lbl] deploy shp/{id}:pyprobe (Python)" 201 "${AH[@]}" -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$B/act/modules?verb=shp/{id}:pyprobe&kind=action&exec=public&lang=text/x-python&$WALL"
     shape_cell "[$lbl] py: bob's shape lists the public verb"      py in  pubv "${BH[@]}" -X POST --data-binary x "$SHP:pyprobe"
     shape_cell "[$lbl] py: bob's shape omits alice's private verb" py out secv "${BH[@]}" -X POST --data-binary x "$SHP:pyprobe"
     shape_cell "[$lbl] py: alice's shape lists her private verb"   py in  secv "${AH[@]}" -X POST --data-binary x "$SHP:pyprobe"
@@ -609,12 +664,114 @@ disc_block "process isolation" RESTACT_ISOLATION=process
 
 say "Policy-filtered discovery on an anonymous-open host lists every verb (check 1)"
 start_host_open || { echo "open host did not start; see $LOG"; exit 2; }
-code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpub:op&exec=public&$WALL"
-code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
+code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpub:op&exec=public&$WALL"
+code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=dpriv:op&$WALL"
 disc_lists "open: anonymous sees the public verb"  dpub:op
 disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
+if [ "$(curl -gs "$B/.well-known/restact" | jq -r '[.verbs[] | .ownedByCaller] | (length > 0) and all(. == false)')" = true ]; then ok "open: the anonymous principal reads ownedByCaller false even on the verbs it deployed"; else bad "open: ownedByCaller is not false on every entry for the anonymous principal"; fi
 oapi_lists "open: openapi lists the born-private verb" dpriv:op
 stop_host; disc_data_rm
+
+# ---- anonymous callers and async operations (#980) ------------------------
+# With auth configured every anonymous caller shares one owner namespace, so an anonymous
+# async operation would be listable/pollable/cancellable by all of them. Rules: anonymous
+# `Prefer: respond-async` is ignored (sync 200, no Location, no operation); anonymous
+# GET /operations is empty; anonymous GET /operations/{id} is 404; anonymous DELETE is 401
+# before the id is looked up. An authenticated caller's flow and an auth-less host are unchanged.
+start_host_env() { # start_host_env <VAR=val ...> -- HS256 host, implicit binding
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" \
+    ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
+  return 1
+}
+anonops_block() { # anonops_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  say "Anonymous callers and async operations, auth configured ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] alice deploys anonops:run (public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&exec=public&$WALL"
+  # Rule 1: anonymous respond-async runs synchronously. Capture status, Location and body.
+  local hdr; hdr="$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run" | tr -d '\r')"
+  case "$(printf '%s' "$hdr" | head -1)" in *" 200"*) ok "[$lbl] anonymous respond-async runs sync (200)";; *) bad "[$lbl] anonymous respond-async wanted 200, got: $(printf '%s' "$hdr" | head -1)";; esac
+  printf '%s' "$hdr" | grep -qi '^location:' && bad "[$lbl] anonymous respond-async returned a Location" || ok "[$lbl] anonymous respond-async has no Location"
+  body "[$lbl] anonymous respond-async body is the sync result" 'hi' -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run"
+  # Rule 2: nothing anonymous exists to list.
+  local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
+  # alice's real operation is the realistic leak target.
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)"
+  [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
+  code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
+  body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"
+  l="$(curl -gs "$B/operations" | tr -d ' \n')"
+  [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous list stays empty beside alice's op" || bad "[$lbl] anonymous list leaked: '$l'"
+  # Rule 3: anonymous GET is 404 (real and made-up id).
+  code "[$lbl] anonymous GET of alice's op id -> 404" 404 "$B/operations/$opid"
+  code "[$lbl] anonymous GET of a made-up id -> 404" 404 "$B/operations/op-9999-nope"
+  # Rule 4: anonymous DELETE is 401 for a real and a made-up id alike, and cancels nothing.
+  code "[$lbl] anonymous DELETE of alice's op id -> 401" 401 -X DELETE "$B/operations/$opid"
+  code "[$lbl] anonymous DELETE of a made-up id -> 401" 401 -X DELETE "$B/operations/op-9999-nope"
+  code "[$lbl] alice's op survives the anonymous DELETE" 200 "${AH[@]}" "$B/operations/$opid"
+  code "[$lbl] bob cannot cancel alice's op (owner scope)" 404 "${BH[@]}" -X DELETE "$B/operations/$opid"
+  code "[$lbl] alice cancels her own op" 200 "${AH[@]}" -X DELETE "$B/operations/$opid"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "Anonymous respond-async on a host with NO auth stays accepted ($lbl)"
+  local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
+  env RESTACT_DATA_DIR="$OPEN" RESTACT_SEED_DIRS= "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local up=0
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
+  [ "$up" = 1 ] || { echo "open host did not start for the anonymous-operations block; see $LOG"; exit 2; }
+  code "[$lbl] open: deploy anonops:run" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=anonops:run&exec=public&$WALL"
+  code "[$lbl] open: anonymous respond-async -> 202" 202 -X POST -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/act/anonops:run"
+  stop_host; rm -rf "$OPEN"
+}
+anonops_block "in-process"
+anonops_block "process isolation" RESTACT_ISOLATION=process
+
+# An HS256 token must carry `exp`, and its remaining lifetime is capped by
+# RESTACT_JWT_MAX_TTL_SECS (default 7 days, `off` lifts the cap but never the `exp` requirement).
+mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <exp> omits the claim
+  local sub="$1" exp="$2" h p sig
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\"${exp:+,\"exp\":$exp}}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+exp_block() { # exp_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  local now week good over none
+  now=$(date +%s); week=604800  # wallclock-ok: a token exp is built from the wall clock
+  good="$(mint_exp expalice $((now + week)))"
+  over="$(mint_exp expalice $((now + week + 3600)))"
+  none="$(mint_exp expalice '')"
+  unset RESTACT_JWT_MAX_TTL_SECS  # the first host must see the default, whatever the caller exported
+  say "HS256 exp is required and the lifetime is capped ($lbl)"
+  start_host_env "$@" || { echo "host did not start for the exp block; see $LOG"; exit 2; }
+  code "[$lbl] a token with exp = now + 7d writes" 201 -X PUT -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"v":1}' "$B/act/expblock/doc"
+  code "[$lbl] a token with exp = now + 7d reads" 200 -H "Authorization: Bearer $good" "$B/act/expblock/doc"
+  code "[$lbl] a token with no exp is refused" 401 -H "Authorization: Bearer $none" "$B/act/expblock/doc"
+  body "[$lbl] the exp-less refusal names the reason" "missing exp" -H "Authorization: Bearer $none" "$B/act/expblock/doc"
+  code "[$lbl] a token over the 7d default cap is refused" 401 -H "Authorization: Bearer $over" "$B/act/expblock/doc"
+  body "[$lbl] the over-cap refusal names the reason" "lifetime" -H "Authorization: Bearer $over" "$B/act/expblock/doc"
+  code "[$lbl] an exp-less token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $none" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/act/tokens/sub"
+  code "[$lbl] an over-cap token cannot mint a sub-token" 401 -X POST -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/act/tokens/sub"
+  body "[$lbl] a within-cap token mints a sub-token (control)" "token" -X POST -H "Authorization: Bearer $good" -H 'Content-Type: application/json' -d '{"prefix":"expblock"}' "$B/act/tokens/sub"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+
+  say "RESTACT_JWT_MAX_TTL_SECS=off lifts the cap, not the exp requirement ($lbl)"
+  start_host_env RESTACT_JWT_MAX_TTL_SECS=off "$@" || { echo "host did not start for the exp block with the cap off; see $LOG"; exit 2; }
+  code "[$lbl] cap off: an over-cap token writes" 201 -X PUT -H "Authorization: Bearer $over" -H 'Content-Type: application/json' -d '{"v":1}' "$B/act/expblock/doc"
+  code "[$lbl] cap off: a far-future exp reads" 200 -H "Authorization: Bearer $(mint_exp expalice 9999999999)" "$B/act/expblock/doc"
+  code "[$lbl] cap off: a token with no exp is still refused" 401 -H "Authorization: Bearer $none" "$B/act/expblock/doc"
+  stop_host
+  rm -rf "${DATA:?}"/* 2>/dev/null
+}
+exp_block "in-process"
+exp_block "process isolation" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

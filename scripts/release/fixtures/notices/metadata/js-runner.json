@@ -1,0 +1,105 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/examples/js-runner#js-runner@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/examples/js-runner/Cargo.toml",
+   "name": "js-runner",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0",
+   "license": "MIT",
+   "manifest_path": "@ROOT@/examples/js-runner/quickjs/rquickjs-sys/Cargo.toml",
+   "name": "rquickjs-sys",
+   "source": null,
+   "version": "0.14.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/rquickjs-0.14.0/Cargo.toml",
+   "name": "rquickjs",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.14.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0",
+   "license": "MIT",
+   "manifest_path": "@REG@/rquickjs-core-0.14.0/Cargo.toml",
+   "name": "rquickjs-core",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "0.14.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0",
+     "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0",
+     "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "rquickjs-sys",
+      "pkg": "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "rquickjs",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "rquickjs-core",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/js-runner#js-runner@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/js-runner/quickjs/rquickjs-sys#0.14.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs@0.14.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#rquickjs-core@0.14.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/examples/js-runner#js-runner@0.1.0"
+ ]
+}

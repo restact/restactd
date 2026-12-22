@@ -110,8 +110,9 @@ is repository tooling and informative documentation.
   telemetry (24 references), wasm_exec to preconditions (24) and management to wasm_exec (17).
 - A lexical scanner misses references in macro-generated code, `#[path]` modules, `include!` and
   non-test `cfg` items. The diagram can understate a dependency hidden that way.
-- `check-c4` runs only in the non-required docs-site job, so a host change can leave the DSL stale
-  until the next regeneration.
+- `check-c4` runs as a static gate in `make ci` and CI's required `static` job, as well as in the
+  docs-site job, so a host change that moves an arrow regenerates the DSL in the same pull request.
+  *Amended 2026-11-04 (Chris Byrd): check-c4 also runs in make ci (restact#700).*
 - A pull request can shape code to bend the diagram. The diagram is informative and the code is
   reviewed, so nothing is gained beyond a misleading picture.
 

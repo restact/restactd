@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+x="$(
+  echo start
+  sleep 1 & # OFFENSE
+  echo hi
+)"

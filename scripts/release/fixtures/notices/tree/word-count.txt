@@ -1,0 +1,3 @@
+fx-word-count v0.1.0 (@ROOT@/examples/word-count)
+bitflags v2.5.0 (proc-macro)
+bitflags v2.5.0 (proc-macro) (*)

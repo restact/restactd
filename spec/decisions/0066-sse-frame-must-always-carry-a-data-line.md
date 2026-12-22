@@ -41,7 +41,7 @@ explicit `event.publish` capability with an empty string hits the defect.
 
 `event_to_sse` (and `event_to_sse_no_id`, ADR-0083, which renders frames with the same
 substitution) MUST guarantee a `data:` line on every frame it emits. The capability's `data`
-argument is an **opaque payload** (§Publishing events) the host carries through unchanged, which
+argument is an **opaque payload** (Events draft §Publishing events) the host carries through unchanged, which
 rules out unifying explicit publishes with the auto-publish envelope.
 
 - **Non-empty `data`**: unchanged, byte-for-byte.
@@ -73,7 +73,7 @@ this; the "MUST" here is a reference-host rule until the draft says so.
   byte-identical to before; empty explicit publishes now arrive as `data: {}`. `gap` events (always
   carrying `n`) are unaffected.
 - Pinned by `event_to_sse_frame_tests::empty_data_publish_still_carries_a_data_line` in
-  `host/src/lib.rs`, which renders through axum's real `Sse` body encoder rather than asserting on
+  `host/src/sse.rs`, which renders through axum's real `Sse` body encoder rather than asserting on
   the builder.
 
 ## Channel reach
@@ -87,4 +87,4 @@ A consumer that reads empty-payload frames literally would now see `{}`; none is
 
 ## References
 
-ADR-0039, ADR-0059, ADR-0083; draft §Publishing events; WHATWG HTML §Server-sent events.
+ADR-0039, ADR-0059, ADR-0083; Events draft §Publishing events; WHATWG HTML §Server-sent events.

@@ -4,7 +4,8 @@
 #   image-structure.sh --release IMAGE
 #       the release image holds no /app, site, docs, spec or examples; /usr/local/share/restactd/runners
 #       holds exactly js_runner.wasm, py_runner.wasm and SHA256SUMS; the binary and the runners are
-#       root-owned and not writable by the runtime user; the OCI source, version and revision labels exist.
+#       root-owned and not writable by the runtime user; /usr/local/share/restactd/types holds the four editor
+#       type files under the same rules; the OCI source, version and revision labels exist.
 #   image-boot-smoke.sh --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE
 #       adds to the dev smoke: `restactd --version` carries version V, commit C (its first 12 hex, never
 #       -dirty), features=none (slim) or openbao,otel,postgres (full) and the two runner hashes; the boot
@@ -52,16 +53,18 @@ REV=0123456789abcdef0123456789abcdef01234567
 # mk_img NAME MUTATION : builds $TAGP:NAME and records it for removal.
 mk_img() {
   local name="$1" mut="$2" c="$TMP/ctx-$1" tag="$TAGP-$1"
-  mkdir -p "$c/runners" "$c/data" "$c/app" "$c/site"
+  mkdir -p "$c/runners" "$c/data" "$c/app" "$c/site" "$c/types/js" "$c/types/python"
+  printf 'dts\n' > "$c/types/js/restact.d.ts"; printf 'web dts\n' > "$c/types/js/restact-web.d.ts"; printf 'pyi\n' > "$c/types/python/restact.pyi"; printf 'builtins\n' > "$c/types/python/__builtins__.pyi"
+  chmod 0644 "$c/types/js/"* "$c/types/python/"*
   printf 'fake-restactd\n' > "$c/restactd"; chmod 0755 "$c/restactd"
   printf 'js\n' > "$c/runners/js_runner.wasm"; printf 'py\n' > "$c/runners/py_runner.wasm"
   printf 'sums\n' > "$c/runners/SHA256SUMS"; chmod 0644 "$c/runners/"*
   printf 'ca\n' > "$c/ca.crt"; : > "$c/data/.keep"; printf 'x\n' > "$c/app/x.txt"; printf 'x\n' > "$c/site/index.html"
-  local bin_chown="" run_chown="" extra="" lbl_src="org.opencontainers.image.source=https://github.com/stackumi/restactd" rev="$REV"
+  local bin_chown="" run_chown="" types_chown="" extra="" lbl_src="org.opencontainers.image.source=https://github.com/restact/restactd" rev="$REV"
   case "$mut" in
     good) ;;
     has-app) extra='COPY app/ /app/' ;;
-    site-dir) extra='COPY site/ /site/' ;;
+    site-dir) extra='COPY site/ /site/' ;;   # negative check: the host ships no site tree (ADR-0194), and a release image must not carry one
     extra-runner) printf 'z\n' > "$c/runners/extra.wasm"; chmod 0644 "$c/runners/extra.wasm" ;;
     no-sums) rm "$c/runners/SHA256SUMS" ;;
     no-py) rm "$c/runners/py_runner.wasm" ;;
@@ -69,6 +72,8 @@ mk_img() {
     bin-owned) bin_chown='--chown=65532:65532' ;;
     runner-writable) chmod 0666 "$c/runners/js_runner.wasm" ;;
     runners-dir-0644) run_chown='--chmod=0644' ;;   # COPY --chmod also sets the mode of the directories it creates
+    no-stub) rm "$c/types/python/restact.pyi" ;;
+    types-dir-0700) types_chown='--chmod=0700' ;;   # the directories COPY creates take the mode too, so the runtime user cannot enter them
     no-source) lbl_src="x.test/none=1" ;;
     bad-revision) rev=main ;;
     *) echo "mk_img: unknown mutation $mut" >&2; return 2 ;;
@@ -77,6 +82,7 @@ mk_img() {
 FROM scratch
 COPY $bin_chown restactd /usr/local/bin/restactd
 COPY $run_chown runners/ /usr/local/share/restactd/runners/
+COPY $types_chown types/ /usr/local/share/restactd/types/
 COPY ca.crt /etc/ssl/certs/ca-certificates.crt
 COPY --chown=65532:65532 data/ /data/
 $extra
@@ -119,6 +125,8 @@ struct_bad bin-owned      'root|owner|writable'       "release mode rejects a re
 struct_bad runners-dir-0644 'directory /usr/local/share/restactd/runners' "release mode rejects a runners directory the runtime user cannot enter (mode 0644)"
 struct_bad runners-owned  'directory /usr/local/share/restactd/runners must be root-owned' "release mode rejects a runners DIRECTORY owned by the runtime user (named as the directory, not only its files)"
 struct_bad runner-writable 'writable|mode|permission' "release mode rejects a world-writable runner"
+struct_bad no-stub        'restact\.pyi'             "release mode rejects an image that lacks an editor type file"
+struct_bad types-dir-0700 'directory /usr/local/share/restactd/types is not readable' "release mode rejects a types directory the runtime user cannot enter (mode 0700)"
 struct_bad no-source      'source'                    "release mode rejects an image with no source label"
 struct_bad bad-revision   'revision'                  "release mode rejects a revision label that is not a commit hash"
 # Usage: no image.
@@ -194,6 +202,10 @@ smoke_bad "a wrong py-runner hash is reported"          'py-runner|py runner' sl
 smoke_bad "a missing py-runner token is reported"       'py-runner|py runner' slim "restactd $VER commit=$C12 target=x86_64-unknown-linux-gnu profile=release features=none js-runner=$JS" "${REL_SLIM[@]}"
 smoke_bad "a slim image that reports postgres features is reported" 'features' slim "$FULL_V" "${REL_SLIM[@]}"
 smoke_bad "a full image that reports no features is reported"       'features' full "$SLIM_V" "${REL_FULL[@]}"
+
+# -- the published run line: no secret, only the flag that lets the host bind --------------------------------
+smoke_bad "a published run line the host refuses (no secret, no auth) is reported" 'published' slim "$SLIM_V" "${REL_SLIM[@]}" FAKE_REFUSE_UNAUTH=1
+smoke_bad "a published run line whose JavaScript tier is off is reported" 'published' slim "$SLIM_V" "${REL_SLIM[@]}" FAKE_TIERS=py
 
 # -- release mode: layout and tiers -------------------------------------------------------------------
 smoke_bad "a checkout-layout boot is reported (the image must run in installed mode)" 'layout' slim "$SLIM_V" FAKE_LAYOUT=checkout FAKE_DOCS=0 FAKE_DB=refuse

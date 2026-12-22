@@ -7,7 +7,7 @@ summary: >-
 ---
 # ADR-0068 — UI catalog v0.7: multi-kind views, relations, and embeds (`board` + `calendar` + `viewEmbed`, relation editing)
 
-Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md);
+Normative rules live in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md);
 this record keeps the design choices. `viewEmbed` was later amended by ADR-0069 (block `move`/
 `remove` facets) and ADR-0078 (embed chrome); see the registry for the current node entry.
 

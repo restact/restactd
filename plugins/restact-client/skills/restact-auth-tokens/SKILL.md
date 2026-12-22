@@ -17,7 +17,9 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > `mcp__restact__get_policy` (an object's policy, `raw: true` for the stored
 > one; needs the host's `object-policy-read` feature) and
 > `mcp__restact__get_provenance` (who last changed an object and when, with the
-> delegated `actor` when a session acted on someone's behalf); `set_verb_policy`
+> delegated `actor` when a session acted on someone's behalf) and
+> `mcp__restact__get_access` (what the caller itself may do with an object; needs
+> `object-access-read`); `set_verb_policy`
 > changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
@@ -25,10 +27,15 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 > deployment config and is NOT in discovery — probe for it
 > (`references/auth-modes.md`).
 
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
+
 > **Then read the OpenAPI document, before any manual probing.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource) — a verb's
-> `x-restact-verb` descriptor there may declare `requiresFeatures` or a policy
-> shape the discovery listing doesn't spell out. Auth *mode* itself still isn't
+> `x-restact-verb` descriptor there may carry a policy shape the discovery
+> listing doesn't spell out. Auth *mode* itself still isn't
 > in either document; keep probing per `references/auth-modes.md`.
 
 ## When you need a token
@@ -40,20 +47,29 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
   `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
 - Pass tokens as `Authorization: Bearer <jwt>`. The `restact` CLI reads the token from
   the `RESTACT_TOKEN` env var (never from an argument).
+- The recommended setup for an agent is a grant, which gives it less authority than the user. The user
+  creates it in their own terminal with `restact grant create AGENT` (read-only unless `--write`); the agent never
+  runs `restact grant` commands. A shell confined away from `~/.config/restact` cannot run `--context AGENT` commands,
+  so the agent works through the bridge's tools: `restact --context AGENT mcp`, or the bundled bridge launched with
+  `RESTACT_CONTEXT=AGENT`. The bridge exchanges the grant for a 15-minute token itself. `RESTACT_TOKEN` or
+  `RESTACT_MCP_BEARER` on a grant context is refused. A `403` `delegation-bound` on a deploy or a write means the
+  grant is read-only: ask the user to run `restact grant set AGENT --write`. The grant narrows the agent only if its
+  shell cannot read the user's own token (`~/.config/restact`); the harness settings that block that read are in
+  [Keep your own token away from the agent](https://github.com/restact/restactd/blob/main/docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent).
 
 ## Minting an HS256 token (dev / self-hosted servers)
 
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
 `restactd token mint` reads it from that environment variable (never from an
 argument) and prints the token alone. It ships with the `restactd` host; install
-it with `cargo install --git https://github.com/stackumi/restactd restactd`.
+it with `cargo install --locked --rev efeb6a871acc9c0c8c0b7218d3e29370553ae6bf --git https://github.com/restact/restactd restactd`.
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+export RESTACT_JWT_SECRET="<the host's secret>"   # the same value the host runs with; `openssl rand -base64 48` makes one
 restactd token mint --sub alice                       # plain user
 restactd token mint --sub wizard --role admin         # role:admin
 restactd token mint --sub b1 --group builders --scope write:docs \
-    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 30d)
+    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 7d unless the server raises it)
 export RESTACT_TOKEN="$(restactd token mint --sub alice)"   # the restact CLI sends it to a server you chose (RESTACT_URL, --url or a context), never to the built-in 127.0.0.1:8080
 ```
 
@@ -80,16 +96,16 @@ mode a server runs.
    proxy header. Re-mint; verify you're talking to the right server.
 3. **`403` with your token** → authenticated but denied by policy: you're not
    the `owner`, or lack the role/group/scope the matcher demands. Inspect
-   `GET /v1/<obj>:<verb>/policy` (shows the owner), or
-   `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
+   `GET /act/<obj>:<verb>/policy` (shows the owner), or
+   `GET /act/<obj>?meta=policy` for object data. Fix by using the owning
    identity, or having the owner widen the policy.
-4. `403` with `restact_code: disallowed-import` or an undeclared-call message
+4. `403` with `restact_code: disallowed-import` or `not-declared` (an undeclared call)
    is not an auth problem — see the `restact-publish-verbs` skill.
 
 ## Setting policies
 
-Verb: `PUT /v1/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
-Object data: `PUT /v1/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
+Verb: `PUT /act/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
+Object data: `PUT /act/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
 Full semantics, defaults, `prop:` matchers, and `runs_as=owner` implications:
 `references/policy-matchers.md`.
 

@@ -13,15 +13,22 @@ pub mod discovery;
 pub mod exit;
 pub mod history;
 pub mod host;
+pub mod http_verb;
 pub mod output;
 pub mod problem;
 pub mod route;
 pub mod sse;
+pub mod warning;
 
 /// The `restact` command line's config, credentials and target resolution.
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod config;
+
+/// Grant contexts: a delegated grant, its secret store and the exchange for short-lived tokens.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod grant;
 
 /// A request-capturing mock host for tests, behind the `testing` feature.
 #[cfg(feature = "testing")]

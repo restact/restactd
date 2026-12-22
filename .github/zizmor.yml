@@ -7,7 +7,6 @@ rules:
     config:
       days: 3
   # The suggested `$/` form is not valid for actionlint 1.7.12, which rejects it, so the local-action
-  # references stay `./`. They resolve against the workspace after scripts/ci/workdir.sh swaps it in,
-  # and that script checks the tree equals the PR commit before any job uses it.
+  # references stay `./`. They resolve against the checked-out workspace.
   self-repository:
     disable: true

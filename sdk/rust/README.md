@@ -1,13 +1,13 @@
 # restact-sdk
 
-Write [REST:ACT](https://github.com/stackumi/restactd) verbs in Rust. A verb is a `wasm32-wasip2`
+Write [REST:ACT](https://github.com/restact/restactd) verbs in Rust. A verb is a `wasm32-wasip2`
 component that a REST:ACT host runs sandboxed, metered and confined to the capabilities it declares.
 This crate gives you a `Verb` trait, plain-function wrappers for the host capabilities, and one macro
 that exports the component entry point.
 
 ```toml
 [dependencies]
-restact-sdk = "0.1"
+restact-sdk = "0.1.0-rc.1"
 
 [lib]
 crate-type = ["cdylib"]
@@ -35,13 +35,13 @@ Build it with the `wasm32-wasip2` target and upload the component to a host:
 rustup target add wasm32-wasip2
 cargo build --release --target wasm32-wasip2
 curl -X POST --data-binary @target/wasm32-wasip2/release/word_count.wasm \
-  'http://127.0.0.1:8080/v1/modules?verb=docs:wordCount&kind=function'
-curl 'http://127.0.0.1:8080/v1/docs:wordCount?input=alpha%20beta%20gamma'
+  'http://127.0.0.1:8080/act/modules?verb=docs:wordCount&kind=function'
+curl 'http://127.0.0.1:8080/act/docs:wordCount?input=alpha%20beta%20gamma'
 ```
 
 ## Choosing the capabilities
 
-A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it.
+A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it. With `http` the world can be wider than the features; the component's imports are the manifest, and the host derives and grant-gates from them.
 
 | features | reachable host capabilities |
 |---|---|
@@ -51,11 +51,14 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `compose,object` | all of the above |
 | `event` (implies `object`) | `log`, `object`, `identity`, `event` (publish to a topic) |
 | `compose,event` | everything |
+| `http` (with any of the above) | adds `request` and `response`, the verb's HTTP request and response; the world is the smallest HTTP world that includes the rest |
+
+With `http`, `restact_sdk::http` wraps `request::{method, header}` and `response::{set_status, set_header, set_content_type}`. The verb must be deployed with `http=true` on a host that advertises `verb-http-handler`; the host validates every setter.
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
-`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and the paginated `query`), and
+`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at`, `set_subject`, `set_subject_at` and the paginated `query`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
-`groups`, `claim`). `invoker` and `actor` are reachable raw under
+`groups`, `claim`, `subject_kind`). By default `subject` is an opaque pairwise identifier and `claim` returns none except operator-listed names ([ADR-0173](../../spec/decisions/0173-pairwise-caller-identity.md)); `set_subject` stores the real subject. `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.
 
 `get`, `set`, `get_at`, `set_at`, `set_at_if` and `query` rows carry an `object::PropertyValue` (`Text(String)` for a
@@ -69,10 +72,10 @@ from its actual imports and still grant-gates `compose`, `object` and `event`.
 
 ## More
 
-- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk).
-- Authoring guide: [authoring verbs](https://github.com/stackumi/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/stackumi/restactd/blob/main/docs/guides/rust.md).
+- Examples: [`word-count-sdk`](https://github.com/restact/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/restact/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/restact/restactd/tree/main/examples/obj-probe-sdk) (with [`obj-probe-wscope-sdk`](https://github.com/restact/restactd/tree/main/examples/obj-probe-wscope-sdk), its `object`-only subset), and [`http-sdk`](https://github.com/restact/restactd/tree/main/examples/http-sdk) for the `http` feature.
+- Authoring guide: [authoring verbs](https://github.com/restact/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/restact/restactd/blob/main/docs/guides/rust.md).
 - The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](https://github.com/stackumi/restactd/blob/main/LICENSE).
+Licensed under the [Apache License, Version 2.0](https://github.com/restact/restactd/blob/main/LICENSE).

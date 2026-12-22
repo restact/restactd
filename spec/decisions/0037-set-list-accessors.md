@@ -68,7 +68,7 @@ first accessor actually deployed handles the request:
 
 ## Consequences
 
-- `accessor_for_method` in `host/src/lib.rs` returns `(VerbKind, &[&str])` (the preference list), and
+- `accessor_for_method` in `host/src/server/dispatch.rs` returns `(VerbKind, &[&str])` (the preference list), and
   the dispatch loop invokes the first deployed candidate. `host/src/data_plane.rs`: `OPTIONS` advertises
   `PATCH` when `:set` or `:update` resolves. `host/src/discovery.rs`: the `set-list-accessors` feature.
   `openapi/x-restact-extension.schema.json`: the new `featureToken`. No WIT / `Executor`-trait change.

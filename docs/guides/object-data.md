@@ -1,6 +1,6 @@
 # Store and query object data
 
-Every path under `/v1` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
+Every path under `/act` can hold data: a flat set of named properties, each holding a JSON value. You read and write it with plain HTTP, list it with a paginated collection endpoint, and let verbs act on it through the `object` capability.
 
 This guide covers the HTTP side first, then the verb side: reads and writes, queries, the object's own path, and atomic invocations.
 
@@ -15,15 +15,15 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
-     --data '{"title":"Hello","kind":"note"}' localhost:8080/v1/notes/n1
+     --data '{"title":"Hello","kind":"note"}' localhost:8080/act/notes/n1
    ```
 
-   The response is `204`. Creating the object needs no earlier step.
+   The response is `201 Created`; a later `PUT` that replaces the object answers `204`. Creating the object needs no earlier step.
 
 2. Read it.
 
    ```sh
-   curl -i localhost:8080/v1/notes/n1
+   curl -i localhost:8080/act/notes/n1
    ```
 
    ```http
@@ -37,8 +37,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 3. Add a property. Because `PUT` merges, a second write that names only `extra` keeps `title` and `kind`.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":"1"}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
@@ -48,8 +48,8 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 4. Remove a property. A `null` member removes that property and leaves the others alone.
 
    ```sh
-   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/v1/notes/n1
-   curl localhost:8080/v1/notes/n1
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/act/notes/n1
+   curl localhost:8080/act/notes/n1
    ```
 
    ```json
@@ -61,27 +61,27 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 5. Delete the object.
 
    ```sh
-   curl -X DELETE localhost:8080/v1/notes/n1       # 204
-   curl -i localhost:8080/v1/notes/n1              # 404
+   curl -X DELETE localhost:8080/act/notes/n1       # 204
+   curl -i localhost:8080/act/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
 Reads carry an `ETag`. Use it for caching and for safe updates.
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/v1/notes/n2
-ETAG=$(curl -si localhost:8080/v1/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
+curl -X PUT -H 'Content-Type: application/json' --data '{"title":"One"}' localhost:8080/act/notes/n2
+ETAG=$(curl -si localhost:8080/act/notes/n2 | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
 
-curl -si -H "If-None-Match: $ETAG" localhost:8080/v1/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
+curl -si -H "If-None-Match: $ETAG" localhost:8080/act/notes/n2 | head -1        # HTTP/1.1 304 Not Modified
 curl -si -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' \
-  --data '{"title":"X"}' localhost:8080/v1/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"X"}' localhost:8080/act/notes/n2 | head -1                   # HTTP/1.1 412 Precondition Failed
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Updated"}' localhost:8080/v1/notes/n2 | head -1             # HTTP/1.1 204 No Content
+  --data '{"title":"Updated"}' localhost:8080/act/notes/n2 | head -1             # HTTP/1.1 204 No Content
 curl -si -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
-  --data '{"title":"Again"}' localhost:8080/v1/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
+  --data '{"title":"Again"}' localhost:8080/act/notes/n2 | head -1               # HTTP/1.1 412 Precondition Failed
 ```
 
 The last request fails because the successful write changed the tag. `DELETE` honours `If-Match` as well. A client that loses a race gets `412`, rereads and retries.
@@ -91,8 +91,8 @@ The last request fails because the successful write changed the tag. `DELETE` ho
 A `PUT` with a `Content-Type` that is not JSON stores the body as a binary value. A `GET` serves the same bytes back with the stored type.
 
 ```sh
-curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/v1/users/alice/avatar
-curl -i localhost:8080/v1/users/alice/avatar
+curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png localhost:8080/act/users/alice/avatar
+curl -i localhost:8080/act/users/alice/avatar
 ```
 
 ```http
@@ -101,29 +101,31 @@ content-type: image/png
 cache-control: private, max-age=3600
 vary: authorization
 x-content-type-options: nosniff
-content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'
+content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox
 etag: "10410a90…"
 ```
 
-The body is byte-identical to what you stored. The `ETag` is a hash of the content, so `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, any `+xml`) are served as downloads instead of rendering inline. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
+The body is byte-identical to what you stored. The `ETag` is opaque (it also covers the stored type, owner and policy), and `If-None-Match` gives `304`. Script-capable types (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace` and any `+xml`) are served as downloads instead of rendering inline. A store error while reading the value is `503`, and a stored reference whose bytes are missing or corrupt is `500`; neither is a `404`. A value over `RESTACT_MAX_BLOB_BYTES` (8 MiB by default) is `413`; see [Configuration](../configuration.md).
 
-An object holds either a binary value or JSON properties; a JSON content type (`application/json`, `application/*+json`) is the property form. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb.
+A binary value and JSON properties sit side by side on one object. A binary `PUT` replaces the binary value and leaves the properties alone, and a JSON `PUT` changes the properties and leaves the binary value alone. A JSON content type (`application/json`, `text/json`, or any type ending in `+json`) is the property form. A `GET` of an object that holds a binary value returns those bytes, not the properties; a verb reads the properties with `get`. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. A JavaScript or Python verb reads one with `obj.getBytes()` or `obj.get_bytes()`, up to 6 MiB (a quarter of the script heap); a larger value raises `memory-limit`, so read it from a compiled verb. A compiled verb can also write a binary value with `set-bytes` and `set-bytes-at`. The SDK's `object` module does not wrap them, so an SDK verb calls the generated binding, `restact_sdk::bindings::rest_act::plugin::object::set_bytes(content_type, &data)`; see [Acting on object data](../authoring-verbs.md#acting-on-object-data).
+
+A binary write is a write like any other, whether it comes from a `PUT` or a verb's `set-bytes`: it publishes `onCreate` or `onChange` and runs the object's hooks, with the same payload as a JSON write ([Lifecycle hooks](lifecycle-hooks.md)). The payload never carries the bytes, and a refused write does neither.
 
 ## Inherited values
 
-A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads.
+A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation. In a verb, an inherited value also reflects the call's own earlier writes to the ancestor that holds it, including writes [held until it returns](#make-an-invocation-atomic).
 
 ## List objects and page through them
 
-`GET /v1` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
+`GET /act` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
 
 ```sh
 for i in 1 2 3 4 5; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"T$i\",\"kind\":\"$([ $i -le 3 ] && echo note || echo todo)\"}" \
-    localhost:8080/v1/lib/n$i
+    localhost:8080/act/lib/n$i
 done
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&readMask=title,kind'
 ```
 
 ```json
@@ -133,18 +135,29 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
 - `pageSize` sets the page length.
 - `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
-- `read_mask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count.
-- `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (a leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
+- `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+- `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (two leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. One leading `/` is read as if it were not there. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
 
 ```sh
-curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
+curl 'localhost:8080/act?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 ```
 
 ```json
 {"objects":[{"path":"lib/n3","properties":2}]}
 ```
 
-The listing covers the whole store. To work on one subtree, use `obj.query` from a verb, below.
+To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). From inside a verb, use `obj.query`, below.
+
+### Accessor verbs and privacy
+
+A `get` or `list` accessor changes what `GET /act/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /act` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
+
+```sh
+echo '{"$policy":{"read":"owner","write":"owner"}}' | restact put notes --content-type application/json
+restact deploy get.js --verb 'notes/{id}:get' --kind function
+```
+
+If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
 
 ## Let a verb act on its object
 
@@ -163,6 +176,8 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
 | The object's own path | `obj.path()` | `obj.path()` | `path()` |
 
+`shape` and `shape_at` examine at most the first 10,000 direct children in path order, readable or not, and list the readable ones among them, so the bound counts children the caller cannot read. Use `query` to see them all.
+
 Reads of an absent or unreadable property return `undefined` (JavaScript), `None` (Python, Rust) and are indistinguishable from each other. A write the caller may not make throws `forbidden`. Only actions may write: a `kind=function` verb that calls a write is refused with `403` and `forbidden-side-effect`.
 
 ### Find the object's own path
@@ -180,7 +195,7 @@ It returns `null` (`None` in Rust) when the verb is not bound to an object, as w
 
 ### Query a subtree
 
-`obj.query` returns one page of objects under a path prefix, each with its readable properties. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
+`obj.query` returns one page of objects under a path prefix, each with its readable properties. The prefix is empty or ends in `/`, as it does for the listing; any other prefix, or one no object path can begin with, fails the call with `invalid-input`, as the listing answers `400`. It is a single call into the host, so it replaces one `getAt` per column per object, and it is a pure read: a `kind=function` verb may use it. The host advertises it as `verb-object-query`.
 
 Here is a verb that lists a project's open tasks, highest priority first. Seed some tasks:
 
@@ -188,7 +203,7 @@ Here is a verb that lists a project's open tasks, highest priority first. Seed s
 for i in 1 2 3 4 5 6 7; do
   curl -s -X PUT -H 'Content-Type: application/json' \
     --data "{\"title\":\"Task $i\",\"priority\":\"0$((i%3+1))\",\"status\":\"$([ $((i%2)) = 0 ] && echo done || echo open)\"}" \
-    localhost:8080/v1/proj/p1/tasks/t$i
+    localhost:8080/act/proj/p1/tasks/t$i
 done
 ```
 
@@ -213,20 +228,20 @@ function invoke(input) {
 
 ```sh
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @top.js \
-  'localhost:8080/v1/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
-curl -g 'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/modules?verb=proj/%7Bid%7D:openTasks&kind=function&lang=text/javascript'
+curl -g 'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is an opaque value sealed by the host. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
-NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
+NEXT=$(curl -sg 'localhost:8080/act/proj/p1:openTasks' | jq -c .next)
 curl -g -G --data-urlencode "input={\"limit\":2,\"cursor\":$NEXT}" \
-  'localhost:8080/v1/proj/p1:openTasks'
+  'localhost:8080/act/proj/p1:openTasks'
 ```
 
 ```json
@@ -237,26 +252,32 @@ The options, all optional:
 
 | Option | Meaning |
 |---|---|
-| `prefix` | Only objects whose path starts with this string. Default: the whole store. |
-| `orderBy` | A property name to sort by. Default: path order. A property declared `shared`, or whose read ACL does not admit the caller on every object (an `owner` or `prop:` ACL, or one that excludes them), is ignored, as if no `orderBy` were given: the page is in path order and each row's `orderValue` is its path. A `shared` declaration by any verb counts. |
+| `prefix` | Only objects under this path prefix. It is empty or ends in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the call with `invalid-input` before anything is read. A verb without the `object` grant still gets an empty page. Default: the whole store. |
+| `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
+Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
+
 A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`) when you order by them; stored numbers order after strings, then booleans, arrays and objects. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise; pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
 
 ### Remove a property
 
-`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does, and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
+### Record the caller
+
+`setSubject(name)` (Python `set_subject`, Rust `object::set_subject`) stores the caller's **real** subject as the text value of `name` on the bound object, and `setSubjectAt(path, name)` does the same on another object. Each is a `set` of that value, but on a host that gives verbs pairwise subjects it is refused with `forbidden` unless the caller's credential carries the `identity:disclose` scope (a delegated credential never counts; see [Authentication](authentication.md#what-a-verb-sees-of-the-caller)). Past that check the same authorization, `final`, quota, hook, event and atomic-invocation rules apply, and the call returns nothing. Use it to fill a property that a `prop:<name>` matcher then names, which is how a verb grants its real caller access when `caller.subject()` is pairwise. Where the frame is on a chain rooted in its verb's owner (a `runs_as=owner` frame, a hook, a schedule or subscription on its registrant's own verb, an owner calling their own verb, or the owner's own verbs composed below those), the value is that owner's own subject and no scope is needed, delegated or not, and an anonymous caller is refused ("the anonymous caller has no subject to write"). Reading the property back with `get` yields the real subject, so a verb granted `object` can learn it that way. Feature `object-set-subject`.
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 
@@ -264,8 +285,8 @@ This transfer verb writes the source account first and then checks for enough fu
 // transfer.js
 function invoke(input) {
   const t = JSON.parse(input);
-  const from = obj.getAt(t.from, "balance");
-  const to = obj.getAt(t.to, "balance");
+  const from = Number(obj.getAt(t.from, "balance"));
+  const to = Number(obj.getAt(t.to, "balance"));
   obj.setAt(t.from, "balance", from - t.amount);
   if (from - t.amount < 0) throw new Error("insufficient funds");   // after the first write
   obj.setAt(t.to, "balance", to + t.amount);
@@ -274,13 +295,13 @@ function invoke(input) {
 ```
 
 ```sh
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/v1/acct/a
-curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/v1/acct/b
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":100}' localhost:8080/act/acct/a
+curl -X PUT -H 'Content-Type: application/json' --data '{"balance":50}'  localhost:8080/act/acct/b
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @transfer.js \
-  'localhost:8080/v1/modules?verb=bank:transfer&kind=action&lang=text/javascript'
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/v1/bank:transfer
-curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/v1/bank:transfer
-curl localhost:8080/v1/acct/a
+  'localhost:8080/act/modules?verb=bank:transfer&kind=action&lang=text/javascript'
+curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":30}' localhost:8080/act/bank:transfer
+curl -gX POST --data '{"from":"acct/a","to":"acct/b","amount":500}' localhost:8080/act/bank:transfer
+curl localhost:8080/act/acct/a
 ```
 
 With `atomic-invocation`:

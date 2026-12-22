@@ -75,6 +75,8 @@ package wasi:clocks@0.2.12 {
 
     now: func() -> instant;
 
+    subscribe-instant: func(when: instant) -> pollable;
+
     subscribe-duration: func(when: duration) -> pollable;
   }
   interface wall-clock {

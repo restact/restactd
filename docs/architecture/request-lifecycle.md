@@ -1,10 +1,10 @@
 # Request lifecycle
 
-This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are bootstrapped JavaScript examples that a host with the JS runner deploys at startup when it runs with `RESTACT_EXAMPLES=1` (as `make run` does).
+This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are the sample JavaScript verbs of `examples/playground/examples/`, which a host with the JS runner seeds at startup when `RESTACT_SEED_DIRS` names `examples/` (as `make run` does).
 
 ```sh
-curl 'localhost:8080/v1/hello:greet?input=Ada'          # a function, GET: Hello, Ada!
-curl -X POST localhost:8080/v1/counters/a:increment     # an action, POST: {"count":1}
+curl 'localhost:8080/act/hello:greet?input=Ada'          # a function, GET: Hello, Ada!
+curl -X POST localhost:8080/act/counters/a:increment     # an action, POST: {"count":1}
 ```
 
 ## The path in one picture
@@ -12,14 +12,14 @@ curl -X POST localhost:8080/v1/counters/a:increment     # an action, POST: {"cou
 ```mermaid
 sequenceDiagram
   participant C as Client
-  participant R as Router (lib.rs)
-  participant A as Auth (lib.rs, auth.rs, oidc.rs)
+  participant R as Router (server/router.rs)
+  participant A as Auth (edge_auth.rs, auth.rs, oidc.rs)
   participant I as Invoke (invoke.rs)
   participant E as Executor (wasm_exec.rs)
   participant G as Registry + policy
   participant V as Verb component
   participant S as Store
-  C->>R: GET /v1/obj:fn
+  C->>R: GET /act/obj:fn
   R->>R: host and origin checks
   R->>A: resolve principal
   A-->>R: principal
@@ -39,9 +39,9 @@ sequenceDiagram
 
 ## A function call, step by step
 
-1. Router. `build_router` in `lib.rs` maps `/v1/{*path}` to `handle_v1`. Two middlewares in `origin_guard.rs` run first: the `Host` allowlist and the cross-origin check. A request timeout and in-flight cap apply to the whole request.
-2. Path split. `handle_v1_inner` splits the path at the last colon. With no colon, the request is on the data plane (`data_plane.rs`). With one, the left side is the object and the right side is the verb, optionally followed by `/<property>`.
-3. Authentication. `authenticate_request` in `lib.rs` walks the identity chain (trusted header, then OIDC through `oidc.rs`, then an HS256 token through `auth.rs`) and produces a principal. A `restact.auth` tracing span wraps the whole dispatch.
+1. Router. `build_router` in `server/router.rs` maps `/act/{*path}` to `handle_act` in `server/dispatch.rs`. Two middlewares in `origin_guard.rs` run first: the `Host` allowlist and the cross-origin check. A request timeout and in-flight cap apply to the whole request.
+2. Path split. `handle_act_inner` splits the path at the last colon. With no colon, the request is on the data plane (`data_plane.rs`). With one, the left side is the object and the right side is the verb, optionally followed by `/<property>`.
+3. Authentication. `authenticate_request` in `edge_auth.rs` walks the identity chain (trusted header, then OIDC through `oidc.rs`, then an HS256 token through `auth.rs`) and produces a principal. A `restact.auth` tracing span wraps the whole dispatch.
 4. Admission rules. The router rejects a mutation by an anonymous caller when authentication is configured. For a bare verb, `GET` means the function kind and `POST` the action kind.
 5. Invocation. `invoke_op` in `invoke.rs` hands the request to the executor on a blocking thread, behind a limiter that caps concurrently executing verbs. The request body or the `?input=` query string becomes the verb's input.
 6. Resolution. In `wasm_exec.rs`, `WasmtimeExecutor::invoke` asks `registry.rs` to resolve the route: the object path is matched against deployed patterns with an ancestor walk, and the deepest match wins. Among patterns at one level, the one with a literal at the first differing segment from the left wins. A kind mismatch is `405`.
@@ -61,7 +61,7 @@ sequenceDiagram
   participant I as invoke_action
   participant E as Executor
   participant S as Store
-  C->>I: POST /v1/obj:act (Idempotency-Key)
+  C->>I: POST /act/obj:act (Idempotency-Key)
   I->>I: claim key, or replay stored result
   I->>E: invoke
   E->>E: policy, quota, instantiate
@@ -71,10 +71,10 @@ sequenceDiagram
   I-->>C: 200, or 202 + Location
 ```
 
-- `invoke_action` first handles an `Idempotency-Key`. A repeated key from the same authenticated caller replays the original result instead of running again. A claim on a key is released if the request is dropped.
+- `invoke_action` first handles an `Idempotency-Key`. A repeated key from the same authenticated caller replays the original result, with the media type its first response had, instead of running again. A claim on a key lasts as long as the run, even if the client disconnects, so a retry cannot run the action twice.
 - The executor runs the action under the same checks. Writes to the verb's own object are buffered and merged into the store only if the invocation succeeds. Writes to other objects commit at the call, unless the server runs at the `atomic-invocation` consistency level, which commits the whole write set together.
 - After the response is decided, a data change the verb made can trigger lifecycle hooks and event delivery. These run as separate invocations under their registrant's authority and do not alter the response.
-- An action `POST` that sends `Prefer: respond-async` returns `202` with `Location: /operations/{id}`, which the client polls.
+- An action `POST` that sends `Prefer: respond-async` returns `202` with `Location: /operations/{id}`, which the client polls. On a host with authentication configured an anonymous caller's preference is ignored and the action runs synchronously (see the Async operations section of `docs/http-api.md`).
 
 ## With process isolation
 

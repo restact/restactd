@@ -1,0 +1,5 @@
+# The crate is its own workspace, so it does not inherit the repository's clippy.toml, whose
+# disallowed-methods steer restactd's compiles through its cache; the compiler build compiles directly.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

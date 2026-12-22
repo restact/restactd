@@ -19,10 +19,7 @@ pub struct CapturedRequest {
 
 impl CapturedRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 }
 
@@ -36,10 +33,7 @@ pub async fn mock_once(
     body: &'static [u8],
 ) -> (String, tokio::task::JoinHandle<CapturedRequest>) {
     let (url, handle) = mock_sequence(vec![(status, extra_headers.to_string(), body)]).await;
-    (
-        url,
-        tokio::spawn(async move { handle.await.unwrap().remove(0) }),
-    )
+    (url, tokio::spawn(async move { handle.await.unwrap().remove(0) }))
 }
 
 /// Serves `responses` in order over that many sequential connections (each still
@@ -76,11 +70,12 @@ pub type Reply = (u16, String, Vec<u8>);
 
 /// A JSON reply with `content-type: application/json`.
 pub fn json_reply(status: u16, body: &serde_json::Value) -> Reply {
-    (
-        status,
-        "content-type: application/json\r\n".to_string(),
-        body.to_string().into_bytes(),
-    )
+    (status, "content-type: application/json\r\n".to_string(), body.to_string().into_bytes())
+}
+
+/// A reply that closes the connection without answering: a transport error for the client.
+pub fn drop_reply() -> Reply {
+    (0, String::new(), Vec::new())
 }
 
 /// A `problem+json` reply.
@@ -88,9 +83,7 @@ pub fn problem_reply(status: u16, detail: &str) -> Reply {
     (
         status,
         "content-type: application/problem+json\r\n".to_string(),
-        serde_json::json!({"status": status, "detail": detail})
-            .to_string()
-            .into_bytes(),
+        serde_json::json!({"status": status, "detail": detail}).to_string().into_bytes(),
     )
 }
 
@@ -106,10 +99,7 @@ pub struct MockHost {
 
 impl MockHost {
     pub fn requests(&self) -> Vec<CapturedRequest> {
-        self.captured
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.captured.lock().map(|guard| guard.clone()).unwrap_or_default()
     }
 }
 
@@ -119,9 +109,7 @@ impl Drop for MockHost {
     }
 }
 
-pub async fn mock_router(
-    mut handler: impl FnMut(&CapturedRequest) -> Reply + Send + 'static,
-) -> MockHost {
+pub async fn mock_router(mut handler: impl FnMut(&CapturedRequest) -> Reply + Send + 'static) -> MockHost {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -136,6 +124,9 @@ pub async fn mock_router(
             if let Ok(mut guard) = sink.lock() {
                 guard.push(request);
             }
+            if status == 0 {
+                continue;
+            }
             let head = format!(
                 "HTTP/1.1 {status} status\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
@@ -145,11 +136,7 @@ pub async fn mock_router(
             let _ = socket.flush().await;
         }
     });
-    MockHost {
-        url: format!("http://{addr}"),
-        captured,
-        task,
-    }
+    MockHost { url: format!("http://{addr}"), captured, task }
 }
 
 /// Await `fut`, failing the test (rather than hanging it) after 15 s. Tests that
@@ -185,11 +172,8 @@ async fn read_request(socket: &mut TcpStream) -> CapturedRequest {
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
 
-    let content_length: usize = headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
+    let content_length: usize =
+        headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
 
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < content_length {
@@ -199,12 +183,7 @@ async fn read_request(socket: &mut TcpStream) -> CapturedRequest {
     }
     body.truncate(content_length);
 
-    CapturedRequest {
-        method,
-        path,
-        headers,
-        body,
-    }
+    CapturedRequest { method, path, headers, body }
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {

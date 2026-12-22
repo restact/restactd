@@ -21,6 +21,10 @@
 //! | `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
 //! | `compose,event` | `plugin-object-compose-event` | `log`, `compose`, `object`, `identity`, `event` |
 //!
+//! The `http` feature adds the `request`/`response` imports and picks the smallest curated HTTP
+//! world: `http` alone is `plugin-http-handler`, `http,object` is `plugin-object-http-handler`, and
+//! any combination with `compose` or `event` is `plugin-object-compose-event-http-handler`.
+//!
 //! World selection is exact **at the leaf-crate boundary** — i.e. when the verb
 //! crate is the only crate in its build that depends on `restact-sdk`. Cargo
 //! features unify across a dependency graph, so a *transitive* dependency that
@@ -28,7 +32,8 @@
 //! hole: the host re-derives a component's capabilities from its **actual imports**
 //! (not from any guest claim) and still grant-gates `compose`/`object`/`event`, so a
 //! widened build is accurately reported and gated, never a silent escalation.
-//! Keep verb crates leaf to keep the manifest minimal.
+//! Keep verb crates leaf to keep the manifest minimal. With `http` the world can be wider than the
+//! enabled features; the component's imports are the manifest, and the host derives and grant-gates from them.
 //!
 //! ## Typed property values (`json` feature)
 //!
@@ -45,7 +50,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! restact-sdk = "0.1"                          # add features = ["compose"] etc. to widen the world
+//! restact-sdk = "0.1.0-rc.1"                   # add features = ["compose"] etc. to widen the world
 //!
 //! [lib]
 //! crate-type = ["cdylib"]
@@ -68,7 +73,7 @@
 //! ```
 //!
 //! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
-//! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
+//! REST:ACT host (`POST /act/modules?verb=docs:wordCount&kind=function`).
 
 #[cfg(all(feature = "json", feature = "object"))]
 mod canonical;
@@ -110,26 +115,32 @@ const _: () = {
         }
         true
     }
-    #[cfg(not(any(feature = "compose", feature = "object")))]
+    #[cfg(not(any(feature = "compose", feature = "object", feature = "http")))]
     assert!(eq(WORLD, "plugin"));
-    #[cfg(all(feature = "compose", not(feature = "object")))]
+    #[cfg(all(feature = "compose", not(feature = "object"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-compose"));
-    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
+    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object"));
-    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
+    #[cfg(all(feature = "object", feature = "compose", not(feature = "event"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-compose"));
-    #[cfg(all(feature = "event", not(feature = "compose")))]
+    #[cfg(all(feature = "event", not(feature = "compose"), not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-event"));
-    #[cfg(all(feature = "event", feature = "compose"))]
+    #[cfg(all(feature = "event", feature = "compose", not(feature = "http")))]
     assert!(eq(WORLD, "plugin-object-compose-event"));
+    #[cfg(all(feature = "http", not(any(feature = "object", feature = "compose", feature = "event"))))]
+    assert!(eq(WORLD, "plugin-http-handler"));
+    #[cfg(all(feature = "http", feature = "object", not(any(feature = "compose", feature = "event"))))]
+    assert!(eq(WORLD, "plugin-object-http-handler"));
+    #[cfg(all(feature = "http", any(feature = "compose", feature = "event")))]
+    assert!(eq(WORLD, "plugin-object-compose-event-http-handler"));
 };
 
 // Surface the generated WIT types under stable, ergonomic names. The world-level
 // exported `invoke` becomes a `Guest` trait; the world-used `Payload`/
 // `InvocationError` sit at the bindings root; `LogLevel` lives in the `types`
 // interface module (the `plugin` world doesn't `use` it — `host` does).
-pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 pub use bindings::rest_act::plugin::types::LogLevel;
+pub use bindings::{Guest as InvokeGuest, InvocationError, Payload};
 
 /// A structured verb error. Maps to an HTTP status + RFC 9457 Problem Details at
 /// the host. Alias of the generated `InvocationError`; the [`ErrorExt`]
@@ -191,6 +202,53 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)
 }
 
+/// The HTTP request that started this frame and the verb's own HTTP response (the gated
+/// `request`/`response` capabilities, feature `verb-http-handler`, ADR-0161). Available with the
+/// `http` feature. Only a verb deployed with `http=true` may set a response, and the host validates
+/// every setter; an error is the host's `invocation-error` passed through.
+///
+/// ```ignore
+/// restact_sdk::http::response::set_status(201)?;
+/// ```
+#[cfg(feature = "http")]
+pub mod http {
+    /// The request side.
+    pub mod request {
+        use crate::bindings::rest_act::plugin::request as raw;
+        use crate::Error;
+
+        /// The method of the request that started this frame, or of the synthetic request every
+        /// other frame sees.
+        pub fn method() -> String {
+            raw::method()
+        }
+        /// The value of a request header the verb declared in `request_headers` (case-insensitive),
+        /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
+        pub fn header(name: &str) -> Result<Option<String>, Error> {
+            raw::header(name)
+        }
+    }
+
+    /// The response side.
+    pub mod response {
+        use crate::bindings::rest_act::plugin::response as raw;
+        use crate::Error;
+
+        /// Set the response status; refused (`invalid-verb-response`) outside what the verb may answer.
+        pub fn set_status(status: u16) -> Result<(), Error> {
+            raw::set_status(status)
+        }
+        /// Set a response header from the allowed set.
+        pub fn set_header(name: &str, value: &str) -> Result<(), Error> {
+            raw::set_header(name, value)
+        }
+        /// Set the content type, one of the verb's declared types.
+        pub fn set_content_type(value: &str) -> Result<(), Error> {
+            raw::set_content_type(value)
+        }
+    }
+}
+
 /// Read-only access to the **runs-as-caller** identity (the ambient `identity`
 /// capability). Available with the `object` feature (its world imports
 /// `identity`); a verb reveals no new authority by reading its own caller.
@@ -227,6 +285,11 @@ pub mod caller {
     pub fn claim(name: &str) -> Option<String> {
         identity::claim(name)
     }
+    /// Whether the subjects this interface returns are `Real` or `Pairwise` on this host.
+    pub fn subject_kind() -> SubjectForm {
+        identity::subject_kind()
+    }
+    pub use identity::SubjectForm;
 }
 
 /// Ergonomic access to the bound object's data (the gated `object` capability).
@@ -260,7 +323,9 @@ pub mod object {
         /// null is `invalid-input` (a property is never null).
         fn try_from(v: serde_json::Value) -> Result<Self, Error> {
             match v {
-                serde_json::Value::Null => Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null")),
+                serde_json::Value::Null => {
+                    Err(<Error as crate::ErrorExt>::invalid_input("a property value may not be null"))
+                }
                 serde_json::Value::String(s) => Ok(PropertyValue::Text(s)),
                 other => Ok(PropertyValue::Json(crate::canonical::canonical(&other))),
             }
@@ -275,9 +340,13 @@ pub mod object {
             match p {
                 PropertyValue::Text(s) => Ok(serde_json::Value::String(s)),
                 PropertyValue::Json(t) => match serde_json::from_str::<serde_json::Value>(&t) {
-                    Ok(serde_json::Value::Null) => Err(<Error as crate::ErrorExt>::invalid_input("json property value is null")),
+                    Ok(serde_json::Value::Null) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input("json property value is null"))
+                    }
                     Ok(v) => Ok(v),
-                    Err(e) => Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}"))),
+                    Err(e) => {
+                        Err(<Error as crate::ErrorExt>::invalid_input(format!("malformed json property value: {e}")))
+                    }
                 },
             }
         }
@@ -313,6 +382,14 @@ pub mod object {
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
     }
+    /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
+    pub fn set_subject(name: &str) -> Result<(), Error> {
+        raw::set_subject(name)
+    }
+    /// `set_subject` for ANOTHER object by path, with the cross-object authority of `set_at`.
+    pub fn set_subject_at(path: &str, name: &str) -> Result<(), Error> {
+        raw::set_subject_at(path, name)
+    }
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
     pub fn get_at(path: &str, name: &str) -> Option<PropertyValue> {
         raw::get_at(path, name)
@@ -336,10 +413,13 @@ pub mod object {
         raw::set_at_if(path, name, &value, expected.as_ref())
     }
     /// The shape of the bound object `this` (readable properties + children + verbs).
+    /// A call examines at most the first 10,000 direct children in path order, readable
+    /// or not, so the bound counts children the caller cannot read; use [`query`] to see
+    /// them all.
     pub fn shape() -> ObjectShape {
         raw::shape()
     }
-    /// The shape of ANOTHER object by path.
+    /// The shape of ANOTHER object by path, with the same 10,000-child bound as [`shape`].
     pub fn shape_at(path: &str) -> ObjectShape {
         raw::shape_at(path)
     }
@@ -353,18 +433,33 @@ pub mod object {
     pub fn get_bytes_at(path: &str) -> Option<(String, Vec<u8>)> {
         raw::get_bytes_at(path)
     }
+    /// Store `data` as the binary representation of the bound object `this`, with media type
+    /// `content_type`. Authorized as a binary `PUT` by the principal the verb runs as, and subject to
+    /// `$policy`, the host's blob size cap and the storage quota (ADR-0160). A component that calls it
+    /// links only on a host with the `object-binary-write` feature, and a `function` verb gets
+    /// `forbidden-side-effect`.
+    pub fn set_bytes(content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes(content_type, data)
+    }
+    /// Store a binary representation on ANOTHER object by path, with the same authority, cap and
+    /// quota rules as `set_bytes` and the cross-object write-policy intersection of `set_at`.
+    pub fn set_bytes_at(path: &str, content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes_at(path, content_type, data)
+    }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
-    /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
-    /// empty. Thread the one you were handed back in unchanged; a cursor the host did not
-    /// issue for this exact query and caller is refused, and the invocation fails with
-    /// `invalid-input`.
+    /// it. A cursor is OPAQUE: the server chooses what both members hold. Thread the one you were
+    /// handed back in unchanged and never build or read one; a server may refuse, with
+    /// `invalid-input`, a cursor it did not issue for the same query and caller.
     pub use raw::{QueryCursor, QueryObject, QueryPage};
 
     /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query
     /// (feature `verb-object-query`) — a whole page of objects' readable
     /// property maps in ONE host crossing, instead of the O(rows × properties)
     /// `get_at` loop a collection view otherwise costs.
+    ///
+    /// `prefix` is empty or ends in `/`, as the object-listing prefix; any other prefix, or one ending
+    /// in `/` that no object path can begin with, fails the invocation with `invalid-input`.
     ///
     /// `order_by` orders LEXICOGRAPHICALLY over the string value (`None` = path
     /// order), so push down only orderings whose stored encoding is lexicographically

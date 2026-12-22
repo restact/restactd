@@ -1,0 +1,73 @@
+Restates upstream tests for patch 0033 (the stack overflow is uncatchable). Not part of the vendored
+series: scripts/quickjs-upstream-test.sh applies it to the scratch clone after the series, and nothing
+under rquickjs-sys/ sees it.
+
+Two upstream tests assert that a guest can catch the stack overflow, which 0033 removes on purpose:
+  - api-test.c async_call_stack_overflow: the overflow after an await must not crash. It now checks that
+    the job ends with the uncatchable error pending, that the catch block never ran, and that the
+    runtime's overflow flag is set.
+  - tests/bug904.js: building the overflow's backtrace must not call Error.prepareStackTrace. It now
+    expects the RangeError to end the script (a prepareStackTrace call throws a different error).
+
+diff --git i/api-test.c w/api-test.c
+index 2425cad..2c46d55 100644
+--- i/api-test.c
++++ w/api-test.c
+@@ -278,6 +278,11 @@ static JSValue save_value(JSContext *ctx, JSValueConst this_val,
+     return JS_UNDEFINED;
+ }
+ 
++bool JS_HasStackOverflowed(JSRuntime *rt); // defined in quickjs.c, declared in no header
++
++// The series makes a stack overflow uncatchable (patch 0033): the guest's catch never runs, the job
++// ends with the error pending, and the runtime remembers it. What the original test checks still
++// holds: an overflow after an await does not crash, and nothing is left half-run.
+ static void async_call_stack_overflow(void)
+ {
+     static const char code[] =
+@@ -302,13 +307,21 @@ static void async_call_stack_overflow(void)
+     assert(!JS_IsException(ret));
+     JS_FreeValue(ctx, ret);
+     assert(JS_IsJobPending(rt));
++    assert(!JS_HasStackOverflowed(rt));
+     int r = 0;
+     while (JS_IsJobPending(rt)) {
+         r = JS_ExecutePendingJob(rt, &ctx);
++        if (r < 0)
++            break;
+     }
+-    assert(r == 1);
+-    assert(!JS_HasException(ctx));
+-    assert(JS_IsError(value)); // stack overflow should be caught
++    assert(r == -1);                   // the job ended with an exception
++    assert(JS_HasException(ctx));
++    JSValue ex = JS_GetException(ctx);
++    assert(JS_IsError(ex));
++    assert(JS_IsUncatchableError(ex)); // no guest catch can see it
++    JS_FreeValue(ctx, ex);
++    assert(JS_IsUndefined(value));     // the catch block never ran
++    assert(JS_HasStackOverflowed(rt));
+     JS_FreeValue(ctx, value);
+     JS_FreeContext(ctx);
+     JS_FreeRuntime(rt);
+diff --git i/tests/bug904.js w/tests/bug904.js
+index baecafe..aac4b87 100644
+--- i/tests/bug904.js
++++ w/tests/bug904.js
+@@ -1,6 +1,11 @@
+-import {assert, assertThrows} from "./assert.js"
+-let calls = 0
+-Error.prepareStackTrace = function() { calls++ }
++/*---
++negative:
++  type: RangeError
++---*/
++// The series makes the stack overflow uncatchable (patch 0033), so the original assertThrows cannot
++// run: nothing in the script can catch the RangeError. The test keeps its purpose, that building the
++// overflow's backtrace must not call Error.prepareStackTrace (a call here would throw a TypeError, not
++// the RangeError the harness expects), and now expects the RangeError to end the script.
++Error.prepareStackTrace = function() { throw new TypeError("prepareStackTrace ran") }
+ function f() { f() }
+-assertThrows(RangeError, f)
+-assert(calls, 0)
++f()

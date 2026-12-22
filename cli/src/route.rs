@@ -4,7 +4,7 @@
 //! and `host.rs` re-checks at the last step (`HostClient::verb_url` for verb routes,
 //! `check_data_url` for the data plane's whitespace trim), so a path that skips a caller-level
 //! check still cannot reach the wire. Why: a route is text a model or user supplies, and
-//! raw interpolation into `/v1/<route>/code` let a literal `a%2Fb`, `demo/../demo`, `a?b` or
+//! raw interpolation into `/act/<route>/code` let a literal `a%2Fb`, `demo/../demo`, `a?b` or
 //! `a#b` address a DIFFERENT verb than the one named (the URL layer collapses dot segments,
 //! even percent-encoded ones, and `?`/`#` end the path): live runs overwrote and deleted the
 //! wrong verb. The rule is a refusal, never an encoding. The host does store and address verbs
@@ -19,7 +19,7 @@
 //!   `[A-Za-z0-9._~{}-]` and never a `.` or `..` segment, the verb is `[A-Za-z0-9_-]+` (the
 //!   host deploys `[a-z][a-zA-Z0-9]*`);
 //! - an object PATH for the data plane, checked by [`check_data_path`]: no `?`, `#` or `:` (the
-//!   host splits a `/v1/` path on its last `:`, so each begins a verb facet or a metadata
+//!   host splits a `/act/` path on its last `:`, so each begins a verb facet or a metadata
 //!   channel and has a dedicated call), no `%`, `\`, control character or dot segment.
 //!
 //! The module also holds the route-to-kind lookup over a discovery catalog
@@ -34,16 +34,11 @@ pub(crate) const DEFAULT_FACET_HINT: &str = "the dedicated verb and policy calls
 fn segment_ok(segment: &str) -> bool {
     segment != "."
         && segment != ".."
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-' | '{' | '}'))
+        && segment.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-' | '{' | '}'))
 }
 
 fn verb_ok(verb: &str) -> bool {
-    !verb.is_empty()
-        && verb
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    !verb.is_empty() && verb.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
 fn unsafe_route(route: &str, why: &str) -> String {
@@ -69,10 +64,7 @@ pub fn check_route(route: &str) -> Result<(), String> {
     }
     for segment in object.split('/').filter(|s| !s.is_empty()) {
         if !segment_ok(segment) {
-            return Err(unsafe_route(
-                route,
-                &format!("the object path segment '{segment}' is not allowed"),
-            ));
+            return Err(unsafe_route(route, &format!("the object path segment '{segment}' is not allowed")));
         }
     }
     Ok(())
@@ -81,11 +73,7 @@ pub fn check_route(route: &str) -> Result<(), String> {
 /// The object path with its empty segments dropped (`demo/`, `/demo`, `demo//` are all
 /// `demo`, as the host's `split_segments` reads them).
 pub fn drop_empty_segments(object: &str) -> String {
-    object
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    object.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
 }
 
 /// A refused route, as a typed error so a caller can answer it as the caller's own input
@@ -123,8 +111,7 @@ pub(crate) fn check_data_url(path_and_query: &str) -> Result<(), UnsafeRoute> {
 /// the message.
 pub fn check_data_path(field: &str, path: &str, hint: &str) -> Result<(), String> {
     let lower = path.to_ascii_lowercase();
-    let facet = path.contains(['?', '#', ':'])
-        || ["%3a", "%3f", "%23"].iter().any(|enc| lower.contains(enc));
+    let facet = path.contains(['?', '#', ':']) || ["%3a", "%3f", "%23"].iter().any(|enc| lower.contains(enc));
     if facet {
         return Err(format!(
             "'{field}' ({path:?}) is not a plain object path: '?', '#' and ':' (even \
@@ -192,10 +179,7 @@ pub enum RouteKind {
     /// Two entries that rank equally (the same exact route, or identically shaped templates)
     /// disagree on kind, so the method is not decidable from discovery. Carries both
     /// entries as `(route text, kind)`.
-    Conflict {
-        first: (String, VerbKind),
-        second: (String, VerbKind),
-    },
+    Conflict { first: (String, VerbKind), second: (String, VerbKind) },
 }
 
 impl RouteKind {
@@ -251,9 +235,33 @@ pub fn resolve_route_kind<'a>(
     host: usize,
     route: &str,
 ) -> RouteKind {
-    let pair = |a: &CatalogEntry, b: &CatalogEntry| RouteKind::Conflict {
-        first: (a.route.clone(), a.kind),
-        second: (b.route.clone(), b.kind),
+    match resolve_route_entry(entries, host, route) {
+        RouteMatch::Entry(entry) => RouteKind::Kind(entry.kind),
+        RouteMatch::NoMatch => RouteKind::NoMatch,
+        RouteMatch::Conflict(kind) => kind,
+    }
+}
+
+/// What [`resolve_route_entry`] found: the entry the host's rules pick, none, or a conflict
+/// (carried as the [`RouteKind::Conflict`] it is).
+#[derive(Debug)]
+pub enum RouteMatch<'a> {
+    Entry(&'a CatalogEntry),
+    NoMatch,
+    Conflict(RouteKind),
+}
+
+/// [`resolve_route_kind`]'s rules, returning the winning entry itself.
+pub fn resolve_route_entry<'a>(
+    entries: impl IntoIterator<Item = &'a CatalogEntry>,
+    host: usize,
+    route: &str,
+) -> RouteMatch<'a> {
+    let pair = |a: &CatalogEntry, b: &CatalogEntry| {
+        RouteMatch::Conflict(RouteKind::Conflict {
+            first: (a.route.clone(), a.kind),
+            second: (b.route.clone(), b.kind),
+        })
     };
     let mut exact: Option<&CatalogEntry> = None;
     let mut exact_conflict: Option<&CatalogEntry> = None;
@@ -288,20 +296,20 @@ pub fn resolve_route_kind<'a>(
     if let Some(exact) = exact {
         return match exact_conflict {
             Some(other) => pair(exact, other),
-            None => RouteKind::Kind(exact.kind),
+            None => RouteMatch::Entry(exact),
         };
     }
     match (best, tied) {
         (Some(cur), Some(other)) => pair(cur, other),
-        (Some(cur), None) => RouteKind::Kind(cur.kind),
-        _ => RouteKind::NoMatch,
+        (Some(cur), None) => RouteMatch::Entry(cur),
+        _ => RouteMatch::NoMatch,
     }
 }
 
 /// Whether template `a` outranks template `b` (both already known to match one concrete
 /// route, so same length): at the first segment where exactly one is a literal, that one
 /// wins. Identical shapes do not outrank each other.
-fn template_outranks(a: &str, b: &str) -> bool {
+pub(crate) fn template_outranks(a: &str, b: &str) -> bool {
     let (a_segs, _) = route_segments(a);
     let (b_segs, _) = route_segments(b);
     for (x, y) in a_segs.iter().zip(b_segs.iter()) {
@@ -321,11 +329,7 @@ fn template_outranks(a: &str, b: &str) -> bool {
 /// arguments — both a concrete route and a wildcard template split the same way.
 pub fn route_segments(route: &str) -> (Vec<&str>, &str) {
     let (object, verb) = route.rsplit_once(':').unwrap_or((route, ""));
-    let segments = if object.is_empty() {
-        Vec::new()
-    } else {
-        object.split('/').collect()
-    };
+    let segments = if object.is_empty() { Vec::new() } else { object.split('/').collect() };
     (segments, verb)
 }
 
@@ -351,10 +355,7 @@ pub fn route_matches_template(concrete: &str, candidate: &str) -> bool {
     if concrete_verb != candidate_verb || concrete_segs.len() != candidate_segs.len() {
         return false;
     }
-    concrete_segs
-        .iter()
-        .zip(candidate_segs.iter())
-        .all(|(c, t)| is_param_segment(t) || c == t)
+    concrete_segs.iter().zip(candidate_segs.iter()).all(|(c, t)| is_param_segment(t) || c == t)
 }
 
 #[cfg(test)]
@@ -400,20 +401,11 @@ mod tests {
 
     #[test]
     fn data_path_refuses_facets_and_unsafe_characters() {
-        for p in [
-            "a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b",
-            "a\nb",
-        ] {
-            assert!(
-                check_data_path("path", p, DEFAULT_FACET_HINT).is_err(),
-                "{p}"
-            );
+        for p in ["a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b", "a\nb"] {
+            assert!(check_data_path("path", p, DEFAULT_FACET_HINT).is_err(), "{p}");
         }
         for p in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a", "ws/"] {
-            assert!(
-                check_data_path("path", p, DEFAULT_FACET_HINT).is_ok(),
-                "{p}"
-            );
+            assert!(check_data_path("path", p, DEFAULT_FACET_HINT).is_ok(), "{p}");
         }
     }
 }

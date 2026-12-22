@@ -5,7 +5,7 @@
 # vendors host/wit/ and that bindgen! reads it ("wit", not "../wit", which a packaged crate cannot see).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; real="$(cd "$here/.." && pwd)"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/check-host-wit-selftest.XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
 fail=0; ok() { echo "ok   - $1"; }; bad() { echo "FAIL - $1"; fail=1; }
 n=0
 tree() { n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/scripts" "$D/wit" "$D/host/wit"

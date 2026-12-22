@@ -5,12 +5,12 @@ seed — the object model drives everything downstream.
 
 ## Objects first
 
-Everything in a REST:ACT app hangs off **objects** — server-side data at `/v1/<path>`, a plain
+Everything in a REST:ACT app hangs off **objects** — server-side data at `/act/<path>`, a plain
 noun you `GET`/`PUT`/`DELETE`. Model the domain as an object tree before you think about verbs:
 
 - **Prototype/collection nodes** (`app`, `app/widget`) hold shared config and are the anchor for
   inherited verbs. Concrete instances live beneath them (`app/widget/1001`).
-- **Per-principal objects** key on the subject (`users/<subject>`) so a caller owns their own row.
+- **Per-principal objects** key on the subject (`users/<subject>`) so a caller owns their own row. A verb's `caller.subject()` is a pairwise id by default (ADR-0173), so it keys per-owner data but is not the login name; record the real subject with `obj.setSubject` when a `prop:` matcher or a `sub:` grant must name the caller.
 - **System objects** (`system`, `registry`) hold app-wide singletons (config, counters).
 
 The path *is* the hierarchy, and the hierarchy *is* the inheritance chain (next section). Choose
@@ -55,7 +55,7 @@ Two places state can live; choose deliberately:
 - **Object properties** (data plane) — declared properties with per-property ACLs (`read`/`write`
   matcher lists), scope (`instance` default, or `shared` = one value on the definition ancestor),
   `final` (write-once), `inherit` (opt-in value inheritance up the ancestry; a caller gets an inherited value only if
-  they could read it on the ancestor that holds it), and a `default`.
+  they could read it on the ancestor that holds it, and only on an object that has stored data of its own), and a `default`.
   Directly `GET`/`PUT`-able (subject to ACLs). Use for the object's own durable fields.
 - **Verb-managed state** — a verb reads/writes properties via the `object` capability under
   run-as-caller rules (it can never write what the caller couldn't). Use when a write needs
@@ -78,7 +78,7 @@ object grant too (or an owner-run verb); an undeclared property is governed by t
   authority no matter who triggers it. Use for a **curated mutation any caller may trigger but only
   the owner may perform**: a global counter advance whose backing object stays owner-only-writable, a
   moderation hook, a veto that must read owner-gated state. Caveat: a runs-as-owner frame carries the
-  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller.
+  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller. Everything such a verb composes (and everything a hook or a schedule or subscription firing composes) must be code its own owner wrote with their own credential: after a write-share holder or an agent replaces a helper, the call fails (`503` `unavailable`, or `403` `delegation-bound`) until its owner saves the code again, and a policy write does not end it. Those verbs must also belong to you or to an owner an exact `calls` entry reached when the verb was last saved; a `*:name` pattern reaches only your own, and another principal's verb, or a shadow another object's owner defines at a declared route, answers `503` until you choose that verb or the route stops reaching it. Saving a verb records the owner each of its exact routes reaches now, so check who owns each first: a shadow would be lent your authority.
 
 ## Role & group token design
 
@@ -92,7 +92,7 @@ Design the token vocabulary alongside the ACLs — they must agree:
   externally-issued authority.
 - **`prop:<name>`** — the subject named by *this object's* `<name>` value (needs `prop-matchers`);
   valid only in property ACLs / object `$policy`. The per-instance pattern: a mailbox's `letters`
-  readable by `prop:for` reads only to the subject that instance's `for` field names.
+  readable by `prop:for` reads only to the subject that instance's `for` field names. A verb fills `for` with `obj.setSubject`/`setSubjectAt` (the real subject). On a pairwise host that call is refused `403` unless the caller's own token carries `identity:disclose` or the verb's owner started the work.
 - **`owner` / `public` / `sub:<id>`** — the object owner, everyone, a specific subject.
 
 Keep the set small and mint tokens whose claims exactly match the matchers your ACLs use.
@@ -109,7 +109,9 @@ subscribes to its topic. For a **browser** client:
   refused (ADR-0117).
 - **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
   `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
-  `Last-Event-ID`). Design the client to reconnect and resume from the cursor.
-- Verbs emitting `text/html` from attacker-controlled data get `nosniff` + a strict CSP from the
-  host, but **don't serve such output same-origin with privileged cookies** — keep the API on its
-  own origin, or rely on bearer auth (no ambient cookie authority).
+  `Last-Event-ID`). Each open stream also holds a connection counted by `RESTACT_MAX_CONNECTIONS`. Design the client to reconnect and resume from the cursor.
+- Every verb response gets `nosniff` + a strict CSP from the host (SVG/XML downloads as an attachment), so a verb
+  emitting attacker-controlled data cannot run script in the browser (the CSP blocks it) and cannot be sniffed into another type, but **don't serve such output same-origin with privileged cookies** — keep the API on its
+  own origin, or rely on bearer auth (no ambient cookie authority). The CSP's bare `sandbox` gives the response an opaque origin and stops a meta refresh from navigating the reader, but remote images and CSS URLs still load. Its `frame-ancestors 'self'` means an app on
+  another origin cannot `<iframe>` a verb URL: fetch the HTML and show it in a `srcdoc` or `blob:` frame whose `sandbox`
+  attribute never includes `allow-same-origin` (the host's CSP does not reach that frame).

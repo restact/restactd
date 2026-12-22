@@ -30,9 +30,9 @@ test('embargo: every issue and PR reference is refused, in every form, word-boun
   }
 });
 
-test('embargo: ADR-0120 and ADR-0121 are refused as ADR ids and decision paths', () => {
-  for (const t of ['ADR-0120', 'see ADR-0121 for', 'spec/decisions/0120-foo.md']) assert.ok(hits(t).length > 0, t);
-  for (const t of ['ADR-01200', '10120-x', '0119-x.md', '0121-bar.md']) assert.deepEqual(hits(t), [], t);
+test('embargo: a design-record id and its decision path are refused', () => {
+  for (const t of ['ADR-0042', 'see ADR-0043 for', 'spec/decisions/0042-foo.md']) assert.ok(hits(t).length > 0, t);
+  for (const t of ['ADR-00420', '10042-x', '0041-x.md', '0043-bar.md']) assert.deepEqual(hits(t), [], t);
 });
 
 test('embargo: any spec/decisions/ path is a leak', () => {
@@ -41,8 +41,8 @@ test('embargo: any spec/decisions/ path is a leak', () => {
 });
 
 test('embargo: cross-repository references and ADR spellings', () => {
-  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'stackumi#687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
-    'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121']) {
+  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'stackumi#687', 'github.com/restact/restact/issues/13', 'restact-specs/pull/13',
+    'github.com/restact/restactd/issues/687', 'stackumi/pull/687', 'ADR 0042', 'adr-43', 'ADR0043']) {
     assert.ok(hits(t).length > 0, t);
   }
   for (const t of ['the known gaps', 'a known gap']) assert.deepEqual(hits(t), [], t);
@@ -51,7 +51,7 @@ test('embargo: cross-repository references and ADR spellings', () => {
   }
 });
 
-test('embargo: the published event-name rule passes now that its fix has shipped', () => {
+test('embargo: the event-name rule is not a leak', () => {
   for (const t of ['An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F)', 'the event name is refused with `invalid-input`']) assert.deepEqual(hits(t), [], t);
 });
 
@@ -79,10 +79,10 @@ test('embargo: the protocol word "discovery" is not banned', () => {
 });
 
 test('embargo: design-record ids are refused in every spelling', () => {
-  for (const t of ['ADR-0071', 'see ADR 0071.', 'ADR0071', 'adr-0071', 'Adr 118', 'ADR-71', 'ADR-7', 'ADR 7', 'ADR #94', 'ADRs 0094', 'ADR\u20100094', 'ADR\u20130094', 'ADR\u20140094', 'ADR\u22120071', 'ADR - 0071', 'ADR \u2013 0071', 'ADR #121', 'ADR--0121', 'ADR\u20110121', '(ADR-0094 D8)', '[ADR-0071](/x)', 'href="#adr-0071-the-thing"', '{"t":"ADR-0117"}', 'ADR-0012', 'ADR 1200']) {
+  for (const t of ['ADR-0071', 'see ADR 0071.', 'ADR0071', 'adr-0071', 'Adr 118', 'ADR-71', 'ADR-7', 'ADR 7', 'ADR #94', 'ADRs 0094', 'ADR\u20100094', 'ADR\u20130094', 'ADR\u20140094', 'ADR\u22120071', 'ADR - 0071', 'ADR \u2013 0071', 'ADR #43', 'ADR--0043', 'ADR\u20110043', '(ADR-0094 D8)', '[ADR-0071](/x)', 'href="#adr-0071-the-thing"', '{"t":"ADR-0117"}', 'ADR-0012', 'ADR 1200']) {
     assert.ok(hits(t).length > 0, t);
   }
-  for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
+  for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-00710', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
 });
 
 const TROUBLE = 'operate/troubleshooting/index.html';
@@ -107,13 +107,12 @@ test('allow: the three quoted server messages pass on the troubleshooting page a
   for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'a path outside `file` fails');
 });
 
-test('allow: each shipped and fixture text holds only id hits, and none is an embargoed record', () => {
+test('allow: each shipped and fixture text holds only id hits', () => {
   const shipped = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
   for (const a of [...shipped, ...FIXTURE_ALLOW]) {
     const raw = scan(a.text, EMBARGO);
     assert.ok(raw.length > 0 && raw.every((h) => /^ADR/i.test(h.match)), a.text);
     assert.deepEqual(scan(a.text, EMBARGO, [a], TROUBLE), [], a.text);
-    for (const h of raw) assert.ok(!['120', '121'].includes(/\d+/.exec(h.match)[0].replace(/^0+/, '')), `${h.match} in ${a.text}`);
   }
 });
 

@@ -1,5 +1,5 @@
 //! `restact`, the REST:ACT command line: context commands, `discover`, the deploy, call, ls, get, put and rm commands,
-//! and history, rollback, events tail and admin;
+//! history, rollback, events tail and admin, and the grant commands;
 //! the grammar is in docs/cli.md.
 //!
 //! clap never prints or exits by itself here: help, version and usage errors are rendered
@@ -8,6 +8,7 @@
 mod client;
 mod commands;
 mod context;
+mod grantcmd;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod ops;
@@ -15,11 +16,12 @@ mod ops;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode,
-    load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials,
-    FileMeta, Target, TargetInputs, TokenSource,
+    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode, load_credentials,
+    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TargetInputs,
+    TokenSource,
 };
 use restact::exit;
+use restact::grant::{platform_store, refuse_env_token, GrantSession, GrantStore as _};
 use restact::output::{json_text, sanitize, sanitize_line};
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -117,6 +119,11 @@ enum Cmd {
     },
     /// Serve the MCP bridge over stdio (RESTACT_MCP_LISTEN: Streamable HTTP)
     Mcp,
+    /// Let an agent act for you under a grant of its own
+    Grant {
+        #[command(subcommand)]
+        action: grantcmd::GrantCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -154,6 +161,7 @@ pub struct Env {
     xdg_config_home: Option<String>,
     home: Option<String>,
     pub token: Option<String>,
+    pub mcp_bearer: Option<String>,
     env_url: Option<String>,
     pub env_context: Option<String>,
     url_flag: Option<String>,
@@ -168,6 +176,7 @@ impl Env {
             xdg_config_home: var("XDG_CONFIG_HOME"),
             home: var("HOME"),
             token: var("RESTACT_TOKEN"),
+            mcp_bearer: var("RESTACT_MCP_BEARER"),
             env_url: var("RESTACT_URL"),
             env_context: var("RESTACT_CONTEXT"),
             url_flag: cli.url.clone(),
@@ -176,11 +185,7 @@ impl Env {
     }
 
     pub fn config_path(&self) -> Option<std::path::PathBuf> {
-        config_path(
-            self.restact_config.as_deref(),
-            self.xdg_config_home.as_deref(),
-            self.home.as_deref(),
-        )
+        config_path(self.restact_config.as_deref(), self.xdg_config_home.as_deref(), self.home.as_deref())
     }
 
     fn inputs(&self) -> TargetInputs<'_> {
@@ -273,7 +278,11 @@ fn usage_message(e: &clap::Error, msg: &str) -> String {
         _ => body,
     };
     let body = body.trim();
-    if body.is_empty() { "usage error".to_string() } else { body.to_string() }
+    if body.is_empty() {
+        "usage error".to_string()
+    } else {
+        body.to_string()
+    }
 }
 
 fn main() -> ExitCode {
@@ -281,9 +290,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             if e.use_stderr() {
-                if std::env::args_os().any(|a| a == "--json" || a == "--json=true")
-                    && !is_mcp_invocation()
-                {
+                if std::env::args_os().any(|a| a == "--json" || a == "--json=true") && !is_mcp_invocation() {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
                     let err = CliError::usage(usage_message(&e, &msg));
@@ -323,13 +330,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
     match &cli.command {
         Cmd::Context { action } => {
             let printed = match action {
-                ContextCmd::Add {
-                    name,
-                    url,
-                    token_stdin,
-                    use_it,
-                    allow_plaintext,
-                } => context::add(&env, name, url, *token_stdin, *use_it, *allow_plaintext)?,
+                ContextCmd::Add { name, url, token_stdin, use_it, allow_plaintext } => {
+                    context::add(&env, name, url, *token_stdin, *use_it, *allow_plaintext)?
+                }
                 ContextCmd::Use { name } => context::use_context(&env, name)?,
                 ContextCmd::Ls => context::ls(&env)?,
                 ContextCmd::Rm { name } => context::rm(&env, name)?,
@@ -345,14 +348,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
             discover(&cli, *raw, client.base(), &reply.body)
         }
         Cmd::Mcp => run_mcp(&cli, &env),
+        Cmd::Grant { action } => grantcmd::run(&cli, &env, action),
         cmd => {
             let client = connect(&cli, &env)?;
-            let cx = commands::Ctx {
-                client: &client,
-                json: cli.json,
-                max_bytes: cli.max_bytes,
-                timeout_secs: cli.timeout,
-            };
+            let cx =
+                commands::Ctx { client: &client, json: cli.json, max_bytes: cli.max_bytes, timeout_secs: cli.timeout };
             let rt = runtime()?;
             match cmd {
                 Cmd::Deploy(a) => rt.block_on(commands::deploy(&cx, a)),
@@ -367,8 +367,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     ops::EventsCmd::Tail(a) => rt.block_on(ops::events_tail(&cx, a)),
                 },
                 Cmd::Admin { what } => rt.block_on(ops::admin(&cx, what)),
-                Cmd::Context { .. } | Cmd::Discover { .. } | Cmd::Mcp => {
-                    unreachable!("context, discover and mcp are handled in the outer match")
+                Cmd::Context { .. } | Cmd::Discover { .. } | Cmd::Mcp | Cmd::Grant { .. } => {
+                    unreachable!("context, discover, mcp and grant are handled in the outer match")
                 }
             }
         }
@@ -404,21 +404,22 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     let cfg_path = env.config_path();
     let (cfg, cfg_meta) = match &cfg_path {
         Some(p) => load_config_with_mode(p)?,
-        None => (
-            ConfigFile::default(),
-            FileMeta {
-                mode: 0o600,
-                owner_is_self: true,
-            },
-        ),
+        None => (ConfigFile::default(), FileMeta { mode: 0o600, owner_is_self: true }),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
     let url = parse_server_url(&target.url)?;
-    let target = Target {
-        url: url.to_string(),
-        ..target
-    };
+    let target = Target { url: url.to_string(), ..target };
     let env_token = env.token.as_deref().filter(|t| !t.is_empty());
+    // A context with a grant file acts with its grant only: neither RESTACT_TOKEN nor a stored
+    // token may stand in for it, or the grant would limit nothing.
+    let store = cfg_path.as_deref().map(platform_store);
+    let grant_context = match (&store, &target.context) {
+        (Some(s), Some(c)) if grantcmd::is_grant_context(s.files(), c)? => Some(c.clone()),
+        _ => None,
+    };
+    if let Some(c) = &grant_context {
+        refuse_env_token(c, env_token)?;
+    }
     if let Some(t) = env_token {
         context::check_token(t, "RESTACT_TOKEN")?;
     }
@@ -427,41 +428,44 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
         _ => Credentials::default(),
     };
-    let token = resolve_token(&target, env_token, &creds);
+    if let Some(c) = &grant_context {
+        if creds.token(c).is_some() {
+            return Err(CliError::usage(format!(
+                "context {} has a grant and a stored token, and the token would let an agent bypass the grant; remove the token from the credentials file, or run `restact context rm {}`",
+                sanitize_line(c),
+                sanitize_line(c)
+            )));
+        }
+    }
+    let token = if grant_context.is_some() { None } else { resolve_token(&target, env_token, &creds) };
     if target.is_default && env_token.is_some() {
         eprintln!("restact: {}", restact::config::held_back_hint("RESTACT_TOKEN"));
     }
     // Any token sent to a URL that came from the config needs a trusted config file.
-    if let (Some(_), Some(_), Some(p)) = (&token, &target.context, &cfg_path) {
+    let uses_token = token.is_some() || grant_context.is_some();
+    if let (true, Some(_), Some(p)) = (uses_token, &target.context, &cfg_path) {
         check_config_file(p, cfg_meta)?;
     }
     if let Some((t, _)) = &token {
         context::check_token(t, "the stored token")?;
     }
-    check_plaintext(
-        &target.url,
-        token.is_some(),
-        target.allow_plaintext,
-        target.context.is_some(),
-    )?;
+    check_plaintext(&target.url, uses_token, target.allow_plaintext, target.context.is_some())?;
     if cli.verbose {
         let how = match &token {
+            None if grant_context.is_some() => "grant context, exchanged token",
             Some((_, TokenSource::Env)) => "token from RESTACT_TOKEN",
             Some((_, TokenSource::Stored)) => "stored token",
-            None if target.is_default && env_token.is_some() => {
-                "no token; RESTACT_TOKEN not sent to the default"
-            }
+            None if target.is_default && env_token.is_some() => "no token; RESTACT_TOKEN not sent to the default",
             None => "no token",
         };
         eprintln!("* target {} ({how})", sanitize(&target.url));
     }
-    Client::new(
-        &target.url,
-        token.map(|(t, _)| t),
-        Duration::from_secs(cli.timeout),
-        cli.max_bytes,
-        cli.verbose,
-    )
+    let client =
+        Client::new(&target.url, token.map(|(t, _)| t), Duration::from_secs(cli.timeout), cli.max_bytes, cli.verbose)?;
+    match (grant_context, store) {
+        (Some(c), Some(s)) => Ok(client.with_grant(GrantSession::new(s, &c, &target.url, target.allow_plaintext))),
+        _ => Ok(client),
+    }
 }
 
 fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliError> {
@@ -474,22 +478,10 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
     let s = &doc.service;
     let line = |v: &str| sanitize_line(v);
     let mut h = format!("url:       {}\n", line(base));
-    h.push_str(&format!(
-        "version:   {}\n",
-        line(s.version.as_deref().unwrap_or("-"))
-    ));
-    h.push_str(&format!(
-        "binding:   {}\n",
-        line(s.object_binding.as_deref().unwrap_or("-"))
-    ));
-    h.push_str(&format!(
-        "features:  {}\n",
-        line(&join_or_dash(&s.features))
-    ));
-    h.push_str(&format!(
-        "languages: {}\n",
-        line(&join_or_dash(&s.accepted_source_languages))
-    ));
+    h.push_str(&format!("version:   {}\n", line(s.version.as_deref().unwrap_or("-"))));
+    h.push_str(&format!("binding:   {}\n", line(s.object_binding.as_deref().unwrap_or("-"))));
+    h.push_str(&format!("features:  {}\n", line(&join_or_dash(&s.features))));
+    h.push_str(&format!("languages: {}\n", line(&join_or_dash(&s.accepted_source_languages))));
     h.push_str(&format!("verbs:     {}\n", doc.verbs.len()));
     const SHOWN: usize = 50;
     for v in doc.verbs.iter().take(SHOWN) {
@@ -497,22 +489,12 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
             restact::discovery::VerbKind::Function => "function",
             restact::discovery::VerbKind::Action => "action",
         };
-        let desc = v
-            .verb
-            .description
-            .as_deref()
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("");
+        let desc = v.verb.description.as_deref().unwrap_or("").lines().next().unwrap_or("");
         let desc: String = line(&desc.chars().take(80).collect::<String>());
         h.push_str(&format!("  {}  {kind}  {desc}\n", line(&v.route)));
     }
     if doc.verbs.len() > SHOWN {
-        h.push_str(&format!(
-            "  ... and {} more (see --raw)\n",
-            doc.verbs.len() - SHOWN
-        ));
+        h.push_str(&format!("  ... and {} more (see --raw)\n", doc.verbs.len() - SHOWN));
     }
     out(&h);
     Ok(())

@@ -5,31 +5,37 @@ server fires it — on a timer (schedule) or on an event (subscription). The
 target runs under **your** (the registrant's) authority and quota, through the
 normal invoke path, exactly as if you had POSTed it.
 
-## Schedules — `POST /v1/schedules`
+## Schedules — `POST /act/schedules`
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary '{"target":"npc:tick","intervalSeconds":60}' \
-  "$BASE/v1/schedules"
+  "$BASE/act/schedules"
 # → 201 {"id":"…","target":"npc:tick","intervalSeconds":60,…}
 ```
 
 - `target` (required): a deployed **action** route — the registration is
   validated against the live registry and your execute rights
   (`400 invalid-input` if it doesn't resolve).
-- `intervalSeconds` (required): positive integer; servers enforce a floor
-  (`400` below it) and per-tenant caps on live registrations.
+- `intervalSeconds`: positive integer; servers enforce a floor (`400` below it) and per-tenant
+  caps on live registrations, shared by nodes on one PostgreSQL database (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
+  **with** `Retry-After: 1` on a create or delete is a different refusal: too many of your own
+  registration writes are running at once. Nothing was done; retry after a second. A busy host can
+  answer a create `503` + `Retry-After: 1`; nothing was registered, so retry.
+- The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
+- A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
+  until the first firing.
 - Firing survives restarts (no burst catch-up). Fires once cluster-wide on
   multi-node servers.
 
-## Subscriptions — `POST /v1/subscriptions`
+## Subscriptions — `POST /act/subscriptions`
 
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary '{"topic":"rooms/lobby","target":"npc:react","event":"onChange"}' \
-  "$BASE/v1/subscriptions"
+  "$BASE/act/subscriptions"
 ```
 
 - `topic` (required): an object path (the same streams SSE taps), or a
@@ -39,7 +45,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 - The delivered `data` carries the event's `$publisher` stamp, but anyone who may execute the target can
   call it with forged data, so it is only as trustworthy as the target's execute policy.
 - `event` (optional): filter to one event name; omit for all. A data-plane
-  write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
+  write (JSON or binary) publishes `onCreate` or `onChange` and a delete publishes `onDelete`
   (the names a lifecycle hook verb uses); a name nothing publishes,
   such as `change`, registers fine and never fires.
 - Read-gated (feature `verb-subscriptions-read-gate`, advertised with `verb-subscriptions`): the
@@ -47,20 +53,38 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   absent and unreadable; create the object first). A topic you can read but your subject-only
   registrant cannot (readable only via a role/group/scope/claim matcher) is `403`. Every delivery
   re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
-  An `onDelete` is checked against the pre-delete state (skipped on PostgreSQL hosts for now).
+  An `onDelete` is checked against the read policy the object had when it was deleted.
+  A busy host can answer the create `503` + `Retry-After: 1`; nothing was
+  registered, so retry.
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
+
+## Last firing outcome (both kinds)
+
+A record shows how its last firing went; read it with `GET /act/schedules/$ID` or
+`GET /act/subscriptions/$ID`. The members are host-written and read-only; a create body that names one is `400`.
+
+- `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
+- `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
+  seconds). `code` is a registered `restact_code` (`trap`, `timeout`, `forbidden`, …) as is;
+  a code the target chose itself reads `application-error`; other host-side failures read
+  `internal`. Never any message text. It stays after a later `ok`.
+- `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.
+- `nextFireAt`: schedules only, one interval after the last firing (or creation); computed on read.
+- `skipped` = the host did not run the target: over quota (`quota`) or a dead or read-only
+  delegation (`delegation-bound`), or a target (or a verb it composes) whose owner wrote the code under a delegation (`delegation-bound`). A full queue, a deleted registration and a read-gate refusal
+  record nothing. A target whose code another principal wrote records `error` with `lastError.code` `unavailable` and does not run until its owner saves the code again; so does a target another principal has shadowed since the registration was created (the create records the target's owner). To find the verb, look at the target and what it composes: `ownedByCaller` `false` in discovery on a verb you own and `deployedBy`/`deployedVia` in `GET <route>/history` are signs, neither complete (a verb reowned to its writer and an agent re-saving unchanged bytes show neither), so when in doubt save each verb you own that the firing reaches again with your own credential. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. For a shadow, first find who owns the verb the route reaches: deleting the registration and creating it again records that owner and lends it your authority, so delete it and create one for a different route unless you chose that verb.
 
 ## Managing registrations (both kinds)
 
 ```sh
-curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules"        # list MINE
-curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"    # read
-curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"
-# same shapes under /v1/subscriptions
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules"        # list MINE
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules/$ID"    # read
+curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/act/schedules/$ID"
+# same shapes under /act/subscriptions
 ```
 
-Owner-scoped: you list/read/delete only your own. Registration with the
+Owner-scoped: you list/read/delete only your own (with auth configured an anonymous caller owns none: empty list, `404` on an id). Registration with the
 feature disabled server-side → `501`.
 
 ## Choosing the mechanism

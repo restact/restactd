@@ -1,0 +1,3 @@
+restact-conformance v0.1.0 (@ROOT@/conformance)
+bitflags v2.5.0 (proc-macro)
+bitflags v2.5.0 (proc-macro) (*)

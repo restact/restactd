@@ -14,7 +14,7 @@ Entry template:
 **Wanted:** what the bridge needs and the MCP surface that needs it.
 
 **Recommended:** the spec/host change and why (prefer optional, discovery-advertised features
-over additions to the mandatory core — see the [spec README](https://github.com/stackumi/restact/blob/main/README.md)).
+over additions to the mandatory core — see the [spec README](https://github.com/restact/restact/blob/main/README.md)).
 
 **Interim:** how restact-mcp works around it today, and where in the code.
 ```
@@ -30,15 +30,15 @@ parameter guidance/validation.
 
 **Recommended:** an OPTIONAL `inputSchema` (JSON Schema, media-type-scoped to the JSON input
 case) field on the verb descriptor, carried in `:meta` and discovery, registered in
-the [registries](https://github.com/stackumi/restact/tree/main/registries/) (verb property or descriptor field) — optional and
-discovery-advertised, per the small-core model ([spec README](https://github.com/stackumi/restact/blob/main/README.md)).
+the [registries](https://github.com/restact/restact/tree/main/registries/) (verb property or descriptor field) — optional and
+discovery-advertised, per the small-core model ([spec README](https://github.com/restact/restact/blob/main/README.md)).
 
 **Interim:** restact-mcp advertises `{"type":"object","additionalProperties":true}` and packs the
 verb description/kind/route/produces into the tool description (`src/tools.rs`). M5 extends the
 workaround (see (c) below) with an operator-supplied OpenAPI document, which is enrichment, not a
 fix — it's still per-deployment operator config, not something the host or discovery document
 itself knows. **M5 extension:** the *deploy* side of this gap is just as real as the *discovery*
-side — `POST /v1/modules`'s `UploadParams` (`host/src/management.rs`) has no
+side — `POST /act/modules`'s `UploadParams` (`host/src/management.rs`) has no
 `description`/`inputSchema` fields at all, so even an agent that authors a verb with perfect
 knowledge of its own input shape has no channel to hand that shape to the host at deploy time for
 a later `tools/list` to pick up. restact-mcp's `deploy_verb` can't paper over this itself: the bridge
@@ -47,7 +47,7 @@ nowhere to remember an author-supplied schema between one agent's `deploy_verb` 
 `tools/list` — recorded here, not worked around, because there is no interim short of the host
 gaining the field.
 
-**`description` half — SHIPPED (ADR-0102).** `POST /v1/modules` now accepts an optional
+**`description` half — SHIPPED (ADR-0102).** `POST /act/modules` now accepts an optional
 `description` query parameter (UTF-8, ≤ 1024 bytes; refused, never truncated, over the bound),
 carried unredacted in `:meta`, discovery, `/openapi.json`'s `x-restact-verb`, and this facet's
 `list_verbs` — no schema change (`$defs.verb.description` was already declared) and no feature
@@ -138,7 +138,7 @@ added by hand, not derived from anything the spec itself declares.
 ## (e) No host-side deploy-time entry-point validation — OPEN
 
 **Wanted:** a script missing the required `invoke(input)` entry point to fail at **deploy** time
-(`POST /v1/modules` / `PUT .../code`), the same way syntactically broken source already does
+(`POST /act/modules` / `PUT .../code`), the same way syntactically broken source already does
 (`422 invalid-source`) — so an agent finds out its verb is unusable before it's live in the
 catalog, not on the first real call against it.
 
@@ -165,7 +165,7 @@ discard — without the deploy/call/delete round trip `deploy_verb` → `tools/c
 currently requires for a single "just try this" invocation. Useful for an agent iterating on a
 verb body before committing to a real route.
 
-**Recommended:** a host-level ephemeral evaluation endpoint (e.g. `POST /v1/eval` taking source +
+**Recommended:** a host-level ephemeral evaluation endpoint (e.g. `POST /act/eval` taking source +
 kind + input, running once under the same capability/metering envelope a deployed verb would get,
 with no route ever created) — a host-side feature request, since only the host can run code at all.
 
@@ -188,7 +188,7 @@ question, exactly the overhead a one-shot eval endpoint would collapse to a sing
 host only ENFORCES the reservation (rejecting a user deploy under one of those names); it never
 actually implements a generic `:get`/`:list` (etc.) built-in that answers for an arbitrary object.
 An agent that wants "give me everything at this object, uniformly" has no verb to call for it —
-it either brute-forces the data plane (`GET /v1/<path>` one object at a time) or forges its own
+it either brute-forces the data plane (`GET /act/<path>` one object at a time) or forges its own
 introspection verb, which is exactly the overhead reserving the names was supposed to make
 unnecessary.
 
@@ -216,7 +216,7 @@ them) covering the common fold-over-children shapes, so an agent's very first ag
 
 **Interim:** restact-mcp has no bridge-side way to fabricate this either (same "pure HTTP client, no
 authority beyond the caller's own" posture as (g)) — an agent forges a custom verb per aggregation
-today, exactly the `library:totalPages` shape `scripts/m3-demo.sh`'s forge-loop demo and the
+today, exactly the `library:totalPages` shape `cli/scripts/mcp/m0-core.sh`'s forge-loop demo and the
 authoring guide's own worked example (`src/guide/authoring-js.md`) both use. Evidence: the same
 second clean-room field run.
 
@@ -232,11 +232,11 @@ when the host actually returns full paths — confirmed by reading `host/src/
 wasm_exec/data.rs`'s `object_shape` (~line 830): `children` is built by filtering
 `self.object_paths()` (every FULL path already in the store) by `strip_prefix(&prefix)`, then
 collecting the surviving `p` — the untruncated original path — not the stripped suffix. The
-working demo verb (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly,
+working demo verb (`cli/scripts/mcp/m0-core.sh`'s `TOTAL_PAGES_JS`) already used children directly,
 correctly; the guide's OWN worked example disagreed with the guide's OWN working demo, and cost
 the field agent a deploy-call-redeploy round trip.
 
-**Recommended:** the draft (or [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)) states explicitly that `shape`/
+**Recommended:** the draft (or [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md)) states explicitly that `shape`/
 `shape-at` children are full object paths, one segment below the queried path — not bare
 segments — closing an ambiguity a reference implementation's source is currently the only way to
 resolve. Separately (related, not identical): typed/advisory data properties (so a `pages`
@@ -250,9 +250,9 @@ the string-coercion trap explicitly too. Both are documentation fixes on restact
 the fence — nothing here changes the bridge's code, since the bridge itself never reads
 shape/shapeAt results (only forged verb source, running host-side, ever does).
 
-## (j) `GET /v1` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
+## (j) `GET /act` has no server-side path-prefix filter — SHIPPED (restact ADR-0028)
 
-`GET /v1` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
+`GET /act` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
 while matches remained. The host now takes `prefix` (feature `object-listing-prefix`; ADR-0028 amendment, L10): on a
 host advertising it the bridge sends the prefix through its last `/` and matches only the remainder bridge-side; on
 any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
@@ -260,7 +260,7 @@ any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
 ## (k) Verb-management routes ignore `If-Match`, and no token says so — SHIPPED (restact ADR-0108)
 
 **Wanted:** M9's `if_match` option (DESIGN.md D22) on the management writes an agent makes: `DELETE
-:verb/code`, `POST /v1/modules`, `PUT :verb/policy`, `PUT :verb/props`, `POST :verb/rollback`. A lost-update guard on a
+:verb/code`, `POST /act/modules`, `PUT :verb/policy`, `PUT :verb/props`, `POST :verb/rollback`. A lost-update guard on a
 verb delete or policy change is the same need as on a data-plane write.
 
 **Found:** the reference host honoured `If-Match` only on the data plane and on `PUT :verb/code`; the other routes
@@ -269,14 +269,14 @@ learn which management routes were conditional.
 
 **Shipped:** ADR-0108 D8-D12 gives each verb facet its own validator, honours `If-Match` on `DELETE :code`,
 `POST :rollback` (against the current head), `PUT :policy` and `PUT :props`, makes `If-None-Match: *` on
-`POST /v1/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
+`POST /act/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
 advertise the token ignores those headers.
 
 **Bridge:** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
 `deploy_verb` offers `if_none_match: "*"` (create-only), each in the tool schema only when a host advertises
 `verb-conditional-requests` and refused at call time, naming the token, against a host that does not (never sent,
 never silently unconditional). `if_match` on a `deploy_verb` that creates a route or redeploys with options stays
-refused: `POST /v1/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
+refused: `POST /act/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
 (`PUT :code`). `put_object`/`delete_object` keep needing `conditional-requests`.
 
 **Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host
@@ -290,3 +290,23 @@ answers 412). Without the token the race remains, and the bridge does not claim 
 
 **The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
 token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.
+
+## (l) A declared `application/octet-stream` is indistinguishable from an undeclared body — OPEN
+
+**Needed:** the bridge returns a verb body by media type (DESIGN.md D31). Over HTTP the host
+serves a wasm verb body with no `produces` as `application/octet-stream` (a JavaScript or Python verb defaults to `application/json`), and nothing on the wire tells that apart from a
+verb that declares `application/octet-stream`.
+
+**Recommended change:** an undeclared body carries a marker (a response header, or no `Content-Type`), so a client can
+tell "the verb did not say" from "the verb said opaque bytes".
+
+**Interim workaround:** the bridge classifies both by content: JSON, then UTF-8 text, then a base64 blob typed
+`application/octet-stream`. It is lossless either way: the text block is the exact body, and a blob carries the exact bytes.
+
+## (m) No way for a caller to learn which verbs are its own — PENDING (the restactd host side, restact/restact#222; the draft merged in restact/restact#241)
+
+**Needed.** `RESTACT_MCP_FOREIGN_ACTIONS` must tell the caller's own stateful actions from another principal's. Discovery lists both alike, and probing `:verb/meta` or the policy answers `200` to anyone granted read.
+
+**Recommended.** A per-route boolean on the discovery entry, `ownedByCaller`, with the feature token `verb-owned-by-caller`, listing every definition the caller may execute, anonymous false.
+
+**Interim.** The bridge reads that member and token (constants in `cli/src/mcp/foreign.rs`) and fails closed without them: every stateful action is foreign, so a host that sends no marker needs `RESTACT_MCP_FOREIGN_ACTIONS=allow`. The shadow race and an inherited verb's false positive wait for the host's pin (#390).

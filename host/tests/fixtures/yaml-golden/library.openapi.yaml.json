@@ -156,7 +156,7 @@
   },
   "openapi": "3.1.0",
   "paths": {
-    "/v1": {
+    "/act": {
       "get": {
         "operationId": "listObjects",
         "parameters": [
@@ -225,7 +225,7 @@
         "summary": "List the objects that have stored data and are readable by the caller."
       }
     },
-    "/v1/library/author/{id}": {
+    "/act/library/author/{id}": {
       "delete": {
         "operationId": "deleteAuthor",
         "responses": {
@@ -275,8 +275,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "403": {
             "$ref": "#/components/responses/Problem"
@@ -285,7 +288,7 @@
         "summary": "Create or merge an author's string-valued properties."
       }
     },
-    "/v1/library/book/{id}": {
+    "/act/library/book/{id}": {
       "delete": {
         "operationId": "deleteBook",
         "responses": {
@@ -342,8 +345,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored (PUT merges string-valued fields; per-property write ACLs and `final` are honored)."
+            "description": "Replaced (PUT merges string-valued fields; per-property write ACLs and `final` are honored)."
           },
           "403": {
             "$ref": "#/components/responses/Problem"
@@ -352,7 +358,7 @@
         "summary": "Create or merge a book's string-valued properties."
       }
     },
-    "/v1/library/series/{id}": {
+    "/act/library/series/{id}": {
       "delete": {
         "operationId": "deleteSeries",
         "responses": {
@@ -402,8 +408,11 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "description": "Created."
+          },
           "204": {
-            "description": "Stored."
+            "description": "Replaced."
           },
           "403": {
             "$ref": "#/components/responses/Problem"

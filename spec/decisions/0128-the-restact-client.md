@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0128 — The restact client (restact#486)
 
+Amended by [ADR-0192](0192-restact-grant-contexts.md): D3 gains a third credential source, a grant context whose token the server mints at the exchange. On such a context `RESTACT_TOKEN` is refused, a token stored beside a grant file is refused, and the grant secret is never printed and goes only to its own origin.
+
 Proposed 2026-10-27; accepted 2026-10-27. From the client design of 2026-10-20 and the bridge-plaintext ruling of
 2026-10-27 (restact#640). Driven by restact#486, restact#376 and restact#589. Amends
 [ADR-0122](0122-mcp-bridge-rename.md): the bridge it renamed is now the `restact mcp` subcommand, and the
@@ -89,7 +91,8 @@ both read and on any `RESTACT_MCP_*` name the host reads, except the exact name 
   set (restact#640).
 - Under `RESTACT_MCP_LISTEN` the context supplies the bridge's URL only. A stored token there would become
   the fallback identity of every HTTP client that connects without a bearer of its own. An explicit
-  `RESTACT_MCP_BEARER` is the operator's choice and still works.
+  `RESTACT_MCP_BEARER` is the operator's choice and still works once `RESTACT_MCP_ALLOW_SHARED_LISTENER`
+  acknowledges that every local user and process that can reach the listener shares it.
 - A token is never printed. `context show` says `stored`; `-v` omits the `Authorization` header.
 
 Minting a token is a server-side task (`restactd token mint`); the client does not mint.
@@ -207,7 +210,7 @@ percent-encoded once.
   `mcp` argument.
 - **Docs:** [`docs/cli.md`](../../docs/cli.md) is the reference; the quickstart and README use `restact`
   and keep `curl` where the raw protocol is the point.
-- **stackumi:** an embedder of `restactd::run` is unaffected.
+- **Embedders:** an embedder of `restactd::run` is unaffected.
 
 ## Residual risk
 

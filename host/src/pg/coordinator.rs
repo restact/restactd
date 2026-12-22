@@ -5,7 +5,7 @@
 //!   so a per-node mutex is sufficient here (the cross-node guarantee is in `with_locks`);
 //!   they come from a fixed stripe array of its own (`LockStripes`), as in-process
 //!   (bounded memory, the trait's default `lock_set_for`).
-//! * `with_locks` — holds a `pg_advisory_lock` per key on ONE connection across the
+//! * `with_locks` / `with_locks_shared` — hold a `pg_advisory_lock` (or `_shared`) per key on ONE connection across the
 //!   (synchronous) write body. The body's `PgStore` reads/writes go through the pool
 //!   on OTHER connections while the lock is held, so two nodes writing the same object
 //!   serialize cluster-wide. Session advisory locks persist on a pooled connection, so
@@ -20,7 +20,7 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::coordinator::{Coordinator, LockStripes};
+use crate::coordinator::{Claim, Coordinator, LockStripes};
 use crate::store::RegistrationRecord;
 use crate::wasm_exec::InvokeError;
 
@@ -33,25 +33,184 @@ pub struct PgCoordinator {
 }
 
 impl PgCoordinator {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, locks: LockStripes::new() }
+    /// The set claim behind both trait methods: the UPDATE, then the presence check for the ids it did not move,
+    /// then the insert arm for any with no cursor row. Without a `topic` that is at most six round trips and the
+    /// cursor table alone. With one, the first transaction (BEGIN, the log lock, the row lock, the log read, the
+    /// UPDATE, COMMIT) holds the log tables' ACCESS SHARE lock before the cursor rows, TRUNCATE's order, and the
+    /// deletion check runs after the rows are locked and before they move, so a delete committed while the claim
+    /// waited is seen. A refused subscription still advances, and is reported [`Claim::Refused`].
+    fn claim_fires(&self, sub_ids: &[&str], ev_seq: u64, topic: Option<&str>) -> Vec<Claim> {
+        use std::collections::HashSet;
+        if sub_ids.is_empty() {
+            return Vec::new();
+        }
+        let pool = self.backend.pool();
+        let ids: Vec<String> = sub_ids.iter().map(|s| s.to_string()).collect();
+        let seq = ev_seq as i64;
+        let topic: Option<String> = topic.map(str::to_string);
+        let (won, refused, err): (HashSet<String>, HashSet<String>, Option<io::Error>) = self.backend.block(async move {
+            let stepped: io::Result<(Vec<String>, Vec<String>)> = async {
+                if let Some(topic) = &topic {
+                    let mut tx = pool.begin().await.map_err(to_io)?;
+                    // The reset's TRUNCATE takes the log tables before the cursor table, so this claim takes
+                    // them first too; reading the log after the row lock would form a cycle with it.
+                    sqlx::query("LOCK TABLE event_log, event_prune_marks IN ACCESS SHARE MODE")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(to_io)?;
+                    // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+                    // their row locks in the same order and cannot deadlock. Under READ COMMITTED a row a
+                    // peer moved meanwhile is re-checked against `seq < $2` after its lock frees, and drops
+                    // out. The log is read by a later statement, which sees what committed while the lock
+                    // was awaited; a subquery of the UPDATE would not.
+                    let locked: Vec<String> = sqlx::query_scalar(
+                        "SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE",
+                    )
+                    .bind(&ids)
+                    .bind(seq)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                    if locked.is_empty() {
+                        tx.commit().await.map_err(to_io)?;
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    let deleted = super::events::deleted_after_on(&mut *tx, topic, ev_seq).await?;
+                    sqlx::query("UPDATE subscription_cursors SET seq = $2 WHERE sub_id = ANY($1) AND seq < $2")
+                        .bind(&locked)
+                        .bind(seq)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(to_io)?;
+                    tx.commit().await.map_err(to_io)?;
+                    return Ok(if deleted { (Vec::new(), locked) } else { (locked, Vec::new()) });
+                }
+                // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+                // their row locks in the same order and cannot deadlock. A plain multi-row UPDATE locks
+                // in scan order. Under READ COMMITTED a row a peer moved meanwhile is re-checked
+                // against `seq < $2` after its lock frees, and drops out.
+                let updated: Vec<String> = sqlx::query_scalar(
+                    "WITH locked AS (SELECT sub_id FROM subscription_cursors \
+                       WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE) \
+                     UPDATE subscription_cursors c SET seq = $2 FROM locked \
+                     WHERE c.sub_id = locked.sub_id AND c.seq < $2 RETURNING c.sub_id",
+                )
+                .bind(&ids)
+                .bind(seq)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+                Ok((updated, Vec::new()))
+            }
+            .await;
+            let (updated, refused) = match stepped {
+                Ok(v) => v,
+                Err(e) => return Ok((HashSet::new(), HashSet::new(), Some(e))),
+            };
+            let mut won: HashSet<String> = updated.into_iter().collect();
+            let mut refused: HashSet<String> = refused.into_iter().collect();
+            let rest: Vec<String> = ids.into_iter().filter(|i| !won.contains(i) && !refused.contains(i)).collect();
+            if rest.is_empty() {
+                return Ok((won, refused, None));
+            }
+            let tail: io::Result<(Vec<String>, bool)> = async {
+                let present: HashSet<String> =
+                    sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1)")
+                        .bind(&rest)
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(to_io)?
+                        .into_iter()
+                        .collect();
+                // A present cursor the UPDATE didn't move loses, as in the single claim.
+                let absent: Vec<String> = rest.into_iter().filter(|i| !present.contains(i)).collect();
+                if absent.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+                let mut tx = pool.begin().await.map_err(to_io)?;
+                // Load-bearing, not dead: it locks `registrations` BEFORE the INSERT locks the cursor
+                // table, TRUNCATE's order (see the single claim), so the two cannot deadlock.
+                sqlx::query("SELECT id FROM registrations WHERE id = ANY($1) AND kind = 'subscription'")
+                    .bind(&absent)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                let inserted: Vec<String> = sqlx::query_scalar(
+                    "INSERT INTO subscription_cursors (sub_id, seq) \
+                     SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' ORDER BY r.id \
+                     ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                     WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
+                )
+                .bind(&absent)
+                .bind(seq)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(to_io)?;
+                // The new cursor rows are locked until the commit, so this reads the log with them held.
+                let deleted = match &topic {
+                    Some(t) if !inserted.is_empty() => super::events::deleted_after_on(&mut *tx, t, ev_seq).await?,
+                    _ => false,
+                };
+                tx.commit().await.map_err(to_io)?;
+                Ok((inserted, deleted))
+            }
+            .await;
+            match tail {
+                Ok((inserted, deleted)) => {
+                    if deleted {
+                        refused.extend(inserted);
+                    } else {
+                        won.extend(inserted);
+                    }
+                    Ok((won, refused, None))
+                }
+                Err(e) => Ok((won, refused, Some(e))),
+            }
+        })
+        .unwrap_or_else(|e| (HashSet::new(), HashSet::new(), Some(e)));
+        if let Some(e) = err {
+            // Fail CLOSED for the undecided ids: a missed delivery beats a duplicate across nodes.
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: subscription-fire claim failed for a batch of {} subscription(s), {} already won: {e}",
+                sub_ids.len(),
+                won.len()
+            );
+        }
+        sub_ids
+            .iter()
+            .map(|id| {
+                if won.contains(*id) {
+                    Claim::Won
+                } else if refused.contains(*id) {
+                    Claim::Refused
+                } else {
+                    Claim::Lost
+                }
+            })
+            .collect()
     }
-}
 
-impl Coordinator for PgCoordinator {
-    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.locks.lock_for(key)
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Result<Self, crate::coordinator::RandomSourceError> {
+        Ok(Self { backend, locks: LockStripes::new()? })
     }
 
-    fn with_locks(
+    /// One session advisory lock per key, taken in key order on one lock-pool connection.
+    fn hold_advisory_locks(
         &self,
-        keys: &[&str],
+        exclusive: &[&str],
+        shared: &[&str],
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
     ) -> Result<(), InvokeError> {
-        // Sorted + deduped: the deadlock-free acquisition order.
-        let mut sorted: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        // Sorted + deduped: the deadlock-free acquisition order. Exclusive (`false`) sorts first, so
+        // a key in both lists is taken once, exclusively, and no lock is ever upgraded.
+        let mut sorted: Vec<(String, bool)> = exclusive
+            .iter()
+            .map(|k| ((*k).to_string(), false))
+            .chain(shared.iter().map(|k| ((*k).to_string(), true)))
+            .collect();
         sorted.sort_unstable();
-        sorted.dedup();
+        sorted.dedup_by(|later, first| later.0 == first.0);
 
         // The DEDICATED lock pool (not the query pool): the holder parks on this
         // connection while the body's writes use the query pool, so they never
@@ -73,12 +232,13 @@ impl Coordinator for PgCoordinator {
             };
             // Take a session advisory lock per key, in sorted order. `hashtextextended`
             // maps the path text to the stable bigint the lock is keyed on.
-            for k in &sorted {
-                if let Err(e) = sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(k)
-                    .execute(&mut *conn)
-                    .await
-                {
+            for (k, shared) in &sorted {
+                let sql = if *shared {
+                    "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))"
+                } else {
+                    "SELECT pg_advisory_lock(hashtextextended($1, 0))"
+                };
+                if let Err(e) = sqlx::query(sql).bind(k).execute(&mut *conn).await {
                     // Release whatever we took before bailing.
                     let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
                     let _ = locked_tx.send(Err(to_io(e)));
@@ -102,9 +262,7 @@ impl Coordinator for PgCoordinator {
         // holder task unlocks and returns its connection if/when its acquire completes.
         match locked_rx.recv_timeout(self.backend.op_timeout()) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}")))
-            }
+            Ok(Err(e)) => return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}"))),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Err(InvokeError::Trap("advisory lock acquire timed out".into()))
             }
@@ -118,8 +276,35 @@ impl Coordinator for PgCoordinator {
         let _ = release_tx.send(());
         result
     }
+}
 
-    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+impl Coordinator for PgCoordinator {
+    fn spans_nodes(&self) -> bool {
+        true
+    }
+
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.locks.lock_for(key)
+    }
+
+    fn stripe_of(&self, key: &str) -> usize {
+        self.locks.stripe_index(key)
+    }
+
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        self.hold_advisory_locks(keys, &[], body)
+    }
+
+    fn with_locks_shared(
+        &self,
+        exclusive: &[&str],
+        shared: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        self.hold_advisory_locks(exclusive, shared, body)
+    }
+
+    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<Option<u64>> {
         let pool = self.backend.pool();
         let id = rec.id.clone();
         let now = rec.last_fired_unix as i64; // the caller advanced this to "now"
@@ -133,9 +318,15 @@ impl Coordinator for PgCoordinator {
             // denormalized column (review P-M6: no full-jsonb rewrite per fire — a
             // frequently-firing schedule changed one bigint); `registrations()` reads
             // `last_fired_unix` from the column so a reload sees the authoritative value.
+            // The row is locked and its previous `last_fired_unix` read in a CTE, so the winner
+            // learns the value it replaced: the firing's `dueAt` comes from that, not from this
+            // node's possibly stale copy. A loser matches nothing.
             let won: Option<i64> = sqlx::query_scalar(
-                "UPDATE registrations SET last_fired_unix = $2 \
-                 WHERE id = $1 AND last_fired_unix + $3 <= $2 RETURNING last_fired_unix",
+                "WITH cur AS (SELECT id, last_fired_unix AS prev FROM registrations \
+                   WHERE id = $1 FOR UPDATE) \
+                 UPDATE registrations r SET last_fired_unix = $2 FROM cur \
+                 WHERE r.id = cur.id AND cur.prev + $3 <= $2 \
+                 RETURNING cur.prev",
             )
             .bind(&id)
             .bind(now)
@@ -143,7 +334,7 @@ impl Coordinator for PgCoordinator {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            Ok(won.is_some())
+            Ok(won.map(|p| p.max(0) as u64))
         })
     }
 
@@ -156,12 +347,13 @@ impl Coordinator for PgCoordinator {
             // node decides each (subscription, event) and an event at or below the cursor is never decided
             // again.
             //
-            // Lock order against the reset's TRUNCATE, which locks `registrations` and then
-            // `subscription_cursors`. The hot path (the UPDATE and the presence check) touches
-            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first and cannot form a
-            // cycle. The insert arm, which runs only when a live subscription has no cursor row, reads
-            // `registrations` FIRST in its own transaction and writes the cursor after, the same order as
-            // TRUNCATE, so it cannot form one either.
+            // Lock order against the reset's TRUNCATE, which locks `registrations`, the log tables and then
+            // `subscription_cursors`. This claim's hot path (the UPDATE and the presence check) touches
+            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first. The insert arm, which
+            // runs only when a live subscription has no cursor row, reads `registrations` FIRST in its own
+            // transaction and writes the cursor after, the same order as TRUNCATE. The topic claim
+            // (`claim_fires`) reads the log, so it takes the log tables before its cursor rows. None forms a
+            // cycle.
             let won: Option<String> = sqlx::query_scalar(
                 "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = $1 AND seq < $2 RETURNING sub_id",
             )
@@ -173,11 +365,12 @@ impl Coordinator for PgCoordinator {
             if won.is_some() {
                 return Ok(true);
             }
-            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
-                .bind(&sub)
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)?;
+            let present: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
+                    .bind(&sub)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
             if present {
                 // The cursor exists but the UPDATE didn't move it: either it is at or past `seq`,
                 // or a peer's insert arm created it between the UPDATE and this check. Either
@@ -185,11 +378,12 @@ impl Coordinator for PgCoordinator {
                 return Ok(false);
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let live: Option<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
-                .bind(&sub)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(to_io)?;
+            let live: Option<String> =
+                sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
+                    .bind(&sub)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             if live.is_none() {
                 return Ok(false);
             }
@@ -216,6 +410,20 @@ impl Coordinator for PgCoordinator {
             );
             false
         })
+    }
+
+    /// The single claim above over a set of subscriptions, statement for statement with `= ANY`: the
+    /// UPDATE, then the presence check for the ids it did not move, then the insert arm for any with no
+    /// cursor row. Same lock order, same per-id outcome, at most six round trips (restact#691).
+    ///
+    /// The UPDATE commits on its own, so its winners are decided even if a later step fails: an error
+    /// fails closed only for the ids still undecided, which, as in the single claim, wrote no row.
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        self.claim_fires(sub_ids, ev_seq, None).into_iter().map(|c| c == Claim::Won).collect()
+    }
+
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<Claim> {
+        self.claim_fires(sub_ids, ev_seq, Some(topic))
     }
 
     fn notify_registry_change(&self, route: &str) {
@@ -246,10 +454,7 @@ impl Coordinator for PgCoordinator {
     fn notify_registration_change(&self) {
         let pool = self.backend.pool();
         let r: io::Result<()> = self.backend.block(async move {
-            sqlx::query("SELECT pg_notify('restact_registrations', '')")
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("SELECT pg_notify('restact_registrations', '')").execute(&pool).await.map_err(to_io)?;
             Ok(())
         });
         if let Err(e) = r {
@@ -265,5 +470,187 @@ impl Coordinator for PgCoordinator {
                 crate::telemetry::facade::LOG_PG_REGISTRATIONS
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    use crate::coordinator::Coordinator;
+    use crate::pg::test_support::{connect_in, node_of, reserve, POOLS_WEIGHT};
+    use crate::pg::{PgBackend, PgBackends};
+    use crate::wasm_exec::InvokeError;
+
+    /// Long enough for an acquisition that can proceed, and short for one that is meant to wait.
+    const ENTERS: Duration = Duration::from_secs(10);
+    const WAITS: Duration = Duration::from_millis(500);
+
+    /// Two nodes on one database, or `None` without one.
+    fn nodes(what: &str) -> Option<[PgBackends; 2]> {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+            return None;
+        };
+        let mut budget = reserve(2 * POOLS_WEIGHT);
+        let first = budget.split(POOLS_WEIGHT);
+        Some([connect_in(first, &url).expect("node a"), connect_in(budget, &url).expect("node b")])
+    }
+
+    fn key(name: &str) -> String {
+        crate::tests::grants_tests::uniq(name)
+    }
+
+    /// A thread that holds the locks until [`Holder::release`].
+    struct Holder {
+        inside: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<Result<(), InvokeError>>,
+    }
+
+    impl Holder {
+        fn take(node: &PgBackends, exclusive: &[&str], shared: &[&str]) -> Self {
+            let c: Arc<dyn Coordinator> = node.coordinator.clone();
+            let owned = |k: &[&str]| k.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+            let (exclusive, shared) = (owned(exclusive), owned(shared));
+            let (entered, inside) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let exclusive: Vec<&str> = exclusive.iter().map(String::as_str).collect();
+                let shared: Vec<&str> = shared.iter().map(String::as_str).collect();
+                c.with_locks_shared(&exclusive, &shared, &mut || {
+                    let _ = entered.send(());
+                    let _ = released.recv_timeout(ENTERS);
+                    Ok(())
+                })
+            });
+            Holder { inside, release, thread }
+        }
+
+        fn entered(&self) -> bool {
+            self.inside.recv_timeout(ENTERS).is_ok()
+        }
+
+        fn is_waiting(&self) -> bool {
+            self.inside.recv_timeout(WAITS).is_err()
+        }
+
+        fn release(self) {
+            let _ = self.release.send(());
+            self.thread.join().expect("holder thread").expect("with_locks_shared");
+        }
+    }
+
+    /// The modes of the advisory locks on `key`, granted or awaited.
+    fn locks(pg: &Arc<PgBackend>, key: &str, granted: bool) -> Vec<String> {
+        let (pool, key) = (pg.pool(), key.to_string());
+        pg.block(async move {
+            sqlx::query_scalar(
+                "SELECT mode FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND granted = $2 \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                 AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0)",
+            )
+            .bind(key)
+            .bind(granted)
+            .fetch_all(&pool)
+            .await
+            .map_err(std::io::Error::other)
+        })
+        .expect("read pg_locks")
+    }
+
+    fn eventually(f: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !f() {
+            if start.elapsed() > ENTERS {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn two_shared_holders_overlap() {
+        let Some([a, b]) = nodes("two_shared_holders_overlap") else { return };
+        let k = key("shared-overlap");
+        let first = Holder::take(&a, &[], &[&k]);
+        assert!(first.entered());
+        let second = Holder::take(&b, &[], &[&k]);
+        assert!(second.entered(), "a second shared holder waited");
+        second.release();
+        first.release();
+    }
+
+    #[test]
+    fn a_shared_lock_and_an_exclusive_one_exclude_each_other() {
+        let Some([a, b]) = nodes("a_shared_lock_and_an_exclusive_one_exclude_each_other") else { return };
+        for shared_first in [true, false] {
+            let k = key("shared-exclusive");
+            let (mine, theirs): (&[&str], &[&str]) = (&[k.as_str()], &[]);
+            let (x, s) = if shared_first { (theirs, mine) } else { (mine, theirs) };
+            let first = Holder::take(&a, x, s);
+            assert!(first.entered());
+            let second = Holder::take(&b, s, x);
+            assert!(second.is_waiting(), "shared first {shared_first}: the two overlapped");
+            first.release();
+            assert!(second.entered());
+            second.release();
+        }
+    }
+
+    #[test]
+    fn a_shared_request_behind_a_waiting_exclusive_one_waits() {
+        let Some([a, b]) = nodes("a_shared_request_behind_a_waiting_exclusive_one_waits") else { return };
+        let k = key("shared-queue");
+        let reader = Holder::take(&a, &[], &[&k]);
+        assert!(reader.entered());
+        let writer = Holder::take(&b, &[&k], &[]);
+        let pg = node_of(&a);
+        assert!(eventually(|| locks(&pg, &k, false) == ["ExclusiveLock"]), "the exclusive request never queued");
+        let late = Holder::take(&a, &[], &[&k]);
+        assert!(late.is_waiting(), "a later shared request passed the waiting exclusive one");
+        reader.release();
+        assert!(writer.entered());
+        assert!(late.is_waiting());
+        writer.release();
+        assert!(late.entered());
+        late.release();
+    }
+
+    #[test]
+    fn a_key_in_both_lists_is_taken_once_and_exclusively() {
+        let Some([a, b]) = nodes("a_key_in_both_lists_is_taken_once_and_exclusively") else { return };
+        let k = key("shared-both");
+        let holder = Holder::take(&a, &[&k], &[&k]);
+        assert!(holder.entered());
+        assert_eq!(locks(&node_of(&a), &k, true), ["ExclusiveLock"]);
+        let other = Holder::take(&b, &[], &[&k]);
+        assert!(other.is_waiting());
+        holder.release();
+        assert!(other.entered());
+        other.release();
+    }
+
+    #[test]
+    fn a_failed_body_leaves_no_advisory_lock() {
+        let Some([a, _b]) = nodes("a_failed_body_leaves_no_advisory_lock") else { return };
+        let (x, s) = (key("failed-exclusive"), key("failed-shared"));
+        let pg = node_of(&a);
+        let mut held = (Vec::new(), Vec::new());
+        let r = a.coordinator.with_locks_shared(&[&x], &[&s], &mut || {
+            held = (locks(&pg, &x, true), locks(&pg, &s, true));
+            Err(InvokeError::NotFound)
+        });
+        assert!(matches!(r, Err(InvokeError::NotFound)), "{r:?}");
+        assert_eq!(held, (vec!["ExclusiveLock".to_string()], vec!["ShareLock".to_string()]));
+        assert!(eventually(|| locks(&pg, &x, true).is_empty() && locks(&pg, &s, true).is_empty()));
     }
 }

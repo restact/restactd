@@ -1,0 +1,55 @@
+{
+ "packages": [
+  {
+   "id": "path+file://@ROOT@/examples/word-count#fx-word-count@0.1.0",
+   "license": "Apache-2.0",
+   "manifest_path": "@ROOT@/examples/word-count/Cargo.toml",
+   "name": "fx-word-count",
+   "source": null,
+   "version": "0.1.0"
+  },
+  {
+   "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0",
+   "license": "MIT OR Apache-2.0",
+   "manifest_path": "@REG@/bitflags-2.5.0/Cargo.toml",
+   "name": "bitflags",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "version": "2.5.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "bitflags",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0"
+     }
+    ],
+    "features": [],
+    "id": "path+file://@ROOT@/examples/word-count#fx-word-count@0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.5.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "@ROOT@/target",
+ "version": 1,
+ "workspace_members": [
+  "path+file://@ROOT@/examples/word-count#fx-word-count@0.1.0"
+ ]
+}
