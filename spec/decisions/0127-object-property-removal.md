@@ -18,6 +18,9 @@ a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capabilit
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
+Amended 2026-12-22 (restactd#2327, approved by Chris Byrd, 2026-12-22): the names of the removals a call
+holds for one object are bounded (D1 step 7; D5, Size).
+
 This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
