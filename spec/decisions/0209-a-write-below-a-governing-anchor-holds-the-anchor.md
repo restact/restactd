@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [199]
 summary: >-
   With policy inheritance on, a write that makes an object newly governed by a marked anchor holds a lock on that
@@ -8,7 +8,8 @@ summary: >-
 ---
 # ADR-0209 — A write below a governing anchor holds the anchor (restactd#2262)
 
-**Status.** Proposed 2026-12-21 · **Date:** 2026-12-21 · **Amends:** ADR-0199 (its open creation race) · **Feature token:** none;
+**Status.** Accepted 2026-12-22 (Chris: the losing write is refused `409` `conflict` with nothing stored, and creations
+under one marked anchor take turns on the filesystem and in-memory stores; proposed 2026-12-21) · **Date:** 2026-12-21 · **Amends:** ADR-0199 (its open creation race) · **Feature token:** none;
 the rule is part of `object-policy-inheritance` · **Driven by:** restactd#2262 · **Relates to:** ADR-0046, ADR-0050,
 ADR-0062, ADR-0072, ADR-0077, ADR-0085, ADR-0118, ADR-0185. No `wit/`, x-restact schema, draft or registry change.
 
