@@ -4,7 +4,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 pull="$here/pull-image.sh"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-pull-image.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-pull-image.XXXXXX")" || exit 2
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 ok()  { echo "ok   - $1"; }
@@ -99,5 +99,16 @@ mk; plan "$MIRROR" ok; recipe
 [ "$RC" -eq 0 ] && grep -q "^run .* $MIRROR validate " "$FAKE/calls" && ok "c4-validate runs the printed ref" || bad "recipe: $(show) calls=$(cat "$FAKE/calls")"
 mk; recipe
 [ "$RC" -ne 0 ] && ! grep -q '^run ' "$FAKE/calls" && ok "c4-validate fails when no source serves" || bad "recipe on failure: $(show) calls=$(cat "$FAKE/calls")"
+
+# c4-export deletes files and c4-local serves, so the test reads their lines instead of running them.
+# shellcheck disable=SC2016 # make's own text, not a shell expansion
+var='$(STRUCTURIZR_IMAGE)' guarded='img="$$(bash scripts/ci/pull-image.sh $(STRUCTURIZR_IMAGE))" && docker run '
+uses="$(grep -cF -- "$var" "$here/../../Makefile")" stops="$(grep -cF -- "$guarded" "$here/../../Makefile")"
+[ "$uses" -eq 3 ] && [ "$stops" -eq 3 ] && ok "all three c4 recipes stop when the pull fails" || bad "recipes: $stops of $uses stop on a failed pull"
+
+# With no docker at all it says so at once.
+mk; mkdir -p "$tmp/nodocker"; ln -sf "$(command -v bash)" "$tmp/nodocker/bash"
+PATH="$tmp/nodocker" bash "$pull" "$HUB" > "$FAKE/out" 2> "$FAKE/err"; RC=$?
+[ "$RC" -eq 1 ] && [ ! -s "$FAKE/out" ] && grep -q 'docker is not installed' "$FAKE/err" && ! grep -q retrying "$FAKE/err" && ok "no docker: fails without retrying" || bad "no docker: $(show)"
 
 exit "$fail"

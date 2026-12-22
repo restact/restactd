@@ -30,6 +30,7 @@ case "$registry" in
     ;;
 esac
 
+command -v docker >/dev/null || { echo "pull-image: docker is not installed" >&2; exit 1; }
 have() { docker image inspect "$1" >/dev/null 2>&1; }
 if have "$ref"; then echo "$ref"; exit 0; fi
 
