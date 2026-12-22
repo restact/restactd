@@ -169,6 +169,47 @@ function invoke(input) {
 }
 ```
 
+### What a read sees after a write
+
+`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+
+On the bound object, `set` and `remove` are held until the call succeeds. `setAt` and `removeAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+
+```js
+function invoke(input) {
+  obj.set("status", "done");
+  const open = obj.query({ prefix: "chores/", predicate: { key: "status", value: "open" } });
+  return {
+    get: obj.get("status"),
+    open: open.objects.map((row) => row.path),
+  };
+}
+```
+
+```sh
+curl -X PUT -H 'Content-Type: application/json' --data '{"status":"open"}' localhost:8080/act/chores/1
+curl -X PUT -H 'Content-Type: application/json' --data '{"status":"open"}' localhost:8080/act/chores/2
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @finish.js \
+  'localhost:8080/act/modules?verb=chores/%7Bid%7D:finish&kind=action&lang=text/javascript'
+curl -X POST localhost:8080/act/chores/1:finish
+```
+
+The verb writes `done` and then queries for `open` chores. `obj.get` answers with the new value, and the query still lists `chores/1`:
+
+```json
+{"get":"done","open":["chores/1","chores/2"]}
+```
+
+The write committed when the call returned, so calling `finish` on `chores/2` afterwards no longer lists `chores/1`:
+
+```sh
+curl -X POST localhost:8080/act/chores/2:finish
+```
+
+```json
+{"get":"done","open":["chores/2"]}
+```
+
 ## Read the caller
 
 `caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under. By default `caller.subject()` is an opaque pairwise identifier (stable per user per verb owner), `caller.claim()` returns `undefined` except for operator-listed names, and `caller.subjectKind()` tells you which form you have (`"pairwise"` or `"real"`). To record the real subject, call `obj.setSubject(name)`; the caller's token needs the `identity:disclose` scope. An older runner lacks `subjectKind`, `setSubject` and `setSubjectAt`; rebuild it with `scripts/build-js-runner.sh`.

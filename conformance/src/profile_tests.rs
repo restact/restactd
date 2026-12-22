@@ -612,10 +612,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJPOL-READ-02",
     "OPT/OBJPOL-READ-03",
     "OPT/OBJQUERY-01",
+    "OPT/OBJQUERY-COMMITTED-01",
     "OPT/OBJQUERY-ORDER-01",
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
+    "OPT/OBJSHAPE-COMMITTED-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
     "OPT/OPS-LIST-01",
@@ -1297,6 +1299,71 @@ fn an_http_verb_check_that_sends_a_gated_op_gates_on_the_ops_token() {
     let end = section[body..].find("\n}\n").map_or(section.len(), |i| body + i);
     let bad = http_gated_op_violations(&section[..end]);
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The checks in `src` whose run site names `event=allow` (directly or through `evt_deploy` or `evt_setup`) with no
+/// gate on `event-subscriptions`: in the run head, a `gate`/`js_gate` call on the check's id, or an enclosing `if`.
+fn ungated_event_grants(src: &str) -> Vec<String> {
+    let ascii: String = src.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    let (code, blank) = blank_source(&ascii);
+    let keep = |s: &str| -> String {
+        s.chars().zip(code.chars()).filter(|(_, o)| !o.is_whitespace()).map(|(c, _)| c).collect()
+    };
+    let (code, scan) = (keep(&code), keep(&blank));
+    let token = "\"event-subscriptions\"";
+    let mut out = Vec::new();
+    for call in ["r.run(", "r.run_cond("] {
+        for (at, _) in scan.match_indices(call) {
+            let mut depth = 0usize;
+            let end = scan[at..]
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (c == ')' && depth == 0).then_some(at + i)
+                })
+                .unwrap_or(scan.len());
+            let site = &code[at..end];
+            if !["evt_deploy(", "evt_setup(", "event=allow"].iter().any(|n| site.contains(n)) {
+                continue;
+            }
+            let args = &site[call.len()..];
+            let id = args.split(',').next().unwrap_or_default();
+            let head = args.split('|').next().unwrap_or_default();
+            let level = head.split(',').nth(1).unwrap_or_default();
+            let gated = head.contains(token)
+                || code.contains(&format!("gate(r,{id},{token})"))
+                || code.contains(&format!("js_gate(r,has_js,{id},{token})"))
+                || code[..at]
+                    .rfind(&format!("let{level}="))
+                    .is_some_and(|b| code[b..at].split(';').next().is_some_and(|s| s.contains(token)))
+                || enclosing_ifs(&code[..at], &scan[..at]).iter().any(|(c, _)| c.contains(token));
+            if !gated {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A host that lacks the `event` capability refuses a deploy naming `event=allow`, so a check that names it and does
+/// not gate on the token fails there for a reason it does not test.
+#[test]
+fn a_check_that_grants_event_gates_on_event_subscriptions() {
+    assert_eq!(ungated_event_grants(&runner_source()), Vec::<String>::new());
+
+    let site = |gate: &str, deploy: &str| {
+        format!("if {gate} {{ r.run(\"OPT/X\", Level::Optional(\"composition\"), |c| {{ {deploy}(c, \"x:y\", b\"\")?; Ok(()) }}); }}")
+    };
+    let other = "js_gate(r, has_js, \"OPT/X\", \"composition\")";
+    assert_eq!(ungated_event_grants(&site(other, "evt_deploy")), ["\"OPT/X\""]);
+    assert_eq!(ungated_event_grants(&site(other, "evt_setup")), ["\"OPT/X\""]);
+    assert!(ungated_event_grants(&site(other, "dp_deploy")).is_empty());
+    let events = "js_gate(r, has_js, \"OPT/X\", \"event-subscriptions\")";
+    assert!(ungated_event_grants(&site(events, "evt_deploy")).is_empty());
 }
 
 /// The guard itself: spacing, raw strings and the `has_x` idiom do not change its verdict, and a run head that
