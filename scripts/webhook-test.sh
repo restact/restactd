@@ -95,6 +95,7 @@ api() { # api <method> <path> [curl args...] -> body, newline, status
 status_of() { printf '%s' "${1##*$'\n'}"; }
 expect_status() { chk "$1 (HTTP)" "$RS" "$2"; }
 no_www() { case "$RH" in *www-authenticate*) bad "$1: a WWW-Authenticate field was sent";; *) ok "$1: no WWW-Authenticate";; esac; }
+retry_after_1() { printf '%s\n' "$RH" | grep -qx 'retry-after: 1'; }
 replay_hdr() { case "$RH" in *'restact-webhook-replay: 1'*) return 0;; *) return 1;; esac; }
 
 verifiers() { printf '[{\\"route\\":\\"%s\\",\\"owner\\":\\"%s\\"}]' "$1" "$2"; }   # the member's text, escaped for a JSON string
@@ -187,7 +188,8 @@ main_cells() { # main_cells <label> <iso>
   sleep 2
   ghdl fl:recv "$flbody"
   expect_status "[$p] a delivery while the first runs" 409
-  has "[$p] the 409 is a conflict" 'conflict' "$RB"
+  has "[$p] the 409 is request-in-flight" '"restact_code":"request-in-flight"' "$RB"
+  retry_after_1 && ok "[$p] ... with Retry-After: 1" || bad "[$p] no Retry-After: 1 in: $RH"
   [ ! -s "$RUN_DIR/first.status" ] && ok "[$p] the first delivery was still running (the hold was real)" || bad "[$p] the first delivery had already answered $(cat "$RUN_DIR/first.status"): the 409 proves nothing"
   release fl
   wait "$p1"
@@ -216,6 +218,7 @@ main_cells() { # main_cells <label> <iso>
   local rc=$?
   [ "$rc" = 28 ] && ok "[$p] the first request was held until the client gave up (curl 28)" || bad "[$p] the first request must still be running when the client disconnects (curl exit $rc)"
   ghdl dc:recv "$dcbody"; expect_status "[$p] a resend after the disconnect, the verb still running" 409
+  has "[$p] ... as request-in-flight" '"restact_code":"request-in-flight"' "$RB"
   release dc
   wait_count dc 1 && ok "[$p] the first run committed after the disconnect" || bad "[$p] the first run never committed"
   # The write is visible before the run records its outcome (under isolation the worker commits, then the server
