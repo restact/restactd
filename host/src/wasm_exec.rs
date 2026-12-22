@@ -30,7 +30,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
-use crate::failure::{ChildFailures, Failure, FailureKind};
+use crate::failure::{ChildFailures, Failure, FailureKind, Language};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
@@ -5306,15 +5306,15 @@ fn guest_trap(text: &str) -> InvokeError {
 fn frame_outcome(
     r: std::result::Result<Vec<u8>, InvokeError>,
     children: &mut ChildFailures,
-    script: bool,
+    script: Option<Language>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match r {
-        Err(InvokeError::Guest { code, message }) => Err(match children.passed_on(&code, &message) {
-            Some(child) => InvokeError::VerbFailed(child),
-            None if script && code == FailureKind::ScriptError.code() => {
-                InvokeError::VerbFailed(Box::new(Failure::script_error(&message)))
+        Err(InvokeError::Guest { code, message }) => Err(match (children.passed_on(&code, &message), script) {
+            (Some(child), _) => InvokeError::VerbFailed(child),
+            (None, Some(language)) if code == FailureKind::ScriptError.code() => {
+                InvokeError::VerbFailed(Box::new(Failure::script_error(&message, language)))
             }
-            None => InvokeError::Guest { code, message },
+            _ => InvokeError::Guest { code, message },
         }),
         other => other,
     }
@@ -6211,9 +6211,13 @@ fn invoke_core_resolved(
     // component, so frame its stored source ahead of the request input — the
     // 0.1.0 `invoke(payload)` then carries both. Done before the call-stack push
     // so a missing-source blob is a clean early return.
-    let input = match &dv.source_sha256 {
-        None => input,
-        Some(src) => frame(run_mode(&dv), ctx.source_bytes(src)?.as_slice(), &input),
+    let (input, script) = match &dv.source_sha256 {
+        None => (input, None),
+        Some(src) => {
+            let source = ctx.source_bytes(src)?;
+            let language = Language::of(&dv.source_media_type, source.as_slice());
+            (frame(run_mode(&dv), source.as_slice(), &input), Some(language))
+        }
     };
     // What a failure of this frame is stamped with: the code that ran.
     let code_sha = dv.source_sha256.clone().unwrap_or_else(|| dv.sha256.clone());
@@ -6356,7 +6360,7 @@ fn invoke_core_resolved(
                 let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 let state = store.data_mut();
-                let mut r = frame_outcome(r, &mut state.failed_children, dv.source_sha256.is_some());
+                let mut r = frame_outcome(r, &mut state.failed_children, script);
                 if let Err(InvokeError::VerbFailed(failure)) = &mut r {
                     failure.place(&state.route_pattern, &code_sha, lent);
                 }
@@ -6853,7 +6857,7 @@ fn invoke_native(
         return Err(e);
     }
     let result = result.map_err(|g| guest_error(g.code, g.message));
-    frame_outcome(result, nctx.failed_children(), false)
+    frame_outcome(result, nctx.failed_children(), None)
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,

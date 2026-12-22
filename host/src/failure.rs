@@ -1,5 +1,7 @@
 //! What a failed verb's runtime said, and the fixed words every caller gets instead (ADR-0214).
 
+use std::collections::VecDeque;
+
 /// The `detail` of each way a verb can fail outside its own error. They name nothing about the verb.
 pub(crate) const TRAP_DETAIL: &str = "a verb stopped with a trap";
 pub(crate) const SCRIPT_ERROR_DETAIL: &str = "a script raised an error that it did not handle";
@@ -36,8 +38,30 @@ impl FailureKind {
     }
 }
 
+/// The language a script verb's error text is read as.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Language {
+    JavaScript,
+    /// `user_lines` is the length of the verb's own source: frames past it are the runner's.
+    Python {
+        user_lines: u32,
+    },
+}
+
+impl Language {
+    pub(crate) fn of(media_type: &str, source: &[u8]) -> Self {
+        if media_type != "text/x-python" {
+            return Language::JavaScript;
+        }
+        let newlines = source.iter().filter(|b| **b == b'\n').count();
+        let open_line = usize::from(!source.is_empty() && !source.ends_with(b"\n"));
+        Language::Python { user_lines: u32::try_from(newlines + open_line).unwrap_or(u32::MAX) }
+    }
+}
+
 /// One stack frame; lines and columns count from 1.
 #[derive(Debug, Default)]
+// The names are read by the member a permitted caller gets.
 #[allow(dead_code)]
 pub(crate) struct Frame {
     pub(crate) name: Option<String>,
@@ -54,15 +78,110 @@ pub(crate) struct Parsed {
     pub(crate) frames: Vec<Frame>,
 }
 
-#[allow(dead_code)]
-pub(crate) fn parse_javascript(_text: &str) -> Parsed {
-    Parsed::default()
+/// The most stack frames kept.
+const FRAMES_MAX: usize = 32;
+/// The most of a frame's name kept, in bytes.
+const NAME_MAX_BYTES: usize = 128;
+/// How far into a Python traceback the message is looked for, in bytes.
+const TRACEBACK_WALK_BYTES: usize = 64 * 1024;
+const UNREADABLE: &str = "the error text could not be read";
+
+/// A line or column number: they count from 1.
+fn number(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|n| *n > 0)
 }
 
-/// `user_lines` is the length of the verb's own source: frames past it are the runner's.
-#[allow(dead_code)]
-pub(crate) fn parse_python(_text: &str, _user_lines: u32) -> Parsed {
-    Parsed::default()
+fn frame(name: Option<&str>, line: u32, column: Option<u32>) -> Frame {
+    Frame { name: name.filter(|n| !n.is_empty()).map(|n| bounded(n, NAME_MAX_BYTES)), line, column }
+}
+
+/// The message, and frames given innermost first; the position is the innermost one's.
+fn parsed(message: &str, frames: VecDeque<Frame>) -> Parsed {
+    Parsed {
+        message: bounded(message, TEXT_MAX_BYTES),
+        position: frames.front().map(|f| (f.line, f.column)),
+        frames: frames.into(),
+    }
+}
+
+/// What follows `    at `: `NAME (eval_script:L:C)` or `eval_script:L:C`. Frames of native code and of
+/// other sources are left out.
+fn javascript_frame(rest: &str) -> Option<Frame> {
+    let (name, location) = match rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
+        Some((name, location)) => (Some(name), location),
+        None => (None, rest),
+    };
+    let (line, column) = location.strip_prefix("eval_script:")?.split_once(':')?;
+    Some(frame(name, number(line)?, Some(number(column)?)))
+}
+
+/// A QuickJS error text: the message, then its frames, innermost first.
+pub(crate) fn parse_javascript(text: &str) -> Parsed {
+    let body = text.trim_end_matches('\n');
+    // The frames are the run of `at` lines that ends the text, so the message may hold such lines.
+    let (mut run_start, mut end) = (body.len(), body.len());
+    let mut frames = VecDeque::new();
+    for line in body.rsplit('\n') {
+        let Some(rest) = line.strip_prefix("    at ") else { break };
+        run_start = end - line.len();
+        end = run_start.saturating_sub(1);
+        if let Some(frame) = javascript_frame(rest) {
+            if frames.len() == FRAMES_MAX {
+                frames.pop_back();
+            }
+            frames.push_front(frame);
+        }
+    }
+    parsed(body[..run_start].trim_end_matches('\n'), frames)
+}
+
+/// What follows `  File "` in a traceback: the file, then the frame it names. A frame of another file
+/// or with no usable line is `Some(None)`; `None` is a line outside the grammar.
+fn python_frame(rest: &str, user_lines: u32) -> Option<Option<Frame>> {
+    let (file, rest) = rest.split_once("\", line ")?;
+    let (line, name) = match rest.split_once(", in ") {
+        Some((line, name)) => (line, Some(name)),
+        None => (rest, None),
+    };
+    let line = number(line).filter(|l| file == "verb" && *l <= user_lines);
+    Some(line.map(|l| frame(name, l, None)))
+}
+
+/// A monty traceback: the header, each frame outermost first with indented source preview lines,
+/// then the message. The preview lines are never kept. `user_lines` is the length of the verb's own
+/// source: frames past it are the runner's.
+pub(crate) fn parse_python(text: &str, user_lines: u32) -> Parsed {
+    let Some(traceback) = text.strip_prefix("Traceback (most recent call last):\n") else {
+        return parsed(text, VecDeque::new());
+    };
+    let mut frames = VecDeque::new();
+    let mut in_frame = false;
+    let mut offset = 0;
+    for line in traceback.split('\n') {
+        if offset > TRACEBACK_WALK_BYTES {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("  File \"") {
+            let Some(found) = python_frame(rest, user_lines) else { break };
+            in_frame = true;
+            if let Some(found) = found {
+                if frames.len() == FRAMES_MAX {
+                    frames.pop_back();
+                }
+                frames.push_front(found);
+            }
+        } else if in_frame && (line.starts_with("    ") || line.starts_with("  [Previous line repeated ")) {
+            // A source preview, or the note for frames left out.
+        } else if line.is_empty() || line.starts_with(' ') {
+            break;
+        } else {
+            return parsed(&traceback[offset..], frames);
+        }
+        offset += line.len() + 1;
+    }
+    let last = text.trim_end_matches('\n').rsplit('\n').next().unwrap_or_default();
+    let readable = !last.is_empty() && !last.starts_with(' ');
+    parsed(if readable { last } else { UNREADABLE }, VecDeque::new())
 }
 
 /// What a host fault carried as a trap answers. Its text may hold a store's or the engine's words, so only
@@ -128,12 +247,12 @@ impl Failure {
     }
 
     /// A script's uncaught error.
-    pub(crate) fn script_error(text: &str) -> Self {
-        Self::new(
-            FailureKind::ScriptError,
-            Parsed { message: bounded(text, TEXT_MAX_BYTES), ..Parsed::default() },
-            text,
-        )
+    pub(crate) fn script_error(text: &str, language: Language) -> Self {
+        let parsed = match language {
+            Language::JavaScript => parse_javascript(text),
+            Language::Python { user_lines } => parse_python(text, user_lines),
+        };
+        Self::new(FailureKind::ScriptError, parsed, text)
     }
 
     fn new(kind: FailureKind, parsed: Parsed, text: &str) -> Self {
@@ -156,11 +275,6 @@ impl Failure {
             self.code_sha = code_sha.to_string();
             self.lent = lent;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kind(&self) -> FailureKind {
-        self.kind
     }
 
     pub(crate) fn code(&self) -> &'static str {
@@ -221,6 +335,6 @@ impl ChildFailures {
 /// The error a failed frame ends in, for tests that only look at how it prints.
 #[cfg(test)]
 pub(crate) fn runtime_failure(trapped: bool, message: &str) -> crate::wasm_exec::InvokeError {
-    let failure = if trapped { Failure::trap(message) } else { Failure::script_error(message) };
+    let failure = if trapped { Failure::trap(message) } else { Failure::script_error(message, Language::JavaScript) };
     crate::wasm_exec::InvokeError::VerbFailed(Box::new(failure))
 }
