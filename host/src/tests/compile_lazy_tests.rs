@@ -199,12 +199,12 @@ impl Host {
             .await
     }
 
-    /// One `/mcp` `tools/call` of `invoke_verb`, with the request deadline the timeout layer would set.
+    /// One `/mcp` `tools/call` of `call_action`, with the request deadline the timeout layer would set.
     async fn mcp_invoke(&self, route: &str, deadline: Duration) -> (StatusCode, String) {
         use tower::ServiceExt;
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "invoke_verb", "arguments": {"route": route}}
+            "params": {"name": "call_action", "arguments": {"route": route}}
         });
         let mut req = axum::http::Request::builder()
             .method("POST")

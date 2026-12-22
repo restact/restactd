@@ -1281,7 +1281,7 @@ mod tests {
 
         let (status, body) = mcp_call(&on, None, tools_list_body(1)).await;
         assert_eq!(status, StatusCode::OK, "plain tools/list without prior initialize");
-        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(4));
+        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(6));
 
         let (status, body) = mcp_call(&on, None, initialize_body()).await;
         assert_eq!(status, StatusCode::OK);
@@ -1290,7 +1290,7 @@ mod tests {
 
         let (status, body) = tools_list_2026(&on).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(4), "{body}");
+        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(6), "{body}");
         assert!(body["result"]["ttlMs"].is_u64(), "ttlMs must be a number: {body}");
         assert!(matches!(body["result"]["cacheScope"].as_str(), Some("public" | "private")), "cacheScope: {body}");
 
@@ -1299,7 +1299,10 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let names: Vec<&str> =
                 body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-            assert_eq!(names, vec!["invoke_verb", "list_verbs", "list_objects", "get_object"]);
+            assert_eq!(
+                names,
+                vec!["call_function", "call_action", "get_operation", "list_verbs", "list_objects", "get_object"]
+            );
         }
     }
 
@@ -1408,17 +1411,17 @@ mod tests {
         }
     }
 
-    // ---- D4/D6.1: invoke_verb ------------------------------------------
+    // ---- D4/D6.1: call_function ------------------------------------------
 
-    /// `invoke_verb_refuses_a_scheme_qualified_route`: A route that begins with a scheme names no verb on this host: the facet refuses it as it
+    /// `call_function_refuses_a_scheme_qualified_route`: A route that begins with a scheme names no verb on this host: the facet refuses it as it
     /// refuses an unaddressable route, and runs nothing.
     #[tokio::test]
-    async fn invoke_verb_happy_path_scheme_refusal_and_error_envelopes() {
+    async fn call_function_happy_path_scheme_refusal_and_error_envelopes() {
         let state = state_with_native(VerbKind::Function, "demo:hello", Policy::default_for("anonymous"), None);
 
         // Happy path function.
         let (status, body) =
-            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "demo:hello"}))).await;
+            mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "demo:hello"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["isError"], false);
         assert_eq!(body["result"]["structuredContent"]["ok"], true);
@@ -1426,7 +1429,7 @@ mod tests {
         // Scheme-qualified routes refused without running a verb.
         for route in ["https://x/y:hello", "HTTPS://x/y:hello", "https://x/hello", "HTTPS://x/hello"] {
             let (status, body) =
-                mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": route}))).await;
+                mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": route}))).await;
             assert_eq!(status, StatusCode::OK, "{route}: {body}");
             assert_eq!(body["result"]["isError"], true, "{route}: {body}");
             assert_ne!(body["result"]["structuredContent"]["ok"], true, "{route} ran a verb: {body}");
@@ -1434,25 +1437,25 @@ mod tests {
 
         // One leading '/' names the same route; a second, or nothing after it, does not run a verb.
         let (_, body) =
-            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "/demo:hello"}))).await;
+            mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "/demo:hello"}))).await;
         assert_eq!(body["result"]["isError"], false, "{body}");
         assert_eq!(body["result"]["structuredContent"]["ok"], true, "{body}");
         let (_, body) =
-            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "//demo:hello"}))).await;
+            mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "//demo:hello"}))).await;
         assert_eq!(body["result"]["isError"], true, "{body}");
         assert_ne!(body["result"]["structuredContent"]["ok"], true, "'//' ran a verb: {body}");
-        let (_, body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "/"}))).await;
+        let (_, body) = mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "/"}))).await;
         assert!(body["error"].is_object(), "a lone '/' is an empty route: {body}");
 
         // Unknown route -> tool error (404).
         let (status, body) =
-            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "nope:nope"}))).await;
+            mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "nope:nope"}))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["isError"], true);
         assert_eq!(body["result"]["structuredContent"]["status"], 404);
 
         // Missing route -> JSON-RPC protocol error.
-        let (status, body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({}))).await;
+        let (status, body) = mcp_call(&state, None, tools_call_body(1, "call_function", json!({}))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body["error"].is_object());
         assert!(body.get("result").is_none());
@@ -1477,7 +1480,7 @@ mod tests {
         let body = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {
-                "name": "invoke_verb", "arguments": {"route": route},
+                "name": "call_function", "arguments": {"route": route},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
@@ -1493,7 +1496,7 @@ mod tests {
             .header(header::ACCEPT, "application/json, text/event-stream")
             .header("mcp-protocol-version", "2026-07-28")
             .header("mcp-method", "tools/call")
-            .header("mcp-name", "invoke_verb")
+            .header("mcp-name", "call_function")
             .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         send(state, req).await
@@ -1503,7 +1506,7 @@ mod tests {
     /// non-object JSON success, or a body with repeated keys, is text only: the field is absent
     /// and the text is the HTTP body unchanged.
     #[tokio::test]
-    async fn invoke_verb_2025_and_2026_json_result_shaping() {
+    async fn call_function_2025_and_2026_json_result_shaping() {
         // Register all raw-body test verbs on ONE shared AppState.
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -1537,7 +1540,7 @@ mod tests {
             let http = http_body(&state, route).await;
             assert_eq!(http, body, "{route}: HTTP plane bytes");
             let (status, resp) =
-                mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": route}))).await;
+                mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": route}))).await;
             assert_eq!(status, StatusCode::OK, "{route}: {resp}");
             assert_eq!(resp["result"]["isError"], false, "{route}: {resp}");
             assert!(
@@ -1552,7 +1555,7 @@ mod tests {
 
         // 2025-11-25: JSON object is structured exactly + raw text.
         let (status, resp) =
-            mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "demo:obj"}))).await;
+            mcp_call(&state, None, tools_call_body(1, "call_function", json!({"route": "demo:obj"}))).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(resp["result"]["isError"], false, "{resp}");
         assert_eq!(resp["result"]["structuredContent"], json!({"a": [1, 2], "b": null}), "{resp}");
@@ -1580,10 +1583,10 @@ mod tests {
 
     use base64::Engine as _;
 
-    /// A `tools/call` of `invoke_verb` under `version` (`None`: no `MCP-Protocol-Version` header,
+    /// A `tools/call` of `call_function` under `version` (`None`: no `MCP-Protocol-Version` header,
     /// which rmcp records as 2025-03-26). `2026-07-28` also rides the per-request `_meta`.
     async fn invoke_under(state: &Arc<AppState>, version: Option<&str>, route: &str) -> Value {
-        let mut params = json!({"name": "invoke_verb", "arguments": {"route": route}});
+        let mut params = json!({"name": "call_function", "arguments": {"route": route}});
         if version == Some("2026-07-28") {
             params["_meta"] = json!({
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -1601,7 +1604,7 @@ mod tests {
         if let Some(v) = version {
             b = b.header("mcp-protocol-version", v);
             if v == "2026-07-28" {
-                b = b.header("mcp-method", "tools/call").header("mcp-name", "invoke_verb");
+                b = b.header("mcp-method", "tools/call").header("mcp-name", "call_function");
             }
         }
         let (status, resp) = send(state, b.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await;
@@ -1633,7 +1636,7 @@ mod tests {
     ///
     /// `declared_text_plain_json_looking_body_stays_text`: A declared `text/plain` body that parses as JSON stays text: the declared type decides.
     #[tokio::test]
-    async fn invoke_verb_undeclared_and_declared_produces_content_classification() {
+    async fn call_function_undeclared_and_declared_produces_content_classification() {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let reg = |route: &str, produces: Option<&str>, body: Vec<u8>| {
@@ -1674,11 +1677,11 @@ mod tests {
     ///
     /// `get_object_of_a_blob_object_is_a_resource_block_with_the_exact_bytes`: a `$blob` object comes back as the exact bytes.
     ///
-    /// `invoke_verb_octet_stream_output_is_a_resource_block_with_the_exact_bytes`: an octet-stream verb output is a resource block with the exact bytes.
+    /// `call_function_octet_stream_output_is_a_resource_block_with_the_exact_bytes`: an octet-stream verb output is a resource block with the exact bytes.
     ///
-    /// `invoke_verb_image_output_is_an_image_block_base64_exact`: `image/png` bytes are an `image` block, base64-exact.
+    /// `call_function_image_output_is_an_image_block_base64_exact`: `image/png` bytes are an `image` block, base64-exact.
     #[tokio::test]
-    async fn blob_resource_get_object_and_invoke_verb_binary_image_outputs() {
+    async fn blob_resource_get_object_and_call_function_binary_image_outputs() {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF];
@@ -1727,7 +1730,7 @@ mod tests {
             );
         }
 
-        // invoke_verb octet-stream -> resource block.
+        // call_function octet-stream -> resource block.
         let r = invoke_under(&state, Some("2025-11-25"), "demo:bin").await;
         let (uri, mime, bytes) = sole_blob(&r);
         assert_eq!(
@@ -1735,7 +1738,7 @@ mod tests {
             (NON_UTF8.as_slice(), "application/octet-stream", "http://localhost/act/demo:bin")
         );
 
-        // invoke_verb image/png -> image block, base64-exact.
+        // call_function image/png -> image block, base64-exact.
         let r = invoke_under(&state, Some("2025-11-25"), "demo:img").await;
         let content = r["content"].as_array().unwrap();
         assert_eq!(content.len(), 1, "{r}");
@@ -1928,10 +1931,10 @@ mod tests {
             let http_req = Request::builder().method("POST").uri("/act/demo:bump").body(Body::empty()).unwrap();
             let (http_status, http_body) = send(&state, http_req).await;
             assert_eq!(http_status, StatusCode::UNAUTHORIZED);
-            // The facet's answer, over invoke_verb, for the IDENTICAL anonymous caller.
+            // The facet's answer, over call_action, for the IDENTICAL anonymous caller.
 
             let (mcp_status, mcp_body) =
-                mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "demo:bump"}))).await;
+                mcp_call(&state, None, tools_call_body(1, "call_action", json!({"route": "demo:bump"}))).await;
             assert_eq!(mcp_status, StatusCode::OK);
             assert_eq!(mcp_body["result"]["isError"], true);
             assert_eq!(mcp_body["result"]["structuredContent"]["status"], http_body["status"]);
@@ -1957,7 +1960,9 @@ mod tests {
                 ("list_verbs", json!({})),
                 ("list_objects", json!({})),
                 ("get_object", json!({"path": "doc"})),
-                ("invoke_verb", json!({"route": "doc:run"})),
+                ("call_function", json!({"route": "doc:run"})),
+                ("call_action", json!({"route": "doc:run"})),
+                ("get_operation", json!({"name": "operations/op-1"})),
             ]
             .into_iter()
             .enumerate()
@@ -2007,12 +2012,18 @@ mod tests {
         for tool in super::tool_catalog() {
             assert!(super::tool_class(tool.name.as_ref()).is_some(), "tool {} has no ToolClass", tool.name);
         }
-        for known in [super::INVOKE_VERB_TOOL, super::LIST_VERBS_TOOL, super::LIST_OBJECTS_TOOL, super::GET_OBJECT_TOOL]
-        {
+        for known in [
+            "call_function",
+            "call_action",
+            "get_operation",
+            super::LIST_VERBS_TOOL,
+            super::LIST_OBJECTS_TOOL,
+            super::GET_OBJECT_TOOL,
+        ] {
             assert_eq!(super::logged_tool_name(known), known);
         }
         let long = "x".repeat(200_000);
-        for unknown in ["", "no_such_tool", "invoke_verb ", long.as_str()] {
+        for unknown in ["", "no_such_tool", "invoke_verb", "call_action ", long.as_str()] {
             assert_eq!(super::logged_tool_name(unknown), "unknown");
         }
     }
@@ -2049,7 +2060,9 @@ mod tests {
             ("list_objects", json!({})),
             ("list_verbs", json!({})),
             ("get_object", json!({"path": "doc"})),
-            ("invoke_verb", json!({"route": "gate:run"})),
+            ("call_function", json!({"route": "gate:run"})),
+            ("call_action", json!({"route": "gate:run"})),
+            ("get_operation", json!({"name": "operations/op-1"})),
         ] {
             let params = CallToolRequestParams::new(name.to_string()).with_arguments(args.as_object().unwrap().clone());
             let r = server
@@ -2121,8 +2134,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_scope_on_invoke_verb_valid_absent_and_malformed() {
-        let call = tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}));
+    async fn write_scope_on_call_action_valid_absent_and_malformed() {
+        let call = tools_call_body(1, "call_action", json!({"route": "wr:go"}));
 
         // Malformed scopes -> 400 tool error, no echo, nothing runs.
         let (state, store) = state_with_writer();
@@ -2173,6 +2186,7 @@ mod tests {
             ("list_verbs", json!({})),
             ("list_objects", json!({})),
             ("get_object", json!({"path": "doc"})),
+            ("get_operation", json!({"name": "operations/op-1"})),
             ("no_such_tool", json!({})),
         ] {
             for scope in [r#""ws/inside""#, "none", "bare words"] {
@@ -2190,7 +2204,7 @@ mod tests {
             assert_ne!(tool_error_status(&body), Some(400), "{name} without field: {body}");
         }
 
-        let call = tools_call_body(1, "invoke_verb", json!({"route": "wr:go"}));
+        let call = tools_call_body(1, "call_action", json!({"route": "wr:go"}));
         let messages = [
             ("initialize", initialize_body()),
             ("tools/list", tools_list_body(2)),
@@ -2200,11 +2214,11 @@ mod tests {
             ("not a message", json!("hello")),
             (
                 "tools/call with no id",
-                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}}),
+                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "call_action", "arguments": {"route": "wr:go"}}}),
             ),
             (
                 "tools/call with a null id",
-                json!({"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": "wr:go"}}}),
+                json!({"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "call_action", "arguments": {"route": "wr:go"}}}),
             ),
         ];
         for (what, body) in messages {
@@ -2226,7 +2240,7 @@ mod tests {
     // ---- D4: list_objects / get_object -----------------------------------
 
     /// `state_with_raw_body`: A native verb whose handler returns exactly `body` (odd spacing kept on purpose, so a
-    /// re-serialisation is visible), as the facet's `invoke_verb` and the HTTP plane both see it.
+    /// re-serialisation is visible), as the facet's `call_function` and the HTTP plane both see it.
     ///
     /// `state_with_typed_body`: A native verb answering exactly `body` under `content_type` (none: the host's default).
     ///

@@ -637,7 +637,7 @@ fn call_body(id: i64, name: &str, args: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
 }
 
-/// `list_verbs` is the caller's inventory; `tools/list` is the same for everyone; `invoke_verb`
+/// `list_verbs` is the caller's inventory; `tools/list` is the same for everyone; `call_action`
 /// on a hidden verb gets the HTTP plane's refusal.
 async fn facet_list_verbs_is_the_callers_inventory() {
     for process in backends() {
@@ -665,7 +665,7 @@ async fn facet_list_verbs_is_the_callers_inventory() {
         assert!(for_bob["result"]["tools"].is_array(), "{b}: {for_bob}");
         assert_eq!(for_bob["result"], for_alice["result"], "{b}: tools/list is identical for every caller");
 
-        let inv = mcp(&w, Some(&bob), call_body(4, "invoke_verb", json!({"route": "vis:private"}))).await;
+        let inv = mcp(&w, Some(&bob), call_body(4, "call_action", json!({"route": "vis:private"}))).await;
         assert_eq!(inv["result"]["isError"], true, "{b}: {inv}");
         assert_eq!(inv["result"]["structuredContent"]["status"], 403, "{b}: the HTTP plane's refusal: {inv}");
         assert_ne!(inv["result"]["structuredContent"]["restact_code"], "verb-not-deployed", "{b}: {inv}");
