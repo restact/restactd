@@ -1308,7 +1308,9 @@ fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str]) -> Tool
             serde_json::json!({
                 "type": "string",
                 "description": "Sent as Idempotency-Key, so a retried call is applied once on a \
-                    host that honors it."
+                    host that honors it. A 409 request-in-flight means the first call is still \
+                    running: wait at least a second, then repeat it with the same key. Do not simply \
+                    repeat a 409 conflict for a key: find out what happened first."
             }),
         );
     }
@@ -3060,6 +3062,17 @@ mod tests {
             assert_ne!(a.read_only_hint, Some(true));
             assert_eq!(a.destructive_hint, None);
         }
+    }
+
+    /// The one retry a `409` allows is the host's in-flight answer, so the guidance for a keyed retry names it.
+    #[test]
+    fn idempotency_key_guidance_names_the_retryable_409() {
+        let doc = doc_with_routes(&[]);
+        let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let t = tool_input(find_tool(&open, CALL_ACTION_TOOL_NAME));
+        let d = t["properties"]["idempotency_key"]["description"].as_str().unwrap();
+        assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{d}");
+        assert!(d.contains("conflict") && d.contains("find out what happened"), "{d}");
     }
 
     #[test]
