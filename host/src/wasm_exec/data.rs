@@ -924,7 +924,7 @@ impl WasmtimeExecutor {
             let policy_write_authorized = if gate_stamp {
                 self.ctx
                     .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?
             } else {
                 false
             };
@@ -938,7 +938,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -2195,7 +2195,7 @@ impl ExecCtx {
                     e
                 }
             } else {
-                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e)
+                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, pending, e)
             }
         };
         let removes_policy = removals.contains("$policy");
@@ -3930,6 +3930,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has
+    /// not seen yet: the count check adds them. A swap of the pending object itself passes 0.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
@@ -4676,6 +4678,8 @@ impl ExecCtx {
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
     /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has not
+    /// seen yet: the free path's count check adds them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable(
         &self,
@@ -4685,10 +4689,11 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         incoming: &crate::store::Attrs,
         pre: FreePre<'_>,
+        pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
+            self.free_path_answer(object_path, principal, incoming, pre, false, pending, None)
         } else {
             err
         }
