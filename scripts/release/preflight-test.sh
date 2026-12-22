@@ -331,13 +331,13 @@ N="$(fx_repo "$TMP" r-lock 0.1.0 rc-empty)"
   && "${GIT_T[@]}" commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_refused "nightly: lockstep drift is refused (bump-version.sh --check still runs)" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref $MAIN --date $D
 expect_refused "nightly: lockstep drift is refused for a non-main ref too" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref refs/heads/feature --date $D
-# No exact-version rule applies, so a plain 0.0.0 workspace is fine. A workspace prerelease or -dev version is refused here, early:
-# publish-nightly.sh accepts only X.Y.Z-nightly.<suffix>, so a build of 0.1.0-rc.1-nightly.D would die after the whole build.
+# No exact-version rule applies, so a plain 0.0.0 workspace is fine. A -dev or any other label than rc.N is refused here, early:
+# publish-nightly.sh takes a nightly of X.Y.Z or X.Y.Z-rc.N only, so another build would die after the whole build.
 N="$(fx_repo "$TMP" r-ws 0.0.0 missing)"
 expect_nightly "nightly: a 0.0.0 workspace gives 0.0.0-nightly.D" "$N" "0.0.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-for wsv in 0.1.0-rc.1 0.1.0-dev 0.1.0-beta; do
+for wsv in 0.1.0-dev 0.1.0-beta; do
   N="$(fx_repo "$TMP" "r-ws-$wsv" "$wsv" missing)"
-  expect_refused "nightly: a $wsv workspace is refused (only a plain X.Y.Z base can be published)" "$N" "$wsv|X\\.Y\\.Z|plain" --nightly --ref $MAIN --date $D
+  expect_refused "nightly: a $wsv workspace is refused (only an X.Y.Z or X.Y.Z-rc.N base can be published)" "$N" "$wsv" --nightly --ref $MAIN --date $D
 done
 # Stdout stays empty on every failure (a half-written GITHUB_OUTPUT must not be possible).
 N="$(fx_repo "$TMP" r-nomain 0.1.0 rc-empty)"
