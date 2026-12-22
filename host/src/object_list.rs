@@ -1,5 +1,5 @@
 //! The object-listing endpoint (`GET /act`, ADR-0028) and its query refinement
-//! (AIP-160 `filter=` + AIP-161 `read_mask=`, ADR-0038).
+//! (AIP-160 `filter=` + AIP-161 `readMask=`, ADR-0038).
 //!
 //! Enumerates the client-addressable objects that have stored data, filtered to
 //! those the caller may read — so a listing never reveals a path that
@@ -8,7 +8,7 @@
 //!
 //! `filter=<key>=<value>` keeps only objects whose **readable** property `<key>`
 //! equals `<value>` (a property the caller cannot read never matches, so the
-//! filter is no information-leak oracle). `read_mask=<a>,<b>` projects each
+//! filter is no information-leak oracle). `readMask=<a>,<b>` projects each
 //! object's selected **readable** values into a `values` map. Both reuse the same
 //! `object_get` per-property read ACL the data plane enforces, so projection can
 //! never surface a value `GET /act/<obj>` would withhold (ADR-0038).
@@ -75,7 +75,7 @@ pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
 /// so the listing is a subset of what `GET /act/<obj>` would reveal (ADR-0028 /
 /// review: listing ⊆ readable). With `filter` (ADR-0038) an object is included
 /// only when its readable value for the filter key equals the filter value; with
-/// `read_mask` each entry carries a `values` map projecting the requested keys
+/// `readMask` each entry carries a `values` map projecting the requested keys
 /// that are readable. `page_token` is an opaque, SEALED token this server issued for this
 /// listing and caller (ADR-0071 amendment, restact#380); an empty one is the first page, any
 /// other that was not issued for exactly this listing is `400 invalid-input`. `nextPageToken`
@@ -151,7 +151,7 @@ pub(crate) fn list_objects_op(
         .iter()
         .map(|o| {
             let mut entry = serde_json::json!({ "path": o.path, "properties": o.readable.len() });
-            // AIP-161 read_mask: project the requested keys that are readable. Keys
+            // AIP-161 readMask: project the requested keys that are readable. Keys
             // outside the readable map (denied or absent) are simply omitted.
             if let Some(names) = &mask {
                 let mut values = serde_json::Map::new();
