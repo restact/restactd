@@ -369,6 +369,45 @@ async fn a_guests_own_code_is_stored_as_application_error_and_its_text_is_stored
     );
 }
 
+/// A script that throws is recorded under the host's `script-error`, with no text (ADR-0214).
+#[tokio::test]
+async fn a_throwing_script_target_is_recorded_as_script_error_with_no_text() {
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if !runner.exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js_runner.wasm");
+        return;
+    }
+    let mut fx = Fx::new();
+    crate::bootstrap::bootstrap_js_runner(&fx.st, &runner.to_string_lossy());
+    crate::discovery::refresh_advertised_features(&fx.st);
+    let uri = "/act/modules?verb=outc/script:act&kind=action&lang=text/javascript&exec=public&wall_ms=30000";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "text/javascript")
+        .body(Body::from(format!("function invoke(i){{ throw new Error(\"{GUEST_MSG}\"); }}")))
+        .unwrap();
+    let resp = crate::build_router(fx.st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "deploy");
+    let sch = fx.schedule("outc/script:act");
+    let topic = "@host/outc-script";
+    let sub = fx.subscription("outc/script:act", topic);
+
+    assert_eq!(fx.sweep_at(1000).await, 1);
+    assert_eq!(fx.deliver(topic, 1).await, 1);
+    for (kind, id) in [("schedule", &sch), ("subscription", &sub)] {
+        let v = fx.get(kind, id).await;
+        assert_error(&v, "script-error", 1);
+        let mut members: Vec<&str> =
+            v["lastError"].as_object().expect("lastError").keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["at", "code"], "{v}");
+        assert!(!json_text(&v).contains(GUEST_MSG), "{v}");
+    }
+}
+
 #[tokio::test]
 async fn a_reserved_code_a_guest_propagates_keeps_its_code() {
     let mut fx = Fx::new();
