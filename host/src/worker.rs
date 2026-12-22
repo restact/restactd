@@ -524,6 +524,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 superseded: false,
                 unknown_outcome,
                 store_fault: None,
+                failure: None,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -548,6 +549,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     superseded,
                     unknown_outcome,
                     store_fault,
+                    failure: None,
                 }
             }
         };

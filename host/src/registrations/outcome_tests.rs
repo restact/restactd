@@ -1044,3 +1044,16 @@ async fn a_repeated_identical_skip_keeps_the_first_time_and_writes_nothing() {
     record_outcome(&fx.st, &id, 300, "skipped", Some("delegation-bound"));
     assert_eq!(fx.store.puts(), puts + 1, "a different skip writes");
 }
+
+/// A firing logs its failure once, from the firing itself; reading the outcome's code logs nothing.
+#[test]
+fn reading_a_firings_outcome_code_logs_no_second_line() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let fault = crate::wasm_exec::InvokeError::Trap("leak-twice".to_string());
+    assert_eq!(crate::registrations::outcome_of_error(fault), ("error", "trap"));
+    let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(lines.is_empty(), "a second line for one failure: {lines:?}");
+}

@@ -332,6 +332,23 @@ impl ChildFailures {
     }
 }
 
+#[cfg(test)]
+impl Failure {
+    /// Every field, for tests of what crosses a boundary.
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.code(),
+            "message": self.message,
+            "position": self.position,
+            "frames": self.frames.iter().map(|f| serde_json::json!([f.name, f.line, f.column])).collect::<Vec<_>>(),
+            "route": self.route,
+            "code_sha": self.code_sha,
+            "lent": self.lent,
+            "log_text": self.log_text,
+        })
+    }
+}
+
 /// The error a failed frame ends in, for tests that only look at how it prints.
 #[cfg(test)]
 pub(crate) fn runtime_failure(trapped: bool, message: &str) -> crate::wasm_exec::InvokeError {
