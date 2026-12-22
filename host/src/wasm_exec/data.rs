@@ -315,7 +315,7 @@ impl WasmtimeExecutor {
         expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_set_at_if(path, name, value, expected, principal)
+        self.ctx.object_set_at_if(path, name, value, expected, principal).map(|_| ())
     }
 
     /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
@@ -1929,8 +1929,7 @@ impl ExecCtx {
         for ancestor in ancestor_paths(object_path) {
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
             // slot fails closed and the slot's read refreshes the anchors above it.
-            // A buffer leaves `floor` as it was: it was taken at a write, and no memo
-            // spans a write, so every memo entry is newer than the buffer.
+            // A buffer leaves `floor` as it was: no memo scope is open during a guest `get` or `get-at`.
             let buf = buffered.get(&ancestor);
             let stored;
             let attrs = match buf {
@@ -2122,7 +2121,8 @@ impl ExecCtx {
     /// The reload, validate, merge and persist of one object write. The CALLER holds
     /// `object_path`'s write lock for the whole call (it is not reentrant, so this never
     /// takes it) and fires the lifecycle hooks after releasing it. Returns whether the
-    /// write created the object (no stored data before it).
+    /// write created the object (no stored data before it) and the row it stored, `None`
+    /// when it wrote nothing.
     #[allow(clippy::too_many_arguments)]
     fn write_object_props_held(
         &self,
@@ -2137,7 +2137,7 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
         hold: &mut GovernorHold<'_>,
-    ) -> std::result::Result<(bool, bool), InvokeError> {
+    ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         let caller = principal.label();
         // restact#784: a verb never removes a reserved name (the capability layer refuses it
         // too). Before any store read, so an absent and an existing object answer alike.
@@ -2281,7 +2281,7 @@ impl ExecCtx {
         // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
         // no event, no hook (ADR-0127 D5).
         if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
-            return Ok((false, false));
+            return Ok((false, None));
         }
         // ADR-0094 amendment item 6: an object CREATED under the declared
         // connector prefix must be born governed — its creating write
@@ -2356,7 +2356,7 @@ impl ExecCtx {
         if !check_only && self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy")) {
             let anchor = if was_created { gate_anchor } else { self.marked_anchor_path(object_path)? };
             if !hold.admit(object_path, anchor.as_deref(), principal)? {
-                return Ok((was_created, false));
+                return Ok((was_created, None));
             }
         }
         // The ancestor-creation guard: after every authorization and size check, before commit.
@@ -2396,7 +2396,7 @@ impl ExecCtx {
             op_start.elapsed().as_secs_f64(),
         );
         result?;
-        Ok((was_created, true))
+        Ok((was_created, Some(fresh)))
     }
 
     /// [`write_object_props`](Self::write_object_props) with an optional
@@ -2468,6 +2468,34 @@ impl ExecCtx {
         pending: u64,
         check_only: bool,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_row(
+            object_path,
+            principal,
+            incoming,
+            removals,
+            verb_remove,
+            precondition,
+            origin,
+            pending,
+            check_only,
+        )
+        .map(|(was_created, _)| was_created)
+    }
+
+    /// [`Self::write_object_props_mode`] that also returns the row stored under the lock.
+    #[allow(clippy::too_many_arguments)]
+    fn write_object_props_row(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: crate::store::Attrs,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+        pending: u64,
+        check_only: bool,
+    ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused {
@@ -2512,7 +2540,7 @@ impl ExecCtx {
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
         let mut was_created = false;
-        let mut wrote = true;
+        let mut row = None;
         let actor = crate::delegation::request_actor();
         // The whole reload→validate→merge→persist runs under the object's write lock
         // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
@@ -2520,7 +2548,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.with_governed_locks(&[object_path], &mut |hold| {
-            (was_created, wrote) = self.write_object_props_held(
+            (was_created, row) = self.write_object_props_held(
                 object_path,
                 principal,
                 &incoming,
@@ -2533,7 +2561,7 @@ impl ExecCtx {
                 check_only,
                 hold,
             )?;
-            if wrote {
+            if row.is_some() {
                 publish_write_event(self, object_path, was_created, principal.subject.as_deref());
             }
             Ok(())
@@ -2548,10 +2576,10 @@ impl ExecCtx {
         // a hook failure is logged, never failing this write; a no-op when no hook is
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
-        if wrote {
+        if row.is_some() {
             fire_write_hook(self, object_path, was_created, principal);
         }
-        Ok(was_created)
+        Ok((was_created, row))
     }
 
     /// The stateless refusals every binary write meets before any store access, shared by the
@@ -3939,7 +3967,7 @@ impl ExecCtx {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
         principal: &Principal,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -3953,18 +3981,23 @@ impl ExecCtx {
         }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
-        self.write_object_props_pre(
+        self.write_object_props_row(
             path,
             principal,
             incoming,
+            &BTreeSet::new(),
+            false,
             Some(WritePrecondition::Cas { name: name.to_string(), expected }),
+            CreateOrigin::VerbFrame,
+            0,
+            false,
         )
-        .map(|_| ())
+        .map(|(_, row)| row)
     }
 
     /// Evaluate an atomic write [`WritePrecondition`](WritePrecondition) against the
     /// object's freshly-reloaded committed `current` attrs. Called ONLY from inside
-    /// the object's write lock (`write_object_props_pre` / `object_delete`), which is
+    /// the object's write lock (`write_object_props_row` / `object_delete`), which is
     /// what makes the check-and-write one indivisible compare-and-swap (ADR-0061).
     /// Pure over `current` (its own ancestor reads for inheritance/ETag are lock-free
     /// `get_attrs` snapshots — the same discipline value inheritance already uses —
@@ -7067,7 +7100,7 @@ mod tests {
                             list.push(id.clone());
                             let next = serde_json::to_string(&list).unwrap();
                             match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who) {
-                                Ok(()) => break,
+                                Ok(_) => break,
                                 Err(InvokeError::PreconditionFailed(_)) => continue,
                                 Err(e) => panic!("unexpected error: {e:?}"),
                             }
