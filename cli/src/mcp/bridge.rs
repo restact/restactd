@@ -3047,7 +3047,7 @@ mod tests {
 
     /// restact#630: two entries that resolve a route but disagree on kind (identically shaped
     /// templates here; the same exact route twice is the CLI's case) leave the method
-    /// unresolvable. the verb tool answers with a tool error naming the route and both kinds,
+    /// unresolvable. The verb tool answers with a tool error naming the route and both kinds,
     /// never a guess, never "unknown route", and sends nothing to the route.
     async fn call_verb_refuses_a_route_whose_entries_disagree_on_kind() {
         for tool in ["call_function", "call_action"] {
@@ -7255,7 +7255,7 @@ mod m9_registration_tests {
             let r = call(&srv, "get_operation", json!({"name": name})).await;
             assert!(refused(&r), "name {name:?} must be refused: {r:?}");
         }
-        // the old member is gone
+        // `id` is not a member
         let r = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
         assert!(refused(&r), "the id member must be refused: {r:?}");
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
@@ -9101,6 +9101,7 @@ mod webhook_verb_tests {
             let path = req.path.split('?').next().unwrap_or("");
             match (req.method.as_str(), path) {
                 ("GET", "/.well-known/restact") => json_reply(200, &doc),
+                ("OPTIONS", "/act/demo:hook") => (204, "allow: POST, OPTIONS\r\n".to_string(), Vec::new()),
                 ("GET", "/act/demo:hook/meta") => {
                     json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()}))
                 }
@@ -9121,28 +9122,30 @@ mod webhook_verb_tests {
         r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
     }
 
-    /// `call_action` on a signed receiver is a tool error that says so and sends no request to the
+    /// Either call tool on a signed receiver is a tool error that says so and sends no request to the
     /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
     async fn call_verb_offers_no_recipe_for_a_verify_gated_verb() {
-        let h = host().await;
-        let args = match json!({"route": "demo:hook"}) {
-            Value::Object(m) => Some(m),
-            _ => None,
-        };
-        let r = bounded(server(&h.url).call_verb_tool_impl("call_action", args, None)).await;
-        let refused = match &r {
-            Err(e) => e.message.to_string(),
-            Ok(r) => {
-                assert_eq!(r.is_error, Some(true), "{}", texts(r));
-                texts(r)
-            }
-        };
-        assert!(refused.contains(SIGNED_ONLY), "{refused}");
-        assert!(
-            !h.requests().iter().any(|q| q.path.split('?').next() == Some("/act/demo:hook")),
-            "the verb route was never called: {:?}",
-            h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect::<Vec<_>>()
-        );
+        for tool in ["call_function", "call_action"] {
+            let h = host().await;
+            let args = match json!({"route": "demo:hook"}) {
+                Value::Object(m) => Some(m),
+                _ => None,
+            };
+            let r = bounded(server(&h.url).call_verb_tool_impl(tool, args, None)).await;
+            let refused = match &r {
+                Err(e) => e.message.to_string(),
+                Ok(r) => {
+                    assert_eq!(r.is_error, Some(true), "{tool}: {}", texts(r));
+                    texts(r)
+                }
+            };
+            assert!(refused.contains(SIGNED_ONLY), "{tool}: {refused}");
+            assert!(
+                !h.requests().iter().any(|q| q.path.split('?').next() == Some("/act/demo:hook")),
+                "{tool}: the verb route was never called: {:?}",
+                h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// The verb's own descriptor read says it is reachable only by a signed delivery.
@@ -9658,6 +9661,16 @@ mod foreign_action_tests {
         assert!(acted(&host).is_empty(), "nothing reached the host: {:?}", acted(&host));
     }
 
+    async fn the_wrong_kind_is_answered_before_the_foreign_action_decision() {
+        let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(false))]).await;
+        let srv = server(&host, ForeignActions::Refuse, None);
+        let r = bounded(srv.call_verb_tool_impl("call_function", obj(json!({"route": "demo:go"})), Some("bob"))).await;
+        assert!(refused(&r), "{}", said(&r));
+        assert!(said(&r).contains("call_action"), "{}", said(&r));
+        assert!(!said(&r).contains("RESTACT_MCP_FOREIGN_ACTIONS"), "{}", said(&r));
+        assert!(acted(&host).is_empty(), "nothing reached the verb: {:?}", acted(&host));
+    }
+
     async fn refuse_still_runs_the_callers_own_action() {
         let host = host_of(WITH_SCOPE, vec![entry("demo:go", "action", Some(STATEFUL), Some(true))]).await;
         let srv = server(&host, ForeignActions::Refuse, None);
@@ -10135,6 +10148,7 @@ mod foreign_action_tests {
     #[tokio::test]
     async fn foreign_action_call_time_modes_and_echo_checks() {
         refuse_sends_nothing_and_names_the_variable().await;
+        the_wrong_kind_is_answered_before_the_foreign_action_decision().await;
         refuse_still_runs_the_callers_own_action().await;
         allow_runs_a_foreign_action_unscoped_on_either_host().await;
         read_only_refuses_on_a_host_without_the_scope_feature_and_sends_nothing().await;

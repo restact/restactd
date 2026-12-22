@@ -1218,13 +1218,10 @@ run_schedule_round() {
     && ok "deleting it again is the host's 404 as a tool error" || bad "second delete should be a 404 tool error: $BODY"
 
   # unsafe ids never reach the host
-  local name
-  for name in 'operations/../act/schedules' 'operations/a/b' 'operations/op-1?x=1' '' 'operations/..' 'op-1'; do
-    m9r_call get_operation "$(jq -nc --arg name "$name" '{name:$name}')"
-    refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
+  for id in '../act/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
+    m9r_call delete_registration "$(jq -nc --arg id "$id" '{id:$id,kind:"schedule"}')"
+    refused_as params 'is not a plain id' && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
   done
-  m9r_call get_operation '{"id":"op-1"}'
-  refused_as params 'name' && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
   m9r_call create_schedule '{"target":"demo:tick","intervalSeconds":0}'
   refused_as params "intervalSeconds' must be a positive" && ok "create_schedule refuses intervalSeconds 0" || bad "intervalSeconds 0 accepted: $BODY"
   m9r_call create_schedule '{"target":"demo:tick/policy","intervalSeconds":5}'
@@ -1313,10 +1310,12 @@ run_operation_round() {
   printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 404' >/dev/null 2>&1 \
     && ok "an unknown operation is the host's 404 as a tool error" || bad "unknown op should be a 404 tool error: $BODY"
   local name
-  for name in 'operations/../act/schedules' 'operations/a/b' 'operations/op-1?x=1' '' 'operations/..' '/operations/op-0'; do
+  for name in 'operations/../act/schedules' 'operations/a/b' 'operations/op-1?x=1' '' 'operations/..' '/operations/op-0' 'op-1'; do
     m9r_call get_operation "$(jq -nc --arg name "$name" '{name:$name}')"
     refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
   done
+  m9r_call get_operation '{"id":"op-1"}'
+  refused_as params 'name' && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
   mcp_stop
   stop_host
   section_done run_operation_round

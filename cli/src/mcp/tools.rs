@@ -1098,7 +1098,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "verify".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no call_action recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no call_function or call_action recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
         }),
     );
     properties.insert(
@@ -1178,7 +1178,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
              `http: false` drops it.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
-             no call_action recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
+             no call_function or call_action recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
              that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
              it otherwise, and its detail comes back as the tool error.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
