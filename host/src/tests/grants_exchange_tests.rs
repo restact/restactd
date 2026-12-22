@@ -1146,6 +1146,146 @@ async fn deleg_no_redelegation_at_the_token_endpoints() {
 }
 
 // =========================================================================
+// `restact_bound_by` through the real exchange, and where it must not appear
+// =========================================================================
+
+/// The list and the refusal come from one read: a revoke that lands right after it cannot leave
+/// a refusal with an empty array, or let the request through.
+async fn bound_by_and_the_refusal_come_from_one_store_read() {
+    for b in backends() {
+        let n = b.name;
+        let hs = HookStore::new(b.store.clone());
+        let st = state_on(hs.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = uniq("ws");
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
+        for (uri, body) in
+            [("/act/tokens/grants", json!({"actor": "carol"})), ("/act/tokens/sub", json!({"prefix": obj}))]
+        {
+            let alice = uniq("alice");
+            let g = rec(&alice, &bob);
+            b.store.put_grant(&g).expect("put");
+            mark_exchanged(&b.store, &g.id);
+            hs.arm(Hook::Revoke, &g.id, &alice);
+            let r = status(call(&st, "POST", uri, Some(&bt), Some(body)).await, StatusCode::FORBIDDEN);
+            assert!(stored(&b.store, &g.id).is_none(), "[{n}] {uri}: the revoke hook never fired");
+            assert_eq!(
+                r.json["restact_bound_by"],
+                json!([{"id": g.id, "expires_at": g.expires_at}]),
+                "[{n}] {uri}: {}",
+                r.text
+            );
+        }
+    }
+}
+
+/// The mint's refusal holds grant ids, so it is `no-store` like the grants API's.
+async fn bound_by_sub_token_mint_refusal_is_no_store() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let bt = token(&bob);
+        let g = create(&st, &token(&alice), &bob, json!({})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        ok(xchg(&st, &id, &bt, ACCESS_TYPE).await);
+        let r = status(
+            call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": "x"}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(cc.contains("no-store"), "[{n}] got Cache-Control {cc:?}: {}", r.text);
+        assert_eq!(r.json["restact_bound_by"], json!([{"id": id, "expires_at": g["expires_at"]}]), "[{n}] {}", r.text);
+    }
+}
+
+/// Every other `delegation-bound` refusal names no grant, even when the caller's subject is
+/// itself a bound actor. A guard: it passes while no refusal carries the member.
+async fn bound_by_is_absent_from_every_other_delegation_bound_refusal() {
+    let _g = client_lock().await;
+    for b in backends() {
+        let n = b.name;
+        let hs = HookStore::new(b.store.clone());
+        let st = state_on(hs.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let at = token(&alice);
+        let obj = uniq("ws");
+        assert_eq!(
+            call(&st, "PUT", &format!("/act/{obj}"), Some(&at), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
+        // Alice's credentials are made first; then she becomes a bound actor herself.
+        let m = call(&st, "POST", "/act/tokens/sub", Some(&at), Some(json!({"prefix": obj}))).await;
+        assert_eq!(m.status, StatusCode::OK, "{}", m.text);
+        let sub = m.json["token"].as_str().expect("sub-token").to_string();
+        let ab = create(&st, &at, &bob, json!({})).await["id"].as_str().unwrap().to_string();
+        let real = ok(xchg(&st, &ab, &token(&bob), ACCESS_TYPE).await);
+        let delegated = real.json["access_token"].as_str().expect("delegated").to_string();
+        let second = create(&st, &at, &bob, json!({})).await["id"].as_str().unwrap().to_string();
+        let (cg, verifier) = client_grant(&st, &at, json!({})).await;
+        let ca = create(&st, &token(&carol), &alice, json!({})).await["id"].as_str().unwrap().to_string();
+        ok(xchg(&st, &ca, &at, ACCESS_TYPE).await);
+
+        let unnamed = |r: Resp, what: &str| {
+            let r = status(r, StatusCode::FORBIDDEN);
+            assert_eq!(code(&r), "delegation-bound", "[{n}] {what}: {}", r.text);
+            assert!(r.json.get("restact_bound_by").is_none(), "[{n}] {what}: {}", r.text);
+            assert!(!r.text.contains(&ca), "[{n}] {what} names alice's binding grant: {}", r.text);
+        };
+        for (label, t) in [("delegated", &delegated), ("sub-token", &sub)] {
+            let post = json!({"actor": carol});
+            unnamed(call(&st, "POST", "/act/tokens/grants", Some(t), Some(post)).await, &format!("{label} POST"));
+            let uri = format!("/act/tokens/grants/{second}");
+            let patch = json!({"label": "x"});
+            unnamed(call(&st, "PATCH", &uri, Some(t), Some(patch)).await, &format!("{label} PATCH"));
+            let mint = call(&st, "POST", "/act/tokens/sub", Some(t), Some(json!({"prefix": obj}))).await;
+            if label == "delegated" {
+                unnamed(mint, "delegated mint");
+            } else {
+                // A sub-token's mint refusal is `forbidden`, not `delegation-bound`; it names nothing either.
+                let mint = status(mint, StatusCode::FORBIDDEN);
+                assert!(!mint.text.contains("restact_bound_by") && !mint.text.contains(&ca), "[{n}] {}", mint.text);
+            }
+            unnamed(xchg(&st, &second, t, ACCESS_TYPE).await, &format!("{label} actor_token"));
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(REDEEM)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {t}"))
+                .body(Body::from(json!({"code": cg["code"], "code_verifier": verifier}).to_string()))
+                .expect("request");
+            req.extensions_mut().insert(axum::extract::ConnectInfo(fresh_source()));
+            let r = resp_of(crate::grants::test_router(&st).oneshot(req).await.expect("response")).await;
+            unnamed(r, &format!("{label} redeem"));
+        }
+        let put = call(&st, "PUT", &format!("/act/{obj}"), Some(&delegated), Some(json!({"name": "y"}))).await;
+        unnamed(put, "read-only grant write");
+
+        // A store that cannot answer is 503, and names nothing.
+        hs.fail.store(true, Ordering::SeqCst);
+        for (uri, body) in
+            [("/act/tokens/grants", json!({"actor": carol})), ("/act/tokens/sub", json!({"prefix": obj}))]
+        {
+            let r = status(call(&st, "POST", uri, Some(&at), Some(body)).await, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!r.text.contains("restact_bound_by") && !r.text.contains(&ca), "[{n}] {uri}: {}", r.text);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_by_exchange_cases() {
+    crate::tests::test_support::run_async_cases!(
+        bound_by_and_the_refusal_come_from_one_store_read,
+        bound_by_sub_token_mint_refusal_is_no_store,
+        bound_by_is_absent_from_every_other_delegation_bound_refusal,
+    );
+}
+
+// =========================================================================
 // Client actors (D8) and redeem
 // =========================================================================
 

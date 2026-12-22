@@ -170,6 +170,7 @@ fn ran(r: &Resp, label: &str, what: &str) {
 fn refused(r: &Resp, status: StatusCode, want: &str, detail: &str, what: &str) {
     assert_eq!(r.status, status, "{what}: want {status} {want}, got {}: {}", r.status, r.text);
     assert_eq!(code(r), want, "{what}: {}", r.text);
+    assert!(r.json.get("restact_bound_by").is_none(), "{what}: a code-writer refusal names no grant: {}", r.text);
     assert_eq!(r.json["detail"].as_str(), Some(detail), "{what}: the fixed detail: {}", r.text);
     assert!(!r.headers.contains_key("retry-after"), "{what}: a refusal that only the owner ends has no Retry-After");
     // The detail names no route (restact#266): every route here has a slash, and the sentence has none.
