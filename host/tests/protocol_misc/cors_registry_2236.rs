@@ -138,13 +138,26 @@ fn authed(extra: &[(&str, &str)]) -> HostProc {
 
 /// Hold the one anonymous slot with a body that never completes, and prove it is held.
 fn fill_anonymous_share(h: &HostProc) -> TcpStream {
-    let held = send(h, "POST", "/act/cors:hold", &[("Content-Length", "1000")], "x");
+    let hold = || send(h, "POST", "/act/cors:hold", &[("Content-Length", "1000")], "x");
+    let mut held = hold();
     let deadline = Instant::now() + Duration::from_secs(20);
     while ask(h, "GET", "/act/cors2236/absent", &[], "").status != 429 {
         assert!(Instant::now() < deadline, "the trickled body never held the anonymous slot");
+        // A probe can take the slot first, which refuses the held request at once.
+        if answered(&held) {
+            held = hold();
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     held
+}
+
+/// Whether the server has already answered or closed this connection.
+fn answered(s: &TcpStream) -> bool {
+    s.set_nonblocking(true).expect("nonblocking");
+    let got = s.peek(&mut [0u8; 1]);
+    s.set_nonblocking(false).expect("blocking");
+    !matches!(got, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[test]
