@@ -124,8 +124,9 @@ child it created in `Location`.
 A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
 (`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
 the secrets mount whose `verifiers` member lists this route and owner), plus `http: true`,
-an action, a concrete route, `exec: public` and `llm: "deny"` (a script verb is granted `llm`
-by default on a host with mediated egress, and a receiver may not hold it). Only on a host
+an action, a concrete route and `exec: public`. A receiver may not hold `llm`: a new verb
+does not hold it unless deployed with `llm: "allow"`, but a redeploy keeps a stored grant, so
+pass `llm: "deny"` when you turn a verb that holds it into a receiver. Only on a host
 whose discovery lists `webhook-verification`.
 The host checks the signature and refuses a replay before the verb
 runs, so the verb sees only verified deliveries. It never lists as a tool: the deploy result

@@ -146,7 +146,7 @@ impl Bridge {
     }
 
     fn call(&mut self, route: &str) -> Value {
-        self.rpc("tools/call", json!({"name": "invoke_verb", "arguments": {"route": route}}))
+        self.rpc("tools/call", json!({"name": "call_function", "arguments": {"route": route}}))
     }
 
     fn stderr(&self) -> String {
@@ -206,7 +206,7 @@ async fn no_host_call_goes_out_without_the_grants_bearer() {
     let d = setup(&h);
     let mut b = Bridge::start(&d, &[]);
     assert_ok(&b.rpc("tools/list", json!({})), "tools/list");
-    assert_ok(&b.call("demo:greet"), "invoke_verb");
+    assert_ok(&b.call("demo:greet"), "call_function");
     assert_ok(&b.rpc("resources/list", json!({})), "resources/list");
     assert_ok(&b.rpc("resources/templates/list", json!({})), "resources/templates/list");
     let uri = format!("{}/act/demo", h.url());
@@ -263,7 +263,7 @@ async fn the_context_can_come_from_the_environment() {
     let d = setup(&h);
     let mut b = spawn(&d, &[], &[("RESTACT_CONTEXT", "agent")]);
     b.handshake();
-    assert_ok(&b.call("demo:greet"), "invoke_verb");
+    assert_ok(&b.call("demo:greet"), "call_function");
     assert!(greets(&h).iter().all(|a| a.starts_with("Bearer access-token-")), "{:?}", greets(&h));
     assert_eq!(h.exchange_requests().len(), 1);
 }
@@ -277,7 +277,7 @@ async fn nothing_secret_reaches_the_bridges_output_at_trace_level() {
     b.handshake();
     assert_ok(&b.rpc("tools/list", json!({})), "tools/list");
     let call = b.call("demo:greet");
-    assert_ok(&call, "invoke_verb");
+    assert_ok(&call, "call_function");
     no_secret(&call.to_string(), "a tool result");
     // An ended grant too: its error text must not name the secret either.
     h.with(|s| s.expires_in = 2);
@@ -299,7 +299,7 @@ async fn concurrent_tool_calls_share_one_exchange() {
     let d = setup(&h);
     let mut b = Bridge::start(&d, &[]);
     let ids: Vec<u64> = (0..8)
-        .map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}})))
+        .map(|_| b.send("tools/call", json!({"name": "call_function", "arguments": {"route": "demo:greet"}})))
         .collect();
     for id in ids {
         assert_ok(&b.wait(id), "a concurrent call");
@@ -320,7 +320,7 @@ async fn a_token_near_expiry_is_exchanged_again_before_the_next_call() {
     assert_ok(&b.rpc("tools/list", json!({})), "tools/list");
     let before = h.exchange_requests().len() as u32;
     assert!(before >= 1, "the start reads need a token");
-    assert_ok(&b.call("demo:greet"), "invoke_verb");
+    assert_ok(&b.call("demo:greet"), "call_function");
     assert!(h.exchange_requests().len() as u32 > before, "a token with 2 s left must be exchanged again");
     let used = n_of(&greets(&h)[0]);
     assert!(used > before, "the call used token {used}, minted before the call (exchanges before it: {before})");
@@ -334,7 +334,7 @@ async fn concurrent_calls_on_short_lived_tokens_never_present_a_retired_secret()
     let d = setup(&h);
     let mut b = Bridge::start(&d, &[]);
     let ids: Vec<u64> = (0..6)
-        .map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}})))
+        .map(|_| b.send("tools/call", json!({"name": "call_function", "arguments": {"route": "demo:greet"}})))
         .collect();
     for id in ids {
         assert_ok(&b.wait(id), "a concurrent call");
@@ -497,7 +497,7 @@ async fn a_listening_bridge_takes_the_url_only_and_never_exchanges() {
     http_post(port, "client-tok", Some(&sid), &json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let (_, body) =
         http_post(port, "client-tok", Some(&sid), &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
-    assert!(body.contains("invoke_verb"), "{body}");
+    assert!(body.contains("call_function"), "{body}");
 
     let said: Vec<String> = b.stderr().lines().filter(|l| l.contains("grant")).map(str::to_string).collect();
     assert_eq!(said.len(), 1, "exactly one stderr line about the grant: {said:?}");

@@ -321,7 +321,7 @@ fn the_mcp_facet_treats_a_script_verb_answer_as_json() {
             .unwrap_or_else(|| panic!("sp/t:mcp is not listed: {listed}"))
             .clone();
         assert_eq!(entry["verb"]["produces"], JSON, "[{iso:?}] list_verbs carries the default: {entry}");
-        let r = mcp_call(&h, "invoke_verb", json!({"route": "sp/t:mcp"}));
+        let r = mcp_call(&h, "call_function", json!({"route": "sp/t:mcp"}));
         assert_eq!(r["isError"], false, "[{iso:?}] {r}");
         assert_eq!(r["structuredContent"], json!({"a": 1}), "[{iso:?}] {r}");
     });

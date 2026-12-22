@@ -1074,7 +1074,7 @@ fn structured(r: &Resp) -> &Value {
 }
 
 /// A read-only delegated token reads through the facet as it does over HTTP (ADR-0188 D2, D4,
-/// D5, D6): `get_object`, `list_objects` and a function through `invoke_verb` are admitted
+/// D5, D6): `get_object`, `list_objects` and a function through `call_function` are admitted
 /// and answer what the HTTP read answers. Kills: a facet that still refuses the surface.
 async fn mcp_facet_read_only_token_reads_as_http_does() {
     for b in backends() {
@@ -1104,7 +1104,8 @@ async fn mcp_facet_read_only_token_reads_as_http_does() {
         for (who, tok, route) in
             [("read-only", &dt, "probe:peek"), ("write", &wt, "probe:peek"), ("write", &wt, "probe:peekact")]
         {
-            let r = mcp_tool(&st, tok, "invoke_verb", json!({"route": route})).await;
+            let tool = if route == "probe:peek" { "call_function" } else { "call_action" };
+            let r = mcp_tool(&st, tok, tool, json!({"route": route})).await;
             assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] {who} grant, {route}: {}", r.text);
             assert_eq!(
                 structured(&r)["auth"],
@@ -1113,7 +1114,7 @@ async fn mcp_facet_read_only_token_reads_as_http_does() {
                 r.text
             );
         }
-        let r = mcp_tool(&st, &at, "invoke_verb", json!({"route": "probe:peek"})).await;
+        let r = mcp_tool(&st, &at, "call_function", json!({"route": "probe:peek"})).await;
         assert_eq!(
             structured(&r)["auth"],
             json!(true),
@@ -1140,7 +1141,7 @@ async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
         for route in ["probe:poke", "carols:poke"] {
             let http = call(&st, "POST", &format!("/act/{route}"), Some(&dt), Some(json!({}))).await;
             bound(&http, &format!("[{n}] control: the HTTP POST of {route}"));
-            let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": route})).await;
+            let r = mcp_tool(&st, &dt, "call_action", json!({"route": route})).await;
             assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {route}: {}", r.text);
             assert_eq!(structured(&r)["restact_code"], json!("delegation-bound"), "[{n}] {route}: {}", r.text);
             assert_eq!(structured(&r), &http.json, "[{n}] {route}: the facet's problem is the HTTP POST's");
@@ -1148,25 +1149,94 @@ async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
 
         // Control: the private action is refused by policy for alice's own bearer, so the
         // delegation-bound above is the ordering and not the policy.
-        let own = mcp_tool(&st, &at, "invoke_verb", json!({"route": "carols:poke"})).await;
+        let own = mcp_tool(&st, &at, "call_action", json!({"route": "carols:poke"})).await;
         assert_eq!(structured(&own)["restact_code"], json!("forbidden"), "[{n}] control: {}", own.text);
 
         // A write grant runs the public action, as over HTTP.
-        let r = mcp_tool(&st, &wt, "invoke_verb", json!({"route": "probe:poke"})).await;
+        let r = mcp_tool(&st, &wt, "call_action", json!({"route": "probe:poke"})).await;
         assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a write grant runs the action: {}", r.text);
         assert_eq!(structured(&r), &json!({"poked": true}), "[{n}]");
 
         // An undeployed route: the subject's own 404, before the grant is looked at.
-        let own = mcp_tool(&st, &at, "invoke_verb", json!({"route": "nowhere:poke"})).await;
+        let own = mcp_tool(&st, &at, "call_action", json!({"route": "nowhere:poke"})).await;
         assert_eq!(own.json["result"]["isError"], json!(true), "[{n}] control: {}", own.text);
         assert_ne!(structured(&own)["restact_code"], json!("delegation-bound"), "[{n}] control: {}", own.text);
-        let r = mcp_tool(&st, &dt, "invoke_verb", json!({"route": "nowhere:poke"})).await;
+        let r = mcp_tool(&st, &dt, "call_action", json!({"route": "nowhere:poke"})).await;
         assert_eq!(
             structured(&r),
             structured(&own),
             "[{n}] an undeployed route answers as the subject's own token does: {}",
             r.text
         );
+    }
+}
+
+/// The wrong-kind refusal comes before the grant and the policy, so it is `405` under either grant.
+/// An action called with `call_action` under a read-only grant stays `delegation-bound`.
+async fn mcp_facet_wrong_kind_is_refused_before_the_delegation_check() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
+        let (_gw, wt) = deleg(&st, &at, &bob, wr()).await;
+        for (who, tok) in [("own", &at), ("read-only", &dt), ("write", &wt)] {
+            for (tool, route, other) in [
+                ("call_function", "probe:poke", "call_action"),
+                ("call_function", "carols:poke", "call_action"),
+                ("call_action", "probe:peek", "call_function"),
+            ] {
+                let r = mcp_tool(&st, tok, tool, json!({"route": route})).await;
+                assert_eq!(structured(&r)["restact_code"], json!("method-not-allowed"), "[{n}] {who}: {}", r.text);
+                assert_eq!(structured(&r)["status"], json!(405), "[{n}] {who} {tool} {route}: {}", r.text);
+                let detail = structured(&r)["detail"].as_str().unwrap_or_default();
+                assert!(detail.contains(other), "[{n}] {who}: the detail names {other}: {}", r.text);
+                assert!(structured(&r).get("poked").is_none(), "[{n}] the handler did not run: {}", r.text);
+            }
+        }
+        let r = mcp_tool(&st, &dt, "call_action", json!({"route": "probe:poke"})).await;
+        assert_eq!(structured(&r)["restact_code"], json!("delegation-bound"), "[{n}] {}", r.text);
+    }
+}
+
+/// `get_operation` answers a delegated token what `GET /operations/{id}` answers it, for its
+/// subject's operation, another principal's and an unknown one.
+async fn mcp_facet_get_operation_answers_a_delegated_token_as_the_get_does() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let at = token(&alice);
+        let (_g, dt) = deleg(&st, &at, &bob, ro()).await;
+        let (_gw, wt) = deleg(&st, &at, &bob, wr()).await;
+        let mut names = Vec::new();
+        for owner in [&at, &token(&carol)] {
+            let s =
+                send_h(&st, "POST", "/act/probe:poke", Some(owner), &[("prefer", "respond-async")], Some(json!({})))
+                    .await;
+            assert_eq!(s.status, StatusCode::ACCEPTED, "[{n}] control: {}", s.text);
+            let name = s.json["name"].as_str().expect("name").to_string();
+            for _ in 0..500 {
+                let p = call(&st, "GET", &format!("/{name}"), Some(owner), None).await;
+                if p.json["done"] == json!(true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            names.push(name);
+        }
+        names.push("operations/op-absent".to_string());
+        for (who, tok) in [("read-only", &dt), ("write", &wt)] {
+            for (i, name) in names.iter().enumerate() {
+                let http = call(&st, "GET", &format!("/{name}"), Some(tok), None).await;
+                let want = if i == 0 { StatusCode::OK } else { StatusCode::NOT_FOUND };
+                assert_eq!(http.status, want, "[{n}] control: {who} GET {name}: {}", http.text);
+                let r = mcp_tool(&st, tok, "get_operation", json!({"name": name})).await;
+                assert_eq!(r.json["result"]["isError"], json!(i != 0), "[{n}] {who} {name}: {}", r.text);
+                assert_eq!(structured(&r), &http.json, "[{n}] {who} {name}: the facet answers as the GET does");
+            }
+        }
     }
 }
 
@@ -1177,6 +1247,8 @@ async fn d7_sse_subscribe_facet_read_token_cases() {
         d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view,
         mcp_facet_read_only_token_reads_as_http_does,
         mcp_facet_read_only_token_cannot_invoke_an_action,
+        mcp_facet_wrong_kind_is_refused_before_the_delegation_check,
+        mcp_facet_get_operation_answers_a_delegated_token_as_the_get_does,
     );
 }
 
@@ -1194,11 +1266,17 @@ async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
     let at = token(&alice);
     let obj = mine(&st0, &at).await;
     let (_g, dt) = deleg(&st0, &at, &bob, ro()).await;
+    let started =
+        send_h(&st0, "POST", "/act/probe:poke", Some(&at), &[("prefer", "respond-async")], Some(json!({}))).await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "control: an operation of alice's: {}", started.text);
+    let op = started.json["name"].as_str().expect("operation name").to_string();
     let classified = |name: &str| -> Option<Class> {
         match name {
             "list_verbs" | "list_objects" => Some(Class::Read(json!({}))),
             "get_object" => Some(Class::Read(json!({"path": obj}))),
-            "invoke_verb" => Some(Class::Invocation(json!({"route": "probe:poke"}))),
+            "get_operation" => Some(Class::Read(json!({"name": op}))),
+            "call_function" => Some(Class::Read(json!({"route": "probe:peek"}))),
+            "call_action" => Some(Class::Invocation(json!({"route": "probe:poke"}))),
             _ => None,
         }
     };
@@ -1209,7 +1287,7 @@ async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_string))
         .collect();
-    assert!(!tools.is_empty(), "the facet lists tools: {}", listed.text);
+    assert_eq!(tools.len(), 6, "the facet lists six tools: {}", listed.text);
     for tool in &tools {
         let Some(class) = classified(tool) else {
             panic!("facet tool {tool:?} is unclassified: decide whether a read-only delegated token may call it, then add it to this table and to the facet's own classification");
@@ -1238,7 +1316,7 @@ async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
 }
 
 /// A sub-token stays refused `forbidden` at the facet on a delegation-recognising router, for
-/// all four tools (ADR-0188 D1: only the delegated-aud refusal is lifted).
+/// all six tools (ADR-0188 D1: only the delegated-aud refusal is lifted).
 async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
     let b = &backends()[0];
     let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
@@ -1251,7 +1329,9 @@ async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
         ("list_verbs", json!({})),
         ("list_objects", json!({})),
         ("get_object", json!({"path": "doc"})),
-        ("invoke_verb", json!({"route": "probe:peek"})),
+        ("call_function", json!({"route": "probe:peek"})),
+        ("call_action", json!({"route": "probe:poke"})),
+        ("get_operation", json!({"name": "operations/op-1"})),
     ] {
         let r = mcp_tool(&st, &sub, tool, args).await;
         assert_eq!(r.json["result"]["isError"], json!(true), "{tool}: {}", r.text);

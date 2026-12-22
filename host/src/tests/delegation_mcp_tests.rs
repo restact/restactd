@@ -115,7 +115,7 @@ async fn write_core(w: &W, n: &str) {
 
     let http = w.hit(&dt, &format!("{act_h}:run")).await;
     is_ok(&http, "the delegated HTTP call");
-    let via = mcp(w, &dt, "invoke_verb", json!({"route": format!("{act_m}:run")})).await;
+    let via = mcp(w, &dt, "call_action", json!({"route": format!("{act_m}:run")})).await;
     assert_eq!(
         via.json["result"]["isError"],
         json!(false),
@@ -172,7 +172,7 @@ async fn read_only_core(w: &W, n: &str) {
     for route in [format!("{act}:run"), format!("{hv}:run")] {
         let http = w.hit(&rt, &route).await;
         bound(&http, &format!("[{n}] control: the HTTP POST of {route}"));
-        let r = mcp(w, &rt, "invoke_verb", json!({"route": route})).await;
+        let r = mcp(w, &rt, "call_action", json!({"route": route})).await;
         assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {route}: {}", r.text);
         assert_eq!(
             r.json["result"]["structuredContent"], http.json,
@@ -181,10 +181,10 @@ async fn read_only_core(w: &W, n: &str) {
     }
     assert!(updated(w, &at, &tgt).await.get("actor").is_none(), "[{n}] the refused action did not run");
 
-    let r = mcp(w, &rt, "invoke_verb", json!({"route": format!("{act}:peek")})).await;
+    let r = mcp(w, &rt, "call_function", json!({"route": format!("{act}:peek")})).await;
     assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a function runs under a read-only grant: {}", r.text);
 
-    let r = mcp(w, &wt, "invoke_verb", json!({"route": format!("{hv}:run")})).await;
+    let r = mcp(w, &wt, "call_action", json!({"route": format!("{hv}:run")})).await;
     assert_eq!(r.json["result"]["isError"], json!(false), "[{n}] a write grant runs the HTTP action: {}", r.text);
     assert_eq!(r.json["result"]["structuredContent"]["status"], json!(201), "[{n}] {}", r.text);
 }

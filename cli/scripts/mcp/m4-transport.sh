@@ -383,28 +383,28 @@ run_http_auth_round() {
   fi
 
   # ADR-0139: the host lists a verb only to a caller who may read or invoke it, so the anonymous and
-  # rival callers have no demo__secret tool. The denial cells below call invoke_verb with the route,
+  # rival callers have no demo__secret tool. The denial cells below call call_function with the route,
   # which reaches the host's own execute gate (401 for anonymous, 403 for an authenticated
   # non-matching identity) instead of an "unknown tool" error from the bridge.
   # -- assert 6: no header -> anonymous fallback, NOT an env bearer that was never set --
-  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '401|unauthorized'; then
-    ok "invoke_verb demo:secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
+    ok "call_function demo:secret WITHOUT Authorization: tool error carrying 401 (anonymous fallback, no env-bearer leakage)"
   else
-    bad "invoke_verb demo:secret without bearer should be denied 401 ($BODY)"
+    bad "call_function demo:secret without bearer should be denied 401 ($BODY)"
   fi
 
   # -- assert 7 (recommended by the brief): a DIFFERENT identity's bearer on the SAME session,
   # denied distinctly (403, authenticated-but-non-matching per ADR-0017 — same convention
   # m0-bridge.sh's auth round comment cites) — proves auth really is resolved per REQUEST, not
   # bound to the session the way Mcp-Session-Id might naively suggest.
-  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "$RIVAL_JWT" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"demo:secret"}}}' "$RIVAL_JWT" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "invoke_verb demo:secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
+    ok "call_function demo:secret WITH a different identity (rival) on the SAME session: denied per-request (403) — proves per-request auth, not session-bound"
   else
-    bad "invoke_verb demo:secret with rival bearer should be 403 ($BODY)"
+    bad "call_function demo:secret with rival bearer should be 403 ($BODY)"
   fi
 
   # -- assert 7a: a non-viewer's tools/list omits the tool (ADR-0139), while the owner's lists it.
@@ -451,12 +451,12 @@ run_http_auth_round() {
   # -- assert 7c (pairs with 7b; the inverse drops out naturally with the bridge already up on
   # this env): no header -> the CONFIGURED env bearer (rival) is actually used, and denied,
   # confirming the env fallback is live rather than silently ignored in both directions.
-  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
+  http_post "$url" '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"demo:secret"}}}' "" "$HTTP_SID"
   if is_2xx && printf '%s' "$(http_json)" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$(http_json)" | grep -qiE '403|forbidden'; then
-    ok "invoke_verb demo:secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
+    ok "call_function demo:secret WITHOUT Authorization header: configured env bearer (rival) is used and denied (403) — confirms env fallback is live, not inert"
   else
-    bad "invoke_verb demo:secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
+    bad "call_function demo:secret without header should fall back to configured rival env bearer and be denied 403 ($BODY)"
   fi
 
   stop_http_bridge
@@ -608,14 +608,14 @@ run_multihost_bearer_round() {
 
   # -- assert 12b: the alpha-only override does NOT leak to beta (no global RESTACT_MCP_BEARER) --
   # ADR-0139: anonymous has no beta--mh__thing tool (the host lists a verb only to a caller who may
-  # read or invoke it), so the denial is read off invoke_verb with the route, which reaches the
+  # read or invoke it), so the denial is read off call_function with the route, which reaches the
   # host's own execute gate.
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"mh:thing","host":"beta"}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"mh:thing","host":"beta"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "invoke_verb mh:thing on beta denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
+    ok "call_function mh:thing on beta denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
   else
-    bad "invoke_verb mh:thing on beta should be denied anonymous ($BODY)"
+    bad "call_function mh:thing on beta should be denied anonymous ($BODY)"
   fi
 
   mcp_stop
@@ -1267,17 +1267,17 @@ run_prefix_round() {
   mcp_start RESTACT_MCP_HOST_URL="$PBASE"
 
   mcp_req tools/list '{}'
-  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("invoke_verb") != null' >/dev/null 2>&1 \
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("call_function") != null and index("call_action") != null and index("invoke_verb") == null' >/dev/null 2>&1 \
       && m13_hit "GET $PREFIX/.well-known/restact"; then
     ok "discovery: tools/list is built from <base>/.well-known/restact"
   else
     bad "discovery through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
   fi
 
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout","input":{"name":"prefix"}}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:shout","input":{"name":"prefix"}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true and .result.structuredContent.shout == "PREFIX!"' >/dev/null 2>&1 \
       && m13_hit "GET $PREFIX/act/demo:shout"; then
-    ok "tool call: invoke_verb reaches <base>/act/demo:shout and returns the verb's output"
+    ok "tool call: call_function reaches <base>/act/demo:shout and returns the verb's output"
   else
     bad "tool call through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
   fi
