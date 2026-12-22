@@ -5201,6 +5201,16 @@ fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal:
         if code != "script-error" && frame::RUNNER_CODES.contains(&code.as_str()) {
             refusal.lock_safe().record(code, message);
         }
+    } else if let Err(InvokeError::ScriptLimit { limit, detail }) = r {
+        refusal.lock_safe().record(limit.code(), detail);
+    }
+}
+
+/// The limit a script frame's result names, if any. Ask it before treating such a frame's error as the verb's own.
+fn script_limit(r: &std::result::Result<Vec<u8>, InvokeError>) -> Option<ScriptLimit> {
+    match r {
+        Err(InvokeError::Guest { code, .. }) => ScriptLimit::of_code(code),
+        _ => None,
     }
 }
 
@@ -5230,6 +5240,8 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::VerbNotDeployed => ie("verb-not-deployed", "sub-verb not deployed".into()),
         // A verb's own error is passed on as it came, never recorded as the host's.
         InvokeError::Guest { code, message } => InvocationError { code, message },
+        // Recorded by the frame that returned it, so passed on the same way.
+        InvokeError::ScriptLimit { limit, detail } => InvocationError { code: limit.code().into(), message: detail },
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
@@ -5396,20 +5408,24 @@ fn guest_trap(text: &str) -> InvokeError {
     InvokeError::VerbFailed(Box::new(Failure::trap(text)))
 }
 
-/// What a frame ended in: a child's failure passed on unchanged stays that failure, and a script
-/// runner's `script-error` becomes this frame's (ADR-0214).
+/// What a frame ended in: a child's failure passed on unchanged stays that failure, a script runner's
+/// `script-error` becomes this frame's (ADR-0214), and a script frame's limit code becomes a limit.
 fn frame_outcome(
     r: std::result::Result<Vec<u8>, InvokeError>,
     children: &mut ChildFailures,
     script: Option<Language>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
+    let limit = script.and(script_limit(&r));
     match r {
         Err(InvokeError::Guest { code, message }) => Err(match (children.passed_on(&code, &message), script) {
             (Some(child), _) => InvokeError::VerbFailed(child),
             (None, Some(language)) if code == FailureKind::ScriptError.code() => {
                 InvokeError::VerbFailed(Box::new(Failure::script_error(&message, language)))
             }
-            _ => InvokeError::Guest { code, message },
+            _ => match limit {
+                Some(limit) => InvokeError::ScriptLimit { limit, detail: message },
+                None => InvokeError::Guest { code, message },
+            },
         }),
         other => other,
     }
@@ -5627,13 +5643,19 @@ fn instantiate_and_call(
     })();
     let ran = started.elapsed().saturating_sub(clock.excluded());
     let r = settle_at_wall(r, &store.data().wall);
-    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9). A script frame's
+    // limit is still a code here: `frame_outcome` types it afterwards.
+    let limited = store.data().script_heap.is_some() && script_limit(&r).is_some();
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
                 h.assemble(body.len());
             }
-            h.settle(r)
+            if limited {
+                r
+            } else {
+                h.settle(r)
+            }
         }
         None => r,
     };

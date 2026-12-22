@@ -23,7 +23,7 @@
 
 use crate::auth::Principal;
 use crate::egress::{EgressError, MediatedResponse};
-use crate::wasm_exec::InvokeError;
+use crate::wasm_exec::{InvokeError, ScriptLimit};
 
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
 
@@ -231,10 +231,13 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
     match result {
         Ok(_) => InvokeOutcome::Ok,
         Err(InvokeError::Timeout) => InvokeOutcome::Timeout,
-        Err(InvokeError::OutOfMemory) => InvokeOutcome::Memory,
-        Err(InvokeError::OutOfFuel) | Err(InvokeError::BudgetExhausted) | Err(InvokeError::Quota(_)) => {
-            InvokeOutcome::FuelExhausted
+        Err(InvokeError::OutOfMemory) | Err(InvokeError::ScriptLimit { limit: ScriptLimit::Memory, .. }) => {
+            InvokeOutcome::Memory
         }
+        Err(InvokeError::OutOfFuel)
+        | Err(InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, .. })
+        | Err(InvokeError::BudgetExhausted)
+        | Err(InvokeError::Quota(_)) => InvokeOutcome::FuelExhausted,
         Err(InvokeError::Unauthorized) | Err(InvokeError::Forbidden(_)) | Err(InvokeError::FunctionSideEffect(_)) => {
             InvokeOutcome::PolicyDenied
         }

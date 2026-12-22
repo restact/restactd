@@ -201,6 +201,24 @@ fn a_composed_childs_memory_limit_keeps_its_code_and_outcome_after_its_refused_s
     }
 }
 
+// Catches: telling a passed-on limit from the frame's own, which the host cannot do (ADR-0161 D9).
+#[test]
+fn a_script_parent_passing_on_a_childs_limit_is_counted_as_that_limit() {
+    for be in BACKENDS {
+        for refused in [false, true] {
+            let Some((exec, _dir)) = rig(be) else { return };
+            let child = format!("function invoke(i){{ {HEAP} }}");
+            deploy_js(&exec, "rlp:kid", VerbKind::Function, false, &[], &child);
+            let refuse = if refused { REFUSE } else { "" };
+            let caller = format!("function handle(i){{ {refuse} return compose('rlp:kid', ''); }}");
+            deploy_js(&exec, "rlp:run", VerbKind::Action, true, &["rlp:kid"], &caller);
+            let r = run(&exec, "rlp:run", true);
+            assert_eq!(r.code(), (507, "memory-limit"), "[{be:?}] refused={refused}: {:?}", r.served);
+            assert_eq!(r.outcome("0"), "memory", "[{be:?}] refused={refused}");
+        }
+    }
+}
+
 // ---- a runner's cpu-budget ----------------------------------------------------------------------------
 
 /// The tick cap sits above the host's fuel ceiling, so only an embedder's `RESTACT_JS_MAX_TICKS` trips it, and
