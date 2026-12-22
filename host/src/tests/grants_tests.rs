@@ -1427,7 +1427,7 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let now = now_unix();
         let named = rec(&alice, &bob);
         b.store.put_grant(&named).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] named only");
+        assert!(crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(), "[{n}] named only");
         // Each layer is pinned on its own: the record predicate and the store lookup.
         assert!(!named.binds_its_actor(now), "[{n}] record predicate: live but unexchanged");
         assert!(
@@ -1438,13 +1438,19 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let mut x = named.clone();
         x.exchanged_at = Some(now);
         b.store.put_grant(&x).unwrap();
-        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] live and exchanged");
         assert!(
-            !crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap(),
+            !crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] live and exchanged"
+        );
+        assert!(
+            crate::grants::binding_grants(b.store.as_ref(), &bob, x.expires_at + 1).unwrap().is_empty(),
             "[{n}] expired releases"
         );
         b.store.delete_grant(&named.id).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] revoked releases");
+        assert!(
+            crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] revoked releases"
+        );
     }
 }
 
@@ -1563,6 +1569,219 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
         assert!(b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().is_none(), "[{n}] revoked");
         assert!(stored(&b.store, &r.id).is_none(), "[{n}] never resurrected");
     }
+}
+
+// =========================================================================
+// `restact_bound_by`: the actor's refusal names the grants that bind it
+// =========================================================================
+
+/// The host's documented bound on `restact_bound_by` entries.
+const BOUND_BY_MAX: usize = 16;
+
+/// An exchanged, live grant of `subject` naming `actor`, expiring at `expires_at`.
+fn put_bound(store: &Arc<dyn Store>, subject: &str, actor: &str, id: &str, expires_at: u64) {
+    let mut g = rec(subject, actor);
+    g.id = id.to_string();
+    g.expires_at = expires_at;
+    g.exchanged_at = Some(now_unix());
+    store.put_grant(&g).expect("put grant");
+}
+
+/// An object `tok` owns, so its sub-token mint is refused only for being bound.
+async fn own_object(st: &Arc<AppState>, tok: &str) -> String {
+    let obj = uniq("ws");
+    let r = call(st, "PUT", &format!("/act/{obj}"), Some(tok), Some(json!({"name": "x"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    obj
+}
+
+/// The three requests the actor refusal answers: grants POST and PATCH, and the sub-token mint.
+/// Each is `403` `delegation-bound`, `no-store`, with the same `restact_bound_by`, which is returned.
+async fn bound_by(st: &Arc<AppState>, tok: &str, patch_id: &str, obj: &str, n: &str) -> Vec<Value> {
+    let mut seen: Option<Value> = None;
+    for (method, uri, body) in [
+        ("POST", "/act/tokens/grants".to_string(), json!({"actor": uniq("someone")})),
+        ("PATCH", format!("/act/tokens/grants/{patch_id}"), json!({"label": "x"})),
+        ("POST", "/act/tokens/sub".to_string(), json!({"prefix": obj})),
+    ] {
+        let r = expect(call(st, method, &uri, Some(tok), Some(body)).await, StatusCode::FORBIDDEN);
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {method} {uri}: {}", r.text);
+        let list = r.json["restact_bound_by"].clone();
+        assert!(list.is_array(), "[{n}] {method} {uri}: restact_bound_by must be an array: {}", r.text);
+        if let Some(first) = &seen {
+            assert_eq!(&list, first, "[{n}] {method} {uri}: every surface names the same grants");
+        }
+        seen = Some(list);
+    }
+    seen.and_then(|v| v.as_array().cloned()).expect("three refusals")
+}
+
+fn entry(id: &str, expires_at: u64) -> Value {
+    json!({"id": id, "expires_at": expires_at})
+}
+
+async fn bound_by_names_the_one_grant_with_exactly_id_and_expiry() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let mine = create(&st, &bt, &carol, json!({})).await["id"].as_str().unwrap().to_string();
+        let ag = create(&st, &token(&alice), &bob, json!({"label": "private-label"})).await;
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &ag_id);
+
+        let list = bound_by(&st, &bt, &mine, &obj, n).await;
+        // Equality over the whole object: no subject, actor, label or read_only.
+        assert_eq!(list, vec![entry(&ag_id, ag["expires_at"].as_u64().unwrap())], "[{n}]");
+
+        // The subject revokes: the caller is free.
+        expect(
+            call(&st, "DELETE", &format!("/act/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await,
+            StatusCode::NO_CONTENT,
+        );
+        create(&st, &bt, &carol, json!({})).await;
+        let m = call(&st, "POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": obj}))).await;
+        assert_eq!(m.status, StatusCode::OK, "[{n}] {}", m.text);
+    }
+}
+
+async fn bound_by_is_ordered_latest_expiry_first_then_id() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let tag = uniq("g");
+        let now = now_unix();
+        // Stored in an order that is neither the expected one nor its reverse.
+        for (suffix, ttl) in [("b", 200), ("d", 100), ("a", 100), ("c", 300)] {
+            put_bound(&b.store, &uniq("alice"), &bob, &format!("{tag}-{suffix}"), now + 3600 + ttl);
+        }
+        let list = bound_by(&st, &bt, "no-such-grant", &obj, n).await;
+        let want: Vec<Value> = [("c", 300), ("b", 200), ("a", 100), ("d", 100)]
+            .iter()
+            .map(|(s, ttl)| entry(&format!("{tag}-{s}"), now + 3600 + ttl))
+            .collect();
+        assert_eq!(list, want, "[{n}]");
+    }
+}
+
+async fn bound_by_holds_at_most_sixteen_latest_entries() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let bob = uniq("bob");
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let tag = uniq("g");
+        let base = now_unix() + 3600;
+        let id = |i: usize| format!("{tag}-{i:02}");
+        // Expiry rises with id, against the stores' id order, so a cut made before the sort keeps the
+        // wrong ones. 00 and 01 tie at the cut, so the id decides which one stays.
+        let expiry = |i: usize| base + 100 * i.max(1) as u64;
+        for i in (0..=BOUND_BY_MAX).rev() {
+            put_bound(&b.store, &uniq("alice"), &bob, &id(i), expiry(i));
+        }
+        let list = bound_by(&st, &bt, "no-such-grant", &obj, n).await;
+        let want: Vec<Value> = (2..=BOUND_BY_MAX).rev().chain([0]).map(|i| entry(&id(i), expiry(i))).collect();
+        assert_eq!(list, want, "[{n}] {} live grants", BOUND_BY_MAX + 1);
+    }
+}
+
+/// Every store returns grants in id order, so the tie-break needs rows that are not.
+fn bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in() {
+    let expires_at = now_unix() + 3600;
+    let rows = ["c", "a", "d", "b"].map(|id| {
+        let mut g = rec("alice", "bob");
+        g.id = id.to_string();
+        g.expires_at = expires_at;
+        g
+    });
+    let got = serde_json::to_value(crate::grants::bound_by_entries(rows.to_vec())).expect("serialize");
+    let want: Vec<Value> = ["a", "b", "c", "d"].iter().map(|id| entry(id, expires_at)).collect();
+    assert_eq!(got, Value::Array(want));
+}
+
+#[test]
+fn bound_by_order_cases() {
+    crate::tests::test_support::run_cases!(bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in);
+}
+
+async fn bound_by_lists_only_the_callers_own_exchanged_live_grants() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, dave) = (uniq("alice"), uniq("bob"), uniq("dave"));
+        let bt = token(&bob);
+        let obj = own_object(&st, &bt).await;
+        let now = now_unix();
+        let binding = uniq("g-binding");
+        put_bound(&b.store, &alice, &bob, &binding, now + 3600);
+
+        let named = rec(&alice, &bob); // not exchanged
+        let mut expired = rec(&alice, &bob);
+        expired.created_at = now - 7200;
+        expired.expires_at = now - 10;
+        expired.exchanged_at = Some(now - 3600);
+        let mut prefixed = rec(&alice, &bob);
+        prefixed.prefixes = Some(json!(["ws/1"]));
+        prefixed.exchanged_at = Some(now);
+        let mut as_subject = rec(&bob, &dave); // bob is the subject
+        as_subject.exchanged_at = Some(now);
+        let mut others = rec(&alice, &dave); // another actor's
+        others.exchanged_at = Some(now);
+        let mut revoked = rec(&alice, &bob);
+        revoked.exchanged_at = Some(now);
+        for g in [&named, &expired, &prefixed, &as_subject, &others, &revoked] {
+            b.store.put_grant(g).expect("put");
+        }
+        b.store.delete_grant(&revoked.id).expect("revoke");
+
+        let list = bound_by(&st, &bt, &as_subject.id, &obj, n).await;
+        assert_eq!(list, vec![entry(&binding, now + 3600)], "[{n}]");
+    }
+}
+
+/// A PATCH on a grant the actor does not own answers the same refusal, and never names that grant.
+async fn bound_by_on_a_patch_of_anothers_grant_never_names_it() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, eve, frank) = (uniq("alice"), uniq("bob"), uniq("eve"), uniq("frank"));
+        let ag = create(&st, &token(&alice), &bob, json!({})).await;
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &ag_id);
+        let theirs = create(&st, &token(&eve), &frank, json!({})).await["id"].as_str().unwrap().to_string();
+        mark_exchanged(&b.store, &theirs);
+
+        let uri = format!("/act/tokens/grants/{theirs}");
+        let r = expect(
+            call(&st, "PATCH", &uri, Some(&token(&bob)), Some(json!({"read_only": false}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        assert_eq!(
+            r.json["restact_bound_by"],
+            json!([entry(&ag_id, ag["expires_at"].as_u64().unwrap())]),
+            "[{n}] {}",
+            r.text
+        );
+        assert!(!r.text.contains(&theirs), "[{n}] another's grant id is on the wire: {}", r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_by_actor_refusal_cases() {
+    crate::tests::test_support::run_async_cases!(
+        bound_by_names_the_one_grant_with_exactly_id_and_expiry,
+        bound_by_is_ordered_latest_expiry_first_then_id,
+        bound_by_holds_at_most_sixteen_latest_entries,
+        bound_by_lists_only_the_callers_own_exchanged_live_grants,
+        bound_by_on_a_patch_of_anothers_grant_never_names_it,
+    );
 }
 
 #[test]

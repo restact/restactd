@@ -254,7 +254,7 @@ Tokens pass through the same checks as HS256 ones. A token with a damaged signat
 
 A sub-token lets you give someone, or a browser page, read access to one part of the object tree without handing over your own credential. It is signed with the HS256 secret, so it exists only on a host that has `RESTACT_JWT_SECRET` set; an OIDC-only or trusted-header host has none. Discovery lists the feature as `path-scoped-tokens`, and `RESTACT_SUB_TOKENS=off` removes the route.
 
-Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `501` `unsupported-feature`.
+Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). The refusal of that actor [names the grants that bind it](../http-api.md#what-the-actors-refusal-names); ask their subjects to revoke them, or wait until they expire. On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `501` `unsupported-feature`.
 
 The prefix has to be an object that exists, so create it first if it does not:
 
