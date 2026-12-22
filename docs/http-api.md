@@ -403,7 +403,7 @@ cannot run the server's `seal`, and registering a schedule or subscription that 
 mount's `seal`, or at a route that would win over it on a mount path, is refused `403` as for any
 [verb the server provides](#deploy-a-verb). Deeper and shallower `seal` routes are ordinary verbs. The `/mcp` facet
 neither lists nor calls a `seal` at the mount, and `restact mcp` offers no tool for it and refuses the call before
-sending anything, so no secret value goes through a model.
+sending anything, wherever [discovery shows it the mount](../cli/docs/mcp/README.md).
 
 ### Object collection (`GET /act`) and queries
 
