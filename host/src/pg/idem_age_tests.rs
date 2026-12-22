@@ -3,8 +3,10 @@
 //! unless `RESTACT_TEST_REQUIRE_PG` is set).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -15,7 +17,9 @@ use super::test_support;
 use super::webhook_replay_tests::with_scratch;
 use crate::app_state::AppState;
 
-const SECRET: &[u8] = b"pg-idem-age-secret";
+/// The HS256 key of this run, made at run time.
+static SECRET: LazyLock<Vec<u8>> =
+    LazyLock::new(|| RandomState::new().build_hasher().finish().to_string().into_bytes());
 const ROUTE: &str = "pgage:run";
 
 /// One node over `url`, with a native action that counts its runs and parks while `hold` is set.
@@ -41,7 +45,7 @@ impl Answer {
 }
 
 async fn send(st: Arc<AppState>, key: String) -> Answer {
-    let t = crate::auth::mint_hs256(&serde_json::json!({"sub": "alice", "exp": 9_999_999_999u64}), SECRET);
+    let t = crate::auth::mint_hs256(&serde_json::json!({"sub": "alice", "exp": 9_999_999_999u64}), &SECRET);
     let req = Request::builder()
         .method("POST")
         .uri(format!("/act/{ROUTE}"))
