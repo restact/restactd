@@ -76,7 +76,19 @@ and `structuredContent` is that envelope. A cross-origin `Location` is marked "(
 `call_function` and `call_action` on such a route return the envelope too.
 The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its declared types is a tool
 error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
-`http`, `request_headers`, `http_produces` and `redirects` for such a verb.
+`http`, `request_headers`, `request_query`, `http_produces` and `redirects` for such a verb.
+
+A verb that declares query parameters (discovery's `httpVerb.requestQuery`, feature `verb-http-query`) gets a reserved
+`__query` argument on its tool: an object keyed by the declared names, each a string or an array of strings for a repeated
+parameter, with no other key (a `*` adds nothing, since the verb cannot read the extra names). A verb that declares none has
+no `__query`, and a plain verb's tool never does. `__query` is the bridge's only where the tool offers it; a verb whose own
+input schema names `__query` and whose tool offers none gets it as its own input, in the body (listed with a warning). On
+every other tool `__query` is checked against the verb's declaration: refused unless the verb lists the name or `*` (a `*`-only
+verb's tool offers no `__query` but takes one and sends it in the URL).
+`call_function` and `call_action` take the same object as `query`, checked against discovery when it lists the route. Both `__query` and `query` refuse locally, with
+nothing sent, `access_token`, a name that starts with `_`, `input` and a name the verb did not declare (unless it
+lists `*`); the host refuses them `400` too ([HTTP API](../../../docs/http-api.md#query-parameters-on-a-verb-call)). `deploy_verb`'s
+`request_query` is offered only when the host advertises `verb-http-query` and needs `http`.
 
 A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
 is no tool, `call_function` and `call_action` refuse it, and `get_verb` and the deploy result say
@@ -99,7 +111,7 @@ otherwise:
 
 | Tool | What it does | Needs |
 |---|---|---|
-| `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). A route of the other kind is refused, naming the other tool. | |
+| `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). Both take `query` for a verb that declares parameters. A route of the other kind is refused, naming the other tool. | |
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |

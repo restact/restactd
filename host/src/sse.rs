@@ -616,7 +616,10 @@ impl EventGate {
     /// nothing about any object (a floor gap does need the read), and an
     /// `onDelete` is decided from the read set it carries (ADR-0159).
     fn needs_no_read(&self, ev: &crate::events::Event) -> bool {
-        self.host_topic || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap) || ev.name == "onDelete"
+        self.host_topic
+            || (ev.name == "gap" && ev.seq == 0 && !ev.floor_gap)
+            || ev.name == "onDelete"
+            || (ev.floor_gap && ev.pre_delete_read.is_some())
     }
 
     /// The verdict of an event that [`Self::needs_no_read`], on the calling thread.

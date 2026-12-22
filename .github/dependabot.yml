@@ -132,6 +132,7 @@ updates:
       - "/examples/http-sdk"
       - "/examples/http-probe"
       - "/examples/http-probe-gated"
+      - "/examples/http-probe-query"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
       - "/examples/obj-probe-wscope-sdk"

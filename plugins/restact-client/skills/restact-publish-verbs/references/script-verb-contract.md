@@ -49,13 +49,15 @@ function handle(input) {
 | `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
 | `body` | what `invoke` may return |
 
-Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`, `request.query(name)`, `request.query_all(name)`, `request.api_root()`.
+JS `request.apiRoot()` / Python `request.api_root()` return the API root's path (feature `request-api-root`): `/act` on restactd, the same in every frame.
+`Location` may also be a relative reference (feature `verb-relative-location`): resolved against the request URL (the route, no query, in a composed/hook/accessor/facet frame) and sent as the resolved path (`orders/17` from `/act/orders:place` is sent `/act/orders/17`); a first segment holding `:` needs `./` (`./orders:view`); a result that leaves the origin or begins `//` is refused; the value is at most 2048 bytes.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 Any other key (e.g. `statusCode`, or a JS symbol key), a refused status or header, or an undeclared content type is
 `500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
-discards the verb's writes, hooks and events; the body is still sent. `request.header` reads only the names
+discards the verb's writes, hooks and events; the body is still sent. `request.query(name)`/`request.queryAll(name)` (Python `query_all`) read only the parameters declared in `request_query` (first value or null / every value in order; undeclared = `invalid-input`). `request.header` reads only the names
 declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
 
 ## Text in, and the object-value trap
@@ -90,7 +92,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
-  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`); they can remove one (`removeBytes` / `removeBytesAt`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it, and so does `script-error`, the code of an
@@ -111,10 +113,12 @@ without roles, scopes, groups or claims.
 |---|---|---|---|
 | `log(...)` / `console.log`/`info`/`debug`/`warn`/`error` | `log(msg)` | `host.log` | JS: any values, joined with a space (objects as JSON), at the method's level; the host drops a line over 4096 bytes |
 | `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=`. An undeployed target throws code `verb-not-deployed` (read it with `hostCode(e)`/`host_code(e)`); only that code means absent, every other failure is a refusal |
-| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does, including an inherited value after a write to its holder, and a successful `setAtIf` on `path()` |
+| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does, including an inherited value after a write to or delete of its holder, and a successful `setAtIf` on `path()` |
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
+| `obj.delete()` / `obj.deleteAt(path)` | `obj.delete()` / `obj.delete_at(path)` | `object.delete` / `delete-at` | delete an object (feature `object-delete`), authorized as a data-plane `DELETE` by the runs-as principal; `delete` takes no arguments; `not-found`, `forbidden`, `governing-anchor`; under strict binding `object-binding` when a verb is anchored there (a verb never removes a verb); a later write to the path throws `conflict`; a discarded atomic set holding a delete answers `409` |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | `obj.remove_bytes()` / `obj.remove_bytes_at(path)` | `object.remove-bytes` / `remove-bytes-at` | remove the binary value only (feature `object-binary-write`); succeeds where none is stored |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path`; held removals past 1,024 distinct names (or 1 MiB of names) of one object in a call throw `object-too-large` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |

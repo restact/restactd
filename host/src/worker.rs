@@ -256,6 +256,14 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
+    // The object-binding mode a verb's delete reads comes from the parent only, resolved: a worker never
+    // re-derives it from the authentication posture it cannot see.
+    let object_binding = policy::ObjectBinding::for_worker(std::env::var("RESTACT_OBJECT_BINDING").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::Error::from(crate::BootError::refused(m))
+        })?;
+
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
     let object_cap = quota::cap_for_worker(
@@ -382,6 +390,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             _ => anyhow::bail!("the request's artifact channel is half open: it needs both a key and an answer cap"),
         }
         exec.set_ancestry_guard(ancestry_guard);
+        exec.set_object_binding(object_binding);
         // The worker holds neither the egress nor the secrets settings; the parent's resolved values are
         // the only source, so a verb's writes meet the same born-governed and mount rules as in process.
         exec.adopt_worker_hand_over(req.egress_connector_prefix.clone(), req.secrets_mount_pattern.clone());
@@ -399,6 +408,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let bus = exec.event_bus();
         bus.start_capture();
         bus.set_parent_epoch(req.replay_epoch.clone());
+        bus.set_parent_persists_history(req.parent_persists_history);
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -458,7 +468,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                                                 &h.method, &h.kind, &h.fields,
                                             ) {
                                                 Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
-                                                Ok(mut entry) => {
+                                                Ok(entry) => {
+                                                    let mut entry =
+                                                        entry.with_declared_query(&h.query).with_target(&h.target);
                                                     if let Some(a) = &h.cost_account {
                                                         entry = entry.with_account(a.clone());
                                                     }
