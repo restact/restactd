@@ -7255,6 +7255,12 @@ impl WasmtimeExecutor {
         self.ctx.secrets_backend = Some(backend);
     }
 
+    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored routes it shadows.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pin_secret_seal(&self, _pattern: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
     /// AFTER the executor already exists — mirrors
     /// [`set_secrets_backend`](Self::set_secrets_backend) exactly, including

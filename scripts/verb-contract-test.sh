@@ -1105,6 +1105,32 @@ PY
   nbody "[$p] ... and is hidden from discovery" "\"$run\"" "$B/.well-known/restact"
 }
 
+# ---- the server's seal verb under composition -------------------------------------------------------
+# No composed frame may execute it, whatever the declaration or the authority it runs with (ADR-0087).
+# seal_cell <label> <name> <declared call> <extra deploy query> <composer input>
+seal_cell() {
+  dep js "$AH" "seal$2$1:act" action "$COMPOSER" "&calls=$3$4"
+  act "$AH" "seal$2$1:act" "$5"; want_forbidden "[$1] a composed seal ($2)"
+}
+seal_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] composed seal cells need $JS_RUNNER"; return; fi
+  local sec="$RUN_DIR/seal-$p.json" leaf="sm/1/secrets/key:seal" input before
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' "$@" || return 1
+  dep js "$AH" "sealok$p:act" action 'function invoke(i){ return "leaf-ran"; }'
+  dep js "$AH" "sealctl$p:act" action "$COMPOSER" "&calls=sealok$p:act"
+  act "$AH" "sealctl$p:act" "sealok$p:act x"; want_status "[$p] control: a composed call runs" 200
+  put_obj "$AH" "sm/1/secrets/key" '{"value":"sk-test-0123456789-abcdef"}'
+  before="$(cat "$sec")"
+  input="$leaf {\"value\":\"sk-composed-0123456789\"}"
+  seal_cell "$p" exact "$leaf" "" "$input"
+  seal_cell "$p" star '*:seal' "" "$input"
+  seal_cell "$p" owner "$leaf" '&runs_as=owner' "$input"
+  seal_cell "$p" starowner '*:seal' '&runs_as=owner' "$input"
+  [ "$(cat "$sec")" = "$before" ] && ok "[$p] no composed seal reached the secrets backend" || bad "[$p] a composed seal changed the secrets backend"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
@@ -1158,6 +1184,10 @@ start_ws RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process && ws_f
 # The connector cells run in-process only: the llm capability is refused under process isolation (ADR-0095 D7).
 say "Write scope, typed connector refused before anything is sent"
 ws_connector_cells inproc
+
+say "Composed seal is refused"
+seal_cells inproc
+seal_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process

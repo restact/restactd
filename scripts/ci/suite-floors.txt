@@ -36,7 +36,7 @@ sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
 transport-test.sh 106 3
-verb-contract-test.sh 620 8
+verb-contract-test.sh 635 9
 webhook-test.sh 204 1
 worker-env-test.sh 19 1
 spike-smoke.sh 815 0

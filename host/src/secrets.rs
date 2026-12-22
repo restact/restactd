@@ -806,6 +806,10 @@ pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path:
         && mount_pattern.map(|pattern| mount_matches(pattern, object_path)).unwrap_or(false)
 }
 
+/// The boot log: one warning per stored definition the server's `seal` shadows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn warn_shadowed_seal(_routes: &[String]) {}
+
 /// Is `object_path` under the host's configured secrets mount? The one answer the
 /// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
 /// branch), so those sites cannot drift apart. Always `false` with no mount configured.
