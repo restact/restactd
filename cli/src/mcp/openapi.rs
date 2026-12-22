@@ -780,6 +780,12 @@ mod tests {
         let nums = parse_document("a: 0o17\nb: 017\n").unwrap();
         assert_eq!(nums["a"], serde_json::json!(15));
         assert!(nums["b"].is_number() && nums["b"].as_f64() == Some(17.0));
+
+        // Only a standard `!!` tag sets a type, and an integer outside 64 bits that fits in 128 is refused, not rounded.
+        let tagged = parse_document("a: !str 5\nb: !!str 5\nc: !int \"5\"\n").unwrap();
+        assert_eq!(tagged, serde_json::json!({"a": 5, "b": "5", "c": "5"}));
+        let err = parse_document("maximum: 18446744073709551616\n").expect_err("past 64 bits");
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 
     #[test]
