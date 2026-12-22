@@ -222,10 +222,25 @@ pub mod http {
         pub fn method() -> String {
             raw::method()
         }
+        /// The path of the API root as a client reaches it: the path prefix of the server's base URL,
+        /// then `/act`. The same in every frame. Needs feature `request-api-root`.
+        pub fn api_root() -> String {
+            raw::api_root()
+        }
         /// The value of a request header the verb declared in `request_headers` (case-insensitive),
         /// or `None` when the request does not carry it. An undeclared name is `invalid-input`.
         pub fn header(name: &str) -> Result<Option<String>, Error> {
             raw::header(name)
+        }
+        /// The first value of a query parameter the verb declared in `request_query`, or `None` when the
+        /// request lacks it. An undeclared name is `invalid-input`.
+        pub fn query(name: &str) -> Result<Option<String>, Error> {
+            raw::query(name)
+        }
+        /// Every value of a declared query parameter, in the order sent; empty when the request lacks it. An
+        /// undeclared name is `invalid-input`.
+        pub fn query_all(name: &str) -> Result<Vec<String>, Error> {
+            raw::query_all(name)
         }
     }
 
@@ -381,6 +396,26 @@ pub mod object {
     /// may not remove the property and may not read the object either.
     pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
         raw::remove_at(path, name)
+    }
+    /// Delete the bound object `this` (feature `object-delete`), with the authority a data-plane `DELETE` of it
+    /// needs. A component that calls it links only on a host that advertises `object-delete`, and a
+    /// `function` verb gets `forbidden-side-effect`.
+    pub fn delete() -> Result<(), Error> {
+        raw::delete()
+    }
+    /// Delete ANOTHER object by path (feature `object-delete`), with the authority a data-plane `DELETE` of that object
+    /// needs, as `delete`.
+    pub fn delete_at(path: &str) -> Result<(), Error> {
+        raw::delete_at(path)
+    }
+    /// Remove only the binary value of the bound object `this` (feature `object-binary-write`), the inverse of
+    /// `set_bytes`; its properties, `$owner` and `$policy` stay. An object holding no binary value succeeds.
+    pub fn remove_bytes() -> Result<(), Error> {
+        raw::remove_bytes()
+    }
+    /// `remove_bytes` for ANOTHER object by path, under the cross-object intersection of `set_at`.
+    pub fn remove_bytes_at(path: &str) -> Result<(), Error> {
+        raw::remove_bytes_at(path)
     }
     /// Write the runs-as caller's real subject to a property of the bound object `this`, returning nothing.
     pub fn set_subject(name: &str) -> Result<(), Error> {

@@ -662,6 +662,10 @@ lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PU
 schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
 	./scripts/schedule-test.sh
 
+.PHONY: object-delete-test
+object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes
+	./scripts/object-delete-test.sh
+
 .PHONY: cas-test
 cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub
 	./scripts/cas-test.sh

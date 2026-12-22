@@ -259,10 +259,11 @@ struct Fx {
     alice: String,
     bob: String,
     hooks: Arc<AtomicUsize>,
+    delete_hooks: Arc<AtomicUsize>,
 }
 
-/// Runs `set <name> <value>` and `setat <path> <name> <value>` lines, answering one line each:
-/// `ok`, or `ERR:<code>:<message>`.
+/// Runs `set <name> <value>`, `setat <path> <name> <value>`, `delat <path>` and `rmbat <path>` lines,
+/// answering one line each: `ok`, or `ERR:<code>:<message>`.
 fn script() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
         let input = String::from_utf8_lossy(ctx.input()).to_string();
@@ -272,6 +273,8 @@ fn script() -> NativeHandler {
                 let w: Vec<&str> = line.split(' ').collect();
                 let r = match w[0] {
                     "set" => ctx.set(w[1], w[2]),
+                    "delat" => ctx.delete_at(w[1]),
+                    "rmbat" => ctx.remove_bytes_at(w[1]),
                     _ => ctx.set_at(w[1], w[2], w[3]),
                 };
                 match r {
@@ -384,6 +387,18 @@ impl Fx {
                 Ok(Vec::new())
             }),
         );
+        let delete_hooks = Arc::new(AtomicUsize::new(0));
+        for pattern in [format!("{root}/{{id}}"), format!("{root}/{{p}}/{{c}}")] {
+            let count = delete_hooks.clone();
+            exec.register_native_verb(
+                &format!("{pattern}:onDelete"),
+                spec(),
+                Arc::new(move |_: &mut NativeCtx| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }),
+            );
+        }
         let exec = Arc::new(exec);
         let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -391,7 +406,7 @@ impl Fx {
         st.policy_inheritance = cfg.inherit;
         let alice = token(&owner);
         let bob = token(&format!("bo{root}"));
-        let fx = Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks });
+        let fx = Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks, delete_hooks });
         if seed {
             // Keeps the scratch cleanup of a shared database from finding nothing.
             fx.must_put(&fx.p("keep"), &format!(r#"{{"$policy":{OWNER_ONLY}}}"#));
@@ -452,15 +467,7 @@ impl Fx {
 
     /// Run `ops` as alice on `path:run`; the first refused line, or the invocation's own error, is the answer.
     fn invoke(&self, path: &str, ops: &str) -> Out {
-        let principal = crate::auth::Principal {
-            subject: Some(self.owner()),
-            scopes: vec![],
-            roles: vec![],
-            groups: vec![],
-            claims: std::collections::BTreeMap::new(),
-            sub_scope: None,
-        };
-        let r = self.exec.invoke(&format!("{path}:run"), Some(VerbKind::Action), &principal, ops.as_bytes().to_vec());
+        let r = self.invoke_raw(path, ops);
         match r {
             Ok(out) => {
                 String::from_utf8_lossy(&out).lines().find_map(|l| l.strip_prefix("ERR:")).map_or(Out::Stored, |e| {
@@ -472,6 +479,18 @@ impl Fx {
             Err(InvokeError::Unavailable(d)) => Out::Refused { code: "unavailable".into(), detail: d },
             Err(e) => Out::Refused { code: format!("{e:?}"), detail: String::new() },
         }
+    }
+
+    fn invoke_raw(&self, path: &str, ops: &str) -> Result<Vec<u8>, InvokeError> {
+        let principal = crate::auth::Principal {
+            subject: Some(self.owner()),
+            scopes: vec![],
+            roles: vec![],
+            groups: vec![],
+            claims: std::collections::BTreeMap::new(),
+            sub_scope: None,
+        };
+        self.exec.invoke(&format!("{path}:run"), Some(VerbKind::Action), &principal, ops.as_bytes().to_vec())
     }
 
     /// Create `path` by the write path `kind`.
@@ -505,8 +524,20 @@ impl Fx {
     }
 
     fn created_events(&self, path: &str) -> usize {
+        self.events(path, "onCreate")
+    }
+    fn events(&self, path: &str, name: &str) -> usize {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
-        replay.iter().filter(|e| e.name == "onCreate").count()
+        replay.iter().filter(|e| e.name == name).count()
+    }
+    /// Whether a delete of marked anchor `path` has left its tombstone.
+    fn tombstone(&self, path: &str) -> bool {
+        self.exists(&crate::replay_floor::tombstone_key(path))
+    }
+    /// How often a tombstone of `path` was written through this fixture.
+    fn tombstone_writes(&self, path: &str) -> usize {
+        let key = crate::replay_floor::tombstone_key(path);
+        self.fault.put_attrs_log().iter().filter(|p| **p == key).count()
     }
     fn count(&self) -> u64 {
         self.st.store.owner_object_count(&self.owner()).expect("owner count")
@@ -1058,6 +1089,197 @@ fn an_object_on_its_anchors_stripe_takes_both_without_hanging() {
     report(failures);
 }
 
+// ---- a commit that deletes and creates (ADR-0208 with ADR-0209) -----------------
+
+/// The set deletes marked anchor `b` and creates `a/kid`; its first pass finds the anchor `a` unheld.
+fn delete_b_create_below_a(fx: &Fx) -> String {
+    fx.anchor(&fx.p("a"));
+    fx.anchor(&fx.p("b"));
+    format!("delat {}\nsetat {} k v", fx.p("b"), fx.p("a/kid"))
+}
+
+/// What one committed delete of anchor `gone` and one committed creation of `born` leave.
+fn committed_once(fx: &Fx, gone: &str, born: &str) -> Result<(), String> {
+    let seen = (
+        (fx.exists(gone), fx.exists(born), fx.tombstone(gone), fx.tombstone_writes(gone)),
+        (fx.events(gone, "onDelete"), fx.delete_hooks.load(Ordering::SeqCst)),
+        (fx.created_events(born), fx.hooks.load(Ordering::SeqCst)),
+    );
+    let want = ((false, true, true, 1), (1, 1), (1, 1));
+    if seen != want {
+        return Err(format!(
+            "((deleted stored, created stored, tombstone, tombstone writes), (onDelete events, hooks), \
+             (onCreate events, hooks)) = {seen:?}, wanted {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// What a refused set leaves: `kept` stored, `unborn` not, and no trace of the delete.
+fn nothing_happened(fx: &Fx, kept: &str, unborn: &str) -> Result<(), String> {
+    let seen = (
+        (fx.exists(kept), fx.exists(unborn), fx.tombstone(kept), fx.tombstone_writes(kept)),
+        (fx.events(kept, "onDelete"), fx.delete_hooks.load(Ordering::SeqCst)),
+        (fx.created_events(unborn), fx.hooks.load(Ordering::SeqCst)),
+    );
+    let want = ((true, false, false, 0), (0, 0), (0, 0));
+    if seen != want {
+        return Err(format!(
+            "((kept stored, unborn stored, tombstone, tombstone writes), (onDelete events, hooks), \
+             (onCreate events, hooks)) = {seen:?}, wanted {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_atomic_set_with_a_delete_and_a_create_takes_two_passes_and_commits_once() {
+    each_node(ATOMIC, |fx| {
+        let (a, b, c) = (fx.p("a"), fx.p("b"), fx.p("a/kid"));
+        let ops = delete_b_create_below_a(fx);
+        fx.tap.clear();
+        let out = fx.invoke(&fx.p("drv"), &ops);
+        if out != Out::Stored {
+            return Err(format!("the set: {out:?}"));
+        }
+        // The hooks here write nothing, so these are the commit's two acquisitions.
+        let asked = fx.tap.asked();
+        let want = vec![vec![c.clone(), b.clone()], vec![c.clone(), b.clone(), a.clone()]];
+        if asked != want {
+            return Err(format!("lock requests: {asked:?}, wanted {want:?}"));
+        }
+        committed_once(fx, &b, &c)
+    });
+}
+
+#[test]
+fn an_anchor_moving_during_a_set_with_a_delete_refuses_it_and_deletes_nothing() {
+    each_node(ATOMIC, |fx| {
+        let (a, b, c) = (fx.p("a"), fx.p("b"), fx.p("a/kid"));
+        let ops = delete_b_create_below_a(fx);
+        let (drv, gone) = (fx.p("drv"), a.clone());
+        let (out, ran) = write_with_between(
+            fx,
+            &c,
+            &a,
+            move |fx| {
+                assert_eq!(fx.delete(&gone), Out::Stored, "hook delete");
+                // The delete of `a` above ran its own onDelete hook, which is not the set's.
+                fx.delete_hooks.store(0, Ordering::SeqCst);
+            },
+            |fx| fx.invoke(&drv, &ops),
+        );
+        if !ran {
+            return Err(NEVER_ASKED.into());
+        }
+        lost(&out, &fx.root)?;
+        nothing_happened(fx, &b, &c)
+    });
+}
+
+/// The same loss through the real locks: the set waits for the anchor behind its data-plane delete.
+#[test]
+fn a_set_with_a_delete_behind_its_anchors_delete_is_refused_and_deletes_nothing() {
+    each_node(ATOMIC, |fx| {
+        let (a, b, c) = (fx.p("a"), fx.p("b"), fx.p("a/kid"));
+        let ops = delete_b_create_below_a(fx);
+        let drv = fx.p("drv");
+        let r = delete_first(fx, fx, &a, move |fx| fx.invoke(&drv, &ops));
+        if r.delete != Out::Stored || !r.held {
+            return Err(format!("the delete: {:?}; the set asked for the anchor: {}", r.delete, r.held));
+        }
+        lost(&r.write, &fx.root)?;
+        // The one hook run is the data-plane delete's own.
+        fx.delete_hooks.fetch_sub(1, Ordering::SeqCst);
+        nothing_happened(fx, &b, &c)
+    });
+}
+
+/// The other order: the set holds the anchor while it stores, so the anchor's delete waits and then finds
+/// the creation.
+#[test]
+fn a_set_with_a_delete_holding_the_anchor_refuses_its_delete() {
+    each_node(ATOMIC, |fx| {
+        let (a, b, c) = (fx.p("a"), fx.p("b"), fx.p("a/kid"));
+        let ops = delete_b_create_below_a(fx);
+        let drv = fx.p("drv");
+        let r = write_first(fx, fx, &c, &a, move |fx| fx.invoke(&drv, &ops));
+        check_write_first(fx, &r, &a, &c)?;
+        committed_once(fx, &b, &c)
+    });
+}
+
+/// ADR-0199 D2 with ADR-0208: the creation would take its policy from the anchor the set removes.
+#[test]
+fn an_atomic_set_deleting_an_anchor_and_creating_below_it_is_refused_as_governing_anchor() {
+    each_node(ATOMIC, |fx| {
+        let (a, c) = (fx.p("a"), fx.p("a/kid"));
+        fx.anchor(&a);
+        fx.tap.clear();
+        let out = fx.invoke_raw(&fx.p("drv"), &format!("delat {a}\nsetat {c} k v"));
+        // A native frame's own commit refusal reaches its caller as the guest's error.
+        if !matches!(&out, Err(InvokeError::Guest { code, .. }) if code == "governing-anchor") {
+            return Err(format!("wanted governing-anchor, got {out:?}"));
+        }
+        // Refused on the first pass: the anchor is one of the set's own keys, taken once.
+        let asked = fx.tap.asked();
+        if asked != vec![vec![a.clone(), c.clone()]] {
+            return Err(format!("lock requests: {asked:?}"));
+        }
+        nothing_happened(fx, &a, &c)
+    });
+}
+
+/// The nearer anchor survives, so the set holds it shared beside its own keys, the deleted anchor above
+/// among them.
+#[test]
+fn an_atomic_set_deleting_an_anchor_above_the_creations_own_anchor_commits() {
+    each_node(ATOMIC, |fx| {
+        let (a, n, c) = (fx.p("a"), fx.p("a/n"), fx.p("a/n/kid"));
+        fx.anchor(&a);
+        fx.anchor(&n);
+        // Creating `n` ran the onCreate hook of its depth.
+        fx.hooks.store(0, Ordering::SeqCst);
+        fx.tap.clear();
+        let out = fx.invoke(&fx.p("drv"), &format!("delat {a}\nsetat {c} k v"));
+        if out != Out::Stored {
+            return Err(format!("the set: {out:?}"));
+        }
+        let asked = fx.tap.asked();
+        let want = vec![vec![a.clone(), c.clone()], vec![a.clone(), c.clone(), n.clone()]];
+        if asked != want {
+            return Err(format!("lock requests: {asked:?}, wanted {want:?}"));
+        }
+        committed_once(fx, &a, &c)
+    });
+}
+
+/// A binary value's removal never creates an object, so it takes no anchor lock.
+#[test]
+fn control_removing_a_binary_value_below_an_anchor_takes_no_anchor_lock() {
+    for cfg in [CFG, ATOMIC] {
+        each_node(cfg, |fx| {
+            let (a, c, free) = (fx.p("a"), fx.p("a/kid"), fx.p("a/other"));
+            fx.anchor(&a);
+            let put = fx.create(Kind::Binary, &c);
+            if put != Out::Stored {
+                return Err(format!("setup: {put:?}"));
+            }
+            for (path, want) in [(&c, "stored"), (&free, "not-found")] {
+                fx.tap.clear();
+                let out = fx.invoke(&fx.p("drv"), &format!("rmbat {path}"));
+                if out.code() != want || fx.tap.ever_asked(&a) || fx.exists(&free) {
+                    return Err(format!("{path}: {out:?}, lock requests: {:?}", fx.tap.asked()));
+                }
+            }
+            if fx.st.store.get_attrs(&c).expect("read").contains_key("$blob") {
+                return Err("the binary value is still stored".into());
+            }
+            Ok(())
+        });
+    }
+}
+
 // ---- what takes no anchor lock ------------------------------------------------
 
 /// The requests `write` made of the coordinator are for `object` alone.
@@ -1136,7 +1358,7 @@ struct Pair {
     _dir: tempfile::TempDir,
 }
 
-fn isolated_pair() -> Pair {
+fn isolated_pair(cfg: Cfg) -> Pair {
     use crate::coordinator::FileLockCoordinator;
     use crate::store::FsStore;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1147,8 +1369,8 @@ fn isolated_pair() -> Pair {
     let worker_locks = Arc::new(FileLockCoordinator::open_worker(dir.path(), worker_fs.clone()).expect("worker locks"));
     // Both share the stripe seed, so one choice holds for both.
     let (chan, root) = (Chan::new(), distinct_root(parent_locks.as_ref(), &tag()));
-    let parent = Fx::on(parent_fs.clone(), parent_locks, CFG, root.clone(), chan.clone(), true);
-    let worker = Fx::on(worker_fs, worker_locks, CFG, root, chan, false);
+    let parent = Fx::on(parent_fs.clone(), parent_locks, cfg, root.clone(), chan.clone(), true);
+    let worker = Fx::on(worker_fs, worker_locks, cfg, root, chan, false);
     Pair { parent, worker, parent_fs, _dir: dir }
 }
 
@@ -1161,7 +1383,7 @@ fn warm(pair: &Pair) {
 /// parent's cached index hides it.
 #[test]
 fn the_delete_walk_sees_an_object_a_live_worker_created() {
-    let pair = isolated_pair();
+    let pair = isolated_pair(CFG);
     let (a, c) = (pair.parent.p("a"), pair.parent.p("a/kid"));
     pair.parent.anchor(&a);
     warm(&pair);
@@ -1178,15 +1400,71 @@ fn the_delete_walk_sees_an_object_a_live_worker_created() {
     );
 }
 
+/// A verb's delete runs the same walk as `DELETE`, so it too reads past the cached index.
+#[test]
+fn a_verbs_delete_walk_sees_an_object_a_live_worker_created() {
+    let mut failures = Vec::new();
+    for cfg in [CFG, ATOMIC] {
+        let pair = isolated_pair(cfg);
+        let (a, c) = (pair.parent.p("a"), pair.parent.p("a/kid"));
+        pair.parent.anchor(&a);
+        warm(&pair);
+        assert_eq!(pair.worker.create(Kind::SetAt, &c), Out::Stored, "the worker's creation");
+        assert!(
+            !pair.parent_fs.list_objects().expect("list").contains(&c),
+            "fixture: the parent's cached index does not show the worker's object"
+        );
+        let out = pair.parent.invoke(&pair.parent.p("drv"), &format!("delat {a}"));
+        if (out.code(), pair.parent.exists(&a)) != ("governing-anchor", true) {
+            failures.push(format!("[atomic {}] {out:?}, anchor stored: {}", cfg.atomic, pair.parent.exists(&a)));
+        }
+    }
+    report(failures);
+}
+
 #[test]
 fn a_workers_creation_and_the_parents_delete_take_turns() {
     let mut failures = Vec::new();
     for (name, case) in [("creation first", creation_holds_first as Case), ("delete first", delete_holds_first)] {
-        let pair = isolated_pair();
+        let pair = isolated_pair(CFG);
         pair.parent.anchor(&pair.parent.p("a"));
         warm(&pair);
         if let Err(e) = case(&pair.worker, &pair.parent, Kind::SetAt) {
             failures.push(format!("[isolation/{name}] {e}"));
+        }
+    }
+    report(failures);
+}
+
+/// The isolating pair again, the worker committing a delete and a creation together (ADR-0208 with ADR-0209).
+#[test]
+fn a_workers_set_with_a_delete_and_a_create_takes_turns_with_the_parents_delete() {
+    let mut failures = Vec::new();
+    for delete_wins in [false, true] {
+        let pair = isolated_pair(ATOMIC);
+        let (parent, worker) = (&pair.parent, &pair.worker);
+        let (a, b, c) = (parent.p("a"), parent.p("b"), parent.p("a/kid"));
+        let ops = delete_b_create_below_a(parent);
+        let drv = worker.p("drv");
+        warm(&pair);
+        let result = if delete_wins {
+            let r = delete_first(worker, parent, &a, move |fx| fx.invoke(&drv, &ops));
+            if r.delete != Out::Stored {
+                Err(format!("the delete: {:?}", r.delete))
+            } else {
+                lost(&r.write, &worker.root).and_then(|()| nothing_happened(worker, &b, &c))
+            }
+        } else {
+            let out = worker.invoke(&drv, &ops);
+            let refused = parent.delete(&a);
+            if out != Out::Stored || refused.code() != "governing-anchor" {
+                Err(format!("the set: {out:?}; the parent's delete: {refused:?}"))
+            } else {
+                committed_once(worker, &b, &c)
+            }
+        };
+        if let Err(e) = result {
+            failures.push(format!("[isolation/delete first {delete_wins}] {e}"));
         }
     }
     report(failures);

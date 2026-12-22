@@ -109,6 +109,14 @@ fn http_run_forwarding_and_denied_calls() {
     let d = request().denying_function("header", "invalid-input", "undeclared");
     let r = http(r#"[{"op":"header","name":"x-b"},{"op":"body","value":"b"}]"#, d);
     assert_eq!(r.ok(), b"ERR:invalid-input:undeclared;b", "{:?}", r.result);
+
+    // The other request reads are forwarded each under its own name too.
+    let calls = Pair::get().validate(&fixtures::http_calls()).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let query = [("tag", "a"), ("other", "b"), ("tag", "c")].map(|(k, v)| (k.to_string(), v.to_string()));
+    let d = Doubles { request_query: query.into(), ..request() };
+    let r = Pair::get().run_envelope_http(&calls, FUEL, MEMORY, b"", d);
+    assert_eq!(r.ok(), b"/act;a;a|c", "{:?}", r.result);
+    assert_eq!(http_lines(&r), ["request.api-root()", "request.query(tag)", "request.query-all(tag)"]);
 }
 
 #[test]

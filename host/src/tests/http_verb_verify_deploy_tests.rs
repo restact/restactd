@@ -802,6 +802,31 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
     }
 }
 
+/// A kept gate refuses a query declaration added by a later deploy that does not mention verify, and a deploy that
+/// clears the gate (`verify=none`) may declare one.
+async fn a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("qkeep");
+        gated_ok(&st, "alice", &r, "").await;
+        let before = record_json(&st, &r).expect("record");
+        for extra in ["request_query=tag", "request_query=*"] {
+            let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public&http=true&{extra}")).await;
+            assert_invalid(&resp, &format!("[{}] {extra} on a kept gate", be.name));
+            assert!(resp.detail().contains("request_query"), "[{}] {}", be.name, resp.text);
+            assert_eq!(record_json(&st, &r).expect("record")["http"], before["http"], "[{}] unchanged", be.name);
+        }
+        // Control: with the gate cleared the same declaration deploys, so the refusal above is the gate's.
+        let ok = deploy(
+            &st,
+            "alice",
+            &format!("verb={r}&kind=action&exec=public&http=true&verify=none&runs_as=caller&request_query=tag"),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::CREATED, "[{}] {}", be.name, ok.text);
+    }
+}
+
 async fn a_rollback_keeps_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -864,6 +889,7 @@ async fn a_profile_deploy_gate_keeps_owner_cases() {
     crate::tests::test_support::run_async_cases!(
         a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers,
         a_kept_gate_is_checked_against_the_reference_again,
+        a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy,
         a_rollback_keeps_verify,
         clearing_the_gate_of_an_owner_run_verb_needs_runs_as,
     );

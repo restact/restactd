@@ -118,6 +118,22 @@ class Obj:
         """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
         ...
 
+    def delete(self) -> None:
+        """Delete the bound object, as a data-plane DELETE by the caller would. Actions only. Raises not-found when no object is stored or the caller may not read it, forbidden when the caller may not delete it, and object-binding when a verb is bound to it under strict binding."""
+        ...
+
+    def delete_at(self, path: str) -> None:
+        """Delete another object by path, as `delete` does. Raises not-found when no object is stored at `path`."""
+        ...
+
+    def remove_bytes(self) -> None:
+        """Remove the bound object's binary value; its properties stay. Succeeds when it has none. Raises not-found when no object is stored or the caller may not read it."""
+        ...
+
+    def remove_bytes_at(self, path: str) -> None:
+        """Remove another object's binary value, as `remove_bytes` does."""
+        ...
+
     def set_at(self, path: str, name: str, value: PropertyValue) -> None:
         """Write a property of another object. Raises if the caller may not write it."""
         ...
@@ -217,6 +233,8 @@ class LlmCompletion:
 
     text: str
     """The model's reply. Treat it as untrusted text."""
+    dropped_content: bool
+    """True when a non-text block of the provider's response was left out of `text`."""
     stop_reason: str
     model: str
     usage: LlmUsage
@@ -254,10 +272,27 @@ class Request:
         In a verb not deployed with `http=true`, the call ends the invocation as a 500 `trap`."""
         ...
 
+    def api_root(self) -> str:
+        """The path of the API root as a client reaches it: the path prefix of the server's base URL, then
+        `/act`, for example `/restact/act`. The same in every call, whatever started it. Needs the
+        `request-api-root` feature. In a verb not deployed with `http=true`, the call ends the invocation
+        as a 500 `trap`."""
+        ...
+
     def header(self, name: str) -> Optional[str]:
         """A request header the verb declared in `request_headers`, matched case-insensitively, or None
         when the request lacks it. An undeclared name raises. In a verb not deployed with
         `http=true`, any call of `request` or `response`, `method()` included, ends the invocation as a 500 `trap`."""
+        ...
+
+    def query(self, name: str) -> Optional[str]:
+        """The first value of a query parameter the verb declared in `request_query`, or None when the
+        request lacks it. An undeclared name raises."""
+        ...
+
+    def query_all(self, name: str) -> list[str]:
+        """Every value of a query parameter the verb declared in `request_query`, in the order sent; an
+        empty list when the request lacks it. An undeclared name raises."""
         ...
 
 class Response:

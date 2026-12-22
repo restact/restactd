@@ -88,6 +88,8 @@ impl Fix {
                 description: None,
                 requires: Vec::new(),
                 http: Some(HttpDecl {
+                    request_query: Vec::new(),
+                    request_query_any: false,
                     request_headers: names.iter().map(|s| s.to_string()).collect(),
                     produces: vec!["text/plain".to_string()],
                     redirects: Redirects::None,

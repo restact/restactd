@@ -72,6 +72,17 @@ async fn if_version_on_a_hidden_slot_answers_as_an_absent_one() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_query_parameter_name_is_cut_in_the_refusal() {
+    let r = rig();
+    let mut q = seal_value(SLOT);
+    q.query = Box::leak(format!("?{}=1", "a".repeat(200)).into_boxed_str());
+    let res = refused(&r, q, StatusCode::BAD_REQUEST, "invalid-input", "long name").await;
+    let cut = "a".repeat(64);
+    assert_eq!(res.json["errors"][0]["source"]["parameter"], cut.as_str(), "{}", res.text);
+    assert!(!res.text.contains(&"a".repeat(65)), "{}", res.text);
+}
+
 // ---- 6: a seal admits exactly who a PUT admits ----------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]

@@ -80,9 +80,12 @@ interface llm {
     /// on it). `stop-reason` is protocol-normalized (`"end"` | `"max-tokens"` |
     /// `"stop-sequence"` | `"other"`) by the provider adapter — normalization
     /// loses counterparty nuance by design. `model` is the model the
-    /// counterparty reports having actually used.
+    /// counterparty reports having actually used. `dropped-content` is true
+    /// when the server left a non-text block of the provider's response out of
+    /// `text`, false otherwise; it is not a refusal.
     record completion {
         text: string,
+        dropped-content: bool,
         stop-reason: string,
         model: string,
         usage: usage,

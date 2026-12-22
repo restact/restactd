@@ -1063,3 +1063,161 @@ fn a_held_holder_whose_own_member_acl_refuses_is_skipped() {
         plain_p()
     });
 }
+
+// ---- an object the call deleted (ADR-0208) ------------------------------------------------------------
+
+fn delete_own() -> Value {
+    json!({"op": "delete"})
+}
+fn delete_at(path: &str) -> Value {
+    json!({"op": "delete-at", "path": path})
+}
+
+/// The call's output as an HTTP verb or a plain action.
+fn run_as(r: &Rig, f: &mut Fails, at: &str, route: &str, ops: &[Value], http: bool) -> Result<String, InvokeError> {
+    if !http {
+        return r.run(route, ops);
+    }
+    let mut ops = ops.to_vec();
+    ops.insert(0, json!({"op": "set-status", "value": 201}));
+    let entry = crate::http_verb::frame_tests::entry("POST");
+    r.exec.invoke_http(route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry).map(|o| {
+        f.eq(at, "status", o.status, 201);
+        String::from_utf8_lossy(&o.body).into_owned()
+    })
+}
+
+/// Holder `t/h` stores `value = v1` and `t` a farther `v0`; `t/h/c` and `t/h/d` store nothing of it. A pattern
+/// route binds, so no definition is anchored at an object a call deletes.
+fn deletable_world(r: &Rig, route: &str, http: bool) {
+    r.seed("t", json!({"value": "v0"}));
+    r.seed("t/h", json!({"value": "v1"}));
+    r.seed("t/h/c", json!({"own": "c"}));
+    r.seed("t/h/d", json!({"own": "d"}));
+    let over = if http { json!({"http": {}}) } else { json!({}) };
+    r.put_with(route, &[], over);
+    r.put("t/h/c:declares", &[inherited()]);
+    r.put("t/h/d:declares", &[inherited()]);
+}
+
+/// Every level, and every frame that holds its writes.
+const HELD_AND_NOT: [(&str, bool); 4] = [(COND, false), (ATOMIC, false), (COND, true), (ATOMIC, true)];
+
+#[test]
+fn a_delete_at_of_the_holder_is_not_read_through() {
+    let mut f = Fails::default();
+    for leg in LEGS {
+        for (level, http) in HELD_AND_NOT {
+            for first_get in [false, true] {
+                let at = format!("{leg:?}/{level}/http={http}/first_get={first_get}");
+                let r = Rig::new(leg, level);
+                deletable_world(&r, "t/{id}/{id}:run", http);
+                let mut ops = Vec::new();
+                let mut want = String::new();
+                if first_get {
+                    ops.push(get());
+                    want.push_str("get=v1;");
+                }
+                ops.extend([delete_at("t/h"), get(), get_own(), get_at("t/h/d")]);
+                want.push_str("get=v0;at=v0;at=v0;");
+                let out = run_as(&r, &mut f, &at, "t/h/c:run", &ops, http);
+                f.out(&at, out, &want);
+                f.eq(&at, "holder gone", r.stored("t/h", "$owner"), Value::Null);
+            }
+        }
+    }
+    f.done();
+}
+
+/// A bound `delete` is held at every level, so the store still has the record while the call runs.
+#[test]
+fn a_held_delete_of_the_bound_holder_is_not_read_through() {
+    let mut f = Fails::default();
+    for leg in LEGS {
+        for (level, http) in HELD_AND_NOT {
+            for write_child in [false, true] {
+                let at = format!("{leg:?}/{level}/http={http}/write_child={write_child}");
+                let r = Rig::new(leg, level);
+                deletable_world(&r, "t/{id}:run", http);
+                let mut ops = vec![get_at("t/h/d")];
+                if write_child {
+                    // The frame then holds the child's row where writes commit together.
+                    ops.push(json!({"op": "set-at", "path": "t/h/d", "name": "own", "value": "w"}));
+                }
+                ops.extend([delete_own(), get_at("t/h/d"), get_own()]);
+                let out = run_as(&r, &mut f, &at, "t/h:run", &ops, http);
+                f.out(&at, out, "at=v1;at=v0;at=<none>;");
+                f.eq(&at, "holder gone", r.stored("t/h", "$owner"), Value::Null);
+            }
+        }
+    }
+    f.done();
+}
+
+/// Skipping a deleted holder reaches the next one only under its own checks.
+#[test]
+fn a_deleted_holder_does_not_reveal_a_farther_one_the_caller_may_not_read() {
+    let mut f = Fails::default();
+    for leg in LEGS {
+        for (level, http) in HELD_AND_NOT {
+            for bound_holder in [false, true] {
+                let at = format!("{leg:?}/{level}/http={http}/bound_holder={bound_holder}");
+                let r = Rig::new(leg, level);
+                let (route, call) =
+                    if bound_holder { ("t/{id}:run", "t/h:run") } else { ("t/{id}/{id}:run", "t/h/c:run") };
+                deletable_world(&r, route, http);
+                let policy = r#"{"read":["sub:bob"],"write":["sub:bob"]}"#;
+                r.seed_as("t", "bob", json!({"value": "secret", "$policy": policy}));
+                let delete = if bound_holder { delete_own() } else { delete_at("t/h") };
+                let out = run_as(&r, &mut f, &at, call, &[delete, get_at("t/h/d")], http);
+                f.out(&at, out, "at=<none>;");
+            }
+        }
+    }
+    f.done();
+}
+
+/// A path the call deleted stays closed to a swap, which never brings the object back. A swap is admitted only
+/// below `atomic-invocation` and outside an HTTP frame.
+#[test]
+fn a_swap_after_a_delete_is_a_conflict_and_nothing_comes_back() {
+    const CLOSED: &str = "ERR:conflict:the object was deleted earlier in this invocation;";
+    let mut f = Fails::default();
+    for leg in LEGS {
+        let at = format!("{leg:?}/bound");
+        let r = Rig::new(leg, COND);
+        deletable_world(&r, "t/{id}:run", false);
+        f.out(
+            &at,
+            r.run("t/h:run", &[delete_own(), cas_own("v2", "v1"), swap_new(), get()]),
+            &format!("{CLOSED}{CLOSED}get=<none>;"),
+        );
+        f.eq(&at, "stored", r.stored("t/h", "$owner"), Value::Null);
+
+        let at = format!("{leg:?}/other");
+        let r = Rig::new(leg, COND);
+        deletable_world(&r, "t/{id}/{id}:run", false);
+        let again = json!({"op": "set-at-if", "path": "t/h", "value": "v2"});
+        f.out(
+            &at,
+            r.run("t/h/c:run", &[delete_at("t/h"), cas_at("t/h", "v2", "v1"), again]),
+            &format!("{CLOSED}{CLOSED}"),
+        );
+        f.eq(&at, "stored", r.stored("t/h", "$owner"), Value::Null);
+
+        // The swap that creates the bound object makes it one the call can delete, and then it stays deleted.
+        let at = format!("{leg:?}/created");
+        let r = Rig::new(leg, COND);
+        r.put("t/{id}:run", &[]);
+        f.out(&at, r.run("t/o:run", &[swap_new(), delete_own(), get(), swap_new()]), &format!("get=<none>;{CLOSED}"));
+        f.eq(&at, "stored", r.stored("t/o", "$owner"), Value::Null);
+
+        // A pending create the call deletes is cancelled, and a swap does not revive it.
+        let at = format!("{leg:?}/cancelled");
+        let r = Rig::new(leg, COND);
+        r.put("t/{id}:run", &[]);
+        f.out(&at, r.run("t/o:run", &[set("a"), delete_own(), swap_new()]), CLOSED);
+        f.eq(&at, "stored", r.stored("t/o", "$owner"), Value::Null);
+    }
+    f.done();
+}

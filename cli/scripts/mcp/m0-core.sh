@@ -1791,11 +1791,11 @@ run_invoke_loop_round() {
       | ($s.type == "object")
       and ($s.additionalProperties == false)
       and ($s.required == ["route"])
-      and ($s.properties | keys == ["input","route"])
+      and ($s.properties | keys == ["input","query","route"])
       and ($t.annotations.readOnlyHint == true)
       and ([.result.tools[].name] | index("invoke_verb")) == null
     ' >/dev/null 2>&1; then
-    ok "tools/list: call_function is read-only with schema {route, input}, and invoke_verb is gone"
+    ok "tools/list: call_function is read-only with schema {route, input, query}, and invoke_verb is gone"
   else
     bad "tools/list call_function check failed: $BODY"
   fi
@@ -1804,11 +1804,11 @@ run_invoke_loop_round() {
       | $t.inputSchema as $s
       | ($s.additionalProperties == false)
       and ($s.required == ["route"])
-      and ($s.properties | keys == ["idempotency_key","input","route"])
+      and ($s.properties | keys == ["idempotency_key","input","query","route"])
       and ($t.annotations.readOnlyHint != true)
       and (($t.annotations // {}) | has("destructiveHint") | not)
     ' >/dev/null 2>&1; then
-    ok "tools/list: call_action has schema {route, input, idempotency_key} and no read-only or destructive hint"
+    ok "tools/list: call_action has schema {route, input, query, idempotency_key} and no read-only or destructive hint"
   else
     bad "tools/list call_action check failed: $BODY"
   fi

@@ -28,6 +28,8 @@
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
 //!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
+//!     `obj.delete()` / `obj.delete_at(path)` → delete an object, `obj.remove_bytes()` /
+//!     `obj.remove_bytes_at(path)` → remove its binary value;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -541,7 +543,8 @@ fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
 }
 
-/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()`, `.api_root()`, `.header(name)`,
+/// `.query(name)` and `.query_all(name)`.
 fn request_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
 }
@@ -559,7 +562,7 @@ fn int_attr(name: &str, v: u64) -> (MontyObject, MontyObject) {
     (MontyObject::string(name), int_of(v))
 }
 
-/// A completion as a frozen dataclass: `.text`, `.stop_reason`, `.model` and `.usage`
+/// A completion as a frozen dataclass: `.text`, `.dropped_content`, `.stop_reason`, `.model` and `.usage`
 /// (`.input_tokens`, `.output_tokens`, `.cache_read_tokens`, `.estimated_usd_micros` (None
 /// when the connector reports none), `.meter_tier`).
 fn completion_to_monty(c: llm::Completion) -> MontyObject {
@@ -583,6 +586,7 @@ fn completion_to_monty(c: llm::Completion) -> MontyObject {
         MontyUuid::from_u128(COMPLETION_INSTANCE),
         [
             (MontyObject::string("text"), MontyObject::string(c.text)),
+            (MontyObject::string("dropped_content"), MontyObject::bool(c.dropped_content)),
             (MontyObject::string("stop_reason"), MontyObject::string(c.stop_reason)),
             (MontyObject::string("model"), MontyObject::string(c.model)),
             (MontyObject::string("usage"), usage),
@@ -1011,6 +1015,18 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "remove_at" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n)))
         }
+        // obj.delete() / obj.delete_at(path): delete the object (feature object-delete); obj.remove_bytes() /
+        // obj.remove_bytes_at(path): remove its binary value only.
+        "delete" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| unit_result(object::delete())),
+        "delete_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::delete_at(&p)))
+        }
+        "remove_bytes" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| unit_result(object::remove_bytes()))
+        }
+        "remove_bytes_at" if on(OBJ_INSTANCE) => {
+            with_strs(function_name, args, ["path"], |[p]| unit_result(object::remove_bytes_at(&p)))
+        }
         // obj.set_subject(name) / obj.set_subject_at(path, name) (ADR-0173 D7).
         "set_subject" if on(OBJ_INSTANCE) => {
             with_strs(function_name, args, ["name"], |[n]| unit_result(object::set_subject(&n)))
@@ -1060,15 +1076,29 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "subject_kind" if on(CALLER_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(subject_kind_name())))
         }
-        // request.method() / request.header(name) and response.set_status / set_header /
+        // request.method() / request.api_root() / request.header(name) and response.set_status / set_header /
         // set_content_type (ADR-0161 D6): the host validates each call.
         "method" if on(REQUEST_INSTANCE) => {
             with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method())))
+        }
+        "api_root" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::api_root())))
         }
         "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
             Ok(v) => ret(opt_string_to_obj(v)),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         }),
+        // request.query(name) / request.query_all(name): the host checks the name against the verb's request_query.
+        "query" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::query(&n) {
+            Ok(v) => ret(opt_string_to_obj(v)),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        }),
+        "query_all" if on(REQUEST_INSTANCE) => {
+            with_strs(function_name, args, ["name"], |[n]| match request::query_all(&n) {
+                Ok(v) => ret(string_list(v)),
+                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+            })
+        }
         "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
         "set_header" if on(RESPONSE_INSTANCE) => {
             with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v)))
@@ -1874,8 +1904,11 @@ mod tests {
         names.sort();
         let mut expected_names: Vec<String> = [
             "actor",
+            "api_root",
             "claim",
             "complete",
+            "delete",
+            "delete_at",
             "get",
             "get_at",
             "get_bytes",
@@ -1887,8 +1920,12 @@ mod tests {
             "method",
             "path",
             "query",
+            "query",
+            "query_all",
             "remove",
             "remove_at",
+            "remove_bytes",
+            "remove_bytes_at",
             "roles",
             "scopes",
             "set",
@@ -1927,9 +1964,12 @@ mod tests {
         pairs.sort();
         let mut expected_pairs: Vec<(String, String)> = [
             ("actor", "on(CALLER_INSTANCE)"),
+            ("api_root", "on(REQUEST_INSTANCE)"),
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
             ("compose", "bare"),
+            ("delete", "on(OBJ_INSTANCE)"),
+            ("delete_at", "on(OBJ_INSTANCE)"),
             ("get", "on(OBJ_INSTANCE)"),
             ("get_at", "on(OBJ_INSTANCE)"),
             ("get_bytes", "on(OBJ_INSTANCE)"),
@@ -1943,8 +1983,12 @@ mod tests {
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
+            ("query", "on(REQUEST_INSTANCE)"),
+            ("query_all", "on(REQUEST_INSTANCE)"),
             ("remove", "on(OBJ_INSTANCE)"),
             ("remove_at", "on(OBJ_INSTANCE)"),
+            ("remove_bytes", "on(OBJ_INSTANCE)"),
+            ("remove_bytes_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),
@@ -1978,6 +2022,7 @@ mod tests {
             "set_header",
             "set_content_type",
             "def method",
+            "def api_root",
             "def header",
         ] {
             assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
@@ -2236,6 +2281,11 @@ mod tests {
             ("shape_at_int", "obj.shape_at(1)"),
             ("shape_at_two", "obj.shape_at('p', 'x')"),
             ("path_extra", "obj.path(1)"),
+            ("delete_extra", "obj.delete('x')"),
+            ("remove_bytes_extra", "obj.remove_bytes('x')"),
+            ("delete_at_none_args", "obj.delete_at()"),
+            ("delete_at_none", "obj.delete_at(None)"),
+            ("remove_bytes_at_int", "obj.remove_bytes_at(1)"),
             ("path_unknown_kwarg", "obj.path(bogus=1)"),
             ("claim_none_args", "caller.claim()"),
             ("claim_none", "caller.claim(None)"),
@@ -2305,6 +2355,12 @@ mod tests {
             ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
             ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
             ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            ("delete", "obj.delete()", call("object::delete", &[])),
+            ("delete_at", "obj.delete_at('p')", call("object::delete_at", &["p"])),
+            ("delete_at_kwarg", "obj.delete_at(path='p')", call("object::delete_at", &["p"])),
+            ("remove_bytes", "obj.remove_bytes()", call("object::remove_bytes", &[])),
+            ("remove_bytes_at", "obj.remove_bytes_at('p')", call("object::remove_bytes_at", &["p"])),
+            ("remove_bytes_at_kwarg", "obj.remove_bytes_at(path='p')", call("object::remove_bytes_at", &["p"])),
             ("shape", "obj.shape()", call("object::shape", &[])),
             ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
             ("path", "obj.path()", call("object::path", &[])),
