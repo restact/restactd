@@ -43,6 +43,9 @@ pub(crate) mod compile_lazy_tests;
 /// The loaded-component charge holds against hostile component shapes.
 #[cfg(test)]
 pub(crate) mod component_charge_w1_tests;
+/// ADR-0213: the CORS lists against a pinned copy of the header field registry.
+#[cfg(test)]
+pub(crate) mod cors_registry_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]

@@ -197,14 +197,22 @@ hdrs() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk -F: 'NF>1 && !/^HTTP
 header() { printf '%s\n' "$1" | awk -F: -v h="$2" '$1==h {sub(/^[^:]*: */, ""); print; exit}'; }
 status() { printf '%s\n' "$1" | head -1 | awk '{print $2}'; }
 
-# expose_lacks_allow <desc> <head>: Expose-Headers is present (so a renamed header cannot pass
-# vacuously), lists etag, and has no allow member.
-expose_lacks_allow() {
-  local d="$1" head="$2" ex
+# expose_lists_registry <desc> <head>: Expose-Headers names every registry response row bound by the features the host
+# advertises (registries/cors-header-fields.md), `Allow` included, and `Content-Disposition`, listed on every host.
+expose_lists_registry() {
+  local d="$1" head="$2" ex feats want f row
   ex="$(header "$head" access-control-expose-headers | tr 'A-Z' 'a-z' | tr -d ' ')"
-  if [ -z "$ex" ]; then bad "$d — no Access-Control-Expose-Headers: $head"; return; fi
-  case ",$ex," in *,etag,*) ok "$d exposes etag ($ex)" ;; *) bad "$d — Expose-Headers lacks etag: $ex" ;; esac
-  case ",$ex," in *,allow,*) bad "$d — Expose-Headers lists allow: $ex" ;; *) ok "$d does not expose allow" ;; esac
+  # Without the feature list the bound rows would be skipped and the cell would pass.
+  feats="$(curl -gsf -m 5 "$B/.well-known/restact")" && case "$feats" in *'"features"'*) ;; *) false ;; esac ||
+    { bad "$d — no discovery document, so the bound rows cannot be checked"; return; }
+  want="etag location retry-after link allow www-authenticate content-disposition"
+  for row in restact-write-scope:invocation-write-scope restact-read-set:targeted-invalidation \
+    restact-read-set-coarse:targeted-invalidation restact-webhook-replay:webhook-verification; do
+    case "$feats" in *"\"${row#*:}\""*) want="$want ${row%:*}" ;; esac
+  done
+  for f in $want; do
+    case ",$ex," in *,"$f",*) ok "$d exposes $f" ;; *) bad "$d — Expose-Headers lacks $f: $ex" ;; esac
+  done
 }
 
 pg_matrix() {
@@ -215,7 +223,16 @@ pg_matrix() {
     [ "$(header "$h" access-control-allow-origin)" = "$o" ] && ok "[$p] preflight admitted for $o" || bad "[$p] preflight not admitted for $o: $h"
     case "$(header "$h" access-control-allow-methods)" in *POST*) ok "[$p] preflight allows POST" ;; *) bad "[$p] preflight does not allow POST: $h" ;; esac
     case "$(header "$h" access-control-allow-headers | tr 'A-Z' 'a-z')" in *content-type*) ok "[$p] preflight allows content-type" ;; *) bad "[$p] preflight does not allow content-type: $h" ;; esac
+    case "$(header "$h" access-control-allow-methods)" in *HEAD*) ok "[$p] preflight allows HEAD" ;; *) bad "[$p] preflight does not allow HEAD: $h" ;; esac
   done
+
+  say "[$p] a refusal carries the same lists"
+  local ok_h no_h
+  ok_h="$(hdrs -H "Origin: $PG1" "$B/.well-known/restact")"
+  no_h="$(hdrs -H "Origin: $PG1" "$B/act/pgabsent$p/x")"
+  [ "$(status "$no_h")" = 404 ] && [ "$(header "$no_h" access-control-allow-origin)" = "$PG1" ] && ok "[$p] the 404 is readable by $PG1" || bad "[$p] 404 not readable: $no_h"
+  [ -n "$(header "$no_h" access-control-expose-headers)" ] && [ "$(header "$no_h" access-control-expose-headers)" = "$(header "$ok_h" access-control-expose-headers)" ] \
+    && ok "[$p] the 404 exposes the list the 200 does" || bad "[$p] expose lists differ: $ok_h // $no_h"
 
   say "[$p] deploy and invoke from $PG1"
   local xo=(-H "Origin: $PG1" -H 'Sec-Fetch-Site: cross-site')
@@ -228,7 +245,7 @@ pg_matrix() {
   h="$(hdrs "${xo[@]}" "$B/act/pg:hello")"
   [ "$(status "$h")" = 200 ] && ok "[$p] cross-origin function invoke -> 200" || bad "[$p] cross-origin function invoke: $h"
   [ "$(header "$h" access-control-allow-origin)" = "$PG1" ] && ok "[$p] the invoke answer carries the origin" || bad "[$p] the invoke answer lacks Access-Control-Allow-Origin: $h"
-  expose_lacks_allow "[$p] invoke answer" "$h"
+  expose_lists_registry "[$p] invoke answer" "$h"
   case "$(curl -gs "${xo[@]}" "$B/act/pg:hello")" in *playground-ok*) ok "[$p] the invoke ran the deployed verb" ;; *) bad "[$p] the invoke did not return the verb's output" ;; esac
   code "[$p] cross-origin action invoke -> 200" 200 "${xo[@]}" -X POST -H 'Content-Type: application/json' --data 'good' "$B/act/pg/a:poke"
   code "[$p] the listed origin's action left its witness" 200 "$B/act/witness/good"
