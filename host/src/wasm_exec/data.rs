@@ -1895,11 +1895,13 @@ impl ExecCtx {
         principal: &Principal,
         buffered: &ForeignBufs,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
+        // Each candidate holder's read gate walks the same ancestors again; the memo keeps its store reads linear.
+        let _memo = AncestorMemoScope::open();
         let mut floor = ancestor_memo_stamp(object_path);
         for ancestor in ancestor_paths(object_path) {
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
             // slot fails closed and the slot's read refreshes the anchors above it.
-            // A buffer leaves `floor` as it was: no memo scope is open during a guest `get` or `get-at`.
+            // A buffer leaves `floor` as it was: the frame loaded it before this lookup memoised anything.
             let buf = buffered.get(&ancestor);
             let stored;
             let attrs = match buf {
@@ -5634,6 +5636,9 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod hook_gate_carried_tests;
+
+#[cfg(test)]
+mod inherit_get_reads_tests;
 
 #[cfg(test)]
 mod tests {

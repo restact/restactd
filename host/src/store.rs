@@ -757,11 +757,28 @@ impl ObjectPolicyRecord {
     }
 }
 
+/// Parses of a stored `$policy` on this thread, so a test can bound what one lookup costs.
+/// Any new place that parses one calls `note`.
+#[cfg(test)]
+pub(crate) mod policy_parses {
+    thread_local!(static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    pub(crate) fn note() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        COUNT.with(std::cell::Cell::get)
+    }
+}
+
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
 /// (`"inherit": true`, ADR-0062) — the resolver's ancestor-walk predicate. A
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
+    #[cfg(test)]
+    policy_parses::note();
     serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.inherit).unwrap_or(false)
 }
 
@@ -769,6 +786,8 @@ pub fn object_policy_marked_inherit(raw: &str) -> bool {
 /// An unparseable value is "cannot evaluate": the object plane resolves it to
 /// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
+    #[cfg(test)]
+    policy_parses::note();
     serde_json::from_str::<ObjectPolicyRecord>(raw).is_ok()
 }
 
@@ -781,6 +800,8 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
     match attrs.get("$policy") {
         Some(serde_json::Value::String(raw)) => {
+            #[cfg(test)]
+            policy_parses::note();
             serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.to_policy()).unwrap_or_default()
         }
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
