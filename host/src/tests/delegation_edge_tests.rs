@@ -193,6 +193,8 @@ async fn send_h(
 fn bound(r: &Resp, what: &str) {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}: want 403 delegation-bound, got {}: {}", r.status, r.text);
     assert_eq!(code(r), "delegation-bound", "{what}: {}", r.text);
+    // Only the actor-of-a-live-grant refusal names grants.
+    assert!(r.json.get("restact_bound_by").is_none(), "{what}: {}", r.text);
 }
 
 fn unauth(r: &Resp, what: &str) {
