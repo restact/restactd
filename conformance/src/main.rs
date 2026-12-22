@@ -6589,6 +6589,20 @@ fn idempotency_in_flight_check(c: &Client, anonymous: bool) -> Result<Option<Not
     }
 }
 
+/// What the second of two identical deliveries got while the first was held.
+fn second_delivery_refused_at_once(held: &Held) -> Result<(), String> {
+    match held {
+        Held::Answered { repeat, .. } => {
+            request_in_flight(repeat).map_err(|e| format!("a second delivery while the first runs: {e}"))
+        }
+        // Neither was answered inside the bound, whatever it says once the first has finished.
+        Held::Waited(a, b) => Err(format!(
+            "a second delivery was not answered at once: held until the first finished, then {} and {}",
+            a.status, b.status
+        )),
+    }
+}
+
 /// HTTP Verbs "Claims": a second delivery of an identity whose first is running is answered `request-in-flight` at
 /// once, without waiting for the first; after the first commits, a later one is the replay.
 fn webhook_in_flight_check(c: &Client, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
@@ -6619,19 +6633,7 @@ fn webhook_in_flight_check(c: &Client, listed: &Option<Vec<String>>, owner_run: 
         let req = HeldRequest { path: format!("/act/{route}"), headers, body: latch.clone().into_bytes() };
         let anon = c.anonymous();
         // The latch is the deployer's to open; the deliveries themselves carry no credential.
-        match held_repeat_as(c, &anon, &latch, &req)? {
-            Held::Answered { repeat, .. } => {
-                request_in_flight(&repeat).map_err(|e| format!("a second delivery while the first runs: {e}"))?;
-            }
-            Held::Waited(a, b) => {
-                if ![&a, &b].into_iter().any(|r| request_in_flight(r).is_ok()) {
-                    return Err(format!(
-                        "a second delivery was not answered at once: held until the first finished, then {} and {}",
-                        a.status, b.status
-                    ));
-                }
-            }
-        }
+        second_delivery_refused_at_once(&held_repeat_as(c, &anon, &latch, &req)?)?;
         let later = req.send(&anon)?;
         status(&later, 200).map_err(|e| format!("the delivery after the first committed: {e}"))?;
         if !later.body.is_empty() || later.header_values("restact-webhook-replay") != ["1"] {
@@ -13676,6 +13678,22 @@ mod tests {
             body: body.to_string(),
             headers: Vec::new(),
             body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_second_delivery_the_server_held_fails_even_when_it_is_then_refused_in_flight() {
+        let answer = |status: u16| {
+            let mut r = problem(r#"{"restact_code":"request-in-flight"}"#);
+            r.status = status;
+            r.headers = vec![("retry-after".to_string(), "1".to_string())];
+            r
+        };
+        let prompt = super::Held::Answered { repeat: answer(409), first: answer(200) };
+        assert!(super::second_delivery_refused_at_once(&prompt).is_ok());
+        for held in [super::Held::Waited(answer(409), answer(200)), super::Held::Waited(answer(200), answer(409))] {
+            let why = super::second_delivery_refused_at_once(&held).expect_err("held past the bound");
+            assert!(why.contains("not answered at once"), "{why}");
         }
     }
 

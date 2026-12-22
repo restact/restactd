@@ -219,6 +219,10 @@ run_against() {
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
     fi
     grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # Needs a token: the host ignores an anonymous caller's Idempotency-Key.
+    if [ -n "$ALICE" ] && ! grep -qE '^ +PASS OPT/IDEM-IN-FLIGHT ' "$out"; then
+      echo "FAIL ($label): OPT/IDEM-IN-FLIGHT must PASS (a SKIP means the check could not hold a run open or the key was ignored)"; RC=1
+    fi
     rm -f "$out"
   else
     conf
