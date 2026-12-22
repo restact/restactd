@@ -298,6 +298,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_claim_limiter = restactd.host.invoke -> restactd.host.claim_limiter "uses" "" "Minor"
         r_invoke_delegation = restactd.host.invoke -> restactd.host.delegation "uses" "" "Minor"
+        r_invoke_failure = restactd.host.invoke -> restactd.host.failure "uses" "" "Minor"
         r_invoke_http_util = restactd.host.invoke -> restactd.host.http_util "uses" "" "Minor"
         r_invoke_http_verb = restactd.host.invoke -> restactd.host.http_verb "uses"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
@@ -367,11 +368,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_auth = restactd.host.pg -> restactd.host.auth "uses" "" "Minor"
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
+        r_pg_failure = restactd.host.pg -> restactd.host.failure "uses" "" "Minor"
         r_pg_http_verb = restactd.host.pg -> restactd.host.http_verb "uses" "" "Minor"
         r_pg_identity = restactd.host.pg -> restactd.host.identity "uses"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
-        r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
+        r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses"
         r_pg_store = restactd.host.pg -> restactd.host.store "uses"
         r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
@@ -439,6 +441,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_server_response_budget = restactd.host.server -> restactd.host.response_budget "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
         r_shared_state_app_state = restactd.host.shared_state -> restactd.host.app_state "uses" "" "Minor"
+        r_shared_state_failure = restactd.host.shared_state -> restactd.host.failure "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
@@ -527,6 +530,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli.core.ops -> cli.core.history "uses"
         cli.core.ops -> cli.core.output "uses"
         cli.core.ops -> cli.core.sse "uses"
+        cli.core.problem -> cli.core.output "uses"
         cli.core.route -> cli.core.discovery "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses"
@@ -786,6 +790,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.identity
             include restactd.host.management
             include restactd.host.pg
+            include restactd.host.shared_state
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
@@ -813,7 +818,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.webhook_replay
             include restactd.host.webhook_replay_fs
             include restactd.host.worker
-            exclude r_pg_shared_state
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             autoLayout tb
@@ -873,6 +877,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_store
             exclude r_failure_wasm_exec
             exclude r_invoke_delegation
+            exclude r_invoke_failure
             exclude r_llm_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
