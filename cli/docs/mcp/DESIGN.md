@@ -1518,13 +1518,13 @@ as and what the host does on its own clock, so an upgrade must never grant them.
 ### D23 — `deploy_verb` options on a new verb, a refused options redeploy, `created`, the D12 echo
 
 **Decision.** `deploy_verb` takes every option the web UI's deploy panel does, **for a new verb**.
-Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds
-`compose`, `object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under
+Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, the withholds `compose`
+and `object_data`, each a closed enum of `"deny"` only, and the grants `event`, `llm` and `webhook`,
+each `"allow"` or `"deny"` and withheld when a new verb omits it. Under
 `ALLOW_VERB_ADMIN`: `runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes
 only `invoker=1`), `exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse
 time, because the host reads an unknown value as unset and a swallowed "grant" would be
-confidently false. A verb deployed before the server offered `llm-connector` has no `llm`, and the bridge
-cannot grant it; redeploy it with `POST /act/modules`.
+confidently false.
 
 **The withhold for object data is `object_data`, not `object`.** The host's query parameter is
 `object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be
@@ -1945,8 +1945,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
   carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
   list clears one, and `http: false` is the only way to drop the declaration and sends none of the
-  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
-  only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
   merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
   A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
   discovery lists first.
