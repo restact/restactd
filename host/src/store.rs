@@ -3473,6 +3473,9 @@ pub struct FsStore {
     /// read is unaffected), so a test can reach "state file landed, index write failed".
     #[cfg(test)]
     fail_index_write: std::sync::atomic::AtomicBool,
+    /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
+    #[cfg(test)]
+    counts_writes: std::sync::atomic::AtomicUsize,
     /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
@@ -3978,6 +3981,8 @@ impl FsStore {
             #[cfg(test)]
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            counts_writes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_undo: std::sync::atomic::AtomicBool::new(false),
@@ -4074,6 +4079,12 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
         self.index_parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cumulative count of `write_counts` calls (test-only).
+    #[cfg(test)]
+    pub(crate) fn counts_writes(&self) -> usize {
+        self.counts_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Invalidate `index_cache` by advancing the generation stamp, and return the
@@ -4201,6 +4212,8 @@ impl FsStore {
     }
 
     fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
+        #[cfg(test)]
+        self.counts_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let image: BTreeMap<&String, OwnerTally> =
             counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
         let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
@@ -4661,7 +4674,8 @@ impl FsStore {
         }
         let indexed = self.index_add_with(object_path, &mut idx);
         self.drop_refs_locked(&net);
-        if let Some(mut counts) = before {
+        // With no falls the image written before the state file is already final.
+        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
             self.write_counts(&counts)?;
@@ -5404,7 +5418,8 @@ impl Store for FsStore {
         // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
         // repairs, and answering an error would report a write that is in place.
         self.drop_refs_locked(&net);
-        if let Some(mut counts) = before {
+        // With no falls the image written before the rows is already final.
+        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
             if let Err(e) = self.write_counts(&counts) {
@@ -9909,6 +9924,45 @@ mod objcount_tests {
             objcount_batch_of_a_new_unowned_key_is_indexed,
             objcount_index_write_failure_keeps_the_charge,
         );
+    }
+
+    /// Owner increments are written before the state file and decrements after it, so a write with
+    /// no decrement needs one counts write and an owner move needs two.
+    #[test]
+    fn objcount_a_plain_create_writes_the_counts_once() {
+        fn fresh() -> (tempfile::TempDir, FsStore) {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+            (tmp, s)
+        }
+        fn owned(o: &str) -> Attrs {
+            Attrs::from([("$owner".to_string(), o.into())])
+        }
+        fn single_create() {
+            let (_tmp, s) = fresh();
+            let before = s.counts_writes();
+            s.put_attrs("oc14/a1", &owned("alice")).unwrap();
+            assert_eq!(s.counts_writes() - before, 1, "a single create writes the counts once");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1);
+        }
+        fn batch_create() {
+            let (_tmp, s) = fresh();
+            let before = s.counts_writes();
+            s.put_attrs_batch(&[("oc14/a1".to_string(), owned("alice")), ("oc14/a2".to_string(), owned("alice"))])
+                .unwrap();
+            assert_eq!(s.counts_writes() - before, 1, "a batch of creates writes the counts once");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2);
+        }
+        fn owner_move() {
+            let (_tmp, s) = fresh();
+            s.put_attrs("oc14/a1", &owned("alice")).unwrap();
+            let before = s.counts_writes();
+            s.put_attrs("oc14/a1", &owned("bob")).unwrap();
+            assert_eq!(s.counts_writes() - before, 2, "an owner move writes the rise, then the fall");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 0);
+            assert_eq!(s.owner_object_count("bob").unwrap(), 1);
+        }
+        crate::tests::test_support::run_cases!(single_create, batch_create, owner_move);
     }
 
     // ---- S7: the Fs recount ----
