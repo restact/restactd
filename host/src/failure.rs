@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::process_exec::WireFailure;
+use serde::{Deserialize, Serialize};
 
 /// The `detail` of each way a verb can fail outside its own error. They name nothing about the verb.
 pub(crate) const TRAP_DETAIL: &str = "a verb stopped with a trap";
@@ -11,12 +11,12 @@ pub(crate) const SCRIPT_ERROR_DETAIL: &str = "a script raised an error that it d
 pub(crate) const HOST_FAULT_DETAIL: &str = "the host could not run the verb";
 
 /// The most of a runtime's text that is kept, in bytes.
-const TEXT_MAX_BYTES: usize = 4096;
+pub(crate) const TEXT_MAX_BYTES: usize = 4096;
 /// The most of a worker's route that is kept. A longer one is dropped, not cut, since a cut route
 /// could name another verb.
-const ROUTE_MAX_BYTES: usize = 16 * 1024;
+pub(crate) const ROUTE_MAX_BYTES: usize = 16 * 1024;
 /// A SHA-256 in hex.
-const CODE_SHA_MAX_BYTES: usize = 64;
+pub(crate) const CODE_SHA_MAX_BYTES: usize = 64;
 
 /// How a verb's run failed, when it did not return an error of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,9 +84,9 @@ pub(crate) struct Parsed {
 }
 
 /// The most stack frames kept.
-const FRAMES_MAX: usize = 32;
+pub(crate) const FRAMES_MAX: usize = 32;
 /// The most of a frame's name kept, in bytes.
-const NAME_MAX_BYTES: usize = 128;
+pub(crate) const NAME_MAX_BYTES: usize = 128;
 /// How far into a Python traceback the message is looked for, in bytes.
 const TRACEBACK_WALK_BYTES: usize = 64 * 1024;
 const UNREADABLE: &str = "the error text could not be read";
@@ -220,10 +220,13 @@ pub(crate) const WIRE_FAILURE_MAX_BYTES: usize =
 
 /// The `detail` of a worker's error. For a verb that failed to run it is this process's own
 /// sentence, whatever the worker wrote (ADR-0214).
-pub(crate) fn worker_detail(code: &str, detail: String) -> String {
+pub(crate) fn worker_detail(code: &str, detail: String, ceiling: u64) -> String {
+    use crate::wasm_exec::component_charge::{ceiling_detail, is_ceiling_detail};
     match FailureKind::of_code(code) {
         None => detail,
-        Some(FailureKind::Trap) if host_fault_detail(&detail) == detail => detail,
+        Some(FailureKind::Trap) if detail == HOST_FAULT_DETAIL => detail,
+        // The number in the ceiling refusal is the parent's, whatever the worker wrote (ADR-0168 D8).
+        Some(FailureKind::Trap) if is_ceiling_detail(&detail) => ceiling_detail(ceiling),
         Some(kind) => kind.detail().to_string(),
     }
 }
@@ -239,6 +242,22 @@ fn bounded(text: &str, max: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// A failed frame as it crosses from a worker.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct WireFailure {
+    /// The code of the failure's kind: `trap` or `script-error`.
+    pub kind: String,
+    pub message: String,
+    pub position: Option<(u32, Option<u32>)>,
+    /// `(name, line, column)`, innermost first.
+    pub frames: Vec<(Option<String>, u32, Option<u32>)>,
+    pub route: String,
+    pub code_sha: String,
+    pub lent: bool,
+    /// The raw text, for the parent's log only.
+    pub log_text: String,
 }
 
 /// One failed frame. Everything the runtime said is text the verb's caller may not be allowed to
