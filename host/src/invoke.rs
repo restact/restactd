@@ -209,20 +209,8 @@ where
     .await
 }
 
-/// The delegation a verb is run under, and whether its surface may show the caller a failed verb's text
-/// (ADR-0214).
-pub(crate) enum Credential {
-    /// The request's own credential, tested with [`may_replace_code`] when the run fails.
-    Tested(Option<Delegation>),
-    /// A surface that shows no failure text.
-    Withheld(Option<Delegation>),
-}
-
-impl Credential {
-    fn actor(&self) -> Option<String> {
-        let (Credential::Tested(delegation) | Credential::Withheld(delegation)) = self;
-        delegation.as_ref().map(|d| d.actor.clone())
-    }
+fn actor_of(delegation: &Option<Delegation>) -> Option<String> {
+    delegation.as_ref().map(|d| d.actor.clone())
 }
 
 /// A failed run, with the `restact_failure` member its caller may read.
@@ -242,11 +230,11 @@ impl Failed {
     async fn tested(
         state: &Arc<AppState>,
         principal: &Principal,
-        credential: Credential,
+        delegation: Option<Delegation>,
         slot: Option<crate::principal_inflight::Slot>,
         error: InvokeError,
     ) -> Self {
-        let (InvokeError::VerbFailed(failure), Credential::Tested(delegation)) = (&error, credential) else {
+        let InvokeError::VerbFailed(failure) = &error else {
             return Self { error, member: None };
         };
         let Some(member) = failure.member().filter(|_| lender_admits(principal, failure)) else {
@@ -283,8 +271,9 @@ pub(crate) async fn invoke_op(
     // handed any (the handler refuses them first).
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    // ADR-0109 D6 a: the writes of the call tree are stamped with the delegation's actor.
-    credential: Credential,
+    // The request's own delegation: its actor stamps the call tree's writes (ADR-0109 D6 a), and a failure's
+    // text is tested with it (ADR-0214).
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -309,7 +298,7 @@ pub(crate) async fn invoke_op(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let actor = credential.actor();
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let res = crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
@@ -327,7 +316,7 @@ pub(crate) async fn invoke_op(
     .await;
     let result = match result {
         Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
-        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
         Err(join) => Err(join),
     };
     #[cfg(test)]
@@ -719,7 +708,7 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    credential: Credential,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
@@ -737,7 +726,7 @@ pub(crate) async fn invoke_action(
             body,
             Preconditions::default(),
             headers,
-            credential,
+            delegation,
             write_scope,
             deadline,
         )
@@ -761,7 +750,7 @@ pub(crate) async fn invoke_action(
         Ok(s) => s,
         Err(r) => return refuse_after_claim(Some(claim), r).await,
     };
-    let actor = credential.actor();
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
@@ -798,7 +787,7 @@ pub(crate) async fn invoke_action(
     .await;
     let result = match result {
         Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
-        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
         Err(join) => Err(join),
     };
     #[cfg(test)]
@@ -1023,7 +1012,7 @@ async fn run_http_verb(
     principal: Principal,
     body: Bytes,
     headers: Vec<(String, String)>,
-    credential: Credential,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     mut claim: Option<IdemClaim>,
@@ -1050,7 +1039,7 @@ async fn run_http_verb(
     let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> =
         Arc::new(std::sync::Mutex::new(None));
     let lost2 = lost.clone();
-    let actor = credential.actor();
+    let actor = actor_of(&delegation);
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         // The guard lives in this closure, so a dropped request leaves the claim to the run's outcome.
         let mut webhook = webhook;
@@ -1137,7 +1126,7 @@ async fn run_http_verb(
     .await;
     let result = match result {
         Ok((Ok(outcome), _)) => Ok(Ok(outcome)),
-        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, delegation, slot, error).await)),
         Err(join) => Err(join),
     };
     #[cfg(test)]
@@ -1200,7 +1189,7 @@ pub(crate) async fn invoke_http_function(
     body: Bytes,
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    credential: Credential,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -1214,7 +1203,7 @@ pub(crate) async fn invoke_http_function(
         principal,
         body,
         headers,
-        credential,
+        delegation,
         write_scope,
         None,
         None,
@@ -1239,13 +1228,13 @@ pub(crate) async fn invoke_http_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    credential: Credential,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    let (mut entry, mut principal, mut idem, mut credential) = (entry, principal, idem, credential);
+    let (mut entry, mut principal, mut idem, mut delegation) = (entry, principal, idem, delegation);
     let mut webhook = None;
     if let Some((decl, owner)) = verify_gate(state, route) {
         match webhook_pipeline(state, route, &decl, &owner, &entry, &principal, &body).await {
@@ -1254,7 +1243,7 @@ pub(crate) async fn invoke_http_action(
                 // idempotency entry; the replay guard is its only record.
                 entry = entry.with_account(run.account.clone()).with_verified();
                 principal = Principal::anonymous();
-                (idem, credential) = (None, Credential::Tested(None));
+                (idem, delegation) = (None, None);
                 webhook = Some(run);
             }
             Err(resp) => return *resp,
@@ -1275,7 +1264,7 @@ pub(crate) async fn invoke_http_action(
         principal,
         body,
         headers,
-        credential,
+        delegation,
         write_scope,
         claim,
         webhook,
@@ -1672,7 +1661,7 @@ pub(crate) async fn start_async(
     principal: Principal,
     body: Bytes,
     // ADR-0109: the request's delegation; its actor stamps the operation's writes (D6 a).
-    credential: Credential,
+    delegation: Option<Delegation>,
     // ADR-0187: the request's write scope; the operation keeps it for its whole run.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     idem: Option<String>,
@@ -1705,7 +1694,7 @@ pub(crate) async fn start_async(
         state: state.clone(),
         route: route.to_string(),
         principal,
-        actor: credential.actor(),
+        actor: actor_of(&delegation),
         write_scope,
         input: body.to_vec(),
         claim,
@@ -1779,7 +1768,7 @@ async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: Head
             )
         }
     };
-    match operations_as_read(&state, &principal, Credential::Tested(deleg), listed, "/operations").await {
+    match operations_as_read(&state, &principal, deleg, listed, "/operations").await {
         Ok((mine, member)) => operations_response(serde_json::json!({ "operations": mine }), member),
         Err(refusal) => refusal,
     }
@@ -1791,13 +1780,12 @@ async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: Head
 async fn operations_as_read(
     state: &Arc<AppState>,
     principal: &Principal,
-    credential: Credential,
+    delegation: Option<Delegation>,
     operations: Vec<(String, OperationView)>,
     instance: &str,
 ) -> Result<(Vec<serde_json::Value>, bool), Response> {
     let mut read: Vec<serde_json::Value> = operations.iter().map(|(id, op)| operation_json(id, op)).collect();
     // A read-only or path-scoped credential is refused whatever the verb, so it takes no permit.
-    let Credential::Tested(delegation) = credential else { return Ok((read, false)) };
     if crate::delegation::deny_change(&delegation, &axum::http::Method::PUT, instance).is_some() {
         return Ok((read, false));
     }
@@ -1858,11 +1846,11 @@ fn operations_response(body: serde_json::Value, member: bool) -> Response {
 async fn operation_response(
     state: &Arc<AppState>,
     principal: &Principal,
-    credential: Credential,
+    delegation: Option<Delegation>,
     id: &str,
     op: OperationView,
 ) -> Response {
-    match operations_as_read(state, principal, credential, vec![(id.to_string(), op)], id).await {
+    match operations_as_read(state, principal, delegation, vec![(id.to_string(), op)], id).await {
         Ok((mut read, member)) => operations_response(read.pop().unwrap_or_default(), member),
         Err(refusal) => refusal,
     }
@@ -1886,7 +1874,7 @@ async fn get_operation_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    read_operation(&state, &principal, Credential::Tested(deleg), &id).await
+    read_operation(&state, &principal, deleg, &id).await
 }
 
 /// The answer of `GET /operations/{id}` to an authenticated principal; the `/mcp` facet's
@@ -1894,7 +1882,7 @@ async fn get_operation_inner(
 pub(crate) async fn read_operation(
     state: &Arc<AppState>,
     principal: &Principal,
-    credential: Credential,
+    delegation: Option<Delegation>,
     id: &str,
 ) -> Response {
     // ADR-0092 D4: async operations have no per-object prefix to confine a
@@ -1907,7 +1895,7 @@ pub(crate) async fn read_operation(
         return not_found();
     }
     match state.shared.op_get(id, principal.label()) {
-        Some(op) => operation_response(state, principal, credential, id, op).await,
+        Some(op) => operation_response(state, principal, delegation, id, op).await,
         None => not_found(),
     }
 }
@@ -1948,7 +1936,7 @@ async fn cancel_operation_inner(
     // Only an operation that had already failed holds a failure, and this call changed nothing about it, so a
     // refusal for want of a read permit leaves nothing half done.
     match state.shared.op_cancel(&id, principal.label()) {
-        Some(op) => operation_response(&state, &principal, Credential::Tested(deleg), &id, op).await,
+        Some(op) => operation_response(&state, &principal, deleg, &id, op).await,
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
         None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }

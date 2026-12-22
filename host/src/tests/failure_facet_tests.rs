@@ -340,6 +340,34 @@ async fn a_caller_who_may_not_replace_the_code_reads_nothing_of_the_failure() {
     }
 }
 
+/// The MCP SDK prints each tool answer at `trace`. Mutant: let `no_mcp_payloads` pass an `rmcp` line (the
+/// black-box suite pins that the host's subscriber holds it).
+#[tokio::test]
+async fn the_sdk_lines_that_print_an_answer_are_dropped() {
+    if js_runner().is_none() {
+        return;
+    }
+    let st = mcp_on(state(Arc::new(MemStore::new())));
+    let alice = token(OWNER);
+    let route = format!("{}:run", ns());
+    deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
+    for filtered in [false, true] {
+        let logs = CaptureLayer::new();
+        let guard = if filtered {
+            let subscriber = tracing_subscriber::registry().with(crate::telemetry::no_mcp_payloads());
+            tracing::subscriber::set_default(subscriber.with(logs.clone()))
+        } else {
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()))
+        };
+        tracing::callsite::rebuild_interest_cache();
+        let r = action(&st, Some(&alice), &route).await;
+        drop(guard);
+        assert!(structured("owner", &r, true)["restact_failure"]["message"].is_string(), "{}", r.text);
+        // Unfiltered is the control: the SDK does print the answer.
+        assert_eq!(logs.all_text().contains(MARK), !filtered, "filtered={filtered}: {}", logs.all_text());
+    }
+}
+
 /// Mutant for the refused cells: give `get_operation` no delegation.
 #[tokio::test]
 async fn get_operation_answers_as_the_poll_does() {

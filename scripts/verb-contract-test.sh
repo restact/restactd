@@ -90,7 +90,8 @@ boot_same() {
 boot() { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"; boot_same "$@"; }
 # Each HS256 group gets the environment its checks need and no other: the attested-codes cells set the tick variable (and
 # read the host's environment back) so the guest is shown not to see it; the write-scope cells need MCP on and the caller shares lifted.
-ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
+# rmcp=trace asks for the MCP library's message dumps, which the host never writes (the fd cells read the log).
+ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_LOG='warn,restactd=info,restact.=info,rmcp=trace' RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
 WS_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off)
 start_att() { boot "${ATT_ENV[@]}" "$@"; }
 start_ws() { boot "${WS_ENV[@]}" "$@"; }
@@ -725,6 +726,8 @@ fd_matrix() {
   if fd_start "$p-ra:run" -H "$AH"; then
     fd_mcp_refused "[$p] mcp get_operation, alice whose verb composes bob's" "$AH" get_operation "{\"name\":\"$OP\"}"
   fi
+  grep -aq 'response message' "$LOG" && ok "[$p] mcp, control: the library's verbose lines are on" || bad "[$p] mcp, the log shows no library line, so it proves nothing"
+  grep -aqF "$FD_MARK" "$LOG" && bad "[$p] mcp, the runtime's text is in the host log" || ok "[$p] mcp, the runtime's text is not in the host log"
   # Replaced code: the operation that was described no longer is.
   if fd_start "$p-a:run" -H "$AH"; then
     case "$BODY" in *restact_failure*) ok "[$p] async, described before the code is replaced" ;; *) bad "[$p] async, wanted the member before the replacement: $BODY" ;; esac

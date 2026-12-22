@@ -465,7 +465,7 @@ async fn handle_act_inner(
                                         input,
                                         pre,
                                         collect_request_headers(&headers, &deleg),
-                                        invoke::Credential::Tested(deleg.clone()),
+                                        deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -479,7 +479,7 @@ async fn handle_act_inner(
                                         input,
                                         pre,
                                         collect_request_headers(&headers, &deleg),
-                                        invoke::Credential::Tested(deleg.clone()),
+                                        deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -503,7 +503,7 @@ async fn handle_act_inner(
                                         idem,
                                         body,
                                         collect_request_headers(&headers, &deleg),
-                                        invoke::Credential::Tested(deleg.clone()),
+                                        deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -516,7 +516,7 @@ async fn handle_act_inner(
                                         idem,
                                         body,
                                         collect_request_headers(&headers, &deleg),
-                                        invoke::Credential::Tested(deleg.clone()),
+                                        deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -833,7 +833,7 @@ async fn handle_act_inner(
                         input,
                         pre,
                         collect_request_headers(&headers, &deleg),
-                        invoke::Credential::Tested(deleg.clone()),
+                        deleg.clone(),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                     )
@@ -847,7 +847,7 @@ async fn handle_act_inner(
                         input,
                         pre,
                         collect_request_headers(&headers, &deleg),
-                        invoke::Credential::Tested(deleg.clone()),
+                        deleg.clone(),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                     )
@@ -885,7 +885,7 @@ async fn handle_act_inner(
                         idem,
                         body,
                         collect_request_headers(&headers, &deleg),
-                        invoke::Credential::Tested(deleg.clone()),
+                        deleg.clone(),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                     )
@@ -911,16 +911,8 @@ async fn handle_act_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp = start_async(
-                        &state,
-                        &route,
-                        principal,
-                        body,
-                        invoke::Credential::Tested(deleg.clone()),
-                        write_scope.clone(),
-                        idem,
-                    )
-                    .await;
+                    let resp =
+                        start_async(&state, &route, principal, body, deleg.clone(), write_scope.clone(), idem).await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -932,7 +924,7 @@ async fn handle_act_inner(
                     idem,
                     body,
                     collect_request_headers(&headers, &deleg),
-                    invoke::Credential::Tested(deleg.clone()),
+                    deleg.clone(),
                     write_scope.clone(),
                     deadline.map(|d| d.0),
                 )
