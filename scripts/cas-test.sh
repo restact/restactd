@@ -1020,6 +1020,43 @@ nested_anchor_suite() {
   code "[$m] outer owner alice clears the nested anchor's policy" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":null}' "$B/act/pinest/agent"
 }
 
+# A verb writes below an anchor and stays running until the gate opens (restactd#2262).
+# The loop is bounded so a gate that never opens ends the call.
+JS_HELD='function invoke(i){ obj.setAt("stw/a/kid","k","v");
+  for (var n=0; n<5000000; n++) { if (obj.getAt("stwgate","open") === "yes") return "released"; }
+  return "gate-never-opened"; }'
+
+# The delete walk must see an object that a live worker created, not only what the parent has indexed.
+live_create_delete_suite() {
+  local m="$1" AH pid out st n del
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  need_js "[$m] delete sees a live verb's creation" || return 0
+  say "[$m] an anchor's delete sees an object a still-running verb created (restactd#2262)"
+  code "[$m] alice creates marked anchor stw" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/stw"
+  code "[$m] alice creates the gate" 201 -X PUT "${AH[@]}" -H "$JA" -d '{"open":"no"}' "$B/act/stwgate"
+  code "[$m] deploy stwrun:held" 201 "${AH[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_HELD" "$B/act/modules?verb=stwrun:held&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  code "[$m] a listing under the anchor before the creation" 200 "${AH[@]}" "$B/act?prefix=stw/"
+  out="$RUN_DIR/cas-held.$$"
+  curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data go "$B/act/stwrun:held" >"$out" & pid=$!
+  st=
+  for n in $(seq 1 200); do
+    st="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" "$B/act/stw/a/kid")"
+    [ "$st" = 200 ] && break
+    sleep 0.05
+  done
+  [ "$st" = 200 ] && kill -0 "$pid" 2>/dev/null \
+    && ok "[$m] the verb's object is stored and the verb is still running" \
+    || bad "[$m] the verb was not held after its write (child HTTP $st, response: $(cat "$out"))"
+  del="$(curl -gs -w '\n%{http_code}' -X DELETE "${AH[@]}" "$B/act/stw")"
+  case "$del" in *'"restact_code":"governing-anchor"'*$'\n'409) ok "[$m] DELETE of the anchor → 409 governing-anchor";; *) bad "[$m] DELETE of the anchor wanted 409 governing-anchor, got '$del'";; esac
+  code "[$m] anonymous cannot read the verb's object" 404 "$B/act/stw/a/kid"
+  # The anchor may be gone on a host with the defect; the gate is outside it, so the verb still ends.
+  code "[$m] alice opens the gate" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"open":"yes"}' "$B/act/stwgate"
+  wait "$pid"
+  case "$(cat "$out")" in *released*$'\n'200) ok "[$m] the held verb finished";; *) bad "[$m] the held verb did not finish cleanly: $(cat "$out")";; esac
+  rm -f "$out"
+}
+
 JS_HEAD='function R(f){ try { f(); return {code:"none",msg:""}; } catch(e) { var m=String(e&&e.message), p=m.split("\u0001");
   return {code: p[2]||"untagged", msg: p.length>3 ? p.slice(3).join(" ") : m}; } }'
 JS_SCRUB_PROBE="$JS_HEAD"'
@@ -1448,6 +1485,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
     policy_inheritance_suite "in-process"
     nested_anchor_suite "in-process"
     access_facet_suite "inproc"
+    live_create_delete_suite "in-process"
     # governed creation off (inheritance on, gate off)
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
@@ -1455,6 +1493,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
+    live_create_delete_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
     access_facet_suite "isolation"
   fi
