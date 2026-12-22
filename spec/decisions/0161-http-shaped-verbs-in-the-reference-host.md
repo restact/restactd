@@ -246,6 +246,8 @@ Several of the draft's rules meet the engine as it stands:
     host's own refusal (an oversized `get-bytes`): the host cannot tell them apart without a runner change,
     the call tree did hit a limit, and the label grants and discloses nothing. The runners refuse a script's
     hand-built tag for either code. The same codes from a compiled or native frame are the verb's own error.
+    No other passed-on error wins: a child's `trap` is a returned error to the parent, and still loses to a
+    refused setter.
   - *(Amended 2026-11-24, [ADR-0184](0184-filesystem-batch-rolls-back-on-error.md).)* The frame's write set
     lands whole on every store: the filesystem store rolls a batch back on any error it returns, so only a
     crash mid-commit, or a rollback that itself fails, can leave part of it.

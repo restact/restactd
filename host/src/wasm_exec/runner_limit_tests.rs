@@ -219,6 +219,60 @@ fn a_script_parent_passing_on_a_childs_limit_is_counted_as_that_limit() {
     }
 }
 
+/// A compiled verb that composes `child` and returns what it answered, an error included, unchanged.
+fn compiled_passing_on(child: &str) -> Vec<u8> {
+    let len = child.len();
+    wat::parse_str(format!(
+        r#"(component
+  (import "rest-act:plugin/compose@0.1.0" (instance $c
+    (type $e0 (record (field "code" string) (field "message" string)))
+    (export "invocation-error" (type $e (eq $e0)))
+    (export "invoke" (func (param "verb" string) (param "input" (list u8)) (result (result (list u8) (error $e)))))))
+  (core module $mem
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $p i32)
+      (local.set $p (global.get $bump))
+      (global.set $bump (i32.add (global.get $bump) (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+      (local.get $p)))
+  (core instance $mi (instantiate $mem))
+  (alias export $c "invoke" (func $inv))
+  (core func $inv_l (canon lower (func $inv) (memory (core memory $mi "memory")) (realloc (core func $mi "realloc"))))
+  (core instance $ci (export "invoke" (func $inv_l)))
+  (core module $m
+    (import "m" "memory" (memory 1))
+    (import "c" "invoke" (func $invoke (param i32 i32 i32 i32 i32)))
+    (data (i32.const 128) "{child}")
+    (func (export "invoke") (param i32 i32) (result i32)
+      (call $invoke (i32.const 128) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 96))
+      (i32.const 96)))
+  (core instance $i (instantiate $m (with "m" (instance $mi)) (with "c" (instance $ci))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $mi "memory")) (realloc (core func $mi "realloc")))))"#
+    ))
+    .expect("fixture is valid WAT")
+}
+
+// Catches: not attesting a script frame's limit, so a parent passing it on reads as a forgery. A deployed child
+// cannot trip the runner's tick cap, so `cpu-budget` is pinned at the gate (`frame_boundary_tests`).
+#[test]
+fn a_compiled_parent_passing_on_a_script_childs_memory_limit_keeps_it() {
+    for be in BACKENDS {
+        let Some((exec, _dir)) = rig(be) else { return };
+        let child = format!("function invoke(i){{ {HEAP} }}");
+        deploy_js(&exec, "rlq:kid", VerbKind::Function, false, &[], &child);
+        let mut o = opts(VerbKind::Action, false, &["rlq:kid"]);
+        o.source_media_type = "application/wasm".to_string();
+        exec.deploy("rlq:run", &compiled_passing_on("rlq:kid"), o).expect("deploy the component");
+        let r = run(&exec, "rlq:run", false);
+        assert_eq!(r.code(), (507, "memory-limit"), "[{be:?}] {:?}", r.served);
+    }
+}
+
 // ---- a runner's cpu-budget ----------------------------------------------------------------------------
 
 /// The tick cap sits above the host's fuel ceiling, so only an embedder's `RESTACT_JS_MAX_TICKS` trips it, and

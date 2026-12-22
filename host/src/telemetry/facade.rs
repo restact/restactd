@@ -1992,6 +1992,8 @@ mod tests {
             ("OutOfMemory", || InvokeError::OutOfMemory),
             ("OutOfFuel", || InvokeError::OutOfFuel),
             ("BudgetExhausted", || InvokeError::BudgetExhausted),
+            ("ScriptLimit::Cpu", || InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, detail: "x".into() }),
+            ("ScriptLimit::Memory", || InvokeError::ScriptLimit { limit: ScriptLimit::Memory, detail: "x".into() }),
             ("Unauthorized", || InvokeError::Unauthorized),
             ("Forbidden", || InvokeError::Forbidden("x".into())),
             ("PreconditionFailed", || InvokeError::PreconditionFailed("x".into())),

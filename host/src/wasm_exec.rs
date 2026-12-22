@@ -5206,10 +5206,10 @@ fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal:
     }
 }
 
-/// The limit a script frame's result names, if any. Ask it before treating such a frame's error as the verb's own.
-fn script_limit(r: &std::result::Result<Vec<u8>, InvokeError>) -> Option<ScriptLimit> {
+/// The limit a script frame's result names, if any. A compiled or native frame's code is its own, never a limit.
+fn script_limit(is_script: bool, r: &std::result::Result<Vec<u8>, InvokeError>) -> Option<ScriptLimit> {
     match r {
-        Err(InvokeError::Guest { code, .. }) => ScriptLimit::of_code(code),
+        Err(InvokeError::Guest { code, .. }) if is_script => ScriptLimit::of_code(code),
         _ => None,
     }
 }
@@ -5415,7 +5415,7 @@ fn frame_outcome(
     children: &mut ChildFailures,
     script: Option<Language>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let limit = script.and(script_limit(&r));
+    let limit = script_limit(script.is_some(), &r);
     match r {
         Err(InvokeError::Guest { code, message }) => Err(match (children.passed_on(&code, &message), script) {
             (Some(child), _) => InvokeError::VerbFailed(child),
@@ -5645,7 +5645,7 @@ fn instantiate_and_call(
     let r = settle_at_wall(r, &store.data().wall);
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9). A script frame's
     // limit is still a code here: `frame_outcome` types it afterwards.
-    let limited = store.data().script_heap.is_some() && script_limit(&r).is_some();
+    let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
@@ -9266,10 +9266,16 @@ mod frame_boundary_tests {
         assert!(b.lock_safe().attested_detail("timeout", "").is_none());
 
         // Script runner-minted codes are attested when recorded, forged otherwise.
-        for code in ["cpu-budget", "invalid-verb-response"] {
-            let guest = || Err(InvokeError::Guest { code: code.to_string(), message: "m".into() });
+        let plain = |code: &str| InvokeError::Guest { code: code.to_string(), message: "m".into() };
+        let limit = |limit| InvokeError::ScriptLimit { limit, detail: "m".into() };
+        for (code, minted) in [
+            ("cpu-budget", limit(ScriptLimit::Cpu)),
+            ("memory-limit", limit(ScriptLimit::Memory)),
+            ("invalid-verb-response", plain("invalid-verb-response")),
+        ] {
+            let guest = || Err(plain(code));
             let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
-            record_runner_refusal(&guest(), &refusal);
+            record_runner_refusal(&Err(minted), &refusal);
             let out = gate_guest_codes(guest(), &refusal);
             assert_eq!(code_of(&out.expect_err("err")), code, "{code}: runner-minted keeps code");
             let bare = Arc::new(Mutex::new(TreeRefusals::default()));

@@ -52,8 +52,9 @@ function handle(input) {
 Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 Any other key (e.g. `statusCode`, or a JS symbol key), a refused status or header, or an undeclared content type is
-`500 invalid-verb-response` (the detail names the rule, never your value), unless the call then traps or runs
-out of CPU or memory, which answers as that does. A function may answer
+`500 invalid-verb-response` (the detail names the rule, never your value), unless the call then traps, runs
+out of CPU or memory, or does not catch a `cpu-budget` or `memory-limit` error, which answers as that does.
+A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
 discards the verb's writes, hooks and events; the body is still sent. `request.header` reads only the names
