@@ -263,17 +263,17 @@ An undeclared call is refused with `403` and `restact_code: not-declared`. [Comp
 
 ## Handle errors
 
-A thrown error becomes a `422` with `restact_code: script-error`, and the error text, including the line in your script, goes into `detail`:
+An error your script does not catch becomes a `422` with `restact_code: script-error`. `detail` is the same sentence for every caller. The error text and the line and column in your script are in `restact_failure`, which you get because you may replace the verb's code:
 
 ```js
 function invoke(i) { throw new Error("nope: " + i); }
 ```
 
 ```json
-{"detail":"Error: nope: x\n    at invoke (eval_script:1:49)\n","restact_code":"script-error","restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"column":49,"line":1,"message":"Error: nope: x","source":{"name":"js:boom"},"stackFrames":[{"column":49,"line":1,"name":"invoke","source":{"name":"js:boom"}}]},"restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
-Callers see that text, so keep secrets out of error messages.
+Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. The host's log records the text too, so keep secrets out of error messages.
 
 A failure inside a host capability (a denied write, a failed `setAtIf`, an undeclared `compose`) is also a catchable exception, but it has no `.code` property. The code travels inside the message, between SOH characters (`\u0001`). Use this helper to read it, and rethrow what you do not handle:
 

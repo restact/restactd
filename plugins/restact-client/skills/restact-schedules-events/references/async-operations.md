@@ -18,6 +18,11 @@ curl -gsS "$BASE/operations/$ID"
 | List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered), always complete; `503` `unavailable` if the store is down, or while the retention prune holds an at-cap owner's old rows (until it commits; after a failed prune, until the next accepted create or prune tick); retry |
 | Cancel | `DELETE /operations/{id}` | best-effort; a cancelled op is `done` with `error.restact_code` `cancelled` (`status` 200) |
 
+A failed operation's `error` can also carry `restact_failure` (the runtime's message and position).
+Each poll, list and cancel decides again from the reading credential: it needs one that may replace
+the failed verb's code. A read that could carry it can get `503` `unavailable` + `Retry-After: 1`
+when the node's blocking-read limit is full.
+
 **Owner-scoped**: another tenant's operations are invisible — `404` on the item
 route, absent from the listing. Poll with the SAME identity that made the
 original request. With auth configured an anonymous caller has no operations:

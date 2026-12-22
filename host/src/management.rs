@@ -2028,6 +2028,11 @@ pub(crate) fn may_replace_code(
     {
         return false;
     }
+    // A node that never loaded the verb reads it from the store, as a write there would.
+    let unloaded = state.coordinator.spans_nodes() && state.exec.verb_registration_at(route).is_none();
+    if unloaded && state.exec.refresh_definitions(route).is_err() {
+        return false;
+    }
     let admitted = || {
         let Some(policy) = state.exec.verb_policy(route) else { return false };
         // Lent authority read what its owner may read, which a `write` grant does not give (ADR-0196).
@@ -2046,7 +2051,7 @@ pub(crate) fn may_replace_code(
         return false;
     }
     // Another node may have narrowed the policy; only an admitted caller costs that read.
-    if state.coordinator.spans_nodes() && (state.exec.refresh_definitions(route).is_err() || !admitted()) {
+    if state.coordinator.spans_nodes() && !unloaded && (state.exec.refresh_definitions(route).is_err() || !admitted()) {
         return false;
     }
     // Replaced code may have another writer.
