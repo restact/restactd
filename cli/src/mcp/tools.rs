@@ -2958,6 +2958,16 @@ mod tests {
         );
     }
 
+    /// The one retry a `409` allows is the host's in-flight answer, so the guidance for a keyed retry names it.
+    #[test]
+    fn idempotency_key_guidance_names_the_retryable_409() {
+        let doc = doc_with_routes(&[]);
+        let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let t = tool_input(find_tool(&open, INVOKE_VERB_TOOL_NAME));
+        let d = t["properties"]["idempotency_key"]["description"].as_str().unwrap();
+        assert!(d.contains("request-in-flight") && d.contains("Retry-After"), "{d}");
+    }
+
     #[test]
     fn templated_route_detection_and_schema_merging() {
         for (route, want) in [
