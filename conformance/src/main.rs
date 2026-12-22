@@ -4001,7 +4001,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 var q = function(o){ o.prefix = p; o.limit = 50; return obj.query(o).objects; };
                 return JSON.stringify({ all: q({orderBy:"k"}), old: q({predicate:{key:"k",value:"old"}}),
                     fresh: q({predicate:{key:"k",value:"new"}}), get: obj.get("k"),
-                    at: obj.path() ? obj.getAt(obj.path(), "k") : null }); }"#;
+                    at: typeof obj.path === "function" ? obj.getAt(obj.path(), "k") : null }); }"#;
             dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
             let input = serde_json::json!({"prefix": format!("{base}/")}).to_string();
             let j = [("content-type", "application/json")];
