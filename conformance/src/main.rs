@@ -4171,6 +4171,122 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // `query` reads committed state while `get` sees the invocation's buffered write (draft §What a read
+    // sees). A write to the bound object is buffered at every consistency level, so no level is gated on; the
+    // checks assume a PUT is visible to the next request.
+    if gate(r, "OPT/OBJQUERY-COMMITTED-01", "object-data-access")
+        && js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-COMMITTED-01", "verb-object-query")
+    {
+        let coupled = advertised_binding(&disc.body) == "strict";
+        let self_path = disc.body.contains("\"object-self-path\"");
+        r.run("OPT/OBJQUERY-COMMITTED-01", Optional("verb-object-query"), |c| {
+            let base = format!("confcommitq{}", run_uid());
+            let src = br#"function invoke(i){ var p = JSON.parse(i).prefix; obj.set("k","new");
+                var q = function(o){ o.prefix = p; o.limit = 50; return obj.query(o).objects; };
+                return JSON.stringify({ all: q({orderBy:"k"}), old: q({predicate:{key:"k",value:"old"}}),
+                    fresh: q({predicate:{key:"k",value:"new"}}), get: obj.get("k"),
+                    at: typeof obj.path === "function" ? obj.getAt(obj.path(), "k") : null }); }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
+            let input = serde_json::json!({"prefix": format!("{base}/")}).to_string();
+            let j = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/1"), &j, Some(br#"{"k":"old"}"#))?)?;
+            let read = |body: &str| -> Result<serde_json::Value, String> {
+                serde_json::from_str(body).map_err(|e| format!("{e}: {}", truncate(body)))
+            };
+            let row = |page: &serde_json::Value, path: &str| -> Option<serde_json::Value> {
+                page.as_array()?.iter().find(|o| o["path"] == path).cloned()
+            };
+            let committed = |id: &str| -> Result<(), String> {
+                let got = c.send("GET", &format!("/act/{base}/{id}"), &[], None)?;
+                status(&got, 200)?;
+                match read(&got.body)?["k"] == "new" {
+                    true => Ok(()),
+                    false => Err(format!("control: the write to {id} must commit: {}", truncate(&got.body))),
+                }
+            };
+
+            let got = c.send("POST", &format!("/act/{base}/1:w"), &[], Some(input.as_bytes()))?;
+            status(&got, 200)?;
+            let v = read(&got.body)?;
+            let own = format!("{base}/1");
+            if v["get"] != "new" {
+                return Err(format!("obj.get must see the buffered write: {}", truncate(&got.body)));
+            }
+            if self_path && v["at"] != "new" {
+                return Err(format!(
+                    "obj.getAt of the bound path must see the buffered write: {}",
+                    truncate(&got.body)
+                ));
+            }
+            for page in ["all", "old"] {
+                let r = row(&v[page], &own)
+                    .ok_or_else(|| format!("`{page}` must hold the committed row: {}", truncate(&got.body)))?;
+                if r["properties"]["k"] != "old" {
+                    return Err(format!("`{page}` must carry the committed value: {}", truncate(&got.body)));
+                }
+            }
+            if row(&v["all"], &own).is_some_and(|r| r["orderValue"] != "old") {
+                return Err(format!("the row must order on the committed value: {}", truncate(&got.body)));
+            }
+            if row(&v["fresh"], &own).is_some() {
+                return Err(format!("a predicate on the buffered value must not match: {}", truncate(&got.body)));
+            }
+            committed("1")?;
+
+            // A create: the object holds nothing committed, so it has no row.
+            let got = c.send("POST", &format!("/act/{base}/2:w"), &[], Some(input.as_bytes()))?;
+            if coupled && got.status == 404 {
+                return Ok(Note(
+                    "create not checked: the coupled server refused a verb on an absent object".to_string(),
+                ));
+            }
+            status(&got, 200)?;
+            let v = read(&got.body)?;
+            let absent = format!("{base}/2");
+            if v["get"] != "new" {
+                return Err(format!("obj.get must see the buffered create: {}", truncate(&got.body)));
+            }
+            // The other object committed `new` above, so `fresh` holds its row and not this one's.
+            if row(&v["fresh"], &own).is_none() {
+                return Err(format!("control: a committed row must match its predicate: {}", truncate(&got.body)));
+            }
+            if ["all", "old", "fresh"].iter().any(|p| row(&v[*p], &absent).is_some()) {
+                return Err(format!("an object the write would create must have no row: {}", truncate(&got.body)));
+            }
+            committed("2")?;
+            Ok(Note("checked an existing object and a create".to_string()))
+        });
+    }
+
+    // `shape` and `shapeAt` read committed state (draft §What a read sees). `getBytes` after `setBytes`
+    // is not checked here: no scripting tier binds `set-bytes` and no fixture does both in one invocation.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJSHAPE-COMMITTED-01", "object-data-access") {
+        r.run("OPT/OBJSHAPE-COMMITTED-01", Optional("object-data-access"), |c| {
+            let base = format!("confcommits{}", run_uid());
+            let src = br#"function invoke(i){ var p = JSON.parse(i).path; obj.set("fresh","v");
+                return JSON.stringify({ own: obj.shape().properties, at: obj.shapeAt(p).properties, get: obj.get("fresh") }); }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
+            let path = format!("{base}/1");
+            let j = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{path}"), &j, Some(br#"{"kept":"1"}"#))?)?;
+            let input = serde_json::json!({ "path": path }).to_string();
+            let got = c.send("POST", &format!("/act/{path}:w"), &[], Some(input.as_bytes()))?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+            if v["get"] != "v" {
+                return Err(format!("obj.get must see the buffered write: {}", truncate(&got.body)));
+            }
+            for k in ["own", "at"] {
+                let names = v[k].as_array().ok_or_else(|| format!("`{k}` must list properties: {}", truncate(&got.body)))?;
+                if !names.iter().any(|n| n == "kept") || names.iter().any(|n| n == "fresh") {
+                    return Err(format!("`{k}` must list committed properties only: {}", truncate(&got.body)));
+                }
+            }
+            let after = c.send("GET", &format!("/act/{path}"), &[], None)?;
+            status(&after, 200).and_then(|_| contains(&after.body, "fresh"))
+        });
+    }
+
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
     if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "object-remove") {

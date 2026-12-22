@@ -104,6 +104,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A Python verb whose only entry point is a top-level `async def invoke` or `async def handle` is refused at upload with `422` `invalid-source`, and an entry point that returns a coroutine fails the call with `script-error`.
 - The host drops a guest log line already over `RESTACT_GUEST_LOG_MAX_BYTES` before escaping it.
 - With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
+- Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
 
 ### Compatibility
 
