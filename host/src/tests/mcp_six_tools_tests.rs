@@ -1,6 +1,6 @@
 //! The facet's six tools: the listing and its annotations, the two call tools and their wrong-kind
-//! refusal, the server-provided \`seal\` verb staying off the facet, and \`get_operation\`.
-//! Every cell drives \`POST /mcp\` through the real router.
+//! refusal, the server-provided `seal` verb staying off the facet, and `get_operation`.
+//! Every cell drives `POST /mcp` through the real router.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +49,7 @@ fn counting(c: &Arc<AtomicUsize>) -> NativeHandler {
 struct Host {
     st: Arc<AppState>,
     runs: Runs,
-    /// Releases \`op:slow\`.
+    /// Releases `op:slow`.
     release: std::sync::mpsc::Sender<()>,
 }
 
@@ -142,7 +142,7 @@ async fn request(
     (parts.status, parts.headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// One \`tools/call\`: the whole JSON-RPC answer.
+/// One `tools/call`: the whole JSON-RPC answer.
 async fn tool_with(st: &Arc<AppState>, tok: Option<&str>, fields: &[(&str, &str)], name: &str, args: Value) -> Value {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
     let (status, _, v) = request(st, "POST", "/mcp", tok, fields, Some(body)).await;
@@ -183,7 +183,7 @@ async fn the_tool_list_is_exactly_the_six_tools_in_order() {
     assert_eq!(names, SIX);
 }
 
-/// \`invoke_verb\` has no alias: it is answered as any unknown tool and runs nothing.
+/// `invoke_verb` has no alias: it is answered as any unknown tool and runs nothing.
 #[tokio::test]
 async fn invoke_verb_is_an_unknown_tool_and_runs_nothing() {
     let h = host(false, false);
@@ -265,7 +265,7 @@ async fn a_call_tool_of_the_wrong_kind_is_405_naming_the_other_tool_and_runs_not
     assert_eq!((total(&h.runs.function), total(&h.runs.action)), (1, 1));
 }
 
-/// The kind is checked before policy: a caller the verb refuses still gets \`405\`, not \`401\`/\`403\`.
+/// The kind is checked before policy: a caller the verb refuses still gets `405`, not `401`/`403`.
 #[tokio::test]
 async fn a_wrong_kind_call_is_refused_before_the_verbs_policy() {
     let h = host(true, false);
@@ -305,7 +305,7 @@ async fn call_function_takes_a_write_scope() {
     assert_eq!(fields.get(crate::write_scope::FIELD).and_then(|f| f.to_str().ok()), Some("none"), "echoed");
 }
 
-/// The facet does not pass \`Prefer\` on, so no facet call starts an operation.
+/// The facet does not pass `Prefer` on, so no facet call starts an operation.
 #[tokio::test]
 async fn call_action_with_prefer_respond_async_answers_the_result_and_starts_no_operation() {
     let h = host(false, false);
@@ -338,12 +338,12 @@ async fn seal_on_the_secrets_mount_is_not_listed() {
     let h = host(false, true);
     let routes = listed_routes(&h.st).await;
     assert!(!routes.iter().any(|r| r == "ws/{id}/secrets/{id}:seal"), "seal is hidden: {routes:?}");
-    // Controls: another verb on the mount, and \`seal\` off the mount.
+    // Controls: another verb on the mount, and `seal` off the mount.
     assert!(routes.iter().any(|r| r == "ws/{id}/secrets/{id}:peek"), "{routes:?}");
     assert!(routes.iter().any(|r| r == "ws/{id}/notes/{id}:seal"), "{routes:?}");
 }
 
-/// Refused \`403\` through either tool, before the wrong-kind check, and the verb never runs.
+/// Refused `403` through either tool, before the wrong-kind check, and the verb never runs.
 #[tokio::test]
 async fn seal_on_the_secrets_mount_is_forbidden_through_either_call_tool() {
     let h = host(false, true);
@@ -367,9 +367,12 @@ async fn seal_off_the_mount_and_other_verbs_on_it_run_as_usual() {
     ok(&tool(&h.st, None, "call_action", json!({"route": "ws/a/notes/k:seal"})).await, "off mount");
     assert_eq!(total(&h.runs.off_mount), 1);
     ok(&tool(&h.st, None, "call_function", json!({"route": "ws/a/secrets/k:peek"})).await, "peek on mount");
-    // An unresolved \`seal\` on the mount keeps the absent-verb answer.
-    let v = tool(&h.st, None, "call_action", json!({"route": "ws/a/secrets/k/none/deeper:seal"})).await;
-    assert_eq!(v["result"]["structuredContent"]["status"], 404, "{v}");
+    // The mount is one depth: below it, `seal` is an ordinary invocation.
+    ok(&tool(&h.st, None, "call_action", json!({"route": "ws/a/secrets/k/deeper:seal"})).await, "below the mount");
+    assert_eq!(total(&h.runs.seal_action), 1);
+    // A `seal` that resolves to nothing keeps the absent-verb answer.
+    let v = tool(&h.st, None, "call_action", json!({"route": "ws/a:seal"})).await;
+    problem(&v, 404, "verb-not-deployed", "unresolved seal");
 }
 
 #[tokio::test]
@@ -383,7 +386,7 @@ async fn without_a_secrets_mount_seal_is_an_ordinary_verb() {
 
 // ---- get_operation ---------------------------------------------------------------------------
 
-/// Start \`route\` over HTTP with \`respond-async\`; the operation's \`operations/<id>\` name.
+/// Start `route` over HTTP with `respond-async`; the operation's `operations/<id>` name.
 async fn start(st: &Arc<AppState>, tok: Option<&str>, route: &str) -> String {
     let uri = format!("/act/{route}");
     let (s, _, v) = request(st, "POST", &uri, tok, &[("prefer", "respond-async")], Some(json!({}))).await;
@@ -391,7 +394,7 @@ async fn start(st: &Arc<AppState>, tok: Option<&str>, route: &str) -> String {
     v["name"].as_str().unwrap_or_else(|| panic!("no name: {v}")).to_string()
 }
 
-/// \`GET /operations/<id>\` of \`name\` by the same caller.
+/// `GET /operations/<id>` of `name` by the same caller.
 async fn poll(st: &Arc<AppState>, tok: Option<&str>, name: &str) -> (StatusCode, Value) {
     let (s, _, v) = request(st, "GET", &format!("/{name}"), tok, &[], None).await;
     (s, v)
