@@ -379,3 +379,14 @@ fn a_truncated_or_broken_text_never_fails_the_call() {
     // A stub that reads nothing would satisfy the bounds above.
     assert!(!parse_javascript("Error: x").message.is_empty());
 }
+
+/// The message is looked for only so far into a traceback: past that, the last line stands for it.
+#[test]
+fn a_python_message_beyond_the_walk_bound_is_read_from_the_last_line_alone() {
+    let mut text = String::from("Traceback (most recent call last):\n");
+    while text.len() <= 70 * 1024 {
+        text.push_str("  File \"verb\", line 1, in f\n    f()\n");
+    }
+    text.push_str("ValueError: first\nsecond");
+    assert_eq!(parse_python(&text, 10).message, "second");
+}

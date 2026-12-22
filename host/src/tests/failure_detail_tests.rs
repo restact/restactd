@@ -1,5 +1,6 @@
 //! What a failed verb tells a caller who is not shown the runtime's text (ADR-0214): a fixed
-//! sentence, the same whatever the verb held. No caller is shown `restact_failure` here.
+//! sentence, the same whatever the verb held. No caller here may replace the code that failed, so
+//! none is shown `restact_failure`; `failure_authority_tests` holds those who may.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
@@ -22,11 +23,11 @@ use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
 /// Every marker starts with this; the wasm fixtures spell it with underscores (a function name).
-const MARK: &str = "leak-7f3a";
-const WASM_MARK: &str = "leak_7f3a";
+pub(super) const MARK: &str = "leak-7f3a";
+pub(super) const WASM_MARK: &str = "leak_7f3a";
 
 #[derive(Clone, Copy, Debug)]
-enum Failing {
+pub(super) enum Failing {
     Js,
     Py,
     Trap,
@@ -35,7 +36,7 @@ enum Failing {
 }
 
 impl Failing {
-    fn status_and_code(self) -> (StatusCode, &'static str) {
+    pub(super) fn status_and_code(self) -> (StatusCode, &'static str) {
         match self {
             Failing::Js | Failing::Py => (StatusCode::UNPROCESSABLE_ENTITY, "script-error"),
             Failing::Trap | Failing::OtherTrap => (StatusCode::INTERNAL_SERVER_ERROR, "trap"),
@@ -43,7 +44,7 @@ impl Failing {
     }
 
     /// What the second verb of a byte comparison fails with.
-    fn other(self) -> Failing {
+    pub(super) fn other(self) -> Failing {
         match self {
             Failing::Trap => Failing::OtherTrap,
             how => how,
@@ -51,11 +52,11 @@ impl Failing {
     }
 }
 
-fn manifest(rel: &str) -> PathBuf {
+pub(super) fn manifest(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
-fn js_runner() -> Option<String> {
+pub(super) fn js_runner() -> Option<String> {
     let p = manifest("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if !p.exists() {
         missing(Artifact::Js, "js_runner.wasm");
@@ -64,7 +65,7 @@ fn js_runner() -> Option<String> {
     Some(p.to_string_lossy().into_owned())
 }
 
-fn example(name: &str, file: &str) -> Option<Vec<u8>> {
+pub(super) fn example(name: &str, file: &str) -> Option<Vec<u8>> {
     match std::fs::read(manifest(&format!("../examples/{name}/target/wasm32-wasip1/release/{file}.wasm"))) {
         Ok(b) => Some(b),
         Err(_) => {
@@ -75,7 +76,7 @@ fn example(name: &str, file: &str) -> Option<Vec<u8>> {
 }
 
 /// A component whose `invoke` runs `body`, which traps. The function is named after `marker`.
-fn trapping_wasm(marker: &str, body: &str) -> Vec<u8> {
+pub(super) fn trapping_wasm(marker: &str, body: &str) -> Vec<u8> {
     let wat = crate::tests::link_at_deploy_tests::INVOKE_EXPORT
         .replace(
             r#"(param i32 i32 i32 i32) (result i32) i32.const 0)"#,
@@ -89,10 +90,14 @@ fn trapping_wasm(marker: &str, body: &str) -> Vec<u8> {
 }
 
 /// A state with authentication on. `natives` run before the executor is shared.
-fn state_with(store: Arc<dyn Store>, natives: impl FnOnce(&WasmtimeExecutor)) -> Arc<AppState> {
+pub(super) fn state_with(store: Arc<dyn Store>, natives: impl FnOnce(&WasmtimeExecutor)) -> Arc<AppState> {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     natives(&exec);
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    finish_state(Arc::new(exec), store)
+}
+
+fn finish_state(exec: Arc<dyn crate::executors::Executor>, store: Arc<dyn Store>) -> Arc<AppState> {
+    let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     let st = Arc::new(st);
@@ -108,15 +113,45 @@ fn state_with(store: Arc<dyn Store>, natives: impl FnOnce(&WasmtimeExecutor)) ->
     st
 }
 
-fn state(store: Arc<dyn Store>) -> Arc<AppState> {
+pub(super) fn state(store: Arc<dyn Store>) -> Arc<AppState> {
     state_with(store, |_| {})
 }
 
-fn ns() -> String {
+/// The same state over an isolating executor, with its data directory; `None` without the host binary.
+pub(super) fn isolated_state() -> Option<(Arc<AppState>, tempfile::TempDir)> {
+    let Some(host) = crate::tests::delegation_stamp_tests::host_binary() else {
+        assert_ne!(std::env::var("RESTACT_REQUIRE_JS").as_deref(), Ok("1"), "the restactd binary is required");
+        return None;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+    let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+        .expect("process executor");
+    pe.set_confinement(None);
+    pe.with_test_compile_child();
+    pe.set_exe(host);
+    Some((finish_state(Arc::new(pe), store), dir))
+}
+
+/// The third member keeps the store's directory alive.
+pub(super) fn worlds() -> Vec<(String, Arc<AppState>, Box<dyn std::any::Any>)> {
+    let mut all: Vec<(String, Arc<AppState>, Box<dyn std::any::Any>)> = Vec::new();
+    for b in backends() {
+        all.push((b.name.to_string(), state(b.store.clone()), Box::new(b)));
+    }
+    if let Some((st, dir)) = isolated_state() {
+        all.push(("isolated".to_string(), st, Box::new(dir)));
+    }
+    all
+}
+
+pub(super) fn ns() -> String {
     uniq("fd").replace('-', "")
 }
 
-async fn deploy(st: &Arc<AppState>, who: &str, route: &str, media: &str, extra: &str, body: Vec<u8>) {
+pub(super) async fn deploy(st: &Arc<AppState>, who: &str, route: &str, media: &str, extra: &str, body: Vec<u8>) {
     let lang = if media == "application/wasm" { String::new() } else { format!("&lang={media}") };
     let uri = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms=30000{lang}{extra}");
     let req = Request::builder()
@@ -132,12 +167,12 @@ async fn deploy(st: &Arc<AppState>, who: &str, route: &str, media: &str, extra: 
     assert_eq!(status, StatusCode::CREATED, "deploy {route}: {}", String::from_utf8_lossy(&text));
 }
 
-async fn deploy_js(st: &Arc<AppState>, who: &str, route: &str, extra: &str, src: &str) {
+pub(super) async fn deploy_js(st: &Arc<AppState>, who: &str, route: &str, extra: &str, src: &str) {
     deploy(st, who, route, "text/javascript", extra, src.as_bytes().to_vec()).await;
 }
 
 /// Deploy a verb at `route` that fails with `text` in what its runtime says.
-async fn deploy_failing(st: &Arc<AppState>, who: &str, route: &str, how: Failing, text: &str) {
+pub(super) async fn deploy_failing(st: &Arc<AppState>, who: &str, route: &str, how: Failing, text: &str) {
     match how {
         Failing::Js => {
             deploy_js(st, who, route, "", &format!("function invoke(i){{\n throw new Error(\"{text}\");\n}}")).await
@@ -156,11 +191,11 @@ async fn deploy_failing(st: &Arc<AppState>, who: &str, route: &str, how: Failing
     }
 }
 
-async fn run(st: &Arc<AppState>, who: Option<&str>, route: &str) -> Resp {
+pub(super) async fn run(st: &Arc<AppState>, who: Option<&str>, route: &str) -> Resp {
     stock(st, "POST", &format!("/act/{route}"), who, &[], Some(json!({}))).await
 }
 
-async fn run_text(st: &Arc<AppState>, who: &str, route: &str, input: &str) -> Resp {
+pub(super) async fn run_text(st: &Arc<AppState>, who: &str, route: &str, input: &str) -> Resp {
     let router = crate::build_router(st.clone(), Vec::new());
     let uri = format!("/act/{route}");
     crate::tests::sec_principal_tests::rq(router, "POST", &uri, Some(who), &[], Some("application/json"), input).await
@@ -168,7 +203,7 @@ async fn run_text(st: &Arc<AppState>, who: &str, route: &str, input: &str) -> Re
 
 /// Nothing of the runtime's text or position is anywhere in the answer, header fields included.
 #[track_caller]
-fn assert_no_runtime_text(what: &str, r: &Resp) {
+pub(super) fn assert_no_runtime_text(what: &str, r: &Resp) {
     let whole = format!("{:?}\n{}", r.headers, r.text);
     for banned in [MARK, WASM_MARK, "restact_failure", "eval_script", "Traceback", "line ", "nreachable", "ivision"] {
         assert!(!whole.contains(banned), "{what}: `{banned}` reached the caller: {whole}");
@@ -176,7 +211,7 @@ fn assert_no_runtime_text(what: &str, r: &Resp) {
 }
 
 #[track_caller]
-fn assert_fixed(what: &str, r: &Resp, how: Failing) {
+pub(super) fn assert_fixed(what: &str, r: &Resp, how: Failing) {
     let (status, code) = how.status_and_code();
     assert_eq!(r.status, status, "{what}: {}", r.text);
     assert_eq!(r.json["restact_code"], code, "{what}: {}", r.text);
@@ -186,21 +221,20 @@ fn assert_fixed(what: &str, r: &Resp, how: Failing) {
 
 /// Two verbs that fail with other text answer the same bytes.
 #[track_caller]
-fn assert_same(what: &str, a: &Resp, b: &Resp) {
+pub(super) fn assert_same(what: &str, a: &Resp, b: &Resp) {
     assert_eq!(a.status, b.status, "{what}");
     assert_eq!(a.text, b.text, "{what}: the body depends on what the verb held");
     assert_eq!(format!("{:?}", a.headers), format!("{:?}", b.headers), "{what}: the headers depend on it");
 }
 
 async fn direct_call_answers_a_fixed_sentence(how: Failing) {
-    for b in backends() {
-        let st = state(b.store.clone());
+    for (name, st, _dir) in worlds() {
         let n = ns();
         let (a, c) = (format!("{n}a:run"), format!("{n}b:run"));
         deploy_failing(&st, &token("alice"), &a, how, &format!("{MARK}-a")).await;
         deploy_failing(&st, &token("alice"), &c, how.other(), &format!("{MARK}-other-longer-text")).await;
-        for (who, tok) in [("bob", Some(token("bob"))), ("anonymous", None), ("alice", Some(token("alice")))] {
-            let what = format!("{} {how:?} as {who}", b.name);
+        for (who, tok) in [("bob", Some(token("bob"))), ("anonymous", None)] {
+            let what = format!("{name} {how:?} as {who}");
             let ra = run(&st, tok.as_deref(), &a).await;
             assert_fixed(&what, &ra, how);
             assert_same(&what, &ra, &run(&st, tok.as_deref(), &c).await);
@@ -236,27 +270,29 @@ async fn an_error_a_composed_caller_passes_on_answers_a_fixed_sentence() {
         if matches!(how, Failing::Py) && crate::tests::http_verb_py_tests::py_runner().is_none() {
             continue;
         }
-        let st = state(Arc::new(MemStore::new()));
-        let n = ns();
-        let (alice, carol, bob) = (token("alice"), token("carol"), token("bob"));
-        let (callee, outer) = (format!("{n}c:run"), format!("{n}r:run"));
-        deploy_failing(&st, &carol, &callee, how, &format!("{MARK}-c")).await;
-        deploy_js(
-            &st,
-            &alice,
-            &outer,
-            &format!("&calls={callee}"),
-            &format!("function invoke(i){{ return compose(\"{callee}\"); }}"),
-        )
-        .await;
-        let direct = format!("{n}d:run");
-        deploy_failing(&st, &carol, &direct, how.other(), &format!("{MARK}-unrelated")).await;
-        let direct = run(&st, Some(&bob), &direct).await;
-        for (who, tok) in [("alice", &alice), ("carol", &carol), ("bob", &bob)] {
-            let what = format!("composed {how:?} as {who}");
-            let r = run(&st, Some(tok), &outer).await;
-            assert_fixed(&what, &r, how);
-            assert_same(&what, &r, &direct);
+        for (name, st, _dir) in worlds() {
+            let n = ns();
+            let (alice, carol, bob) = (token("alice"), token("carol"), token("bob"));
+            let (callee, outer) = (format!("{n}c:run"), format!("{n}r:run"));
+            deploy_failing(&st, &carol, &callee, how, &format!("{MARK}-c")).await;
+            deploy_js(
+                &st,
+                &alice,
+                &outer,
+                &format!("&calls={callee}"),
+                &format!("function invoke(i){{ return compose(\"{callee}\"); }}"),
+            )
+            .await;
+            let direct = format!("{n}d:run");
+            deploy_failing(&st, &carol, &direct, how.other(), &format!("{MARK}-unrelated")).await;
+            let direct = run(&st, Some(&bob), &direct).await;
+            // The outer verb's owner may not replace the callee; the callee's owner may, and is not asked here.
+            for (who, tok) in [("alice", &alice), ("bob", &bob)] {
+                let what = format!("{name} composed {how:?} as {who}");
+                let r = run(&st, Some(tok), &outer).await;
+                assert_fixed(&what, &r, how);
+                assert_same(&what, &r, &direct);
+            }
         }
     }
 }
@@ -287,27 +323,28 @@ async fn a_script_that_catches_a_callees_error_reads_only_the_fixed_sentence() {
         return;
     }
     for how in [Failing::Js, Failing::Trap] {
-        let st = state(Arc::new(MemStore::new()));
-        let n = ns();
-        let alice = token("alice");
-        let callee = format!("{n}c:run");
-        deploy_failing(&st, &alice, &callee, how, &format!("{MARK}-c")).await;
-        let calls = format!("&calls={callee}");
+        for (_name, st, _dir) in worlds() {
+            let n = ns();
+            let alice = token("alice");
+            let callee = format!("{n}c:run");
+            deploy_failing(&st, &alice, &callee, how, &format!("{MARK}-c")).await;
+            let calls = format!("&calls={callee}");
 
-        let js = format!("{n}j:run");
-        let src = format!(
-            "function invoke(i){{ try {{ compose(\"{callee}\"); }} catch (e) {{ return String(e.message); }} }}"
-        );
-        deploy_js(&st, &alice, &js, &calls, &src).await;
-        assert_caught_is_fixed(&st, &format!("JS catching {how:?}"), &js, &callee, "{}").await;
-
-        if crate::tests::http_verb_py_tests::py_runner().is_some() {
-            let py = format!("{n}p:run");
+            let js = format!("{n}j:run");
             let src = format!(
+                "function invoke(i){{ try {{ compose(\"{callee}\"); }} catch (e) {{ return String(e.message); }} }}"
+            );
+            deploy_js(&st, &alice, &js, &calls, &src).await;
+            assert_caught_is_fixed(&st, &format!("JS catching {how:?}"), &js, &callee, "{}").await;
+
+            if crate::tests::http_verb_py_tests::py_runner().is_some() {
+                let py = format!("{n}p:run");
+                let src = format!(
                 "def invoke(input):\n    try:\n        compose(\"{callee}\", \"{{}}\")\n    except RuntimeError as e:\n        return str(e)\n"
             );
-            deploy(&st, &alice, &py, "text/x-python", &calls, src.into_bytes()).await;
-            assert_caught_is_fixed(&st, &format!("Python catching {how:?}"), &py, &callee, "{}").await;
+                deploy(&st, &alice, &py, "text/x-python", &calls, src.into_bytes()).await;
+                assert_caught_is_fixed(&st, &format!("Python catching {how:?}"), &py, &callee, "{}").await;
+            }
         }
     }
 }
@@ -403,32 +440,34 @@ async fn a_custom_route_that_invokes_a_failing_verb_gets_the_fixed_sentence() {
         return;
     }
     for how in [Failing::Js, Failing::Trap] {
-        let st = state(Arc::new(MemStore::new()));
-        let n = ns();
-        let (a, c) = (format!("{n}a:run"), format!("{n}b:run"));
-        deploy_failing(&st, &token("alice"), &a, how, &format!("{MARK}-a")).await;
-        deploy_failing(&st, &token("alice"), &c, how.other(), &format!("{MARK}-other")).await;
-        let handler = |route: String| -> crate::RouteHandler {
-            Arc::new(move |rc: crate::RouteContext| {
-                match rc.exec.invoke(&route, Some(VerbKind::Action), &rc.principal, b"{}".to_vec()) {
-                    Ok(_) => Err(crate::RouteError::new(500, "the verb did not fail")),
-                    Err(e) => Err(crate::RouteError::new(502, format!("{}: {}", e.code, e.message))),
-                }
-            })
-        };
-        let mut hb = crate::HostBuilder::new().register_route("GET", "/x/a", handler(a.clone())).register_route(
-            "GET",
-            "/x/b",
-            handler(c.clone()),
-        );
-        let router = crate::build_router(st.clone(), hb.take_routes());
-        let get =
-            |uri: &'static str| crate::tests::sec_principal_tests::rq(router.clone(), "GET", uri, None, &[], None, "");
-        let ra = get("/x/a").await;
-        assert_eq!(ra.status, StatusCode::BAD_GATEWAY, "the handler saw the failure: {}", ra.text);
-        assert!(ra.text.contains(how.status_and_code().1), "{}", ra.text);
-        assert_no_runtime_text(&format!("custom route {how:?}"), &ra);
-        assert_same("custom route", &ra, &get("/x/b").await);
+        for (_name, st, _dir) in worlds() {
+            let n = ns();
+            let (a, c) = (format!("{n}a:run"), format!("{n}b:run"));
+            deploy_failing(&st, &token("alice"), &a, how, &format!("{MARK}-a")).await;
+            deploy_failing(&st, &token("alice"), &c, how.other(), &format!("{MARK}-other")).await;
+            let handler = |route: String| -> crate::RouteHandler {
+                Arc::new(move |rc: crate::RouteContext| {
+                    match rc.exec.invoke(&route, Some(VerbKind::Action), &rc.principal, b"{}".to_vec()) {
+                        Ok(_) => Err(crate::RouteError::new(500, "the verb did not fail")),
+                        Err(e) => Err(crate::RouteError::new(502, format!("{}: {}", e.code, e.message))),
+                    }
+                })
+            };
+            let mut hb = crate::HostBuilder::new().register_route("GET", "/x/a", handler(a.clone())).register_route(
+                "GET",
+                "/x/b",
+                handler(c.clone()),
+            );
+            let router = crate::build_router(st.clone(), hb.take_routes());
+            let get = |uri: &'static str| {
+                crate::tests::sec_principal_tests::rq(router.clone(), "GET", uri, None, &[], None, "")
+            };
+            let ra = get("/x/a").await;
+            assert_eq!(ra.status, StatusCode::BAD_GATEWAY, "the handler saw the failure: {}", ra.text);
+            assert!(ra.text.contains(how.status_and_code().1), "{}", ra.text);
+            assert_no_runtime_text(&format!("custom route {how:?}"), &ra);
+            assert_same("custom route", &ra, &get("/x/b").await);
+        }
     }
 }
 
@@ -475,14 +514,44 @@ async fn a_missing_script_blob_names_no_hash_even_to_the_owner() {
     // blob goes after it has loaded the record, so the read at invoke is the one that fails.
     let st = state(fault.clone());
     fault.hide_blob(&sha);
+    let logs = CaptureLayer::new();
+    use tracing_subscriber::layer::SubscriberExt;
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
     for (who, tok) in [("alice", &alice), ("bob", &token("bob"))] {
         let r = run(&st, Some(tok), &route).await;
         assert!(fault.injected() > 0, "{who}: the hidden blob was never read");
         assert!(r.status.is_server_error(), "{who}: {} {}", r.status, r.text);
+        assert_eq!(r.json["restact_code"], "trap", "{who}: {}", r.text);
+        assert_eq!(r.json["detail"], crate::failure::HOST_FAULT_DETAIL, "{who}: {}", r.text);
         assert!(!format!("{:?}{}", r.headers, r.text).contains(&sha[..12]), "{who}: {}", r.text);
         assert_eq!(r.json.get("restact_failure"), None, "{who}: {}", r.text);
-        eprintln!("DBG {}", r.text);
     }
+    // The operator still learns what failed.
+    let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(lines.iter().any(|l| l.contains("could not run a verb")), "nothing was logged: {lines:?}");
+}
+
+/// The host's own fault is logged once with its text, bounded; the component-ceiling refusal is
+/// logged where the component is refused, not on every call.
+#[test]
+fn a_host_fault_log_line_is_bounded_and_skips_the_ceiling_refusal() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let answer = |text: String| crate::http_util::invoke_error_parts(crate::wasm_exec::InvokeError::Trap(text));
+    let lines = || -> Vec<String> { logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect() };
+
+    let ceiling = crate::wasm_exec::component_charge::ceiling_detail(1 << 20);
+    assert_eq!(answer(ceiling.clone()).2, ceiling);
+    assert!(lines().is_empty(), "the ceiling refusal was logged again: {:?}", lines());
+
+    let (_, _, detail) = answer(format!("{MARK}{}", "x".repeat(20_000)));
+    assert_eq!(detail, crate::failure::HOST_FAULT_DETAIL);
+    let lines = lines();
+    assert!(lines.iter().any(|m| m.contains(MARK)), "the operator reads the text: {lines:?}");
+    assert!(lines.iter().all(|m| m.len() <= 4096 + 256), "an unbounded log line: {}", lines[0].len());
 }
 
 #[test]
