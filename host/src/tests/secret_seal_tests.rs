@@ -546,8 +546,12 @@ async fn other_methods_are_405() {
 #[tokio::test(flavor = "multi_thread")]
 async fn put_value_is_refused() {
     let r = rig();
-    let t = delegated(&r, json!({})).await;
+    let t = delegated(&r, json!({"read_only": false})).await;
     let c = CANARY;
+    // A read-only grant writes nothing, so its own refusal answers before the body is read.
+    let read_only = delegated(&r, json!({"read_only": true})).await;
+    let q = put_req(SLOT, json!({"value": c})).with_token(&read_only);
+    refused(&r, q, StatusCode::FORBIDDEN, "delegation-bound", "a read-only grant").await;
     let bodies = [
         json!({"value": c}),
         json!({"value": null}),
