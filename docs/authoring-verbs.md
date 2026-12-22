@@ -238,7 +238,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
   committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
   re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
-  an atomic write set that held a delete is discarded because the invocation failed, the call answers `409` `conflict` (a set of only
+  an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
   puts is discarded silently). See [ADR-0208](../spec/decisions/0208-verb-side-object-delete.md).
 - `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
