@@ -1325,8 +1325,8 @@ Both use the invocation surface the route's own dynamic tool uses (`HostClient::
 
 ### D18 — arguments: the RAW route, exactly as discovery spells it
 
-`call_function` takes `{route, input?}` and `call_action` `{route, input?, idempotency_key?}` (plus the shared
-multi-host `host?` — see D21). `call_function` refuses an `idempotency_key` as an unexpected argument. `route` is
+`call_function` takes `{route, input?, query?}` and `call_action` `{route, input?, idempotency_key?, query?}` (`query`
+with `verb-http-query`; plus the shared multi-host `host?` — see D21). `call_function` refuses an `idempotency_key` as an unexpected argument. `route` is
 the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
 `task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
 the identifier space REST:ACT itself declares stable (M0's own contested-name residual says encoded
@@ -1950,8 +1950,8 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
   discovery lists first.
 - **`__query` (ADR-0207).** An HTTP verb's tool on a host advertising `verb-http-query` takes a reserved `__query` object argument, and
-  `call_function` and `call_action` a `query` object; all become become the call's query pairs, checked against `httpVerb.requestQuery` when discovery lists the
-  route and left to the host for an unlisted one (only `access_token` and `_` names are refused locally). `__query` is checked against the
+  `call_function` and `call_action` a `query` object; all become the call's query pairs, checked against `httpVerb.requestQuery` when discovery lists the
+  route and left to the host for an unlisted one (only `access_token`, `input` and `_` names are refused locally). `__query` is checked against the
   verb's declaration on every verb tool (a plain verb's tool refuses it; a `*`-only verb's takes it), except that a verb whose own input schema names `__query` and whose tool offers none
   keeps it as its own input, in the body, with a listing warning.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's

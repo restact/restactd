@@ -10469,11 +10469,18 @@ mod http_query_tests {
         e
     }
 
+    fn function(route: &str, query: &[&str]) -> Value {
+        let mut e = entry(route, query);
+        e["verb"]["kind"] = json!("function");
+        e
+    }
+
     async fn host() -> MockHost {
         let doc = json!({
             "service": {"features": ["verb-http-handler", "verb-http-query"]},
             "verbs": [entry("demo:go", &["a", "b"]), entry("demo:star", &["a", "*"]), entry("demo:none", &[]),
                 entry("demo:only", &["*"]), entry_own_query("demo:both", &["a"]),
+                function("demo:fetch", &["a"]),
                 {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
                 {"route": "demo:own", "verb": {"name": "own", "kind": "action", "inputSchema": {"type": "object",
                     "properties": {"__query": {"type": "string"}, "who": {"type": "string"}}}}}]
@@ -10618,6 +10625,43 @@ mod http_query_tests {
             let r = invoked(&h, json!({"route": "demo:ghost", "query": q})).await;
             assert!(refused(&r), "{q}: {r:?}");
             assert!(verb_calls(&h).is_empty(), "{q}: {:?}", verb_calls(&h));
+        }
+    }
+
+    async fn fetched(h: &MockHost, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(server(&h.url).call_verb_tool_impl("call_function", args(a), None)).await
+    }
+
+    #[tokio::test]
+    async fn call_function_sends_a_declared_query_on_a_get() {
+        let h = host().await;
+        let r = fetched(&h, json!({"route": "demo:fetch", "query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].method, "GET");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]), "{}", sent[0].path);
+
+        let h = host().await;
+        let r = fetched(&h, json!({"route": "demo:fetch", "query": {"zz": "1"}})).await;
+        assert!(refused(&r), "{r:?}");
+        assert!(verb_calls(&h).is_empty(), "{:?}", verb_calls(&h));
+    }
+
+    #[tokio::test]
+    async fn the_wrong_kind_is_answered_before_the_query_is_checked() {
+        // A reserved name: the query check would refuse it with a different answer.
+        for (tool, route, other) in
+            [("call_function", "demo:go", "call_action"), ("call_action", "demo:fetch", "call_function")]
+        {
+            let h = host().await;
+            let a = json!({"route": route, "query": {"access_token": "t"}});
+            let r = bounded(server(&h.url).call_verb_tool_impl(tool, args(a), None)).await.expect("a tool result");
+            assert_eq!(r.is_error, Some(true), "{tool}: {r:?}");
+            let body = r.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("wrong verb kind"), "{tool}: {r:?}");
+            assert!(body["detail"].as_str().is_some_and(|d| d.contains(other)), "{tool}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{tool}: {:?}", verb_calls(&h));
         }
     }
 
