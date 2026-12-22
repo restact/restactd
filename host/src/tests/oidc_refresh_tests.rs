@@ -243,7 +243,7 @@ async fn r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_sha
     let (st, _) = host(&server, 3600);
     let gate =
         Arc::new(Gate { reached: AtomicUsize::new(0), anon: Semaphore::new(0), classes: Mutex::new(Vec::new()) });
-    let layer = inflight::layer(st.clone(), InflightLimits { permits: 4, anonymous: Some(1), cors: false }, false);
+    let layer = inflight::layer(st.clone(), InflightLimits { permits: 4, anonymous: Some(1) }, false);
     let app = Router::new().fallback(any(hold)).with_state(gate.clone()).layer(layer);
     let held = {
         let app = app.clone();
