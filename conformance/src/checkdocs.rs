@@ -458,8 +458,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DEPLOY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DISCOVERY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-FACET" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-IFVERSION" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-OFF-MOUNT" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
     "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";

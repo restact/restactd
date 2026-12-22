@@ -11973,8 +11973,86 @@ fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, ta
     Ok(())
 }
 
+/// The facet names no `seal` of the mount and calls none, so no secret reaches it through a model.
+fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
+    if !gate(r, "OPT/SECRETS-SEAL-FACET", "mcp-facet") {
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-FACET", Level::Optional("secrets-management"), |c| {
+        let list = mcp_request(c, Some(ah), "tools/list", serde_json::json!({}))?;
+        let tools = list["tools"].as_array().ok_or_else(|| format!("no tools: {list}"))?;
+        if tools.iter().any(|t| t["name"].as_str().is_none_or(|n| n.contains("seal"))) {
+            return Err(format!("tools/list names a `seal` tool: {list}"));
+        }
+        let listed = mcp_tool_result(&mcp_tool_call(c, ah, "list_verbs", serde_json::json!({}))?)?;
+        let verbs = listed["structuredContent"]["verbs"]
+            .as_array()
+            .ok_or_else(|| format!("list_verbs has no verbs array: {listed}"))?;
+        if verbs.iter().any(|e| is_seal_entry(e, path)) {
+            return Err(format!("list_verbs names the mount's `seal` for {path}"));
+        }
+        with_references(c, ah, |fresh| {
+            let p = fresh("facet");
+            let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
+            let got = mcp_tool_result(&mcp_tool_call(c, ah, "call_action", args)?)?;
+            if !mcp_is_error(&got) {
+                return Err(format!("call_action sealed through the facet: {got}"));
+            }
+            status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("the refused call_action stored something: {e}"))?;
+            // Control: the same path is sealable over HTTP, so the refusal is the facet's.
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+                .map(|_| ())
+                .map_err(|e| format!("control: seal over HTTP: {e}"))
+        })
+    });
+}
+
+/// The Events draft only asks (SHOULD) that a target no firing could run is refused at registration;
+/// refusing the firing itself is the MUST.
+fn secrets_seal_registration_check(r: &mut Runner, ah: &str, has_js: bool) {
+    let (has_sched, has_subs) = (r.features.contains("schedules"), r.features.contains("verb-subscriptions"));
+    if !has_js || !(has_sched || has_subs) {
+        r.skip("OPT/SECRETS-SEAL-REGISTRATION", "needs a JavaScript source tier and schedules or verb-subscriptions");
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-REGISTRATION", Level::Should, |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("reg");
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
+            let run = format!("{}:run", httpv_fresh_key("sealreg"));
+            status(&deploy_kind(c, ah, &run, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+            let res = (|| {
+                if has_sched {
+                    let body = |t: &str| format!(r#"{{"target":"{t}","intervalSeconds":3600}}"#);
+                    seal_registration_refused(c, ah, "/act/schedules", &body(&run), &body(&format!("{p}:seal")))?;
+                }
+                if has_subs {
+                    let topic = format!("{}/t", httpv_fresh_key("sealtopic"));
+                    put_obj_as(c, ah, &topic, r#"{"s":"v"}"#)?;
+                    let body = |t: &str| format!(r#"{{"topic":"{topic}","target":"{t}"}}"#);
+                    let res = seal_registration_refused(
+                        c,
+                        ah,
+                        "/act/subscriptions",
+                        &body(&run),
+                        &body(&format!("{p}:seal")),
+                    );
+                    let _ = c.send("DELETE", &format!("/act/{topic}"), &[("authorization", ah)], None);
+                    res?;
+                }
+                Ok::<(), String>(())
+            })();
+            let _ = c.send("DELETE", &format!("/act/{run}/code"), &[("authorization", ah)], None);
+            res
+        })
+    });
+}
+
 fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
-    const IDS: [&str; 7] = [
+    const IDS: [&str; 9] = [
+        "OPT/SECRETS-SEAL-FACET",
+        "OPT/SECRETS-SEAL-REGISTRATION",
         "OPT/SECRETS-SEAL",
         "OPT/SECRETS-SEAL-IFVERSION",
         "OPT/SECRETS-SEAL-REFUSALS",
@@ -11989,8 +12067,9 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
         }
         return;
     };
+    secrets_seal_facet_check(r, ah, &path);
     let opt = Level::Optional("secrets-management");
-    let (has_sched, has_subs) = (r.features.contains("schedules"), r.features.contains("verb-subscriptions"));
+    secrets_seal_registration_check(r, ah, has_js);
     let value = serde_json::json!({"value": SEAL_VALUE});
 
     r.run("OPT/SECRETS-SEAL", opt, |c| {
@@ -12062,43 +12141,25 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
                 let next = serde_json::json!({"value": SEAL_VALUE_2});
                 client_error(&seal(c, ah, &p, &next, &[header])?, &format!("a seal with {what}"))?;
             }
-            let mut left_out = Vec::new();
-            if has_js && (has_sched || has_subs) {
-                let run = format!("{}:run", httpv_fresh_key("sealreg"));
-                status(&deploy_kind(c, ah, &run, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
-                let res = (|| {
-                    if has_sched {
-                        let body = |t: &str| format!(r#"{{"target":"{t}","intervalSeconds":3600}}"#);
-                        seal_registration_refused(c, ah, "/act/schedules", &body(&run), &body(&format!("{p}:seal")))?;
+            let absent = fresh("refa");
+            for (what, body) in [
+                ("an unknown member", serde_json::json!({"value": SEAL_VALUE_2, "ifversion": version})),
+                ("a number as value", serde_json::json!({"value": 1})),
+                ("a null value", serde_json::json!({"value": null})),
+            ] {
+                for path in [&p, &absent] {
+                    let got = seal(c, ah, path, &body, &[])?;
+                    status(&got, 400).map_err(|e| format!("a seal with {what}: {e}"))?;
+                    if problem_code(&got) != "invalid-input" {
+                        return Err(format!("a seal with {what} is not invalid-input: {}", truncate(&got.body)));
                     }
-                    if has_subs {
-                        let topic = format!("{}/t", httpv_fresh_key("sealtopic"));
-                        put_obj_as(c, ah, &topic, r#"{"s":"v"}"#)?;
-                        let body = |t: &str| format!(r#"{{"topic":"{topic}","target":"{t}"}}"#);
-                        let res = seal_registration_refused(
-                            c,
-                            ah,
-                            "/act/subscriptions",
-                            &body(&run),
-                            &body(&format!("{p}:seal")),
-                        );
-                        let _ = c.send("DELETE", &format!("/act/{topic}"), &[("authorization", ah)], None);
-                        res?;
-                    }
-                    Ok::<(), String>(())
-                })();
-                let _ = c.send("DELETE", &format!("/act/{run}/code"), &[("authorization", ah)], None);
-                res?;
-            } else {
-                left_out.push("registration targets (needs a JS tier and schedules or verb-subscriptions)");
+                }
             }
+            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("a refused seal created the reference: {e}"))?;
             seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
                 .map_err(|e| format!("a refused seal changed the version: {e}"))?;
-            Ok(Note(if left_out.is_empty() {
-                "registration targets checked".to_string()
-            } else {
-                format!("not run: {}", left_out.join(", "))
-            }))
+            Ok(())
         })
     });
 
@@ -12175,6 +12236,21 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
                 .map_err(|e| format!("control: a metadata PUT on a mount path: {e}"))?;
             refused(format!(r#"{{"value":"{SEAL_VALUE}","label":"y"}}"#))?;
             refused(r#"{"value":null}"#.to_string())?;
+            let version = seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?;
+            let absent = fresh("putv");
+            for body in [r#"{"version":"9"}"#, r#"{"version":null,"label":"z"}"#] {
+                for path in [&p, &absent] {
+                    let got = c.send("PUT", &format!("/act/{path}"), &hj, Some(body.as_bytes()))?;
+                    status(&got, 400).map_err(|e| format!("PUT of version: {e}"))?;
+                    if problem_code(&got) != "invalid-input" {
+                        return Err(format!("the PUT of version is not invalid-input: {}", truncate(&got.body)));
+                    }
+                }
+            }
+            status(&c.send("GET", &format!("/act/{absent}"), &[("authorization", ah)], None)?, 404)
+                .map_err(|e| format!("the refused PUT of version created the reference: {e}"))?;
+            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
+                .map_err(|e| format!("a refused PUT changed the version: {e}"))?;
             let g = c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?;
             status(&g, 200)?;
             if g.body.contains(SEAL_VALUE) || json_of(&g)["label"] != "x" {
