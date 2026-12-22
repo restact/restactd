@@ -52,10 +52,11 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
 What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict` with `str` keys, a `list`, a number or a `bool` is serialized as JSON.
 
-Other values are this runner's own choice, so do not count on another host to treat them the same way. They come back tagged, at any depth:
+Other values are this runner's own choice, so do not count on another host to treat them the same way. Most come back tagged, at any depth:
 
 | Value | JSON |
 |---|---|
+| `collections.deque` | a plain array |
 | `tuple`, `set`, `frozenset` | `{"$tuple":[...]}`, `{"$set":[...]}`, `{"$frozenset":[...]}` |
 | `bytes` inside a list or dict | `{"$bytes":[104,105]}` |
 | a `dict` with a key that is not a `str` | `{"$dict":[[key,value],...]}` |
@@ -110,7 +111,7 @@ Not detected at upload, so the verb deploys and fails when the call gets there:
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
 
-A returned value with no plain JSON form is not a failure: it comes back tagged, as [above](#a-function-you-can-call-with-get).
+Apart from those coroutines and the size and depth limits, a returned value with no plain JSON form is not a failure: it comes back as shown [above](#a-function-you-can-call-with-get).
 
 `print()` does not reach the response; use `log()`.
 
@@ -313,7 +314,7 @@ def invoke(input):
 {"code":"not-declared"}
 ```
 
-Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 ## Limits
 

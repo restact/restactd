@@ -684,13 +684,13 @@ fn python(r: &mut Runner, has_py: bool) {
     }
     if ready(r, "OPT/PYG-RETURN-NONE", has_py, None) {
         r.run("OPT/PYG-RETURN-NONE", opt, |c| {
-            deploy(c, PY, "gcpy-none:go", "def invoke(i):\n    return None\n", "")?;
+            deploy_required(c, PY, "gcpy-none:go", "def invoke(i):\n    return None\n")?;
             empty(&invoke(c, "gcpy-none:go", "x")?, "None")
         });
     }
     if ready(r, "OPT/PYG-RETURN-BYTES", has_py, None) {
         r.run("OPT/PYG-RETURN-BYTES", opt, |c| {
-            deploy(c, PY, "gcpy-bytes:go", "def invoke(i):\n    return b\"\\x00\\xff\\x01\\x80\"\n", "")?;
+            deploy_required(c, PY, "gcpy-bytes:go", "def invoke(i):\n    return b\"\\x00\\xff\\x01\\x80\"\n")?;
             answers(&invoke(c, "gcpy-bytes:go", "x")?, &[0, 255, 1, 128], "bytes")
         });
     }
