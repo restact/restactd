@@ -621,6 +621,45 @@ print((m.get("source") or {}).get("name"), m.get("message"))' 2>/dev/null)"
   case "$(tr -d '\r' <"$HDR" | grep -i '^cache-control:')" in *no-store*) ok "$label: the answer is not stored" ;; *) bad "$label: no Cache-Control: no-store" ;; esac
 }
 FD_MARK=fd-matrix-runtime-text
+# fd_start <route> [curl args...]: run it respond-async and wait; OP = the operation's name.
+OP=
+fd_start() { local route="$1" i; shift
+  req -X POST "$@" -H 'Prefer: respond-async' -H 'Content-Type: text/plain' --data-binary x "$B/act/$route"
+  OP="$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name") or "")' 2>/dev/null)"
+  [ "$ST" = 202 ] && [ -n "$OP" ] || { bad "respond-async $route wanted 202, got $ST $BODY"; return 1; }
+  for i in $(seq 1 200); do
+    req "$@" "$B/$OP"
+    case "$BODY" in *'"done":true'*) return 0 ;; esac
+    sleep 0.05
+  done
+  bad "$OP never settled: $ST $BODY"; return 1
+}
+# fd_entry <name>: the entry of that operation in the listing on stdin.
+fd_entry() { python3 -c 'import json,sys
+for o in json.load(sys.stdin).get("operations", []):
+    if o["name"] == sys.argv[1]: print(json.dumps(o))' "$1" 2>/dev/null; }
+# fd_op_member <label> <route> <failed-route> [curl args...]: the poll and the listing carry the member.
+fd_op_member() { local label="$1" route="$2" failed="$3" got how; shift 3
+  fd_start "$route" "$@" || return
+  for how in poll list; do
+    if [ "$how" = poll ]; then req "$@" "$B/$OP"; got="$BODY"; else req "$@" "$B/operations"; got="$(printf '%s' "$BODY" | fd_entry "$OP")"; fi
+    case "$(printf '%s' "$got" | python3 -c 'import json,sys
+m = json.load(sys.stdin)["error"].get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), m.get("message"))' 2>/dev/null)" in
+      "$failed "*"$FD_MARK"*) ok "$label ($how): the member names $failed and holds the text" ;; *) bad "$label ($how): wanted the member of $failed, got $ST $got" ;; esac
+    case "$(tr -d '\r' <"$HDR" | grep -i '^cache-control:')" in *no-store*) ok "$label ($how): the answer is not stored" ;; *) bad "$label ($how): no Cache-Control: no-store" ;; esac
+  done
+}
+# fd_op_refused <label> <route> <twin-route> [curl args...]: the operation reads nothing of the failure.
+fd_op_refused() { local label="$1" one="$2" two="$3" a b listed; shift 3
+  fd_start "$one" "$@" || return
+  a="${BODY//"$OP"/OP}"
+  req "$@" "$B/operations"; listed="$(printf '%s' "$BODY" | fd_entry "$OP")"
+  case "$a$listed" in *"$FD_MARK"*|*restact_failure*) bad "$label: shows the failure: $a $listed" ;; *'"restact_code":'*'"restact_code":'*) ok "$label: poll and list show nothing of the failure" ;; *) bad "$label: no failure in the operation: $a $listed" ;; esac
+  fd_start "$two" "$@" || return
+  b="${BODY//"$OP"/OP}"
+  [ "$a" = "$b" ] && ok "$label: the same poll for a verb with other text" || bad "$label: polls differ: [$a] [$b]"
+}
 fd_throw() { printf 'function invoke(i){ throw new Error("%s"); }' "$1"; }
 fd_matrix() {
   local p="fd$1" x
@@ -647,6 +686,21 @@ fd_matrix() {
   # On lent authority the callee read alice's private value, so bob's write grant on it is not enough.
   fd_refused "[$p] bob, a writer of a callee run on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
   fd_member  "[$p] alice, who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+
+  # An operation keeps the failure and tests whoever reads it.
+  fd_op_member  "[$p] async, alice on her verb" "$p-a:run" "$p-a:run" -H "$AH"
+  fd_op_refused "[$p] async, bob on alice's verb" "$p-a:run" "$p-b:run" -H "$BH"
+  fd_op_refused "[$p] async, alice whose verb composes bob's" "$p-ra:run" "$p-rb:run" -H "$AH"
+  fd_op_member  "[$p] async, bob who owns the callee" "$p-ra:run" "$p-ca:run" -H "$BH"
+  fd_op_refused "[$p] async, bob on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
+  fd_op_member  "[$p] async, alice who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+  # Replaced code: the operation that was described no longer is.
+  if fd_start "$p-a:run" -H "$AH"; then
+    case "$BODY" in *restact_failure*) ok "[$p] async, described before the code is replaced" ;; *) bad "[$p] async, wanted the member before the replacement: $BODY" ;; esac
+    req -H "$AH" -X PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return 1; }' "$B/act/$p-a:run/code"; want_2xx "[$p] alice replaces $p-a:run"
+    req -H "$AH" "$B/$OP"
+    case "$ST:$BODY" in 200:*"$FD_MARK"*|200:*restact_failure*) bad "[$p] async, replaced code is described: $BODY" ;; 200:*'"restact_code":'*) ok "[$p] async, replaced code is not described" ;; *) bad "[$p] async, poll after the replacement: $ST $BODY" ;; esac
+  fi
 }
 
 
