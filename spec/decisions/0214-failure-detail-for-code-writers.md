@@ -99,8 +99,12 @@ operation never needs the test.
 - An embedder's custom route that calls a verb gets the fixed sentence.
 - A grant made on another node is not seen by this one until it reloads the policy, so the member is withheld
   there until then. A narrowed policy is read from the store before the member is added.
-- On PostgreSQL, a failed call by a caller the local registry admits costs a definition refresh from the store
-  (several prefix scans, behind the reconcile mutex). A node that never loaded the verb refreshes once.
+- On PostgreSQL the test costs store reads. A caller the credential alone refuses costs none. Otherwise the failed
+  verb's record is read by key, and a deleted or replaced verb stops there. If the code is the same, the definitions
+  are refreshed (several prefix scans, behind the reconcile mutex), at most once per route in one listing, and an
+  admitted caller costs a second record read. A node that never loaded the verb refreshes before it can refuse.
+- The test of a synchronous failure runs after the wasm permit is returned. The per-principal wasm cap bounds how
+  many a caller starts; an operator who turns that cap off removes the bound.
 
 ## Channel reach (consumer ADR-0052)
 
@@ -111,8 +115,8 @@ HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line show
 
 - A verb that catches its own error and returns the text still discloses it; that is the verb's own text.
 - A caller can tell a trap from a script error, and both from a verb's own refusal, by the code.
-- The parent cannot tell a worker that names another verb with that verb's true hash, or that claims a failure was
-  not on lent authority. A worker that has escaped the guest already writes the call's output.
+- The parent cannot tell a worker that names another verb with that verb's true hash, that claims a failure was
+  not on lent authority, or that gives a false owner for it. A worker that has escaped the guest already writes the call's output.
 - A script can forge the message and position its own writers see.
 - Error text is at rest in the operations table until the row is pruned, as before.
 - A JavaScript error's class name is missing; the runner drops it.
