@@ -330,7 +330,7 @@ pub(crate) fn run(
             match moved {
                 None => continue,
                 Some(Ok(o)) => o,
-                Some(Err(e)) => return Err(format!("verb '{}' failed: {e:?}", escape_field(&rec.route))),
+                Some(Err(e)) => return Err(format!("verb '{}' failed: {e}", escape_field(&rec.route))),
             }
         };
         prog.verbs.push((rec.route.clone(), outcome));

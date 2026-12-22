@@ -831,10 +831,10 @@ kept). It is gated like `PUT …/code`. A component's code replace, a rollback t
 that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
 `…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
 could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
-backup) is a `503` with no `Retry-After`. Stored code that is missing or damaged is not a store fault.
+backup) is a `503` with no `Retry-After`; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
 `GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
 of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
-code is lost; a props write, and a policy write on a source verb, are a `503` with no `Retry-After`.
+code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
 
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
@@ -1311,7 +1311,9 @@ PostgreSQL database count against the same cap. An authenticated caller who alre
 `Retry-After: 1`; a refused `DELETE` removes nothing.
 
 A create whose store write fails is `503` `unavailable` with no `Retry-After`: the outcome is unknown and each
-create gets a new id, so list your registrations before you repeat it. A `DELETE` whose store write fails is
+create gets a new id, so list your registrations before you repeat it. With PostgreSQL the list can miss a create that
+was stored until the node's next reload (`RESTACT_PG_RESYNC_INTERVAL_SECS`, 60 seconds by default), so wait that long
+before you take an absent entry as not created. A `DELETE` whose store write fails is
 `503` with `Retry-After: 1` and is safe to repeat (no `Retry-After` when the store's registrations file is damaged).
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
