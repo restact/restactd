@@ -3988,17 +3988,20 @@ fn checks(r: &mut Runner, disc: &Resp) {
     }
 
     // `query` reads committed state while `get` sees the invocation's buffered write (draft §What a read
-    // sees). A write to the bound object is buffered at every consistency level, so no level is gated on.
+    // sees). A write to the bound object is buffered at every consistency level, so no level is gated on; the
+    // checks assume a PUT is visible to the next request.
     if gate(r, "OPT/OBJQUERY-COMMITTED-01", "object-data-access")
         && js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-COMMITTED-01", "verb-object-query")
     {
         let coupled = advertised_binding(&disc.body) == "strict";
+        let self_path = disc.body.contains("\"object-self-path\"");
         r.run("OPT/OBJQUERY-COMMITTED-01", Optional("verb-object-query"), |c| {
             let base = format!("confcommitq{}", run_uid());
             let src = br#"function invoke(i){ var p = JSON.parse(i).prefix; obj.set("k","new");
                 var q = function(o){ o.prefix = p; o.limit = 50; return obj.query(o).objects; };
                 return JSON.stringify({ all: q({orderBy:"k"}), old: q({predicate:{key:"k",value:"old"}}),
-                    fresh: q({predicate:{key:"k",value:"new"}}), get: obj.get("k") }); }"#;
+                    fresh: q({predicate:{key:"k",value:"new"}}), get: obj.get("k"),
+                    at: obj.path() ? obj.getAt(obj.path(), "k") : null }); }"#;
             dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
             let input = serde_json::json!({"prefix": format!("{base}/")}).to_string();
             let j = [("content-type", "application/json")];
@@ -4024,6 +4027,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let own = format!("{base}/1");
             if v["get"] != "new" {
                 return Err(format!("obj.get must see the buffered write: {}", truncate(&got.body)));
+            }
+            if self_path && v["at"] != "new" {
+                return Err(format!(
+                    "obj.getAt of the bound path must see the buffered write: {}",
+                    truncate(&got.body)
+                ));
             }
             for page in ["all", "old"] {
                 let r = row(&v[page], &own)

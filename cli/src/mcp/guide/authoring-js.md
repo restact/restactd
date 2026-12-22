@@ -37,7 +37,7 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `obj.getAt(path, name)` | read a property of ANOTHER object at `path` (ACL-gated as the caller) |
 | `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits at the call (held until success under `atomic-invocation` and in an HTTP verb) |
 | `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property |
-| `obj.removeAt(path, name)` | remove a property of another object at `path`; commits IMMEDIATELY like `obj.setAt`; throws `not-found` when no object is stored there |
+| `obj.removeAt(path, name)` | remove a property of another object at `path`; commits at the call like `obj.setAt` (held until success under `atomic-invocation` and in an HTTP verb); throws `not-found` when no object is stored there |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
 | `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
