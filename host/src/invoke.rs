@@ -1768,7 +1768,7 @@ async fn operations_as_read(
     instance: &str,
 ) -> Result<(Vec<serde_json::Value>, bool), Response> {
     let mut read: Vec<serde_json::Value> = operations.iter().map(|(id, op)| operation_json(id, op)).collect();
-    // A reader the test refuses before it reads the store takes no permit.
+    // A read-only or path-scoped credential is refused whatever the verb, so it takes no permit.
     let Credential::Tested(delegation) = credential else { return Ok((read, false)) };
     if crate::delegation::deny_change(&delegation, &axum::http::Method::PUT, instance).is_some() {
         return Ok((read, false));

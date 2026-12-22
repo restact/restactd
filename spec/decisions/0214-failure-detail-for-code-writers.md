@@ -100,7 +100,8 @@ operation never needs the test.
 - A grant made on another node is not seen by this one until it reloads the policy, so the member is withheld
   there until then. A narrowed policy is read from the store before the member is added.
 - On PostgreSQL the test costs store reads. A caller the credential alone refuses costs none. Otherwise the failed
-  verb's record is read by key, and a deleted or replaced verb stops there. If the code is the same, the definitions
+  verb's record is read by key, and a deleted or replaced verb stops there (a single node reads it once, after the
+  policy test). If the code is the same, the definitions
   are refreshed (several prefix scans, behind the reconcile mutex), at most once per route in one listing, and an
   admitted caller costs a second record read. A node that never loaded the verb refreshes before it can refuse.
 - The test of a synchronous failure runs after the wasm permit is returned. The per-principal wasm cap bounds how

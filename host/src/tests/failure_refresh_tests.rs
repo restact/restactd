@@ -287,6 +287,38 @@ async fn a_caller_refused_by_the_credential_alone_costs_no_store_read() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The one read of a single node comes after the policy test, so a refused caller costs none and a verb
+/// replaced while the policy is read stays withheld.
+#[tokio::test]
+async fn a_single_node_reads_the_record_only_for_an_admitted_caller() {
+    let Some(js) = js_runner() else { return };
+    let base: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(base.clone()).expect("coordinator"));
+    let count = FaultStore::new(base);
+    let st = node(count.clone(), &coord, &js, |_, _| {});
+    let (alice, route) = (token(OWNER), format!("{}:run", ns()));
+    deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
+    let sha = code_sha(&st, &route);
+    for (who, admitted, record_reads) in [("fr-stranger", false, 0), (OWNER, true, 1)] {
+        let (principal, delegation) = authenticated(&st, Some(&token(who))).await;
+        let before = reads(&count);
+        let answer = crate::management::may_replace_code(&st, &principal, &delegation, &route, &sha, false);
+        assert_eq!(answer, admitted, "{who}");
+        let cost = since(&count, before);
+        assert_eq!((cost.0, cost.1), (0, record_reads), "{who}: (scans, record reads)");
+    }
+}
+
+/// An owner too long for a worker's reply is dropped in-process too.
+#[test]
+fn an_owner_over_the_cap_is_dropped_when_the_failure_is_placed() {
+    for (len, kept) in [(crate::failure::OWNER_MAX_BYTES, true), (crate::failure::OWNER_MAX_BYTES + 1, false)] {
+        let mut failure = crate::failure::Failure::trap("boom");
+        failure.place("a:run", "sha", &"o".repeat(len), true);
+        assert_eq!(!failure.owner().is_empty(), kept, "{len} bytes");
+    }
+}
+
 // ---- a node that never loaded the verb --------------------------------------------------------
 
 /// Mutants: answer yes for an unloaded route without `admitted()`; read a store fault as a yes.

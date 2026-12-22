@@ -318,7 +318,8 @@ impl Failure {
         if self.route.is_empty() {
             self.route = route.trim_start_matches('/').to_string();
             self.code_sha = code_sha.to_string();
-            self.owner = owner.to_string();
+            // Dropped when a worker's reply would drop it, so both backends withhold the same.
+            self.owner = if owner.len() > OWNER_MAX_BYTES { String::new() } else { owner.to_string() };
             self.lent = lent;
         }
     }

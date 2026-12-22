@@ -2044,17 +2044,18 @@ pub(crate) fn may_replace_code_in(
     {
         return false;
     }
-    // Replaced code may have another writer. Read first: a deleted or replaced verb costs no refresh.
+    // Replaced code may have another writer.
     let same_code = || {
         matches!(
             state.store.deployment(route),
             Ok(Some(record)) if record.source_sha256.as_deref().unwrap_or(&record.sha256) == code_sha
         )
     };
-    if !same_code() {
+    let spans = state.coordinator.spans_nodes();
+    // Read before the refresh, so a deleted or replaced verb costs none.
+    if spans && !same_code() {
         return false;
     }
-    let spans = state.coordinator.spans_nodes();
     let mut refresh =
         || *refreshed.entry(route.to_string()).or_insert_with(|| state.exec.refresh_definitions(route).is_ok());
     // A node that never loaded the verb reads it from the store, as a write there would.
@@ -2079,8 +2080,9 @@ pub(crate) fn may_replace_code_in(
     if !admitted() {
         return false;
     }
+    // After the policy test: a verb replaced before that test may have admitted its new writer.
     if !spans {
-        return true;
+        return same_code();
     }
     // Another node may have narrowed the policy or replaced the code; only an admitted caller costs these reads.
     refresh() && admitted() && same_code()
