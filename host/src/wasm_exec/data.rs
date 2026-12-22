@@ -1912,50 +1912,65 @@ impl ExecCtx {
         decl: &PropertyDef,
         principal: &Principal,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
+        self.inherited_holder_value_over(object_path, decl, principal, &ForeignBufs::new())
+    }
+
+    /// [`inherited_holder_value`](Self::inherited_holder_value) as a frame holding writes reads it: an
+    /// ancestor in `buffered` is judged on its buffer in place of the stored record, its pending creator
+    /// standing in as owner, under the same three conditions.
+    fn inherited_holder_value_over(
+        &self,
+        object_path: &str,
+        decl: &PropertyDef,
+        principal: &Principal,
+        buffered: &ForeignBufs,
+    ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         let mut floor = ancestor_memo_stamp(object_path);
         for ancestor in ancestor_paths(object_path) {
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
             // slot fails closed and the slot's read refreshes the anchors above it.
-            match self.ancestor_attrs(&ancestor, &mut floor) {
-                Ok(attrs) => {
-                    // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-                    if crate::secrets::is_mount_value_member(
-                        self.secrets_mount_pattern.as_deref(),
-                        &ancestor,
-                        &decl.name,
-                    ) {
-                        continue;
-                    }
-                    let attrs = &*attrs;
-                    let Some(v) = attrs.get(&decl.name) else { continue };
-                    if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
-                        continue;
-                    }
-                    let h_owner = acl_owner_of(attrs, None);
-                    // Condition 2: `prop:x` in the child's declaration resolves only
-                    // against members of `H` that `principal` can read on `H`, so a
-                    // declaration chosen at the child is no oracle on hidden members.
-                    let mut ctx: crate::store::Attrs = BTreeMap::new();
-                    for s in &decl.acl.read {
-                        if let Subject::Prop(x) = s {
-                            if let Some(xv) = attrs.get(x) {
-                                if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
-                                    ctx.insert(x.clone(), xv.clone());
-                                }
-                            }
+            // A buffer leaves `floor` as it was: it was taken at a write, and no memo
+            // spans a write, so every memo entry is newer than the buffer.
+            let buf = buffered.get(&ancestor);
+            let stored;
+            let attrs = match buf {
+                Some(b) => &b.attrs,
+                None => {
+                    stored =
+                        self.ancestor_attrs(&ancestor, &mut floor).map_err(|e| store_fault(&ancestor, "read", &e))?;
+                    &*stored
+                }
+            };
+            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+                continue;
+            }
+            let Some(v) = attrs.get(&decl.name) else { continue };
+            if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
+                continue;
+            }
+            let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
+            // Condition 2: `prop:x` in the child's declaration resolves only
+            // against members of `H` that `principal` can read on `H`, so a
+            // declaration chosen at the child is no oracle on hidden members.
+            let mut ctx: crate::store::Attrs = BTreeMap::new();
+            for s in &decl.acl.read {
+                if let Subject::Prop(x) = s {
+                    if let Some(xv) = attrs.get(x) {
+                        if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
+                            ctx.insert(x.clone(), xv.clone());
                         }
                     }
-                    if !decl.acl.allows_read_ctx(principal, &h_owner, Some(&ctx)) {
-                        continue;
-                    }
-                    // Condition 3: a normal direct read of `H`.
-                    if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
-                        continue;
-                    }
-                    return Ok(Some((ancestor, v.clone())));
                 }
-                Err(e) => return Err(store_fault(&ancestor, "read", &e)),
             }
+            if !decl.acl.allows_read_ctx(principal, &h_owner, Some(&ctx)) {
+                continue;
+            }
+            // Condition 3: a normal direct read of `H`.
+            if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
+                continue;
+            }
+            return Ok(Some((ancestor, v.clone())));
         }
         Ok(None)
     }
@@ -3284,11 +3299,14 @@ impl ExecCtx {
     ///
     /// `Err` is a store fault on the target's record or the `@shared/<def>` record
     /// (`Unavailable`, 503), never "no value" (restact#1011); absent and not-readable are `Ok(None)`.
-    pub(crate) fn object_get_at_checked(
+    ///
+    /// The target is read from the store; an ancestor in `buffered` is read from the frame's buffer of it.
+    pub(super) fn object_get_at_checked(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
+        buffered: &ForeignBufs,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return Ok(None);
@@ -3298,27 +3316,29 @@ impl ExecCtx {
         // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
         // elsewhere (that branch now costs one extra attrs read).
         let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
-        self.object_get_at_in(path, name, principal, &attrs, false)
+        self.object_get_at_in(path, name, principal, &attrs, false, buffered)
     }
 
     /// [`object_get_at_checked`](Self::object_get_at_checked) read as lossy: a store fault is no
     /// value. Test fixtures only; every production caller uses the checked form.
     #[cfg(test)]
     pub(crate) fn object_get_at(&self, path: &str, name: &str, principal: &Principal) -> Option<serde_json::Value> {
-        self.object_get_at_checked(path, name, principal).ok().flatten()
+        self.object_get_at_checked(path, name, principal, &ForeignBufs::new()).ok().flatten()
     }
 
     /// `object_get_at` over a SUPPLIED attrs view: the store-loaded map (above)
     /// or, in atomic-invocation mode, the invocation's buffered snapshot of a
     /// foreign path it has written (read-your-writes, ADR-0046). The gates are
-    /// identical; only where the values come from differs.
-    pub(crate) fn object_get_at_in(
+    /// identical; only where the values come from differs. `buffered` is the same
+    /// for the ancestors an `inherit` member is looked for on.
+    pub(super) fn object_get_at_in(
         &self,
         path: &str,
         name: &str,
         principal: &Principal,
         attrs: &crate::store::Attrs,
         pending_create: bool,
+        buffered: &ForeignBufs,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         if !is_addressable_object_path(path)
             || is_reserved_property(name)
@@ -3371,7 +3391,7 @@ impl ExecCtx {
                     // read on the holder (ADR-0112 Amendment), else the default gated
                     // here. The inherited branch is NOT gated by the child's ACL alone.
                     None if p.inherit && !attrs.is_empty() => self
-                        .inherited_holder_value(path, &p, principal)?
+                        .inherited_holder_value_over(path, &p, principal, buffered)?
                         .map(|(holder, v)| {
                             // restact#449: the read depends on the holder.
                             observe_read(&holder);
@@ -3400,20 +3420,21 @@ impl ExecCtx {
     /// snapshot did not seed it (a member only ANOTHER verb declares `inherit`,
     /// restact#451): `None` when the member is not an inheritable, locally absent,
     /// instance-scoped declaration; `Some(None)` when it is but no holder admits
-    /// it; `Some(Some((holder, value)))` otherwise.
-    pub(crate) fn inherit_candidate(
+    /// it; `Some(Some((holder, value)))` otherwise. An ancestor in `buffered` is read from its buffer.
+    pub(super) fn inherit_candidate(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
         principal: &Principal,
         name: &str,
+        buffered: &ForeignBufs,
     ) -> std::result::Result<Option<Option<(String, serde_json::Value)>>, InvokeError> {
         if is_reserved_property(name) || instance_attrs.contains_key(name) {
             return Ok(None);
         }
         let Some((p, _, _)) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
         (p.scope != PropScope::Shared && p.inherit)
-            .then(|| self.inherited_holder_value(object_path, &p, principal))
+            .then(|| self.inherited_holder_value_over(object_path, &p, principal, buffered))
             .transpose()
     }
 
@@ -3963,7 +3984,8 @@ impl ExecCtx {
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
                     )));
                 }
-                let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
+                let observed =
+                    self.object_get_at_in(object_path, name, principal, current, false, &ForeignBufs::new())?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "set-at-if: property '{name}' of /act/{object_path} did not match the expected value"
@@ -13226,7 +13248,7 @@ mod tests {
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
             if let Some(Some(hv)) = exec
                 .ctx
-                .inherit_candidate(&d.object_path, &d.instance_attrs, who, name)
+                .inherit_candidate(&d.object_path, &d.instance_attrs, who, name, &d.foreign)
                 .expect("no store fault in these fixtures")
             {
                 inherited.insert(name.to_string(), hv);
