@@ -201,7 +201,7 @@ fn pg_a_bound_is_lease_plus_queue_wait_plus_margin() {
 /// The queue's share of the bound is the node's request timeout; with the timeout off it is the default's.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_changed_request_timeout_moves_the_bound() {
-    with_scratch("pg_the_bound_follows_the_request_timeout", 2, |u| async move {
+    with_scratch("pg_a_changed_request_timeout_moves_the_bound", 2, |u| async move {
         let mut long = Node::new(&u, &[("RESTACT_REQUEST_TIMEOUT_MS", "600000")]).await;
         long.strand("long", 600).await;
         assert_in_flight(&long.call("long").await);
