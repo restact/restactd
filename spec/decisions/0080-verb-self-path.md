@@ -206,3 +206,25 @@ reads it, the holder's value or the default once the call has written some name,
 swap on that member cannot match until the object is stored. A `shared` name is the definition's state, not the
 object's, and is always a fresh read. The path is compared literally, as `set-at` compares it to route a
 write of the bound object to `set`; any other path reads the store.
+
+## Amendment (2026-12-22, restactd#2239): get and get-at see this call's earlier writes
+
+The bound `get` and `get-at` answer from the object as the call's own earlier writes leave it, committed or not
+(the Objects draft, "What a read sees").
+
+- A successful write of a property to another object (`set-at`, `set-subject-at`, `set-at-if`, `remove-at`) makes
+  the call forget every inherited value it remembered, so the next read resolves it again. A write can change who
+  may read a value as well as the value, since a `prop:` matcher names another member of the holder.
+- Where the call holds writes to other objects (`atomic-invocation`, an HTTP verb), `get` and `get-at` resolve an
+  inherited value with each buffered ancestor in place of its stored record, under the three holder checks of
+  [ADR-0112](0112-property-acl-only-narrows.md) A1. A pending create is owned by the principal.
+  `query`, `shape` and the `set-at-if` compare still read committed state.
+- A `set-at-if` on `path()` that succeeds becomes the bound object's value for `get`, and replaces an earlier
+  uncommitted `set` or `remove` of that name, which is not committed over it. This narrows the first amendment:
+  a name the call wrote reads from the buffer only until such a swap. A failed swap changes nothing.
+  The first swap on an object the call loaded as absent loads the row it stored, owner included, so the rest of the
+  call treats the object as existing. The owner may be another principal, who created the object in the meantime.
+- Unchanged: a buffered `set` of the bound object is not seen by a `get-at` of one of its children that
+  inherits the name. The walk takes it from the stored record.
+- A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
+  read: one the running verb declares is loaded before it runs. `get-at` sees the stored one.
