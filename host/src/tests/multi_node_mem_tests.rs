@@ -326,14 +326,20 @@ fn mn_exact_key_deleted_during_wait_is_503() {
     });
     held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mnw:go was taken (intercept fired)");
     let read = fs.signal_on_deployment_read("mnw:go");
-    let rx = send_bg(&b.st, "PUT", policy_uri("mnw:go"), "application/json", PUBLIC.into());
+    let (tx, rx) = channel();
+    let st = b.st.clone();
+    std::thread::spawn(move || {
+        let ct = Some("application/json");
+        let _ = tx.send(send_full(&st, "alice", "PUT", &policy_uri("mnw:go"), ct, &[], PUBLIC.into()));
+    });
     read.recv_timeout(Duration::from_secs(10))
         .expect("B read the exact key from the store before the row is deleted (intercept did not fire)");
     assert!(rx.try_recv().is_err(), "B's write answered although the cluster lock is held (intercept did not fire)");
     a.st.store.delete_deployment("mnw:go").expect("a peer deletes the row");
     drop(release);
-    let (s, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
+    let (s, h, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the verb changed while the write waited: {body}");
+    assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
     assert!(a.st.store.deployment("mnw:go").expect("store read").is_none(), "nothing was written");
 }
 
@@ -1126,7 +1132,8 @@ fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let injected = fs.injected();
     fs.heal();
     assert!(injected > 0, "the read fault never fired (intercept did not fire)");
-    for (what, (s, _, body)) in &cases {
+    for (what, (s, h, body)) in &cases {
+        assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{what}: {body}");
         assert_eq!(
             *s,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1234,9 +1241,10 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     make_unloadable(&a, route);
     let before = row_json(&a, route);
 
-    let (s, _, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
+    let (s, h, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's write against a row that cannot load: {body}");
     assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
     assert_eq!(row_json(&a, route), before, "the refused write changed the row");
     assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
 }

@@ -1909,6 +1909,15 @@ impl Executor for ProcessExecutor {
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
         self.inner.verb_source(route)
     }
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
+    }
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
+    }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }

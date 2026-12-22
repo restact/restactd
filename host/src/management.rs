@@ -776,6 +776,37 @@ fn object_binding_gate_decide(
     }
 }
 
+/// A `503` a retry can clear. Lost or unloadable stored data needs an operator, so it gets no `Retry-After`.
+fn unavailable_problem(detail: String, route: &str) -> Response {
+    let lasting = detail == crate::wasm_exec::BLOB_MISSING_DETAIL || detail == crate::wasm_exec::UNLOADABLE_DETAIL;
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail, route);
+    if !lasting {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// A gate's refusal; its `503` is a store or lock fault.
+fn refusal(status: StatusCode, code: &'static str, detail: String, route: &str) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        unavailable_problem(detail, route)
+    } else {
+        problem(status, code, detail, route)
+    }
+}
+
+/// A failed read of a stored verb or its record: the store's text goes to the log, never to the caller.
+fn read_fault_problem(detail: &str, e: &std::io::Error, route: &str) -> Response {
+    let route_esc = crate::egress::escape_field(route);
+    let error = e.to_string();
+    let detail_esc = crate::egress::escape_for_audit(&error);
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "a management request could not read '{route_esc}' from the store: {detail_esc}"
+    );
+    unavailable_problem(detail.to_string(), route)
+}
+
 /// The scheduler's refusals as HTTP answers: busy or a raced write is a retryable 503, a full per-caller queue
 /// a 429, a compile past the request's deadline a 504 (ADR-0164 D6).
 fn scheduler_refusal(e: DeployError, route: &str) -> Response {
@@ -1028,13 +1059,12 @@ fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
 
 /// The code validator `GET …/code` returns by default (source hash for a
 /// source-language verb, else the component's).
-fn current_code_etag(state: &Arc<AppState>, route: &str) -> Option<String> {
-    state
-        .exec
-        .verb_source(route)
-        .map(|(_, sha, _)| sha)
-        .or_else(|| state.exec.verb_code(route).map(|(_, sha)| sha))
-        .map(|sha| format!("\"{sha}\""))
+fn current_code_etag(state: &Arc<AppState>, route: &str) -> std::io::Result<Option<String>> {
+    let sha = match state.exec.try_verb_source(route)? {
+        Some((_, sha, _)) => Some(sha),
+        None => state.exec.try_verb_code(route)?.map(|(_, sha)| sha),
+    };
+    Ok(sha.map(|sha| format!("\"{sha}\"")))
 }
 
 /// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
@@ -1776,14 +1806,10 @@ async fn upload_module_inner(
             );
             resp
         }
-        Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Gate { status, code, detail }) => refusal(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
-        Err(GateOrDeploy::Busy(m)) => {
-            let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb);
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
-            resp
-        }
+        Err(GateOrDeploy::Busy(m)) => unavailable_problem(m, &p.verb),
         Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
@@ -1808,9 +1834,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
             crate::http_util::validation_timeout_problem(&p.verb)
         }
-        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => {
-            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb)
-        }
+        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => unavailable_problem(m, &p.verb),
         Err(GateOrDeploy::Deploy(
             e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)),
         )) => scheduler_refusal(e, &p.verb),
@@ -2110,7 +2134,7 @@ fn property_op_inner(
     if state.coordinator.spans_nodes() {
         let unavailable = |e: std::io::Error| {
             tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the defining route could not be re-read from the store: {e}");
-            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", crate::wasm_exec::refresh_failure_detail(&e), route)
+            unavailable_problem(crate::wasm_exec::refresh_failure_detail(&e), route)
         };
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(e) => return unavailable(e),
@@ -2134,7 +2158,7 @@ fn property_op_inner(
         // (an ancestor or wildcard) was not re-read under the lock, so deciding on it could use a stale
         // copy: fail closed with a 503 rather than answer as for an absent verb.
         if exact_stored && state.exec.verb_registration_at(route).is_none() {
-            return problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), route);
+            return unavailable_problem("the verb was deleted while the write waited, and the definition that now applies could not be refreshed; retry".to_string(), route);
         }
         property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
     };
@@ -2147,7 +2171,7 @@ fn property_op_inner(
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
-        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
+        Err(e) => unavailable_problem(section_detail(e), route),
     }
 }
 
@@ -2504,7 +2528,7 @@ fn property_op_locked(
             enforce_ancestor_ownership,
         ) {
             GateDecision::Reject { status, code, detail } | GateDecision::Hidden { status, code, detail } => {
-                return problem(status, code, detail, route)
+                return refusal(status, code, detail, route)
             }
             GateDecision::Proceed => {}
         }
@@ -2529,12 +2553,15 @@ fn property_op_locked(
             // `Accept: application/wasm` returns the executable (the shared
             // runner). A wasm verb only has the wasm representation.
             let wants_wasm = header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
-            let (bytes, sha, ctype) = match (wants_wasm, state.exec.verb_source(route)) {
-                (false, Some((b, s, mt))) => (b, s, mt),
-                _ => match state.exec.verb_code(route) {
-                    Some((b, s)) => (b, s, "application/wasm".to_string()),
-                    None => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
-                },
+            let source = if wants_wasm { Ok(None) } else { state.exec.try_verb_source(route) };
+            let found = source.and_then(|s| match s {
+                Some(s) => Ok(Some(s)),
+                None => Ok(state.exec.try_verb_code(route)?.map(|(b, s)| (b, s, "application/wasm".to_string()))),
+            });
+            let (bytes, sha, ctype) = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
+                Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
             };
             let etag = format!("\"{sha}\"");
             // Conditional GET (F-2): If-None-Match → 304.
@@ -2636,12 +2663,15 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let cur = if is_wasm {
-                    state.exec.verb_code(route).map(|(_, sha)| format!("\"{sha}\""))
+                let sha = if is_wasm {
+                    state.exec.try_verb_code(route).map(|c| c.map(|(_, sha)| sha))
                 } else {
-                    state.exec.verb_source(route).map(|(_, sha, _)| format!("\"{sha}\""))
-                }
-                .unwrap_or_default();
+                    state.exec.try_verb_source(route).map(|s| s.map(|(_, sha, _)| sha))
+                };
+                let cur = match sha {
+                    Ok(sha) => sha.map(|sha| format!("\"{sha}\"")).unwrap_or_default(),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
+                };
                 if !if_match_admits(im, &cur) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
@@ -2697,9 +2727,7 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => {
-                    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route)
-                }
+                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -2743,9 +2771,11 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let current = shadowed_etag.or_else(|| current_code_etag(state, route));
-                if !current.is_some_and(|c| if_match_admits(im, &c)) {
-                    return precondition_failed(route);
+                let current = shadowed_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
+                match current {
+                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(_) => return precondition_failed(route),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
             }
             match state.exec.remove(route) {
@@ -2815,9 +2845,7 @@ fn property_op_locked(
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::InvalidInput(m))) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => {
-                    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route)
-                }
+                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -2829,7 +2857,13 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
+                Some(Err(DeployError::Io(e))) => store_error_problem("update the policy", &e, route),
+                // Any other refusal is of the stored code itself, which a retry does not change.
+                Some(Err(e)) => {
+                    let mut resp = store_error_problem("update the policy", &e.to_string(), route);
+                    resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
+                    resp
+                }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -2895,9 +2929,7 @@ fn property_op_locked(
                     no_content_with_etag(&tag)
                 }
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::Unavailable(m))) => {
-                    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route)
-                }
+                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
                 Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
@@ -2912,9 +2944,10 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
-            match state.exec.verb_history(route) {
-                Some(rec) => json_response(StatusCode::OK, deployment_history_json(&rec)),
-                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            match state.exec.try_verb_history(route) {
+                Ok(Some(rec)) => json_response(StatusCode::OK, deployment_history_json(&rec)),
+                Ok(None) => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+                Err(e) => read_fault_problem("the verb's record could not be read from the store; retry", &e, route),
             }
         }
         // Rollback (ADR-0089 D4/D5): rebind code to a prior ring entry named by
@@ -2970,8 +3003,10 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
-                    return precondition_failed(route);
+                match current_code_etag(state, route) {
+                    Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
+                    Ok(_) => return precondition_failed(route),
+                    Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 }
             }
             let target = match parse_rollback_body(&body) {
@@ -3021,9 +3056,7 @@ fn property_op_locked(
                     route,
                 ),
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m))) => {
-                    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route)
-                }
+                Some(Err(DeployError::Unavailable(m))) => unavailable_problem(m, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
                     scheduler_refusal(e, route)
                 }
@@ -3087,12 +3120,7 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
         target: crate::telemetry::facade::TARGET_MGMT,
         "the durable store refused to {context} for '{route_esc}': {detail_esc}"
     );
-    problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "the durable store refused the write (see server log)".into(),
-        route,
-    )
+    unavailable_problem("the durable store refused the write (see server log)".into(), route)
 }
 
 /// Policy gate: None to proceed, or a ready 401/403 response.

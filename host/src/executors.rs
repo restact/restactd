@@ -251,6 +251,18 @@ pub(crate) trait Executor: Send + Sync {
     /// Backs `GET …:verb/code` content negotiation on `Accept`.
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)>;
 
+    /// [`Self::verb_code`] and its two siblings below, with `Err` for a store fault a retry can clear. An
+    /// executor over a fallible store overrides them.
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        Ok(self.verb_code(route))
+    }
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        Ok(self.verb_source(route))
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        Ok(self.verb_history(route))
+    }
+
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
     /// Give the executor the feature tokens the server advertises, so it refuses a verb that

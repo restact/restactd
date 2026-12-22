@@ -133,6 +133,15 @@ impl Executor for WasmtimeExecutor {
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
         WasmtimeExecutor::verb_source(self, route)
     }
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        WasmtimeExecutor::try_verb_code(self, route)
+    }
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        WasmtimeExecutor::try_verb_source(self, route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        WasmtimeExecutor::try_verb_history(self, route)
+    }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }

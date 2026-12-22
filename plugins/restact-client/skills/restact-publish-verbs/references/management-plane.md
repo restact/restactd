@@ -31,6 +31,10 @@ nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
+A store or lock fault on a `:verb` request or a deploy is `503` `unavailable` with `Retry-After: 1`, reads of
+`…/code` and `…/history` included. Missing or damaged code is not one: a component's read is `404`, a rollback to it
+`409`, and a write that needs the current code a `503` with no `Retry-After` (redeploy it).
+
 An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
 
 **Prototype overrides:** `PUT /act/docs/42:noise/code` defines `noise` *on that

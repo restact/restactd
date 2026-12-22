@@ -24,6 +24,12 @@ fn definition_route(def_path: &str, verb: &str) -> String {
     }
 }
 
+/// A stored-code read that failed for a reason a retry can clear; the store's text goes to the log only.
+fn code_read_fault(e: &std::io::Error) -> DeployError {
+    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "a verb write could not read the stored code: {e}");
+    DeployError::Unavailable(STORE_FAULT_DETAIL.into())
+}
+
 /// Why a rollback has no plan: the target is not (or no longer) in the history, or something else refused.
 enum PlanRefusal {
     NotInHistory,
@@ -64,21 +70,47 @@ impl WasmtimeExecutor {
 
     /// The resolved verb's component bytes + content hash (the `code` property).
     pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.try_verb_code(route).ok().flatten()
+    }
+
+    /// [`Self::verb_code`], with a read fault a retry can clear told apart from absent or damaged bytes.
+    pub fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
-        let bytes =
-            crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component).ok().flatten()?;
-        Some((bytes, dv.sha256.clone()))
+        let Some(dv) = self.ctx.registry.resolve(op, v) else { return Ok(None) };
+        let bytes = self.stored_bytes(&dv.sha256, crate::store::BlobClass::Component)?;
+        Ok(bytes.map(|b| (b, dv.sha256.clone())))
+    }
+
+    /// A stored blob: `None` when absent or failing verification, `Err` for a fault a retry can clear.
+    fn stored_bytes(&self, sha256: &str, class: crate::store::BlobClass) -> std::io::Result<Option<Vec<u8>>> {
+        match crate::store::read_blob(&*self.store, sha256, class) {
+            Err(e) if crate::store::is_blob_integrity_fault(&e) => Ok(None),
+            read => read,
+        }
+    }
+
+    /// The stored bytes a policy write rebuilds the verb from.
+    fn rewrite_bytes(&self, sha256: &str, class: crate::store::BlobClass) -> Result<Vec<u8>, DeployError> {
+        match self.stored_bytes(sha256, class) {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err(DeployError::Unavailable(BLOB_MISSING_DETAIL.into())),
+            Err(e) => Err(code_read_fault(&e)),
+        }
     }
 
     /// The resolved verb's SOURCE representation (bytes, source hash, media type)
     /// for a source-language verb (ADR-0024); `None` for a wasm verb.
     pub fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.try_verb_source(route).ok().flatten()
+    }
+
+    /// [`Self::verb_source`], telling a read fault apart as [`Self::try_verb_code`] does.
+    pub fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
-        let src_sha = dv.source_sha256.clone()?;
-        let bytes = crate::store::read_blob(&*self.store, &src_sha, crate::store::BlobClass::Source).ok().flatten()?;
-        Some((bytes, src_sha, dv.source_media_type.clone()))
+        let Some(dv) = self.ctx.registry.resolve(op, v) else { return Ok(None) };
+        let Some(src_sha) = dv.source_sha256.clone() else { return Ok(None) };
+        let bytes = self.stored_bytes(&src_sha, crate::store::BlobClass::Source)?;
+        Ok(bytes.map(|b| (b, src_sha, dv.source_media_type.clone())))
     }
 
     /// The resolved verb's descriptor (the `meta` property).
@@ -265,9 +297,9 @@ impl WasmtimeExecutor {
         // runner expects a framed payload). Re-persist via deploy_source instead,
         // preserving the source binding while swapping the policy.
         if let Some(src_sha) = &dv.source_sha256 {
-            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
-                Ok(Some(b)) => b,
-                _ => return Some(Err(DeployError::Io("source blob missing".into()))),
+            let source = match self.rewrite_bytes(src_sha, crate::store::BlobClass::Source) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
             };
             // Bound to the runner this verb's record already names, so a verb on a
             // withdrawn tier stays manageable.
@@ -364,9 +396,9 @@ impl WasmtimeExecutor {
                 .map(|_| ()),
             );
         }
-        let bytes = match crate::store::read_blob(&*self.store, &dv.sha256, crate::store::BlobClass::Component) {
-            Ok(Some(b)) => b,
-            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
+        let bytes = match self.rewrite_bytes(&dv.sha256, crate::store::BlobClass::Component) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
         };
         let prepared = match self.prepare_deploy(route, &bytes, true, &opts) {
             Ok(p) => p,
@@ -437,14 +469,23 @@ impl WasmtimeExecutor {
     /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
     /// verb is deployed there. Never blob bytes.
     pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
+        self.try_verb_history(route).ok().flatten()
+    }
+
+    /// [`Self::verb_history`], with a failed record read told apart from no record.
+    pub fn try_verb_history(&self, route: &str) -> std::io::Result<Option<DeploymentRecord>> {
         // `history` is a read, like `code`/`meta`/`policy` GET: it resolves up the ancestor walk to the
         // effective (possibly inherited) definition, the same one `code` GET's `Content-Location` names, so an
         // instance path of a wildcard verb finds the record stored at the wildcard. A native is the definition at
         // its own key and has no record: a stored record there is dormant and is not served under the native's policy.
         let (object_path, verb) = split_route(route);
-        let (_, def_path) = self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())?;
+        let Some((_, def_path)) =
+            self.ctx.registry.resolve_def(object_path, verb).filter(|(dv, _)| dv.native.is_none())
+        else {
+            return Ok(None);
+        };
         let defining = definition_route(&def_path, verb);
-        self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
+        self.store.deployment(&crate::registry::canonical_route(&defining))
     }
 
     /// Roll a verb back to a prior deployment named by its full hash triple —
@@ -532,9 +573,10 @@ impl WasmtimeExecutor {
             // CURRENT runner for its media type — never resurrect the prior
             // runner blob (runners are host-integrity artifacts, re-registered
             // at startup; the semantic unit of a source verb is its source).
-            let source = match crate::store::read_blob(&*self.store, src_sha, crate::store::BlobClass::Source) {
+            let source = match self.stored_bytes(src_sha, crate::store::BlobClass::Source) {
                 Ok(Some(b)) => b,
-                _ => {
+                Err(e) => return Some(Err(PlanRefusal::Other(code_read_fault(&e)))),
+                Ok(None) => {
                     // ADR-0089 D7: after `/admin/reset` or checkpoint-restore, a
                     // history entry can legitimately name a blob that no longer
                     // exists — an EXPECTED post-reset state, not a server fault.
@@ -556,10 +598,10 @@ impl WasmtimeExecutor {
             // Wasm verb: rebind `code` to the prior blob. `read_blob` re-verifies
             // the content address on read, so a corrupted/missing blob fails
             // loud here rather than silently no-op'ing (ADR-0089 D7).
-            let bytes = match crate::store::read_blob(&*self.store, &target.sha256, crate::store::BlobClass::Component)
-            {
+            let bytes = match self.stored_bytes(&target.sha256, crate::store::BlobClass::Component) {
                 Ok(Some(b)) => b,
-                _ => {
+                Err(e) => return Some(Err(PlanRefusal::Other(code_read_fault(&e)))),
+                Ok(None) => {
                     // See the source branch above: 409/`conflict`, not 500.
                     return Some(Err(PlanRefusal::Other(DeployError::Conflict(format!(
                         "rollback code blob '{}' is missing or failed content-address \

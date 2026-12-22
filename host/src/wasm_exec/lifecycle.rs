@@ -1336,10 +1336,13 @@ pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
 }
 
+/// The 503 detail for a stored record this node cannot load.
+pub(crate) const UNLOADABLE_DETAIL: &str = "the stored verb cannot be loaded on this node; an operator must repair it";
+
 /// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
 pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
     if is_unloadable(e) {
-        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+        UNLOADABLE_DETAIL.to_string()
     } else {
         "the verb registry could not be refreshed from the store; retry".to_string()
     }

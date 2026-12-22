@@ -122,6 +122,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+- A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that a retry can clear now sends `Retry-After: 1`.
 
 ### Compatibility
 
