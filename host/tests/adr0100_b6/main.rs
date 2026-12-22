@@ -9,6 +9,8 @@ pub(crate) mod bound_port;
 pub(crate) mod drained;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
+#[path = "../common/seal.rs"]
+pub(crate) mod seal;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]

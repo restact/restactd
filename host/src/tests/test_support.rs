@@ -26,6 +26,53 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+/// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
+/// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
+pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
+    let path = path.strip_prefix("/act/").unwrap_or(path);
+    let mut req = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/act/{path}:seal"))
+        .header(axum::http::header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    req.body(axum::body::Body::from(serde_json::json!({ "value": value }).to_string())).expect("seal request")
+}
+
+/// Writes a secrets-mount value over HTTP. Assert only on success or the refusal status and on what the body must
+/// not contain: a success status, `ETag` and `Location` depend on the door.
+pub(crate) async fn seal(
+    app: &Arc<crate::AppState>,
+    token: Option<&str>,
+    path: &str,
+    value: &str,
+) -> (axum::http::StatusCode, String) {
+    let router = crate::build_router(app.clone(), Vec::new());
+    let resp = tower::ServiceExt::oneshot(router, seal_request(token, path, value)).await.expect("router");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Writes a secrets-mount value through the executor. The `Ok` flag says the slot was created.
+pub(crate) fn seal_core<E: crate::executors::Executor + ?Sized>(
+    exec: &E,
+    who: &crate::auth::Principal,
+    path: &str,
+    value: &[u8],
+) -> Result<bool, crate::wasm_exec::InvokeError> {
+    crate::executors::Executor::secret_seal(
+        exec,
+        path,
+        who,
+        zeroize::Zeroizing::new(value.to_vec()),
+        None,
+        crate::ancestry_guard::CreateOrigin::REQUEST,
+    )
+    .map(|sealed| sealed.created)
+}
+
 type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);
 
 /// A case's panic payload as text.

@@ -1,5 +1,5 @@
 //! Data-plane `If-Match` / `If-None-Match` handling: one parser and one value
-//! type shared by `GET`, `PUT` (JSON, binary and the secrets mount) and the
+//! type shared by `GET`, `PUT` (JSON and binary), `DELETE` (the secrets mount's included) and the
 //! executor write paths (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2).
 
 use axum::http::{HeaderMap, HeaderName};

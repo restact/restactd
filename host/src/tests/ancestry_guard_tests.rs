@@ -27,9 +27,10 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::policy::ObjectBinding;
 use crate::store::Store;
-use crate::tests::anchored_definitions_tests::{have_runner, raw, R};
+use crate::tests::anchored_definitions_tests::{have_runner, raw, raw_send, R};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::http_tests::{mk_state_bound, with_reown_policy};
+use crate::tests::test_support::seal_request;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
@@ -220,7 +221,7 @@ async fn put_blob(st: &Arc<AppState>, who: &str, path: &str) -> R {
 }
 
 async fn put_secret(st: &Arc<AppState>, who: &str, path: &str) -> R {
-    raw(st, "PUT", &format!("/act/{path}"), Some(&token(who)), Some("application/json"), r#"{"value":"s3cret"}"#).await
+    raw_send(st, seal_request(Some(&token(who)), path, "s3cret")).await
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, query: &str, src: &str) -> R {
@@ -432,7 +433,7 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
             assert_claim(&r, &x, &format!("[{n}] a mount slot above a foreign object"));
             assert!(!exists(&st, &x), "[{n}] no slot stored");
             let free = format!("ws/{w}/secrets/s2");
-            assert_eq!(put_secret(&st, "bob", &free).await.status, StatusCode::CREATED, "[{n}] control: a free slot");
+            assert!(put_secret(&st, "bob", &free).await.status.is_success(), "[{n}] control: a free slot");
         }
     }
 }
@@ -465,7 +466,7 @@ async fn updating_an_existing_ownerless_object_is_not_a_creation() {
             let r = put_blob(&st, "bob", &format!("{t}/k")).await;
             assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] blob update of an ownerless object: {}", r.text);
             let r = put_secret(&st, "bob", &format!("ws/{t}/secrets/u")).await;
-            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] secret-slot update of an ownerless slot: {}", r.text);
+            assert!(r.status.is_success(), "[{n}] secret-slot update of an ownerless slot: {}", r.text);
         }
     }
     // The verb tier: a bound set and a foreign set-at on an existing ownerless object.

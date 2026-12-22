@@ -66,9 +66,9 @@ who may not read an existing object is answered as if it were absent: `GET` and 
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
 `404` with nothing written). A `PUT` to a path with nothing stored creates
-the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. A secrets-mount value has
-no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
-`If-None-Match: *` against an existing value is `412`).
+the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
+reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
+reference exists; `If-Match` is `400`).
 
 Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
 `PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)
@@ -135,7 +135,7 @@ Under policy inheritance, deleting a marked anchor (`$policy.inherit: true`) nee
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /act/feed` may run `feed:get`.
-On a secrets-mount path no method dispatches to an accessor. A creating write there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only.
+On a secrets-mount path no method dispatches to an accessor. The value is write-only and never set by `PUT` (a `value` member is `400`): send it to the server's verb, `POST /act/<path>:seal` with `{"value": "...", "ifVersion": "N"}` (`ifVersion` optional, `"0"` = no value yet), which answers `{"version": "N"}`. **Before sending a secret, take the route from discovery and check its `sourceMediaType` is `application/x-native`**: `seal` at any other depth is an ordinary verb someone else may own. Read the value from stdin (`jq -Rs '{value: rtrimstr("\n")}' < file | restact call <path>:seal -`), never from an argument, and never through a model: `restact mcp` and `/mcp` do not call it. After a `5xx` on a rotation the new value may already be in use; retry. A creating `PUT` there may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner` (a `read` list left out or empty takes the public default, so it is broader; an `inherit` mark is not judged); otherwise `400` `invalid-input` and nothing is created. With no `$policy` it is born owner-only.
 
 An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /act` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an

@@ -517,9 +517,9 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
     body "[$label] VERB get-bytes-at the slot -> <none>" '<none>' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $slot" "$B/act/$other:probe"
     body "[$label] guard: get-bytes-at a non-mount blob still reads it" 'type=image/png' -X POST -H "Authorization: Bearer $tok" --data-binary "bytesat $other" "$B/act/$other:probe"
   fi
-  code "[$label] a mediated PUT of the slot" 204 -X PUT -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"rotated"}' "$B/act/$slot"
-  nbody "[$label] after the mediated PUT: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
-  nbody "[$label] after the mediated PUT: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/act/$slot"
+  code "[$label] a seal of the slot" 200 -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -d '{"value":"sk-test-rotated"}' "$B/act/$slot:seal"
+  nbody "[$label] after the seal: still no pre-mount bytes" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/act/$slot"
+  nbody "[$label] after the seal: no blob reference in the representation" '$blob' -H "Authorization: Bearer $tok" "$B/act/$slot"
   stop_host; rm -rf "$DATA"; DATA=
 }
 mount_matrix "in-process"

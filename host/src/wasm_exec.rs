@@ -99,6 +99,7 @@ pub use types::*;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
+pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
 
@@ -2142,7 +2143,7 @@ fn persist_object_data_checked(
                     }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
-                    // the mediated PUT or a stamped, manage-gated write
+                    // the 'seal' verb or a stamped, manage-gated write
                     // (`write_object_props_pre`); this path carries no birth
                     // `$policy` (it does stamp `$owner` on a create, but an owned,
                     // policy-less slot would still inherit the workspace grant), so
@@ -2152,7 +2153,7 @@ fn persist_object_data_checked(
                         let object_path_esc = crate::egress::escape_field(&d.object_path);
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the mediated PUT)",
+                            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the 'seal' verb or a data-plane write)",
                             object_path_esc
                         );
                         return Ok(());
@@ -2666,7 +2667,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the mediated PUT)",
+                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the 'seal' verb or a data-plane write)",
                         key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
@@ -4109,7 +4110,7 @@ impl HostState {
                 .and_then(|()| {
                     if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
                         Err(InvokeError::Forbidden(format!(
-                            "'{path}' is on the secrets mount and is born only through the mediated PUT"
+                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                         )))
                     } else {
                         Ok(())
@@ -6913,6 +6914,8 @@ pub struct WasmtimeExecutor {
     /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
     /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
     restore_fault: std::sync::atomic::AtomicBool,
+    /// See [`Self::set_request_deadline_ms`].
+    request_deadline_ms: u64,
 }
 
 impl ExecCtx {
@@ -7347,11 +7350,19 @@ impl WasmtimeExecutor {
     /// which flip fields tests need without an env round-trip). Never called for
     /// a worker's own executor: a worker never serves the HTTP data plane
     /// (`build_worker_executor` leaves this unset, so `secrets_backend` stays
-    /// `None` there — the mediated PUT/DELETE trait methods are unreachable on
+    /// `None` there — the mediated seal/DELETE trait methods are unreachable on
     /// that path in the first place, since `data_plane.rs` only ever holds the
     /// PARENT's `Arc<dyn Executor>`).
     pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
         self.ctx.secrets_backend = Some(backend);
+    }
+
+    /// The server's request deadline (`0` = none, which keeps the default), stated as the wall limit of the
+    /// server-provided `seal`.
+    pub(crate) fn set_request_deadline_ms(&mut self, ms: u64) {
+        if ms > 0 {
+            self.request_deadline_ms = ms;
+        }
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
