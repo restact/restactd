@@ -1369,7 +1369,7 @@ mod tests {
 
     #[tokio::test]
     async fn deploy_and_delete_success_contested_names_and_host_body() {
-        // Deploy success names route, encoded tool, invoke_verb, and meaningful host body.
+        // Deploy success names route, encoded tool, call_function, and meaningful host body.
         let (url, _h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
@@ -1382,7 +1382,8 @@ mod tests {
                 .unwrap();
         assert!(changed && res.is_error != Some(true));
         let txt = hint_text(&res);
-        assert!(txt.contains("demo:shout") && txt.contains("demo__shout") && txt.contains("invoke_verb"), "{txt}");
+        assert!(txt.contains("demo:shout") && txt.contains("demo__shout") && txt.contains("call_function"), "{txt}");
+        assert!(!txt.contains("invoke_verb") && !txt.contains("call_action"), "{txt}");
         let sc = res.structured_content.unwrap();
         assert_eq!(
             (&sc["route"], &sc["tool"], &sc["host"]),
@@ -2698,7 +2699,7 @@ mod m9_deploy_tests {
 
     #[tokio::test]
     async fn webhook_verify_gate_deploy_defaults_clearing_and_reachable() {
-        // Verify-gated create sets exec=public, llm=deny, reports signed deliveries only & omits tool/invoke_verb.
+        // Verify-gated create sets exec=public, llm=deny, reports signed deliveries only & omits tool/call_action.
         let h = host_for(webhook_features(World::absent())).await;
         let (res, changed) =
             deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
@@ -2710,7 +2711,7 @@ mod m9_deploy_tests {
             (Some("public"), Some("deny"))
         );
         assert_eq!(structured(&res)["reachable"], json!(SIGNED_ONLY));
-        assert!(!all_text(&res).contains("invoke_verb") && structured(&res).get("tool").is_none());
+        assert!(!all_text(&res).contains("call_action") && structured(&res).get("tool").is_none());
 
         // Ungated keeps recipe; no scheme -> no implicit exec/llm; explicit exec beats default.
         for extra in
@@ -2720,7 +2721,7 @@ mod m9_deploy_tests {
             let (res, _) = deploy(&h, extra.clone()).await;
             let q = query(&one_post(&h));
             assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}");
-            assert!(structured(&res).get("reachable").is_none() && all_text(&res).contains("invoke_verb"), "{extra}");
+            assert!(structured(&res).get("reachable").is_none() && all_text(&res).contains("call_action"), "{extra}");
         }
         let h = host_for(webhook_features(World::absent())).await;
         deploy(
@@ -2740,7 +2741,7 @@ mod m9_deploy_tests {
         assert!(
             h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code"))
                 && structured(&res)["reachable"] == json!(SIGNED_ONLY)
-                && !all_text(&res).contains("invoke_verb")
+                && !all_text(&res).contains("call_action")
         );
 
         let h = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;

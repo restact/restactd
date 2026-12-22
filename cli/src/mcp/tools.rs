@@ -2745,7 +2745,7 @@ mod tests {
     }
 
     #[test]
-    fn data_plane_and_invoke_verb_argument_parsing() {
+    fn data_plane_and_call_verb_argument_parsing() {
         let empty = parse_list_objects_args(None).unwrap();
         assert_eq!((empty.prefix, empty.page_size, empty.page_token), (None, None, None));
         let full =
@@ -2777,15 +2777,17 @@ mod tests {
             parse_put_object_args(args_map(json!({"path": "library/book/1", "value": {"title": "Dune"}}))).unwrap();
         assert_eq!((put.path.as_str(), &put.value), ("library/book/1", &json!({"title": "Dune"})));
 
-        assert_eq!(
-            parse_invoke_verb_args(Some(serde_json::Map::new())).unwrap_err().code,
-            rmcp::model::ErrorCode::INVALID_PARAMS
-        );
-        let blank_route = parse_invoke_verb_args(args_map(json!({"route": "  "}))).unwrap_err();
-        assert_eq!(blank_route.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(blank_route.message.contains("route"));
-        let inv = parse_invoke_verb_args(args_map(json!({"route": "demo:shout"}))).unwrap();
-        assert_eq!((inv.route.as_str(), inv.input.is_none()), ("demo:shout", true));
+        for tool in ["call_function", "call_action"] {
+            assert_eq!(
+                parse_call_verb_args(Some(serde_json::Map::new()), tool).unwrap_err().code,
+                rmcp::model::ErrorCode::INVALID_PARAMS
+            );
+            let blank_route = parse_call_verb_args(args_map(json!({"route": "  "})), tool).unwrap_err();
+            assert_eq!(blank_route.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(blank_route.message.contains("route"));
+            let inv = parse_call_verb_args(args_map(json!({"route": "demo:shout"})), tool).unwrap();
+            assert_eq!((inv.route.as_str(), inv.input.is_none()), ("demo:shout", true));
+        }
     }
 
     #[tokio::test]
@@ -2939,23 +2941,46 @@ mod tests {
     }
 
     #[test]
-    fn invoke_verb_catalog_schema_annotations_and_description() {
+    fn the_verb_tools_are_reserved_names_and_invoke_verb_is_not() {
+        let reserved = reserved_names();
+        assert!(reserved.contains("call_function") && reserved.contains("call_action"), "{reserved:?}");
+        assert!(!reserved.contains("invoke_verb"), "{reserved:?}");
+    }
+
+    #[test]
+    fn call_verb_catalog_schema_annotations_and_description() {
         let doc = doc_with_routes(&[]);
         let closed = build_catalog(&[hd(0, "default", &doc)], false, false, false);
-        assert!(closed.tools.iter().any(|t| t.name == INVOKE_VERB_TOOL_NAME));
-        assert!(!closed.by_name.contains_key(INVOKE_VERB_TOOL_NAME));
-
         let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
-        let t = find_tool(&open, INVOKE_VERB_TOOL_NAME);
-        assert_eq!(t.input_schema.get("type"), Some(&Value::String("object".into())));
-        assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)));
-        assert_eq!(t.input_schema.get("required"), Some(&json!(["route"])));
-        assert_eq!(tool_input(t)["properties"]["input"]["type"], "object");
-        assert!(t.annotations.is_none());
-        let d = t.description.as_deref().unwrap();
-        assert!(
-            d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("GET") && d.contains("POST") && d.contains("tool list")
-        );
+        for catalog in [&closed, &open] {
+            for name in ["call_function", "call_action"] {
+                assert!(catalog.tools.iter().any(|t| t.name == name), "{name}");
+                assert!(!catalog.by_name.contains_key(name), "{name}");
+            }
+            assert!(!catalog.tools.iter().any(|t| t.name == "invoke_verb"));
+        }
+
+        for (name, members, method) in [
+            ("call_function", &["input", "route"][..], "GET"),
+            ("call_action", &["idempotency_key", "input", "route"][..], "POST"),
+        ] {
+            let t = find_tool(&open, name);
+            assert_eq!(t.input_schema.get("type"), Some(&Value::String("object".into())), "{name}");
+            assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)), "{name}");
+            assert_eq!(t.input_schema.get("required"), Some(&json!(["route"])), "{name}");
+            let mut got: Vec<&String> = t.input_schema["properties"].as_object().unwrap().keys().collect();
+            got.sort();
+            assert_eq!(got, members, "{name}");
+            assert_eq!(tool_input(t)["properties"]["input"]["type"], "object", "{name}");
+            let d = t.description.as_deref().unwrap();
+            assert!(d.contains(method) && d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("tool list"), "{name}: {d}");
+        }
+        let f = find_tool(&open, "call_function").annotations.as_ref().expect("call_function is annotated");
+        assert_eq!(f.read_only_hint, Some(true));
+        if let Some(a) = find_tool(&open, "call_action").annotations.as_ref() {
+            assert_ne!(a.read_only_hint, Some(true));
+            assert_eq!(a.destructive_hint, None);
+        }
     }
 
     #[test]
@@ -3220,7 +3245,8 @@ mod tests {
         );
         assert_eq!(del_t.input_schema["required"], json!(["id", "kind"]));
         let op_t = find_tool(&cat, "get_operation");
-        assert_eq!(op_t.input_schema["required"], json!(["id"]));
+        assert_eq!(op_t.input_schema["required"], json!(["name"]));
+        assert!(op_t.input_schema["properties"].get("id").is_none());
         let op_d = op_t.description.as_deref().unwrap_or_default();
         assert!(!op_d.contains("callId") && !op_d.contains("statusUrl") && op_d.contains("name"), "{op_d}");
     }
@@ -3347,7 +3373,8 @@ mod tests {
             "set_verb_props",
             "get_object",
             "list_objects",
-            "invoke_verb",
+            "call_function",
+            "call_action",
             "get_verb",
             "verb_history",
             "get_policy",

@@ -312,8 +312,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// route the bridge reaches. The file-root tools are added by the caller (they need a directory).
 fn family_calls() -> Vec<(&'static str, &'static str, Value)> {
     vec![
-        ("a verb action by its route", "invoke_verb", json!({"route": "demo:act", "input": {}})),
-        ("a verb function by its route", "invoke_verb", json!({"route": "demo:fn"})),
+        ("a verb action by its route", "call_action", json!({"route": "demo:act", "input": {}})),
+        ("a verb function by its route", "call_function", json!({"route": "demo:fn"})),
         ("a discovered action tool", "demo__act", json!({})),
         ("a discovered function tool", "demo__fn", json!({})),
         ("a data-plane write", "put_object", json!({"path": "agent/notes/a", "value": {"k": 1}})),
@@ -412,7 +412,8 @@ enum Class {
 /// tool -> class. The bridge's own table must classify the same set; a built-in tool missing here fails the guard
 /// test below, so a new tool is classified in both places.
 const BUILTIN_CLASSES: &[(&str, Class)] = &[
-    ("invoke_verb", Class::Send),
+    ("call_function", Class::Send),
+    ("call_action", Class::Send),
     ("put_object", Class::Send),
     ("delete_object", Class::Send),
     ("get_object", Class::Send),
@@ -596,7 +597,7 @@ fn an_anonymous_call_carries_the_configured_scope_too() {
         (VAR, ONE),
     ]);
     let mark = stub.mark();
-    s.call("invoke_verb", json!({"route": "demo:act", "input": {}}));
+    s.call("call_action", json!({"route": "demo:act", "input": {}}));
     let calls = stub.calls_since(mark);
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].scope.as_deref(), Some(ONE), "no bearer is no reason to drop the scope");
@@ -705,8 +706,8 @@ fn the_streamable_http_transport_carries_the_scope() {
     ]);
     let mut wrong = Vec::new();
     for (tool, args) in [
-        ("invoke_verb", json!({"route": "demo:act", "input": {}})),
-        ("invoke_verb", json!({"route": "demo:fn"})),
+        ("call_action", json!({"route": "demo:act", "input": {}})),
+        ("call_function", json!({"route": "demo:fn"})),
         ("put_object", json!({"path": "agent/notes/a", "value": {"k": 1}})),
         ("get_object", json!({"path": "agent/notes/a"})),
     ] {
@@ -781,7 +782,7 @@ fn without_the_variable_the_same_host_is_served_as_before() {
     let without: Vec<&str> = FEATURES.iter().copied().filter(|f| *f != FEATURE).collect();
     let stub = Stub::start(&without, plain_verbs());
     let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow")]));
-    let r = s.call("invoke_verb", json!({"route": "demo:act", "input": {}}));
+    let r = s.call("call_action", json!({"route": "demo:act", "input": {}}));
     assert!(!refused(&r), "{}", said(&r));
     let calls = stub.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
@@ -808,7 +809,7 @@ fn in_multi_host_mode_only_the_host_without_the_feature_is_refused() {
     let rb = s.call("put_object", json!({"host": "b", "path": "agent/notes/a", "value": {"k": 1}}));
     let text = said(&rb);
     assert!(refused(&rb) && text.contains(VAR) && text.contains(FEATURE), "{text}");
-    let rb = s.call("invoke_verb", json!({"host": "b", "route": "demo:act", "input": {}}));
+    let rb = s.call("call_action", json!({"host": "b", "route": "demo:act", "input": {}}));
     assert!(refused(&rb) && said(&rb).contains(VAR), "{}", said(&rb));
     assert!(b.calls().is_empty(), "host b received nothing beyond discovery: {:?}", b.calls());
     assert!(!b.discoveries().is_empty(), "host b was asked for discovery, so the refusal is a decision");
@@ -821,6 +822,14 @@ fn in_multi_host_mode_only_the_host_without_the_feature_is_refused() {
 enum Outcome {
     Sent(Option<&'static str>),
     Refused,
+}
+
+fn tool_for(route: &str) -> &'static str {
+    if route == "demo:fn" {
+        "call_function"
+    } else {
+        "call_action"
+    }
 }
 
 fn table_verbs() -> Value {
@@ -851,7 +860,7 @@ fn the_narrower_of_foreign_actions_and_the_write_scope_wins() {
             let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", mode), (VAR, raw)]));
             for route in ["demo:own", "demo:foreign", "demo:lent", "demo:fn"] {
                 let mark = stub.mark();
-                let r = s.call("invoke_verb", json!({"route": route, "input": {}}));
+                let r = s.call(tool_for(route), json!({"route": route, "input": {}}));
                 let calls = stub.calls_since(mark);
                 let got = match (refused(&r), calls.as_slice()) {
                     (true, []) => Outcome::Refused,
@@ -891,7 +900,7 @@ fn without_the_variable_foreign_actions_answers_are_unchanged() {
     ] {
         let stub = Stub::start(FEATURES, table_verbs());
         let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", mode)]));
-        let r = s.call("invoke_verb", json!({"route": route, "input": {}}));
+        let r = s.call(tool_for(route), json!({"route": route, "input": {}}));
         let calls = stub.calls();
         let got = match (refused(&r), calls.as_slice()) {
             (true, []) => Outcome::Refused,
@@ -986,7 +995,7 @@ fn the_hosts_refusal_under_the_scope_reaches_the_client_unchanged() {
         });
         let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
         for (tool, args) in [
-            ("invoke_verb", json!({"route": "demo:act", "input": {}})),
+            ("call_action", json!({"route": "demo:act", "input": {}})),
             ("demo__act", json!({})),
             ("put_object", json!({"path": "agent/other/x", "value": {"k": 1}})),
         ] {
@@ -1018,7 +1027,7 @@ fn echo_run(echo: Echo, mode: &str, scope: Option<&str>) -> (String, bool) {
         envs.push((VAR, s));
     }
     let mut s = Session::start(&envs);
-    let r = s.call("invoke_verb", json!({"route": "demo:foreign", "input": {}}));
+    let r = s.call("call_action", json!({"route": "demo:foreign", "input": {}}));
     assert!(!stub.calls().is_empty(), "the call reached the host");
     (said(&r), refused(&r))
 }

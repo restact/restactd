@@ -2876,7 +2876,7 @@ mod tests {
         assert!(err.message.contains("beta"), "message was: {}", err.message);
     }
 
-    // --- M8: invoke_verb (static generic invocation) -----------------------------------
+    // --- M8: call_function / call_action (static generic invocation) -----------------------------------
 
     const DISCOVERY_DEMO_SHOUT_FN: &[u8] =
         br#"{"service": {}, "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]}"#;
@@ -2893,10 +2893,10 @@ mod tests {
     }
 
     /// Cold catalog (nothing has listed tools this session — exactly the state a
-    /// freshly-connected caching client leaves the bridge in): `invoke_verb` refreshes
+    /// freshly-connected caching client leaves the bridge in): the verb tool refreshes
     /// once, resolves the route's kind (function -> GET), forwards `input` as the JSON
     /// body, and shapes success exactly like the route's own dynamic tool would.
-    async fn invoke_verb_function_route_uses_get_with_input_and_shapes_the_result() {
+    async fn call_verb_function_route_uses_get_with_input_and_shapes_the_result() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
             (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "FORGE!"}"#),
@@ -2906,7 +2906,8 @@ mod tests {
         let server = single_host_server(host, true, None);
 
         let result = server
-            .call_invoke_verb_impl(
+            .call_verb_tool_impl(
+                "call_function",
                 invoke_args("demo:shout", Some(("input", serde_json::json!({"name": "forge"})))),
                 None,
             )
@@ -2932,14 +2933,14 @@ mod tests {
         assert_eq!(img.data, restact::cmdargs::base64_encode(PNG_BYTES));
     }
 
-    async fn invoke_verb_returns_a_binary_body_byte_exact() {
+    async fn call_verb_returns_a_binary_body_byte_exact() {
         let (url, _handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
             (200, "content-type: image/png\r\n".to_string(), PNG_BYTES),
         ])
         .await;
         let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
-        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        let result = server.call_verb_tool_impl("call_function", invoke_args("demo:shout", None), None).await.unwrap();
         assert_png_image(&result);
     }
 
@@ -2957,7 +2958,7 @@ mod tests {
         assert_png_image(&result);
     }
 
-    async fn invoke_verb_action_route_uses_post() {
+    async fn call_verb_action_route_uses_post() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SAVE_ACTION),
             (200, "content-type: application/json\r\n".to_string(), br#"{"saved": true}"#),
@@ -2966,7 +2967,7 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server.call_invoke_verb_impl(invoke_args("demo:save", None), None).await.unwrap();
+        let result = server.call_verb_tool_impl("call_action", invoke_args("demo:save", None), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
@@ -2985,7 +2986,7 @@ mod tests {
     /// that reaches the host carries the CONCRETE path — never the template, never a
     /// percent-encoded `{id}` (that was the second half of the original bug: forwarding
     /// the template verbatim bound the verb to the nonexistent object `ws/{id}`).
-    async fn invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path() {
+    async fn call_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_WS_ROWCREATE_TEMPLATE),
             (200, "content-type: application/json\r\n".to_string(), br#"{"success": true}"#),
@@ -2995,7 +2996,8 @@ mod tests {
         let server = single_host_server(host, true, None);
 
         let result = server
-            .call_invoke_verb_impl(
+            .call_verb_tool_impl(
+                "call_action",
                 invoke_args("ws/m11fixture:rowCreate", Some(("input", serde_json::json!({"table": "t1"})))),
                 None,
             )
@@ -3013,30 +3015,32 @@ mod tests {
 
     /// restact#630: two entries that resolve a route but disagree on kind (identically shaped
     /// templates here; the same exact route twice is the CLI's case) leave the method
-    /// unresolvable. `invoke_verb` answers with a tool error naming the route and both kinds,
+    /// unresolvable. the verb tool answers with a tool error naming the route and both kinds,
     /// never a guess, never "unknown route", and sends nothing to the route.
-    async fn invoke_verb_refuses_a_route_whose_entries_disagree_on_kind() {
-        let (url, handle) = mock_sequence(vec![(
+    async fn call_verb_refuses_a_route_whose_entries_disagree_on_kind() {
+        for tool in ["call_function", "call_action"] {
+            let (url, handle) = mock_sequence(vec![(
             200,
             "content-type: application/json\r\n".to_string(),
             br#"{"service": {}, "verbs": [{"route": "amb/{id}:go", "verb": {"name": "go", "kind": "function"}}, {"route": "amb/{a}:go", "verb": {"name": "go", "kind": "action"}}]}"#,
         )])
         .await;
-        let host = HostClient::new(&url, None).unwrap();
-        let server = single_host_server(host, true, None);
+            let host = HostClient::new(&url, None).unwrap();
+            let server = single_host_server(host, true, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("amb/x:go", None), None)
-            .await
-            .expect("a conflict is a tool error, not a protocol error");
-        assert_eq!(result.is_error, Some(true));
-        let text = serde_json::to_string(&result.content).unwrap();
-        for want in ["amb/x:go", "function", "action"] {
-            assert!(text.contains(want), "{want} missing from: {text}");
+            let result = server
+                .call_verb_tool_impl(tool, invoke_args("amb/x:go", None), None)
+                .await
+                .expect("a conflict is a tool error, not a protocol error");
+            assert_eq!(result.is_error, Some(true));
+            let text = serde_json::to_string(&result.content).unwrap();
+            for want in ["amb/x:go", "function", "action"] {
+                assert!(text.contains(want), "{want} missing from: {text}");
+            }
+            assert!(!text.contains("unknown route"), "{text}");
+            let captured = handle.await.unwrap();
+            assert_eq!(captured.len(), 1, "only discovery was fetched");
         }
-        assert!(!text.contains("unknown route"), "{text}");
-        let captured = handle.await.unwrap();
-        assert_eq!(captured.len(), 1, "only discovery was fetched");
     }
 
     /// The unknown-route error, once the wildcard-template match ALSO fails, must still
@@ -3045,26 +3049,29 @@ mod tests {
     /// literal template (the exact trap this test
     /// documents: the OLD message's "exactly as discovery advertises it" language led
     /// straight to sending the literal `{id}` text).
-    async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
-        // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
-        let (url, _handle) = mock_sequence(vec![
-            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_WS_ROWCREATE_TEMPLATE),
-            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
-        ])
-        .await;
-        let host = HostClient::new(&url, None).unwrap();
-        let server = single_host_server(host, true, None);
+    async fn call_verb_route_matching_no_template_names_the_wildcard_possibility() {
+        for tool in ["call_function", "call_action"] {
+            // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
+            let (url, _handle) = mock_sequence(vec![
+                (200, "content-type: application/json\r\n".to_string(), DISCOVERY_WS_ROWCREATE_TEMPLATE),
+                (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            ])
+            .await;
+            let host = HostClient::new(&url, None).unwrap();
+            let server = single_host_server(host, true, None);
 
-        // Wrong verb tail: no exact match and no template match either.
-        let err = server.call_invoke_verb_impl(invoke_args("ws/m11fixture:rowDelete", None), None).await.unwrap_err();
-        assert!(err.message.contains("ws/m11fixture:rowDelete"), "message was: {}", err.message);
-        assert!(err.message.contains("wildcard"), "message was: {}", err.message);
+            // Wrong verb tail: no exact match and no template match either.
+            let err =
+                server.call_verb_tool_impl(tool, invoke_args("ws/m11fixture:rowDelete", None), None).await.unwrap_err();
+            assert!(err.message.contains("ws/m11fixture:rowDelete"), "message was: {}", err.message);
+            assert!(err.message.contains("wildcard"), "message was: {}", err.message);
+        }
     }
 
     /// A route already in this caller's discovery is invoked with no further probe:
     /// discovery, then the invocation, two requests in all (the route is listed, so the
     /// `OPTIONS` probe is never sent).
-    async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
+    async fn call_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
             (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "HI!"}"#),
@@ -3073,7 +3080,7 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        let result = server.call_verb_tool_impl("call_function", invoke_args("demo:shout", None), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
@@ -3096,36 +3103,42 @@ mod tests {
         let server = single_host_server(host, true, None);
         let _alice = server.refresh_catalog(Some("alice")).await.unwrap();
 
-        let err = server.call_invoke_verb_impl(invoke_args("demo:shout", None), Some("bob")).await.unwrap_err();
+        let err = server
+            .call_verb_tool_impl("call_function", invoke_args("demo:shout", None), Some("bob"))
+            .await
+            .unwrap_err();
         assert!(err.message.contains("unknown route"), "{}", err.message);
     }
 
     /// A route the caller's discovery doesn't list, which the host says nothing is deployed
     /// at (`OPTIONS` 404), is a clean `invalid_params` naming the route - never a blind HTTP
     /// call with a guessed method, never a panic. The probe carries no credential.
-    async fn invoke_verb_options_404_is_not_deployed() {
-        let (url, handle) = mock_sequence(vec![
-            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
-            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
-        ])
-        .await;
-        let host = HostClient::new(&url, Some("env".to_string())).unwrap();
-        let server = single_host_server(host, true, None);
+    async fn call_verb_options_404_is_not_deployed() {
+        for tool in ["call_function", "call_action"] {
+            let (url, handle) = mock_sequence(vec![
+                (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
+                (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            ])
+            .await;
+            let host = HostClient::new(&url, Some("env".to_string())).unwrap();
+            let server = single_host_server(host, true, None);
 
-        let err = server.call_invoke_verb_impl(invoke_args("demo:missing", None), Some("bob")).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("demo:missing"), "{}", err.message);
-        assert!(err.message.contains("no verb is deployed"), "{}", err.message);
-        let captured = handle.await.unwrap();
-        assert_eq!(captured[1].method, "OPTIONS");
-        assert_eq!(captured[1].path, "/act/demo:missing");
-        assert_eq!(captured[1].header("authorization"), None, "the probe carries no credential");
+            let err =
+                server.call_verb_tool_impl(tool, invoke_args("demo:missing", None), Some("bob")).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("demo:missing"), "{}", err.message);
+            assert!(err.message.contains("no verb is deployed"), "{}", err.message);
+            let captured = handle.await.unwrap();
+            assert_eq!(captured[1].method, "OPTIONS");
+            assert_eq!(captured[1].path, "/act/demo:missing");
+            assert_eq!(captured[1].header("authorization"), None, "the probe carries no credential");
+        }
     }
 
     /// Not listed, but `OPTIONS` says a POST route exists: the call goes out with the
     /// caller's bearer, and the host's 401 comes back as the tool error - the verb exists
     /// and the caller may not see it (ADR-0139), which is never "not deployed".
-    async fn invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
+    async fn call_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
             (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
@@ -3139,7 +3152,8 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server.call_invoke_verb_impl(invoke_args("demo:private", None), Some("bob")).await.unwrap();
+        let result =
+            server.call_verb_tool_impl("call_action", invoke_args("demo:private", None), Some("bob")).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         let text = serde_json::to_string(&result).unwrap();
         assert!(text.contains("401"), "{text}");
@@ -3154,27 +3168,29 @@ mod tests {
 
     /// A host that does not answer `OPTIONS` (405) leaves nothing known: the refusal is
     /// neutral, says nothing was sent, and never tells the caller to deploy the verb.
-    async fn invoke_verb_options_405_is_a_neutral_refusal() {
-        let (url, handle) = mock_sequence(vec![
-            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
-            (405, String::new(), b""),
-        ])
-        .await;
-        let host = HostClient::new(&url, None).unwrap();
-        let server = single_host_server(host, true, None);
+    async fn call_verb_options_405_is_a_neutral_refusal() {
+        for tool in ["call_function", "call_action"] {
+            let (url, handle) = mock_sequence(vec![
+                (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
+                (405, String::new(), b""),
+            ])
+            .await;
+            let host = HostClient::new(&url, None).unwrap();
+            let server = single_host_server(host, true, None);
 
-        let err = server.call_invoke_verb_impl(invoke_args("demo:missing", None), None).await.unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("not listed for this caller"), "{}", err.message);
-        assert!(err.message.contains("may not exist"), "{}", err.message);
-        assert!(!err.message.contains("deploy it"), "{}", err.message);
-        assert_eq!(handle.await.unwrap().len(), 2, "nothing was sent after the probe");
+            let err = server.call_verb_tool_impl(tool, invoke_args("demo:missing", None), None).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("not listed for this caller"), "{}", err.message);
+            assert!(err.message.contains("may not exist"), "{}", err.message);
+            assert!(!err.message.contains("deploy it"), "{}", err.message);
+            assert_eq!(handle.await.unwrap().len(), 2, "nothing was sent after the probe");
+        }
     }
 
     /// A REST:ACT problem response surfaces exactly as it would from the route's own
     /// dynamic tool: a tool error (`isError: true`) carrying the problem document as
     /// structured content, with the bridge session staying healthy.
-    async fn invoke_verb_problem_response_becomes_tool_error_with_status_and_code() {
+    async fn call_verb_problem_response_becomes_tool_error_with_status_and_code() {
         let problem_body: &'static [u8] = br#"{"status":403,"restact_code":"forbidden","detail":"execute denied"}"#;
         let (url, _handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SAVE_ACTION),
@@ -3184,7 +3200,7 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server.call_invoke_verb_impl(invoke_args("demo:save", None), None).await.unwrap();
+        let result = server.call_verb_tool_impl("call_action", invoke_args("demo:save", None), None).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["status"], 403);
@@ -3192,24 +3208,39 @@ mod tests {
     }
 
     /// Deploy-disallowed (and data-write-disallowed) configs must NOT affect
-    /// `invoke_verb` — invocation is what the dynamic tools already grant, and neither
+    /// the verb tools — invocation is what the dynamic tools already grant, and neither
     /// gate has ever gated those.
-    async fn invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled() {
-        let (url, _handle) = mock_sequence(vec![
-            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
-            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "OPEN!"}"#),
-        ])
-        .await;
-        let host = HostClient::new(&url, None).unwrap();
-        let server = single_host_server_full(host, false, false, None);
+    async fn call_verb_still_dispatches_when_deploy_and_data_writes_disabled() {
+        {
+            let (url, _handle) = mock_sequence(vec![
+                (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+                (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "OPEN!"}"#),
+            ])
+            .await;
+            let host = HostClient::new(&url, None).unwrap();
+            let server = single_host_server_full(host, false, false, None);
 
-        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
-        assert_ne!(result.is_error, Some(true));
+            let result =
+                server.call_verb_tool_impl("call_function", invoke_args("demo:shout", None), None).await.unwrap();
+            assert_ne!(result.is_error, Some(true));
+        }
+        {
+            let (url, _handle) = mock_sequence(vec![
+                (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SAVE_ACTION),
+                (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "OPEN!"}"#),
+            ])
+            .await;
+            let host = HostClient::new(&url, None).unwrap();
+            let server = single_host_server_full(host, false, false, None);
+
+            let result = server.call_verb_tool_impl("call_action", invoke_args("demo:save", None), None).await.unwrap();
+            assert_ne!(result.is_error, Some(true));
+        }
     }
 
     /// The env-configured bearer reaches the wire on the invocation itself, same as a
     /// dynamic verb tool's call would carry it.
-    async fn invoke_verb_forwards_the_configured_bearer_on_the_invocation() {
+    async fn call_verb_forwards_the_configured_bearer_on_the_invocation() {
         let (url, handle) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
             (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "HI!"}"#),
@@ -3218,7 +3249,7 @@ mod tests {
         let host = HostClient::new(&url, Some("env-token".to_string())).unwrap();
         let server = single_host_server(host, true, None);
 
-        server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
+        server.call_verb_tool_impl("call_function", invoke_args("demo:shout", None), None).await.unwrap();
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].header("authorization"), Some("Bearer env-token"));
@@ -3227,7 +3258,7 @@ mod tests {
     /// Multi-host: the optional `host` argument routes the invocation exactly the way
     /// `deploy_verb`'s does, and only the target host's discovery is fetched: alpha is
     /// unreachable here and the call to beta does not notice.
-    async fn multi_host_invoke_verb_explicit_host_arg_routes_there() {
+    async fn multi_host_call_verb_explicit_host_arg_routes_there() {
         // A port nothing listens on: any request to alpha fails to connect.
         let dead = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3243,7 +3274,11 @@ mod tests {
         let server = multi_host_server(host_a, host_b);
 
         let result = server
-            .call_invoke_verb_impl(invoke_args("demo:shout", Some(("host", serde_json::json!("beta")))), None)
+            .call_verb_tool_impl(
+                "call_function",
+                invoke_args("demo:shout", Some(("host", serde_json::json!("beta")))),
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -3428,31 +3463,36 @@ mod tests {
         assert!(server.hosts_for_tool_name("demo__shout").is_empty());
     }
 
-    async fn multi_host_invoke_verb_unknown_host_is_invalid_params_naming_valid_hosts() {
-        let (url_a, _handle_a) = mock_sequence(vec![]).await;
-        let (url_b, _handle_b) = mock_sequence(vec![]).await;
-        let host_a = HostClient::new(&url_a, None).unwrap();
-        let host_b = HostClient::new(&url_b, None).unwrap();
-        let server = multi_host_server(host_a, host_b);
+    async fn multi_host_call_verb_unknown_host_is_invalid_params_naming_valid_hosts() {
+        for tool in ["call_function", "call_action"] {
+            let (url_a, _handle_a) = mock_sequence(vec![]).await;
+            let (url_b, _handle_b) = mock_sequence(vec![]).await;
+            let host_a = HostClient::new(&url_a, None).unwrap();
+            let host_b = HostClient::new(&url_b, None).unwrap();
+            let server = multi_host_server(host_a, host_b);
 
-        let err = server
-            .call_invoke_verb_impl(invoke_args("demo:shout", Some(("host", serde_json::json!("nope")))), None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("alpha"), "message was: {}", err.message);
-        assert!(err.message.contains("beta"), "message was: {}", err.message);
+            let err = server
+                .call_verb_tool_impl(tool, invoke_args("demo:shout", Some(("host", serde_json::json!("nope")))), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("alpha"), "message was: {}", err.message);
+            assert!(err.message.contains("beta"), "message was: {}", err.message);
+        }
     }
 
-    /// `initialize` instructions must teach `invoke_verb` regardless of the deploy
+    /// `initialize` instructions must teach both verb tools regardless of the deploy
     /// gate — the cached-tool-list failure mode it defends against isn't deploy-
     /// specific (any verb missing from a stale list qualifies).
-    async fn get_info_instructions_name_invoke_verb_with_and_without_deploy() {
+    async fn get_info_instructions_name_call_verb_with_and_without_deploy() {
         for allow_deploy in [true, false] {
             let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
             let server = single_host_server(host, allow_deploy, None);
             let instructions = server.get_info().instructions.unwrap();
-            assert!(instructions.contains(tools::INVOKE_VERB_TOOL_NAME), "allow_deploy={allow_deploy}: {instructions}");
+            for name in ["call_function", "call_action"] {
+                assert!(instructions.contains(name), "allow_deploy={allow_deploy}: {instructions}");
+            }
+            assert!(!instructions.contains("invoke_verb"), "allow_deploy={allow_deploy}: {instructions}");
         }
     }
 
@@ -3752,7 +3792,7 @@ mod tests {
     /// wildcard-templated route (the schema half, `tools.rs`'s own concern) advertises
     /// the same required `__path` that `call_dynamic_verb_impl` (the dispatch half,
     /// this file's concern) actually consumes — proven here against the SAME
-    /// `DiscoveryDoc` fixture `invoke_verb`'s wildcard-template tests above use,
+    /// `DiscoveryDoc` fixture the verb tool's wildcard-template tests above use,
     /// without needing `list_tools`'s full `RequestContext`/`Peer`.
     async fn templated_route_tool_schema_and_dispatch_agree_end_to_end() {
         let doc: restact::discovery::DiscoveryDoc = serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
@@ -3819,11 +3859,13 @@ mod tests {
             assert_eq!(result.is_error, Some(true), "{name}");
             assert!(error_text(&result).contains("does not enforce"), "{name}");
         }
-        let result = server
-            .call_invoke_verb_impl(obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})), None)
-            .await
-            .unwrap();
-        assert!(error_text(&result).contains("does not enforce"));
+        for tool in ["call_function", "call_action"] {
+            let result = server
+                .call_verb_tool_impl(tool, obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})), None)
+                .await
+                .unwrap();
+            assert!(error_text(&result).contains("does not enforce"));
+        }
         let result = server
             .call_builtin_data_tool_impl(
                 tools::GET_OBJECT_TOOL_NAME,
@@ -3974,9 +4016,9 @@ mod tests {
         hold.abort();
     }
 
-    /// The deadline overrun is a tool error on `invoke_verb` and a discovered-verb tool too,
+    /// The deadline overrun is a tool error on the verb tool and a discovered-verb tool too,
     /// not only `host_features`.
-    async fn discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools() {
+    async fn discovery_timeout_is_a_tool_error_on_call_verb_and_discovered_verb_tools() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hold = tokio::spawn(async move {
@@ -3987,11 +4029,13 @@ mod tests {
         });
         let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
-        let route = serde_json::json!({"route": "demo:shout"});
-        let route = route.as_object().cloned();
-        let invoked = server.call_invoke_verb_impl(route, None).await.unwrap();
-        assert_eq!(invoked.is_error, Some(true));
-        assert!(error_text(&invoked).contains("timed out"), "{}", error_text(&invoked));
+        for tool in ["call_function", "call_action"] {
+            let route = serde_json::json!({"route": "demo:shout"});
+            let route = route.as_object().cloned();
+            let invoked = server.call_verb_tool_impl(tool, route, None).await.unwrap();
+            assert_eq!(invoked.is_error, Some(true), "{tool}");
+            assert!(error_text(&invoked).contains("timed out"), "{}", error_text(&invoked));
+        }
         let called = server.call_discovered_verb_impl("demo--shout", None, None).await.unwrap();
         assert_eq!(called.is_error, Some(true));
         assert!(error_text(&called).contains("timed out"), "{}", error_text(&called));
@@ -4225,7 +4269,7 @@ mod tests {
         get_info_instructions_read_the_spec_resource_before_the_data_tools().await;
         get_info_instructions_name_all_four_data_tools_when_writes_allowed().await;
         get_info_instructions_omit_the_write_tools_when_data_writes_disabled().await;
-        get_info_instructions_name_invoke_verb_with_and_without_deploy().await;
+        get_info_instructions_name_call_verb_with_and_without_deploy().await;
     }
 
     #[tokio::test]
@@ -4267,33 +4311,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoke_verb_dispatch_and_binary_bodies() {
-        invoke_verb_function_route_uses_get_with_input_and_shapes_the_result().await;
-        invoke_verb_returns_a_binary_body_byte_exact().await;
+    async fn call_verb_dispatch_and_binary_bodies() {
+        call_verb_function_route_uses_get_with_input_and_shapes_the_result().await;
+        call_verb_returns_a_binary_body_byte_exact().await;
         dynamic_verb_returns_a_binary_body_byte_exact().await;
-        invoke_verb_action_route_uses_post().await;
-        invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path().await;
-        invoke_verb_refuses_a_route_whose_entries_disagree_on_kind().await;
+        call_verb_action_route_uses_post().await;
+        call_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path().await;
+        call_verb_refuses_a_route_whose_entries_disagree_on_kind().await;
     }
 
     #[tokio::test]
-    async fn invoke_verb_catalog_options_probe_and_errors() {
-        invoke_verb_route_matching_no_template_names_the_wildcard_possibility().await;
-        invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery().await;
+    async fn call_verb_catalog_options_probe_and_errors() {
+        call_verb_route_matching_no_template_names_the_wildcard_possibility().await;
+        call_verb_known_route_resolves_from_the_catalog_without_re_discovery().await;
         the_catalog_is_not_shared_across_callers().await;
-        invoke_verb_options_404_is_not_deployed().await;
-        invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401().await;
-        invoke_verb_options_405_is_a_neutral_refusal().await;
-        invoke_verb_problem_response_becomes_tool_error_with_status_and_code().await;
-        invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled().await;
+        call_verb_options_404_is_not_deployed().await;
+        call_verb_unlisted_route_deployed_per_options_relays_the_hosts_401().await;
+        call_verb_options_405_is_a_neutral_refusal().await;
+        call_verb_problem_response_becomes_tool_error_with_status_and_code().await;
+        call_verb_still_dispatches_when_deploy_and_data_writes_disabled().await;
     }
 
     #[tokio::test]
-    async fn invoke_verb_bearer_and_multi_host_routing() {
-        invoke_verb_forwards_the_configured_bearer_on_the_invocation().await;
-        multi_host_invoke_verb_explicit_host_arg_routes_there().await;
+    async fn call_verb_bearer_and_multi_host_routing() {
+        call_verb_forwards_the_configured_bearer_on_the_invocation().await;
+        multi_host_call_verb_explicit_host_arg_routes_there().await;
         a_dynamic_tool_name_selects_the_host_it_is_prefixed_with();
-        multi_host_invoke_verb_unknown_host_is_invalid_params_naming_valid_hosts().await;
+        multi_host_call_verb_unknown_host_is_invalid_params_naming_valid_hosts().await;
     }
 
     #[tokio::test]
@@ -4341,7 +4385,7 @@ mod tests {
     async fn request_timeout_surfaces_as_tool_or_protocol_error() {
         tokio::join!(
             discovery_timeout_in_a_tool_is_a_tool_error_that_says_timed_out(),
-            discovery_timeout_is_a_tool_error_on_invoke_verb_and_discovered_verb_tools(),
+            discovery_timeout_is_a_tool_error_on_call_verb_and_discovered_verb_tools(),
             refresh_catalog_timeout_names_the_timeout_variable(),
             read_resource_timeout_names_the_timeout_variable(),
         );
@@ -4360,7 +4404,7 @@ mod tests {
 //
 // Written BEFORE the implementation (TDD). Every test drives the real dispatchers
 // (`call_admin_tool_impl`, `call_builtin_tool_impl`, `call_builtin_data_tool_impl`,
-// `call_invoke_verb_impl`) against a request-capturing mock host, and asserts on what the
+// `call_verb_tool_impl`) against a request-capturing mock host, and asserts on what the
 // host SAW, never on internal structure. The stateful `AdminWorld` models the verb
 // management plane (`:meta`, `:code`, `:history`, `:rollback`, `:policy`, `:props`) and the
 // object policy facet closely enough to round-trip; its semantics mirror
@@ -5406,32 +5450,36 @@ mod m9_verb_admin_tests {
         }
     }
 
-    async fn invoke_verb_refuses_or_correctly_encodes_a_literal_route() {
-        for (object, verb) in ENCODABLE_LITERAL_ROUTES {
-            let literal = format!("{object}:{verb}");
-            let host = permissive_host(&[&literal, "demo:pol"]).await;
-            let srv = server(&host.url, true, true);
-            let outcome = bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
-            for req in non_discovery(&host) {
-                assert!(
-                    addresses_literally(&req, &literal),
-                    "invoke_verb {literal:?}: sent {} {} ({:?})",
-                    req.method,
-                    req.path,
-                    outcome.as_ref().map(text)
-                );
+    async fn call_verb_refuses_or_correctly_encodes_a_literal_route() {
+        for tool in ["call_function", "call_action"] {
+            for (object, verb) in ENCODABLE_LITERAL_ROUTES {
+                let literal = format!("{object}:{verb}");
+                let host = permissive_host(&[&literal, "demo:pol"]).await;
+                let srv = server(&host.url, true, true);
+                let outcome = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": literal})), None)).await;
+                for req in non_discovery(&host) {
+                    assert!(
+                        addresses_literally(&req, &literal),
+                        "{tool} {literal:?}: sent {} {} ({:?})",
+                        req.method,
+                        req.path,
+                        outcome.as_ref().map(text)
+                    );
+                }
             }
         }
     }
 
-    async fn invoke_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
-        for (object, verb) in MUST_REFUSE_ROUTES {
-            let literal = format!("{object}:{verb}");
-            let host = permissive_host(&[&literal, "demo:pol"]).await;
-            let srv = server(&host.url, true, true);
-            let outcome = bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
-            assert!(refused(&outcome), "invoke_verb {literal:?}: {:?}", outcome.as_ref().map(text));
-            assert!(non_discovery(&host).is_empty(), "invoke_verb {literal:?}: sent {:?}", sent(&host));
+    async fn call_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
+        for tool in ["call_function", "call_action"] {
+            for (object, verb) in MUST_REFUSE_ROUTES {
+                let literal = format!("{object}:{verb}");
+                let host = permissive_host(&[&literal, "demo:pol"]).await;
+                let srv = server(&host.url, true, true);
+                let outcome = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": literal})), None)).await;
+                assert!(refused(&outcome), "{tool} {literal:?}: {:?}", outcome.as_ref().map(text));
+                assert!(non_discovery(&host).is_empty(), "{tool} {literal:?}: sent {:?}", sent(&host));
+            }
         }
     }
 
@@ -5568,7 +5616,7 @@ mod m9_verb_admin_tests {
     // F2.6 facet refusal: the data tools never address a verb facet or a metadata channel
     // =====================================================================================
 
-    const FACET_TOOLS: [&str; 9] = [
+    const FACET_TOOLS: [&str; 8] = [
         "get_verb",
         "verb_history",
         "get_policy",
@@ -5577,7 +5625,6 @@ mod m9_verb_admin_tests {
         "rollback_verb",
         "deploy_verb",
         "delete_verb",
-        "invoke_verb",
     ];
 
     /// Paths a data tool must refuse: a `?`/`#`, or ANY `:` (raw or percent-encoded), because
@@ -5697,38 +5744,40 @@ mod m9_verb_admin_tests {
         }
     }
 
-    /// `invoke_verb` is for invoking: a route that ends in a verb-property facet is refused,
+    /// The verb tools are for invoking: a route that ends in a verb-property facet is refused,
     /// and the refusal names the tool that reaches the facet.
-    async fn invoke_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool() {
-        for facet in ["code", "policy", "props", "meta", "history", "rollback"] {
-            let route = format!("demo:shout/{facet}");
-            let host = permissive_host(&[ROUTE]).await;
-            let srv = server(&host.url, true, true);
-            let result = bounded(srv.call_invoke_verb_impl(args(json!({"route": route})), None)).await;
-            match result {
-                Err(e) => {
-                    assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{route}");
-                    assert!(
-                        names_a_dedicated_tool(&e.message),
-                        "{route}: the refusal must name the tool to use, got: {}",
-                        e.message
-                    );
-                    assert!(
-                        !e.message.contains("unknown route"),
-                        "{route}: this is a facet refusal, not a route-lookup miss: {}",
-                        e.message
-                    );
+    async fn call_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool() {
+        for tool in ["call_function", "call_action"] {
+            for facet in ["code", "policy", "props", "meta", "history", "rollback"] {
+                let route = format!("demo:shout/{facet}");
+                let host = permissive_host(&[ROUTE]).await;
+                let srv = server(&host.url, true, true);
+                let result = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": route})), None)).await;
+                match result {
+                    Err(e) => {
+                        assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{route}");
+                        assert!(
+                            names_a_dedicated_tool(&e.message),
+                            "{route}: the refusal must name the tool to use, got: {}",
+                            e.message
+                        );
+                        assert!(
+                            !e.message.contains("unknown route"),
+                            "{route}: this is a facet refusal, not a route-lookup miss: {}",
+                            e.message
+                        );
+                    }
+                    Ok(r) => panic!("{route}: expected invalid_params, got {r:?}"),
                 }
-                Ok(r) => panic!("{route}: expected invalid_params, got {r:?}"),
+                assert!(non_discovery(&host).is_empty(), "{route}: {:?}", sent(&host));
             }
-            assert!(non_discovery(&host).is_empty(), "{route}: {:?}", sent(&host));
         }
     }
 
-    async fn invoke_verb_still_invokes_a_plain_route() {
+    async fn call_verb_still_invokes_a_plain_route() {
         let host = permissive_host(&[ROUTE]).await;
         let srv = server(&host.url, true, true);
-        let r = bounded(srv.call_invoke_verb_impl(args(json!({"route": ROUTE})), None)).await.unwrap();
+        let r = bounded(srv.call_verb_tool_impl("call_function", args(json!({"route": ROUTE})), None)).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
         assert!(request_to(&host, "GET", "/act/demo:shout").is_some(), "{:?}", sent(&host));
     }
@@ -6146,8 +6195,8 @@ mod m9_verb_admin_tests {
     async fn url_encoding_and_unsafe_route_rejection() {
         every_verb_tool_refuses_or_correctly_encodes_a_literal_route_never_misaddresses_it().await;
         every_verb_tool_refuses_a_route_no_encoding_can_address_and_sends_nothing().await;
-        invoke_verb_refuses_or_correctly_encodes_a_literal_route().await;
-        invoke_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing().await;
+        call_verb_refuses_or_correctly_encodes_a_literal_route().await;
+        call_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing().await;
         the_url_builder_does_not_over_refuse_ordinary_routes().await;
     }
 
@@ -6165,8 +6214,8 @@ mod m9_verb_admin_tests {
         a_metadata_facet_path_is_pointed_at_get_policy().await;
         get_policy_refuses_a_facet_path_too().await;
         a_plain_object_path_is_still_accepted().await;
-        invoke_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool().await;
-        invoke_verb_still_invokes_a_plain_route().await;
+        call_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool().await;
+        call_verb_still_invokes_a_plain_route().await;
         deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing().await;
         list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal().await;
     }
@@ -6774,7 +6823,7 @@ mod m9_blob_tests {
 //   delete_registration {id, kind}                       -> DELETE /act/{schedules|subscriptions}/<id>; the collection
 //                                                           is `kind` ("schedule"|"subscription"), REQUIRED (never
 //                                                           inferred from the id); absent/other -> refused, nothing sent
-//   get_operation       {id}                             -> GET /operations/<id>; structuredContent is the host's body
+//   get_operation       {name: operations/<id>}          -> GET /operations/<id>; structuredContent is the host's body
 // Gates: create_*/delete_* need ALLOW_REGISTRATIONS; create_schedule needs `schedules`,
 // create_subscription needs `verb-subscriptions` (the host's registration token; the SSE token
 // `event-subscriptions` is NOT enough), delete_registration needs `schedules` or
@@ -7133,11 +7182,12 @@ mod m9_registration_tests {
     async fn get_operation_returns_the_hosts_operation_body() {
         let host = host_with(ALL).await;
         let srv = server(&host, false);
-        let r = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        let before = data_requests(&host).len();
+        let r = call(&srv, "get_operation", json!({"name": "operations/op-9-xyz"})).await;
         assert!(succeeded(&r), "{r:?}");
         let sent = data_requests(&host);
-        assert_eq!(sent.len(), 1);
-        assert_eq!((sent[0].method.as_str(), sent[0].path.as_str()), ("GET", "/operations/op-9-xyz"));
+        assert_eq!(sent.len(), before + 1);
+        assert_eq!((sent[before].method.as_str(), sent[before].path.as_str()), ("GET", "/operations/op-9-xyz"));
         let v = sc(&r.unwrap());
         assert_eq!(v["done"], json!(true), "{v}");
         assert_eq!(v["result"], json!({"ok": 1}), "{v}");
@@ -7146,24 +7196,46 @@ mod m9_registration_tests {
     async fn get_operation_refuses_unsafe_ids_and_a_host_without_the_feature() {
         let host = host_with(ALL).await;
         let srv = server(&host, false);
-        let control = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        let control = call(&srv, "get_operation", json!({"name": "operations/op-9-xyz"})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
-        for id in ["", ".", "..", "a/b", "../act/schedules", "op-9-xyz?x=1", "op-9#x", "%2e%2e", "op 9"] {
-            let r = call(&srv, "get_operation", json!({"id": id})).await;
-            assert!(refused(&r), "id {id:?} must be refused: {r:?}");
+        for name in [
+            "",
+            "op-9-xyz",
+            "operations",
+            "operations/",
+            "operations/.",
+            "operations/..",
+            "operations/a/b",
+            "operations/op-9-xyz/",
+            "/operations/op-9-xyz",
+            "//operations/op-9-xyz",
+            "/op-9-xyz",
+            "operation/op-9-xyz",
+            "operations/../act/schedules",
+            "operations/op-9-xyz?x=1",
+            "operations/op-9#x",
+            "operations/%2e%2e",
+            "operations/op 9",
+            "http://other/operations/op-9-xyz",
+        ] {
+            let r = call(&srv, "get_operation", json!({"name": name})).await;
+            assert!(refused(&r), "name {name:?} must be refused: {r:?}");
         }
+        // the old member is gone
+        let r = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        assert!(refused(&r), "the id member must be refused: {r:?}");
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
 
         let without = host_with(&["data-plane", "schedules"]).await;
-        let r = call(&server(&without, false), "get_operation", json!({"id": "op-9-xyz"})).await;
+        let r = call(&server(&without, false), "get_operation", json!({"name": "operations/op-9-xyz"})).await;
         assert!(refused(&r), "{r:?}");
         assert!(data_requests(&without).is_empty(), "no GET /operations without the feature");
     }
 
     async fn get_operation_surfaces_a_404_as_a_tool_error() {
         let host = host_with(ALL).await;
-        let r = call(&server(&host, false), "get_operation", json!({"id": "op-1-gone"})).await;
+        let r = call(&server(&host, false), "get_operation", json!({"name": "operations/op-1-gone"})).await;
         match &r {
             Ok(res) => {
                 assert_eq!(res.is_error, Some(true), "{res:?}");
@@ -8223,7 +8295,14 @@ mod discovery_http_failure_tests {
                 .await
                 .map(|(result, _changed)| result),
             ),
-            ("invoke_verb", bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None)).await),
+            (
+                "call_function",
+                bounded(srv.call_verb_tool_impl("call_function", args(json!({"route": "demo:shout"})), None)).await,
+            ),
+            (
+                "call_action",
+                bounded(srv.call_verb_tool_impl("call_action", args(json!({"route": "demo:shout"})), None)).await,
+            ),
             ("discovered-verb tool", bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await),
         ]
     }
@@ -8317,7 +8396,7 @@ mod discovery_http_failure_tests {
 }
 
 // A 2xx body is bounded by `RESTACT_MCP_MAX_BLOB_BYTES` on every inline result path
-// (`get_object`, `resources/read`, `invoke_verb`): an over-limit body is refused with a tool
+// (`get_object`, `resources/read`, `call_function`): an over-limit body is refused with a tool
 // error that names the knob and points at `get_blob`, and the read stops at the cap instead of
 // buffering the rest.
 #[cfg(test)]
@@ -8407,9 +8486,12 @@ mod success_body_cap_tests {
             Err(e) => Err(e.message.to_string()),
         };
         let verb = tool(
-            tokio::time::timeout(PROMPT, srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
-                .await
-                .expect("invoke_verb did not return: the body was read past the cap"),
+            tokio::time::timeout(
+                PROMPT,
+                srv.call_verb_tool_impl("call_function", args(json!({"route": "demo:shout"})), None),
+            )
+            .await
+            .expect("call_function did not return: the body was read past the cap"),
         );
         let discovered = tool(
             tokio::time::timeout(
@@ -8422,7 +8504,7 @@ mod success_body_cap_tests {
         vec![
             ("get_object", get_object),
             ("resources/read", resource),
-            ("invoke_verb", verb),
+            ("call_function", verb),
             ("discovered verb", discovered),
         ]
     }
@@ -8896,14 +8978,14 @@ mod http_verb_result_tests {
             .is_none_or(|m| m.get("restact/http-response").is_none()));
     }
 
-    async fn invoke_verb_renders_an_http_verb_the_same_way() {
+    async fn call_verb_renders_an_http_verb_the_same_way() {
         let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/notes/1\r\n", b"")).await;
         let srv = server(&h.url);
         let args = match json!({"route": "demo:go"}) {
             Value::Object(m) => Some(m),
             _ => None,
         };
-        let r = bounded(srv.call_invoke_verb_impl(args, None)).await.expect("a result");
+        let r = bounded(srv.call_verb_tool_impl("call_action", args, None)).await.expect("a result");
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 303, "location": "/act/notes/1"}));
     }
@@ -8938,10 +9020,10 @@ mod http_verb_result_tests {
     }
 
     #[tokio::test]
-    async fn http_verb_meta_plain_verb_and_invoke_verb() {
+    async fn http_verb_meta_plain_verb_and_call_verb() {
         the_response_facts_also_ride_in_meta_for_apps().await;
         a_plain_verbs_result_keeps_the_d8_shape().await;
-        invoke_verb_renders_an_http_verb_the_same_way().await;
+        call_verb_renders_an_http_verb_the_same_way().await;
     }
 }
 
@@ -9006,15 +9088,15 @@ mod webhook_verb_tests {
         r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
     }
 
-    /// `invoke_verb` on a signed receiver is a tool error that says so and sends no request to the
+    /// `call_action` on a signed receiver is a tool error that says so and sends no request to the
     /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
-    async fn invoke_verb_offers_no_recipe_for_a_verify_gated_verb() {
+    async fn call_verb_offers_no_recipe_for_a_verify_gated_verb() {
         let h = host().await;
         let args = match json!({"route": "demo:hook"}) {
             Value::Object(m) => Some(m),
             _ => None,
         };
-        let r = bounded(server(&h.url).call_invoke_verb_impl(args, None)).await;
+        let r = bounded(server(&h.url).call_verb_tool_impl("call_action", args, None)).await;
         let refused = match &r {
             Err(e) => e.message.to_string(),
             Ok(r) => {
@@ -9052,7 +9134,7 @@ mod webhook_verb_tests {
 
     #[tokio::test]
     async fn verify_gated_verb_refused_by_invoke_and_marked_in_get_verb() {
-        invoke_verb_offers_no_recipe_for_a_verify_gated_verb().await;
+        call_verb_offers_no_recipe_for_a_verify_gated_verb().await;
         get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only().await;
     }
 }
@@ -9310,7 +9392,7 @@ mod foreign_action_tests {
     }
 
     async fn invoke(srv: &BridgeServer, route: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
-        bounded(srv.call_invoke_verb_impl(obj(json!({"route": route})), bearer)).await
+        bounded(srv.call_verb_tool_impl("call_action", obj(json!({"route": route})), bearer)).await
     }
 
     fn refused(r: &Result<CallToolResult, McpError>) -> bool {
@@ -9716,9 +9798,13 @@ mod foreign_action_tests {
             vec![true, true],
             ForeignActions::ReadOnly,
         );
-        let on_a = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "a", "route": "demo:go"})), Some("bob"))).await;
+        let on_a =
+            bounded(srv.call_verb_tool_impl("call_action", obj(json!({"host": "a", "route": "demo:go"})), Some("bob")))
+                .await;
         assert!(!refused(&on_a), "{}", said(&on_a));
-        let on_b = bounded(srv.call_invoke_verb_impl(obj(json!({"host": "b", "route": "demo:go"})), Some("bob"))).await;
+        let on_b =
+            bounded(srv.call_verb_tool_impl("call_action", obj(json!({"host": "b", "route": "demo:go"})), Some("bob")))
+                .await;
         assert!(refused(&on_b), "{}", said(&on_b));
         assert_eq!(scope_sent(&with), none_scope(), "host a took the scoped call");
         assert!(acted(&without).is_empty(), "host b, which lacks the token, was sent nothing: {:?}", acted(&without));
@@ -9872,7 +9958,7 @@ mod foreign_action_tests {
     // ---- non-canonical routes ----
 
     async fn a_templated_route_with_an_empty_path_segment_is_never_the_callers_own() {
-        // invoke_verb canonicalises its route first, so only a templated tool's __path reaches the
+        // call_action canonicalises its route first, so only a templated tool's __path reaches the
         // empty-segment check in listed_verdict.
         let host = host_of(WITH_SCOPE, vec![entry("notes/{id}:go", "action", Some(STATEFUL), Some(true))]).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
@@ -9892,7 +9978,7 @@ mod foreign_action_tests {
         assert!(acted(&host).is_empty(), "nothing was sent: {:?}", acted(&host));
     }
 
-    // invoke_verb canonicalises a route before the check, so this case reaches the host's own
+    // call_action canonicalises a route before the check, so this case reaches the host's own
     // rules; the templated-tool test above is the one that exercises the empty-segment check.
     async fn a_route_with_an_empty_segment_never_runs_as_the_callers_own() {
         let host = host_of(
@@ -9964,7 +10050,7 @@ mod foreign_action_tests {
 
     // ---- the answer notes ----
 
-    async fn invoke_verb_appends_the_missing_echo_warning_too() {
+    async fn call_verb_appends_the_missing_echo_warning_too() {
         let verbs = vec![entry("demo:go", "action", Some(STATEFUL), Some(false))];
         let silent = host_with(WITH_SCOPE, false, move |_| verbs.clone()).await;
         let srv = server(&silent, ForeignActions::ReadOnly, None);
@@ -10062,7 +10148,7 @@ mod foreign_action_tests {
     async fn foreign_action_unadvertised_marker_runs_as_owner_and_notes() {
         a_marker_on_a_host_that_does_not_advertise_the_token_is_foreign().await;
         a_foreign_runs_as_owner_action_is_refused_under_read_only_and_nothing_is_sent().await;
-        invoke_verb_appends_the_missing_echo_warning_too().await;
+        call_verb_appends_the_missing_echo_warning_too().await;
         a_403_under_the_scope_carries_the_note().await;
     }
 }

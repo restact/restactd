@@ -250,7 +250,7 @@ run_timeout_round() {
   [ "$RC" = "201" ] || bad "seed of demo:slow failed (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_REQUEST_TIMEOUT_SECS=1
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:slow"}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:slow"}}'
   if printf '%s' "$BODY" | jq -e '
       .result.isError == true
       and (.result.structuredContent.status? == null)
@@ -900,12 +900,15 @@ run_verb_admin_round() {
   call get_object '{"path":"library/book/1?meta=policy"}'
   printf '%s' "$BODY" | jq -e '.error.message | test("get_policy")' >/dev/null 2>&1 \
     && ok "the ?meta=policy refusal names get_policy" || bad "the refusal should name get_policy: $BODY"
-  call invoke_verb '{"route":"demo:adm/policy"}'
-  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("set_verb_policy|get_verb|verb_history|rollback_verb|set_verb_props|deploy_verb"))' >/dev/null 2>&1; then
-    ok "invoke_verb on a facet-suffixed route is invalid_params and names the dedicated tool"
-  else
-    bad "invoke_verb demo:adm/policy must be refused naming a tool: $BODY"
-  fi
+  local tool
+  for tool in call_function call_action; do
+    call "$tool" '{"route":"demo:adm/policy"}'
+    if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("set_verb_policy|get_verb|verb_history|rollback_verb|set_verb_props|deploy_verb"))' >/dev/null 2>&1; then
+      ok "$tool on a facet-suffixed route is invalid_params and names the dedicated tool"
+    else
+      bad "$tool demo:adm/policy must be refused naming a tool: $BODY"
+    fi
+  done
   call put_object '{"path":"library/book/2","value":{"title":"Emma"}}'
   tool_ok && ok "a plain object path is still accepted by put_object" || bad "plain put_object refused: $BODY"
 
@@ -966,12 +969,16 @@ run_literal_route_round() {
   else
     bad "demo/../demo must be refused: $BODY"
   fi
-  call invoke_verb '{"route":"a%2Fb:pol"}'
-  if printf '%s' "$BODY" | jq -e '(.result.structuredContent.real? // null) == null' >/dev/null 2>&1; then
-    ok "invoke_verb 'a%2Fb:pol' did not run the REAL a/b:pol"
-  else
-    bad "invoke_verb a%2Fb:pol ran a/b:pol: $BODY"
-  fi
+  local tool
+  for tool in call_function call_action; do
+    call "$tool" '{"route":"a%2Fb:pol"}'
+    if printf '%s' "$BODY" | jq -e '(.result.structuredContent.real? // null) == null and (.result != null or .error != null)' >/dev/null 2>&1 \
+        && ! printf '%s' "$BODY" | grep -q 'unknown tool'; then
+      ok "$tool 'a%2Fb:pol' did not run the REAL a/b:pol"
+    else
+      bad "$tool a%2Fb:pol ran a/b:pol, or the tool is missing: $BODY"
+    fi
+  done
   call get_verb '{"object":"a%2Fb","verb":"pol","source":true}'
   if ! printf '%s' "$BODY" | jq -e '(.result.structuredContent.source? // "") | test("real")' >/dev/null 2>&1; then
     ok "get_verb 'a%2Fb' did not read the REAL a/b:pol's source"
@@ -1211,10 +1218,13 @@ run_schedule_round() {
     && ok "deleting it again is the host's 404 as a tool error" || bad "second delete should be a 404 tool error: $BODY"
 
   # unsafe ids never reach the host
-  for id in '../act/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
-    m9r_call delete_registration "$(jq -nc --arg id "$id" '{id:$id,kind:"schedule"}')"
-    refused_as params 'is not a plain id' && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
+  local name
+  for name in 'operations/../act/schedules' 'operations/a/b' 'operations/op-1?x=1' '' 'operations/..' 'op-1'; do
+    m9r_call get_operation "$(jq -nc --arg name "$name" '{name:$name}')"
+    refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
   done
+  m9r_call get_operation '{"id":"op-1"}'
+  refused_as params 'name' && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
   m9r_call create_schedule '{"target":"demo:tick","intervalSeconds":0}'
   refused_as params "intervalSeconds' must be a positive" && ok "create_schedule refuses intervalSeconds 0" || bad "intervalSeconds 0 accepted: $BODY"
   m9r_call create_schedule '{"target":"demo:tick/policy","intervalSeconds":5}'
@@ -1287,7 +1297,7 @@ run_operation_round() {
     bad "no operation Location from the async invoke"
   fi
 
-  opdone() { m9r_call get_operation "$(jq -nc --arg id "$OP_ID" '{id:$id}')"; printf '%s' "$BODY" | jq -e '.result.structuredContent.done == true' >/dev/null 2>&1; }
+  opdone() { m9r_call get_operation "$(jq -nc --arg id "$OP_ID" '{name:("operations/" + $id)}')"; printf '%s' "$BODY" | jq -e '.result.structuredContent.done == true' >/dev/null 2>&1; }
   if wait_until 20 opdone; then
     ok "get_operation reports done: true"
   else
@@ -1299,12 +1309,13 @@ run_operation_round() {
     bad "a done operation lacks result/error: $BODY"
   fi
 
-  m9r_call get_operation '{"id":"op-0-doesnotexist"}'
+  m9r_call get_operation '{"name":"operations/op-0-doesnotexist"}'
   printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 404' >/dev/null 2>&1 \
     && ok "an unknown operation is the host's 404 as a tool error" || bad "unknown op should be a 404 tool error: $BODY"
-  for id in '../act/schedules' 'a/b' 'op-1?x=1' '' '..'; do
-    m9r_call get_operation "$(jq -nc --arg id "$id" '{id:$id}')"
-    refused_as params 'is not a plain id' && ok "get_operation refuses id '$id'" || bad "get_operation accepted id '$id': $BODY"
+  local name
+  for name in 'operations/../act/schedules' 'operations/a/b' 'operations/op-1?x=1' '' 'operations/..' '/operations/op-0'; do
+    m9r_call get_operation "$(jq -nc --arg name "$name" '{name:$name}')"
+    refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
   done
   mcp_stop
   stop_host
@@ -1369,5 +1380,5 @@ m9r_run_gating_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=160
+MCP_EXPECT_ROWS=165
 summary
