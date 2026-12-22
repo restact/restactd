@@ -19,7 +19,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
-  **`seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
+  **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
   **`tests.rs`** and live under **`tests/`** (`host/tests/static_guards/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over

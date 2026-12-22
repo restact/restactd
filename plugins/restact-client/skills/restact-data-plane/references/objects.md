@@ -67,8 +67,8 @@ who may not read an existing object is answered as if it were absent: `GET` and 
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
 `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
-reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`If-Match`
-is `400`; against an existing reference it is `412`).
+reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
+reference exists; `If-Match` is `400`).
 
 Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
 `PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)

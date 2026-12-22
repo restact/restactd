@@ -310,7 +310,7 @@ The host keeps a resolved key in memory for 30 seconds, and the owner's `read` p
 - A key changed through the mount applies at once on the node that made the change, and on the others at their next mismatch or within 30 seconds. A key changed directly in OpenBao, behind the mount, takes up to 30 seconds on each node.
 - A delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`. This happens only on a cold cache and at most once per key every 30 seconds. Stripe and Slack retry it. A `github` delivery needs a redelivery.
 
-Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, write the new value to the mount, and update the sender. Between the two steps deliveries signed with the old value are refused.
+Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, send the new value to `seal`, and update the sender. Between the two steps deliveries signed with the old value are refused.
 
 ## Rules for a verify-gated verb
 

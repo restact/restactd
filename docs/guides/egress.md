@@ -140,6 +140,10 @@ export RESTACT_URL=http://localhost:8080
 TOKEN=$RESTACT_TOKEN
 printf 'sk-live-EXAMPLE-0123456789abcdef' > key.txt     # stands in for your credential file
 
+# expect "application/x-native": the mount's own seal, not a verb someone deployed
+cargo run -q -p restact -- discover --raw |
+  jq '.verbs[] | select(.route == "ws/{id}/secrets/{id}:seal") | .verb.sourceMediaType'
+
 jq -Rs '{value: rtrimstr("\n")}' < key.txt | cargo run -q -p restact -- call ws/1/secrets/key:seal -
 
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -147,7 +151,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://localhost:8080/act/ws/1/secrets/key
 ```
 
-The secret reaches `seal` on stdin, so it is in no argument list. Before you send a real one, check the route against discovery as [the `seal` reference](../http-api.md#the-secrets-mounts-seal-verb) describes: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key

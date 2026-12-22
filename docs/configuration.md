@@ -364,7 +364,7 @@ secret on the mount.
 instead, and start-up logs one line for each (at most 20, then a count):
 
 ```text
-warning: on the secrets mount the server-provided seal answers in place of the verb ws/secrets/gh:seal
+warning: on the secrets mount the server-provided seal answers in place of the verb ws/1/secrets/gh:seal
 ```
 
 A line that ends `for paths on the mount; it still serves its other paths` names a route that only partly overlaps.
