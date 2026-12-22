@@ -26,13 +26,16 @@ The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws
 
 ## 1. Store the key and bind it to the route
 
-Generate a key and write it to the mount. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice.
+Generate a key and write it to the mount. GitHub accepts any length, and the host refuses a key shorter than 16 bytes, so `openssl rand -hex 32` is a good choice. A `PUT` creates the reference with its binding, and the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb) writes the key, read from stdin. This step also needs `jq` and the [`restact` client](../cli.md) (`cargo run -p restact --` from a source checkout). Check the `seal` route against discovery, as its reference describes, before you send a real key.
 
 ```sh
 KEY=$(openssl rand -hex 32)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "{\"value\":\"$KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"github/acme:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" \
+  -d '{"verifiers":"[{\"route\":\"github/acme:recv\",\"owner\":\"alice\"}]"}' \
   http://localhost:8080/act/ws/1/secrets/github-acme
+
+printf '%s' "$KEY" | jq -Rs '{value: .}' |
+  RESTACT_URL=http://localhost:8080 RESTACT_TOKEN=$TOKEN restact call ws/1/secrets/github-acme:seal -
 ```
 
 The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
@@ -308,7 +311,7 @@ The host keeps a resolved key in memory for 30 seconds, and the owner's `read` p
 - A key changed through the mount applies at once on the node that made the change, and on the others at their next mismatch or within 30 seconds. A key changed directly in OpenBao, behind the mount, takes up to 30 seconds on each node.
 - A delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`. This happens only on a cold cache and at most once per key every 30 seconds. Stripe and Slack retry it. A `github` delivery needs a redelivery.
 
-Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, write the new value to the mount, and update the sender. Between the two steps deliveries signed with the old value are refused.
+Rotate per sender, and give each route its own secret. When one reference lists several routes, a delivery signed with it is accepted once at each of them, so a captured delivery can run once at another route; the deploy result warns about it. To rotate, revoke through `verifiers` or `read` first if you suspect a leak, send the new value to `seal`, and update the sender. Between the two steps deliveries signed with the old value are refused.
 
 ## Rules for a verify-gated verb
 

@@ -100,10 +100,13 @@ replay_hdr() { case "$RH" in *'restact-webhook-replay: 1'*) return 0;; *) return
 
 verifiers() { printf '[{\\"route\\":\\"%s\\",\\"owner\\":\\"%s\\"}]' "$1" "$2"; }   # the member's text, escaped for a JSON string
 put_secret() { # put_secret <name> <value> [<verifiers member text, already escaped>]
-  local body
-  if [ $# -ge 3 ]; then body="{\"value\":\"$2\",\"verifiers\":\"$3\"}"; else body="{\"value\":\"$2\"}"; fi
-  local r; r="$(api PUT "/act/ws/1/secrets/$1" -d "$body")"
-  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: PUT secret $1: $r"; return 1;; esac
+  local r
+  if [ $# -ge 3 ]; then
+    r="$(api PUT "/act/ws/1/secrets/$1" -d "{\"verifiers\":\"$3\"}")"
+    case "$(status_of "$r")" in 2??) ;; *) bad "setup: PUT secret $1: $r"; return 1;; esac
+  fi
+  r="$(api POST "/act/ws/1/secrets/$1:seal" -d "{\"value\":\"$2\"}")"
+  case "$(status_of "$r")" in 2??) return 0;; *) bad "setup: seal secret $1: $r"; return 1;; esac
 }
 # route <name> <scheme> <source> [extra deploy query]: the secret, then the verify-gated verb NAME:recv.
 route() {
@@ -281,8 +284,7 @@ main_cells() { # main_cells <label> <iso>
     names="$names s5$c"
   done
   nb; ghdl s5nolisting:recv "$BF" >/dev/null
-  # A mount PUT with a `value` merges its other members (a rotation keeps the listing); a PUT without one is an
-  # ordinary object write (ADR-0087 R1), where a null member removes the property.
+  # A mount PUT is an ordinary object write (ADR-0087 R1), where a null member removes the property.
   r="$(api PUT /act/ws/1/secrets/s5nolisting -d '{"verifiers":null}')"
   case "$(status_of "$r")" in 2??) ;; *) bad "setup: removing the listing: $r";; esac
   put_secret s5revoked "$KEY" '[]'

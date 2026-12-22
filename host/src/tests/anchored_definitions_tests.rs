@@ -77,10 +77,11 @@ pub(crate) async fn raw(
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
     }
-    let resp = crate::grants::test_router(st)
-        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
-        .await
-        .expect("response");
+    raw_send(st, b.body(Body::from(body.to_string())).expect("request")).await
+}
+
+pub(crate) async fn raw_send(st: &Arc<AppState>, req: Request<Body>) -> R {
+    let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();

@@ -92,7 +92,8 @@ thread_local! {
 /// the request timeout bounds, then its run, bounded as a webhook lease is. With the timeout off the default
 /// stands in, so a longer wait reads as an unknown outcome, which never runs anything twice (ADR-0050).
 pub(crate) fn idem_live_secs(lease_secs: u64, request_timeout_ms: u64) -> u64 {
-    let wait_ms = if request_timeout_ms == 0 { crate::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
+    let wait_ms =
+        if request_timeout_ms == 0 { crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
     lease_secs.saturating_add(wait_ms.div_ceil(1000)).saturating_add(IDEM_AGE_MARGIN_SECS)
 }
 
@@ -129,7 +130,7 @@ impl PgSharedState {
         Self {
             backend,
             op_counter: AtomicU64::new(0),
-            idem_live_secs: idem_live_secs(cfg.lease_secs, crate::DEFAULT_REQUEST_TIMEOUT_MS),
+            idem_live_secs: idem_live_secs(cfg.lease_secs, crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS),
             replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) },
         }
     }

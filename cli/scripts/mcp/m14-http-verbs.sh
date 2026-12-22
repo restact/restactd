@@ -429,11 +429,14 @@ SIGNED_ONLY='signed deliveries only'
 D22_RULE='clearing verify on a verb that runs as its owner also needs runs_as'
 HOOK_SRC='function handle(i){ return {status: 200}; }'
 
-# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the route.
+# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the
+# route; the value goes in through seal.
 secret_ref() {
   local code
-  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/act/ws/1/secrets/$1")
-  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret $1 (HTTP $code)"
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg r "$3" '{verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/act/ws/1/secrets/$1")
+  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret reference $1 (HTTP $code)"
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" '{value:$v}')" "$BASE/act/ws/1/secrets/$1:seal")
+  [ "$code" = 200 ] || bad "seal secret $1 (HTTP $code)"
 }
 
 run_webhook_round() {
@@ -454,6 +457,21 @@ run_webhook_round() {
     && ok "deploy_verb offers verify and verify_secret" || bad "deploy_verb's schema lacks verify and verify_secret"
   printf '%s' "$BODY" | jq -e --arg r "$D22_RULE" '.result.tools[] | select(.name=="deploy_verb") | .description | contains($r)' >/dev/null 2>&1 \
     && ok "deploy_verb's description names the D22 rule" || bad "deploy_verb's description lacks: $D22_RULE"
+
+  # The host lists seal to alice, so a missing tool is the bridge's doing.
+  if curl -fsS -H "authorization: Bearer $ALICE" "$BASE/.well-known/restact" | jq -e '[.verbs[] | select(.route | endswith(":seal"))] | length == 1' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | jq -e '[.result.tools[].name | select(contains("seal"))] == []' >/dev/null 2>&1; then
+    ok "tools/list has no seal"
+  else
+    bad "a seal tool is listed, or the host lists no seal: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  fi
+  call call_action '{"route":"ws/1/secrets/hook-key:seal","input":{"value":"m14-canary-value-never-sent"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true or .error != null' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | grep -q 'restact call' && ! printf '%s' "$BODY" | grep -q 'm14-canary'; then
+    ok "call_action on a mount seal is refused, naming restact call and not the input"
+  else
+    bad "call_action on a mount seal: $BODY"
+  fi
 
   # A gated verb's `requires` names webhook-verification, so a host that stops advertising it hides the
   # verb from discovery; that is a setup failure here, not a skip.
@@ -542,5 +560,5 @@ run_deploy_round
 run_webhook_round
 
 MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round"
-MCP_EXPECT_ROWS=50
+MCP_EXPECT_ROWS=52
 summary

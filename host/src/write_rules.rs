@@ -417,7 +417,10 @@ impl WriteRules {
             return Err(Refusal::invalid("object path may not contain ':'", ""));
         }
         if self.at_or_below_secrets_mount(path) {
-            return Err(Refusal::invalid("object path is at or below the secrets mount", ""));
+            return Err(Refusal::invalid(
+                "object path is at or below the secrets mount, where a value is written only by the 'seal' verb",
+                "",
+            ));
         }
         Ok(())
     }

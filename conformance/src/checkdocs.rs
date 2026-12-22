@@ -504,6 +504,15 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
     "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-DEPLOY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-DISCOVERY" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-FACET" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-IFVERSION" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-OFF-MOUNT" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
+    "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-IN-FLIGHT" HttpVerbs "Replay";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";

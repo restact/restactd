@@ -669,6 +669,8 @@ pub const DEFAULT_WEBHOOK_ACCOUNT_FUEL: u64 = DEFAULT_WEBHOOK_ACCOUNT_CALLS * DE
 pub const DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
+/// The default of `RESTACT_REQUEST_TIMEOUT_MS`.
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 
 /// The effective per-verb memory ceiling in bytes: `RESTACT_MAX_VERB_MEMORY_MB`
 /// if set (saturating), else [`DEFAULT_MAX_VERB_MEMORY_BYTES`]. The ONE source

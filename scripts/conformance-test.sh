@@ -368,8 +368,8 @@ if [ -n "$ALICE" ] && leg strict; then
   strict_leg "process-isolation worker" 1 ""
 fi
 
-# Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run
-# there. This leg boots one, on each backend, runs only those checks and the discovery check that lists the schemes,
+# Webhook verification (HTTP Verbs extension) and the secrets mount. The other legs boot no secrets mount, so these
+# checks cannot run there. This leg boots one, on each backend, runs only them and the discovery check that lists the schemes,
 # and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
 # and so does a check that skips for want of the mount. Needs the tokens (openssl) and the http-probe fixture.
 webhook_leg() {
@@ -384,13 +384,17 @@ webhook_leg() {
     RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
-  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS-BIRTH' RESTACT_CONFORMANCE_NO_SETUP=1 \
+  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET-VALUE' RESTACT_CONFORMANCE_NO_SETUP=1 \
     RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
     RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
     CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
-  grep -qE '^ +PASS OPT/SECRETS-BIRTH-POLICY ' "$out" || { echo "FAIL ($label webhook): OPT/SECRETS-BIRTH-POLICY must PASS"; RC=1; }
+  for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
+      OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
+      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-REGISTRATION AUTHZ/DELEG-SECRET-VALUE; do
+    grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
+  done
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"

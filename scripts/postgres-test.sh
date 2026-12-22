@@ -2442,9 +2442,12 @@ else
     code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$2" \
       "$A/act/modules?verb=$1:recv&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/$1&lang=text/javascript&runs_as=owner&wall_ms=30000${3:-}"
   }
-  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A
-    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-      --data-binary "{\"value\":\"$Y_KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"$1:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" "$A/act/ws/1/secrets/$1"
+  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A -> the failing or last status
+    local c; c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary "{\"verifiers\":\"[{\\\"route\\\":\\\"$1:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" "$A/act/ws/1/secrets/$1")
+    case "$c" in 2??) ;; *) printf '%s' "$c"; return;; esac
+    code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary "{\"value\":\"$Y_KEY\"}" "$A/act/ws/1/secrets/$1:seal"
   }
   y_has_verb() { code_of -H "Authorization: Bearer $ALICE" "$B/act/$1:recv/policy"; }
   Y_RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
@@ -2481,6 +2484,38 @@ else
   [ "$(cat "$RUN_DIR/y.first")" = 200 ] && ok "Phase Y: the first delivery commits once released" || bad "Phase Y: the first delivery answered '$(cat "$RUN_DIR/y.first")'"
   stop_hosts
 fi
+
+# ============================================================================
+say "Phase Z: two nodes race a seal at one ifVersion (ADR-0087)"
+truncate_all
+Z_SEC="$RUN_DIR/z-sec"; mkdir -p "$Z_SEC"; chmod 700 "$Z_SEC"; printf '{}' > "$Z_SEC/secrets.json"; chmod 600 "$Z_SEC/secrets.json"
+start_two RESTACT_SECRETS_URL="file:$Z_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || exit 2
+z_seal() { # NODE NAME BODY -> the response body, a newline, the status
+  curl -s -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    --data-binary "$3" "$1/act/ws/1/secrets/$2:seal"
+}
+z_version() { printf '%s' "$1" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
+z_bad=
+for z in 1 2 3 4 5 6 7 8 9 10; do
+  r=$(z_seal "$A" "race$z" '{"value":"sk-test-race-0"}'); v=$(z_version "$r")
+  if [ "${r##*$'\n'}" != 200 ] || [ -z "$v" ]; then z_bad="round $z setup: $r"; break; fi
+  z_seal "$A" "race$z" "{\"value\":\"sk-test-race-a\",\"ifVersion\":\"$v\"}" > "$RUN_DIR/z.a" &
+  z_a=$!
+  z_seal "$B" "race$z" "{\"value\":\"sk-test-race-b\",\"ifVersion\":\"$v\"}" > "$RUN_DIR/z.b" &
+  z_b=$!
+  wait "$z_a" "$z_b"
+  ra=$(cat "$RUN_DIR/z.a"); rb=$(cat "$RUN_DIR/z.b")
+  case "${ra##*$'\n'} ${rb##*$'\n'}" in
+    "200 412") won=$(z_version "$ra") ;;
+    "412 200") won=$(z_version "$rb") ;;
+    *) z_bad="round $z: A ${ra##*$'\n'}, B ${rb##*$'\n'} (want one 200 and one 412)"; break ;;
+  esac
+  # The recorded version is the winner's, read through the node that did not necessarily serve it.
+  r=$(z_seal "$B" "race$z" "{\"value\":\"sk-test-race-c\",\"ifVersion\":\"$won\"}")
+  [ "${r##*$'\n'}" = 200 ] || { z_bad="round $z: the winner's version $won no longer matches: $r"; break; }
+done
+[ -z "$z_bad" ] && ok "Phase Z: ten races, each one 200 and one 412, and the winner's version recorded" || bad "Phase Z: $z_bad"
+stop_hosts
 
 # ============================================================================
 # The deploy path's compile charge is a database write here, and it must land without blocking a runtime worker.

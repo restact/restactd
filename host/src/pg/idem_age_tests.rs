@@ -114,7 +114,7 @@ impl Node {
 
     /// One leader tick as a node at the default bound runs it, with `retention` seconds of retention.
     async fn prune(&mut self, retention: i64) {
-        let live = super::shared::idem_live_secs(95, crate::DEFAULT_REQUEST_TIMEOUT_MS) as i64;
+        let live = super::shared::idem_live_secs(95, crate::wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS) as i64;
         crate::pg::prune_tick(&mut self.db, crate::store::now_unix() as i64 - retention, live).await;
     }
 
