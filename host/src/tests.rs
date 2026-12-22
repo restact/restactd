@@ -158,6 +158,8 @@ pub(crate) mod delegation_stamp_tests;
 /// The egress and llm refusals carry registered codes.
 #[cfg(test)]
 pub(crate) mod egress_codes_tests;
+#[cfg(test)]
+pub(crate) mod failure_parse_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
