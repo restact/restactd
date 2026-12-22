@@ -54,6 +54,7 @@ use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::secrets::SecretValue;
 use crate::store::ObjectPolicyRecord;
+use crate::wasm_exec::InvokeError;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -1652,7 +1653,7 @@ fn splice_request(
 pub(crate) fn resolve_secret_refs<'a>(
     secrets_mount: Option<&str>,
     secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
-    object_read: impl Fn(&str, &Principal) -> Option<crate::store::Attrs>,
+    object_read: impl Fn(&str, &Principal) -> Result<Option<crate::store::Attrs>, InvokeError>,
     connector: &str,
     secret_refs: &'a [String],
     principal: &Principal,
@@ -1675,15 +1676,22 @@ pub(crate) fn resolve_secret_refs<'a>(
         // D4.3: `read` on the reference, under the CALLING principal, through the
         // host's ordinary object read path — the use-grant's second half (D3).
         // Absent and denied are one refusal, as everywhere else.
-        let record = object_read(reference, principal).ok_or_else(|| {
-            EgressError::new(
-                SECRET_DENIED,
-                format!(
-                    "no secret reference readable at {reference:?} for this principal; rule \
+        let record = object_read(reference, principal)
+            .map_err(|_| {
+                EgressError::new(
+                    "unavailable",
+                    "the secret reference's record could not be read from the object store".to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                EgressError::new(
+                    SECRET_DENIED,
+                    format!(
+                        "no secret reference readable at {reference:?} for this principal; rule \
                      secret-denied"
-                ),
-            )
-        })?;
+                    ),
+                )
+            })?;
         // D4.1: the secret's own side of the binding. The reference lists the
         // connectors it may ride; a grantee who creates their own connector and
         // names this reference gets nothing, because the reference does not name
@@ -1871,7 +1879,7 @@ fn splice_request_inner(
     let values = resolve_secret_refs(
         state.secrets_mount.as_deref(),
         state.secrets_backend.as_ref(),
-        |path, princ| state.exec.object_get(path, princ),
+        |path, princ| state.exec.object_get_checked(path, princ),
         &prepared.connector,
         &prepared.secret_refs,
         principal,
@@ -2055,11 +2063,13 @@ fn validate(
     // policy engine through its ordinary object read path under THIS principal.
     // A principal that cannot read the connector gets exactly the refusal an
     // absent connector gets — absent-indistinguishable, no existence oracle.
-    let record = state.exec.object_get(&req.connector, principal).ok_or_else(|| {
-        denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector))
-    })?;
+    let record =
+        state.exec.object_get_checked(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
+            || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector)),
+        )?;
     // D1 rules 1 + 3, as amended by A3.
-    let policy = connector_policy(state.exec.object_own_policy_raw(&req.connector), &req.connector)?;
+    let own_policy = state.exec.object_own_policy_raw(&req.connector).map_err(|_| connector_unreadable())?;
+    let policy = connector_policy(own_policy, &req.connector)?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
     // omitted dimension resolves to the host default (public read) — not a list
     // anyone wrote — and a capability is never granted by a default.
@@ -2082,6 +2092,11 @@ fn validate(
         splice: parsed.splice,
         principal: principal.clone(),
     })
+}
+
+/// A store fault on the connector's record. The store's own text is only logged.
+pub(crate) fn connector_unreadable() -> EgressError {
+    EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
 }
 
 /// D1 rule 1 + rule 3 (A3): the connector MUST carry its **own** stored
@@ -3183,6 +3198,7 @@ mod tests {
     use super::*;
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
+    use crate::tests::fault_store_tests::FaultStore;
     use crate::tests::test_support::TlsListener;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3386,7 +3402,13 @@ mod tests {
     fn state_with_exec(
         objects: &[(&str, crate::store::Attrs)],
     ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
-        let store = Arc::new(MemStore::new());
+        state_over(Arc::new(MemStore::new()), objects)
+    }
+
+    fn state_over(
+        store: Arc<dyn Store>,
+        objects: &[(&str, crate::store::Attrs)],
+    ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         for (path, attrs) in objects {
             store.put_attrs(path, attrs).expect("seed object");
         }
@@ -4251,6 +4273,62 @@ mod tests {
         let st = state_with(&objects);
         let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         (st, backend)
+    }
+
+    /// A store fault on a governing read is `503 unavailable`; an absent and an unreadable record keep
+    /// one identical refusal.
+    #[test]
+    fn a_store_fault_on_a_governing_read_cases() {
+        fn refs() -> [(&'static str, &'static str); 2] {
+            [
+                ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+            ]
+        }
+        fn faulted_read(path: &str, nth: usize) {
+            let fault = FaultStore::new(Arc::new(MemStore::new()));
+            let objects = [(CONN, connector(&refs())), (SECRET, secret_obj(&[]))];
+            let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+            let (st, _exec) = state_over(fault.clone(), &objects);
+            let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+            fault.fail_get_attrs_nth(path, nth);
+            let e = refused(&st, &alice(), &req(), "unavailable");
+            assert!(fault.injected() >= 1, "the fault fired");
+            assert_eq!(e.status(), 503, "{e}");
+            assert!(!e.detail.contains("injected"), "no store error text: {e}");
+            assert_eq!(backend.resolves(), 0, "no value was resolved");
+            // The fault was one-shot: the same call now passes every gate.
+            let healed = dispatch(&st, &cfg(), &alice(), &req()).expect_err("loopback is refused at the send");
+            assert_eq!(healed.code, EGRESS_BLOCKED_ADDRESS, "{healed}");
+        }
+        fn a_faulted_connector_record_read_is_unavailable() {
+            faulted_read(CONN, 1);
+        }
+        fn a_faulted_connector_own_policy_read_is_unavailable() {
+            faulted_read(CONN, 2);
+        }
+        fn a_faulted_secret_reference_read_is_unavailable() {
+            faulted_read(SECRET, 1);
+        }
+        fn an_absent_and_an_unreadable_record_are_refused_identically() {
+            let absent = refused(&state_with(&[]), &alice(), &req(), EGRESS_DENIED);
+            let unreadable = refused(&good_state(), &bob(), &req(), EGRESS_DENIED);
+            assert_eq!(absent.detail, unreadable.detail);
+            assert_eq!(absent.status(), unreadable.status());
+
+            let (st, _) = credentialed(&[], &[("$owner", "carol")], &[]);
+            let unreadable = refused(&st, &alice(), &req(), SECRET_DENIED);
+            let st = state_with_connector(&refs());
+            let st = crate::tests::http_tests::with_secrets(st, MOUNT, CountingBackend::new(&[]));
+            let absent = refused(&st, &alice(), &req(), SECRET_DENIED);
+            assert_eq!(absent.detail, unreadable.detail);
+        }
+        crate::tests::test_support::run_cases!(
+            a_faulted_connector_record_read_is_unavailable,
+            a_faulted_connector_own_policy_read_is_unavailable,
+            a_faulted_secret_reference_read_is_unavailable,
+            an_absent_and_an_unreadable_record_are_refused_identically,
+        );
     }
 
     #[test]
