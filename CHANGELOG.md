@@ -123,6 +123,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
 - An embedder's `RouteExecutor::object_put` refuses an invalid `$policy` `invalid-input` and stores nothing, as a data-plane `PUT` does, and stores a valid one in canonical form. It used to store any string, and one with an unknown member or a bad shape left the object answering `503` to everyone.
+- A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 
 ### Compatibility
 

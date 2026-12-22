@@ -4,6 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use serde_json::{json, Value};
+
 use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::executors::Executor;
@@ -16,8 +18,12 @@ use crate::wasm_exec::WasmtimeExecutor;
 /// A token holding U+0000 as a JSON escape, which the text's own bytes do not show.
 const ESCAPED_NUL: &str = r#"{"read":["sub:a\u0000"]}"#;
 
+const SHAPE: &str = "'$policy' must be an object with read/write/delete arrays of subject tokens";
+
 /// The refused policy texts, each with the part of the data plane's detail that names the fault.
-const REFUSED: [(&str, &str, &str); 8] = [
+const REFUSED: [(&str, &str, &str); 10] = [
+    ("empty array", "[]", SHAPE),
+    ("positional array", r#"[["sub:alice"]]"#, SHAPE),
     ("escaped NUL", ESCAPED_NUL, "U+0000"),
     ("unknown member", r#"{"read":["owner"],"deny":["sub:x"]}"#, "unknown member 'deny'"),
     ("bad shape", r#"{"read":"public"}"#, "read/write/delete arrays"),
@@ -175,5 +181,51 @@ fn an_escaped_nul_is_refused_as_the_data_plane_refuses_it() {
             assert!(detail.contains("U+0000 is not allowed"), "[{}] {detail}", r.name);
         }
         assert!(r.stored(&path).is_empty(), "[{}]", r.name);
+    });
+}
+
+/// serde reads a struct from an array by position, so only an object is a policy.
+#[test]
+fn an_array_policy_is_refused_on_the_data_plane() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    each_rig(|r| {
+        let put =
+            |path: &str, body: Value| rt.block_on(call(&r.state, "PUT", &format!("/act/{path}"), None, Some(body)));
+        let existing = format!("{}/open", r.tag);
+        assert!(put(&existing, json!({ "note": "n" })).status.is_success(), "[{}] seed", r.name);
+        let before = r.stored(&existing);
+        let fresh = format!("{}/new", r.tag);
+        for text in ["[]", r#"[["sub:alice"]]"#] {
+            let policy: Value = serde_json::from_str(text).expect("json");
+            for path in [&fresh, &existing] {
+                let got = put(path, json!({ "$policy": policy.clone(), "note": "m" }));
+                let at = format!("[{}] {text} at {path}: {}", r.name, got.text);
+                assert_eq!((got.status.as_u16(), code(&got)), (400, "invalid-input"), "{at}");
+                assert!(got.text.contains(SHAPE), "{at}");
+            }
+            assert!(r.stored(&fresh).is_empty(), "[{}] {text}: nothing is created", r.name);
+            assert_eq!(r.stored(&existing), before, "[{}] {text}: the object is unchanged", r.name);
+        }
+    });
+}
+
+#[test]
+fn an_empty_object_is_a_policy_and_null_is_not_one() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    each_rig(|r| {
+        let put =
+            |path: &str, body: Value| rt.block_on(call(&r.state, "PUT", &format!("/act/{path}"), None, Some(body)));
+        let empty = r#"{"read":[],"write":[],"delete":[]}"#;
+        let path = format!("{}/plane", r.tag);
+        assert!(put(&path, json!({ "$policy": {}, "note": "n" })).status.is_success(), "[{}]", r.name);
+        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(empty), "[{}]", r.name);
+        assert!(put(&path, json!({ "$policy": null })).status.is_success(), "[{}] null removes", r.name);
+        assert_eq!(r.stored(&path).get("$policy"), None, "[{}]", r.name);
+        let path = format!("{}/route", r.tag);
+        r.route.object_put(&path, &who("alice"), policy("{}")).expect("an empty object");
+        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(empty), "[{}]", r.name);
+        let null = Attrs::from([("$policy".to_string(), Value::Null)]);
+        let err = r.route.object_put(&path, &who("alice"), null).expect_err("a null value");
+        assert_eq!(err.message, "'$policy' must be a string", "[{}]", r.name);
     });
 }

@@ -256,7 +256,7 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
     }
 }
 
-fn policy_shape_refusal(e: serde_json::Error) -> String {
+fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
     format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
 }
 
@@ -267,6 +267,10 @@ fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
         return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
     }
     let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(policy_shape_refusal)?;
+    // serde also reads a struct from an array, by position.
+    if !v.is_object() {
+        return Err(policy_shape_refusal("an array is not a policy"));
+    }
     if !rec.all_tokens_valid() {
         return Err("'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)"
             .to_string());
