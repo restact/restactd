@@ -716,8 +716,8 @@ Whole-response rules:
   `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
   than 2048 bytes is too. `same-origin` admits only a path.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
-  field, never the value you gave. The first refusal sticks, even when the script catches it. A trap or a
-  resource limit still wins: a call that then runs out of CPU or memory, or does not catch a limit error such
+  field, never the value you gave. The first refusal sticks, even when the script catches it. A trap of
+  the call itself or a resource limit still wins: a call that then runs out of CPU or memory, or does not catch a limit error such
   as an oversized `getBytes`, answers `429` `cpu-budget` or `507` `memory-limit`.
 - A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
   events. The body is still sent, so a `404` can say why.
