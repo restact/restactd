@@ -274,6 +274,19 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
+/// The host feature that provides the secrets mount and its `seal` action.
+const SECRETS_FEATURE: &str = "secrets-management";
+
+/// The mount's own `seal`: server code, unlike an uploaded verb that happens to share the name.
+fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
+    verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
+}
+
+/// The answer to a refused seal. Fixed text: nothing of the call is repeated.
+const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
+     not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
+     \"restact call <path>:seal -\" (the input on stdin) or over HTTP.";
+
 /// What `reachable` says of a verify-gated verb (ADR-0161 D22).
 pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
 
@@ -286,6 +299,8 @@ pub struct Catalog {
     verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
     /// Whose each listed route is, for the foreign-action gate (ADR-0190).
     pub foreign: crate::mcp::foreign::ForeignIndex,
+    /// The hosts that advertise the secrets mount.
+    secrets_hosts: Vec<usize>,
 }
 
 impl Catalog {
@@ -310,6 +325,29 @@ impl Catalog {
             route,
         )
         .filter(|v| v.http_verb.is_some())
+    }
+
+    /// The one rule every verb call passes before anything is sent: the refusal when `route` may
+    /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
+    /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
+    pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
+        let (object, verb) = route.rsplit_once(':')?;
+        if verb.split('/').next().map(str::trim) != Some("seal") || !self.secrets_hosts.contains(&host) {
+            return None;
+        }
+        let route = format!("{}:seal", restact::route::drop_empty_segments(object));
+        let listed = restact::http_verb::find_in(
+            self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v)),
+            &route,
+        );
+        if listed.is_some_and(|v| !is_mount_seal(v)) {
+            return None;
+        }
+        let mut result = CallToolResult::structured_error(
+            serde_json::json!({"title": "seal is not a tool", "detail": SEAL_REFUSAL}),
+        );
+        result.content = vec![rmcp::model::ContentBlock::text(SEAL_REFUSAL)];
+        Some(result)
     }
 
     /// Resolve a route to its verb kind on the given host, the generic invokers' kind lookup (M8). The
@@ -574,9 +612,14 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     let ceilings: HashMap<usize, Option<Vec<String>>> =
         docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
+    let secrets_hosts: Vec<usize> =
+        docs.iter().filter(|hd| hd.doc.service.has_feature(SECRETS_FEATURE)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
         .iter()
-        .map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: !e.verb.is_verify_gated() })
+        .map(|e| {
+            let hidden = e.verb.is_verify_gated() || (secrets_hosts.contains(&e.host) && is_mount_seal(e.verb));
+            NameEntry { host_name: e.host_name, route: e.route, listed: !hidden }
+        })
         .collect();
     let final_names = assign_names(&name_entries, multi_host, &route_hash);
     let mut tools = Vec::with_capacity(entries.len());
@@ -699,7 +742,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     tools.extend(crate::mcp::admin_tools::tools_for(gates, &doc_refs, multi_host, &host_names));
 
     let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign }
+    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -1438,7 +1481,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
              and any `final` declaration — properties already stored but absent from \
              `value` are left untouched. A field whose value is JSON null REMOVES that \
              property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
-             doesn't exist yet. The object's expected fields, when documented, are in the \
+             doesn't exist yet. A secret value on the secrets mount is not written by this or any tool: a \
+             person sets it with \"restact call <path>:seal -\" or over HTTP. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."
         ),
