@@ -127,8 +127,8 @@ fn real_app(st: &Arc<AppState>, gate: &Arc<Gate>) -> Router {
         .merge(crate::build_router_with(st.clone(), Vec::new()))
 }
 
-fn limits(permits: usize, anonymous: Option<usize>, cors: bool) -> InflightLimits {
-    InflightLimits { permits, anonymous, cors }
+fn limits(permits: usize, anonymous: Option<usize>) -> InflightLimits {
+    InflightLimits { permits, anonymous }
 }
 
 /// `app` behind the slot step, and a probe for its free `(permits, slots)`.
@@ -212,7 +212,7 @@ async fn finish(hs: Vec<JoinHandle<Resp>>, what: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn n1_a_third_anonymous_request_is_refused_at_once_while_an_authenticated_one_runs() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
     let held = vec![spawn(&app, get_req("/a", None)), spawn(&app, get_req("/b", None))];
     wait_reached(&gate, 2).await;
     let third = at_once(spawn(&app, get_req("/c", None)), "the third anonymous request").await;
@@ -227,7 +227,7 @@ async fn n1_a_third_anonymous_request_is_refused_at_once_while_an_authenticated_
 #[tokio::test(flavor = "multi_thread")]
 async fn n2_a_bad_credential_does_not_escape_the_share() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
     let held = vec![spawn(&app, get_req("/a", None)), spawn(&app, get_req("/b", None))];
     wait_reached(&gate, 2).await;
     let junk = at_once(spawn(&app, get_req("/c", Some("junk"))), "a junk bearer").await;
@@ -240,7 +240,7 @@ async fn n2_a_bad_credential_does_not_escape_the_share() {
 #[tokio::test(flavor = "multi_thread")]
 async fn n3_an_anonymous_request_cannot_take_the_last_permit_from_an_authenticated_caller() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
     let mut held = vec![spawn(&app, get_req("/a", None)), spawn(&app, get_req("/b", None))];
     held.push(spawn(&app, get_req("/c", Some(&token("alice")))));
     wait_reached(&gate, 3).await;
@@ -256,7 +256,7 @@ async fn n3_an_anonymous_request_cannot_take_the_last_permit_from_an_authenticat
 #[tokio::test(flavor = "multi_thread")]
 async fn n4_authenticated_callers_still_queue_for_permits_in_arrival_order() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
     let mut held = vec![spawn(&app, get_req("/a", None)), spawn(&app, get_req("/b", None))];
     held.push(spawn(&app, get_req("/c", Some(&token("alice")))));
     held.push(spawn(&app, get_req("/d", Some(&token("alice")))));
@@ -283,7 +283,7 @@ async fn n5_the_slot_step_classifies_with_the_routers_delegation_answer() {
     let delegated = x.json["access_token"].as_str().expect("access_token").to_string();
 
     let gate = Gate::new();
-    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2), false), grants_live);
+    let (app, _) = guard(small_app(&gate), &st, limits(4, Some(2)), grants_live);
     let held = vec![spawn(&app, get_req("/a", None)), spawn(&app, get_req("/b", None))];
     wait_reached(&gate, 2).await;
     let d = spawn(&app, get_req("/c", Some(&delegated)));
@@ -312,14 +312,14 @@ async fn n6_an_open_host_and_an_off_share_keep_the_single_queue() {
         finish(held, what).await;
     }
     let open = build(Arc::new(MemStore::new()), Cfg { no_secret: true, ..Cfg::default() });
-    fifth_waits_instead_of_being_refused(open, limits(4, Some(2), false), "open host, share configured").await;
-    fifth_waits_instead_of_being_refused(authed(), limits(4, None, false), "authentication on, share off").await;
+    fifth_waits_instead_of_being_refused(open, limits(4, Some(2)), "open host, share configured").await;
+    fifth_waits_instead_of_being_refused(authed(), limits(4, None), "authentication on, share off").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn n7_the_handler_sees_the_class_and_the_slots_come_back_at_the_response_head() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, available) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, available) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
     let both = vec![spawn(&app, get_req("/alice", Some(&token("alice")))), spawn(&app, get_req("/anon", None))];
     wait_reached(&gate, 2).await;
     gate.release_all();
@@ -332,7 +332,7 @@ async fn n7_the_handler_sees_the_class_and_the_slots_come_back_at_the_response_h
     }
     assert_eq!(available(), (4, 2), "everything is returned after the responses");
     let gate2 = Gate::new();
-    let (app2, _) = guard(small_app(&gate2), &st, limits(4, Some(2), false), false);
+    let (app2, _) = guard(small_app(&gate2), &st, limits(4, Some(2)), false);
     let again = vec![spawn(&app2, get_req("/a", None)), spawn(&app2, get_req("/b", None))];
     wait_reached(&gate2, 2).await;
     gate2.release_all();
@@ -344,7 +344,7 @@ async fn n7_the_handler_sees_the_class_and_the_slots_come_back_at_the_response_h
 #[tokio::test(flavor = "multi_thread")]
 async fn n8_the_health_probes_skip_the_share_and_the_permit_but_look_alike_paths_do_not() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2)), false);
     let mut held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     held.push(spawn(&app, get_req("/hold", Some(&token("alice")))));
     held.push(spawn(&app, get_req("/hold", Some(&token("alice")))));
@@ -366,7 +366,7 @@ async fn n8_the_health_probes_skip_the_share_and_the_permit_but_look_alike_paths
 #[tokio::test(flavor = "multi_thread")]
 async fn n9_a_dropped_or_panicking_request_returns_its_slot_and_its_permit() {
     let (st, gate) = (authed(), Gate::new());
-    let (app, available) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
+    let (app, available) = guard(small_app(&gate), &st, limits(4, Some(2)), false);
 
     // Every permit is held by authenticated callers, so an anonymous request waits for one.
     let mut blockers: Vec<_> = (0..4)
@@ -725,25 +725,33 @@ fn preflight(path: &str) -> axum::http::Request<Body> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_request_is_anonymous() {
-    // CORS configured: the CORS layer answers every OPTIONS itself, so the slot step lets it through.
+    // CORS configured: the CORS layer sits outside the slot step and answers a preflight itself.
     let (st, gate) = (authed(), Gate::new());
     let origins = crate::origin_guard::CorsOrigins::parse(Some("https://app.example"));
-    let cors = crate::cors_layer(&origins, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), None)
-        .expect("a CORS layer");
-    let (app, _) = guard(real_app(&st, &gate).layer(cors), &st, limits(4, Some(2), true), false);
+    let cors = crate::cors_layer(
+        &origins,
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+        None,
+        &crate::tests::cors_registry_tests::every_token(),
+        &Default::default(),
+    )
+    .expect("a CORS layer");
+    let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2)), false);
+    let app = app.layer(cors);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;
     let r = at_once(spawn(&app, preflight("/act/x:act")), "the preflight with the share full").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.headers.contains_key("access-control-allow-origin"), "the CORS layer answered it: {:?}", r.headers);
     let anon_get = at_once(spawn(&app, get_req("/act/x", None)), "an anonymous GET with the share full").await;
-    assert_slot_quota(&anon_get, "only OPTIONS skips the share");
+    assert_slot_quota(&anon_get, "only a preflight skips the share");
     gate.release_all();
     finish(held, "held").await;
 
     // CORS not configured: OPTIONS reaches the router, so it is an ordinary anonymous request.
     let (st, gate) = (authed(), Gate::new());
-    let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2), false), false);
+    let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2)), false);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;
     let rq = axum::http::Request::builder().method("OPTIONS").uri("/act/x").body(Body::empty()).expect("request");
