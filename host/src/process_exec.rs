@@ -1291,7 +1291,14 @@ impl ProcessExecutor {
             });
             match sized {
                 Ok((Ok(()), buf)) => buf,
-                Ok((Err(e), _)) | Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None),
+                Ok((Err(e), _)) | Err(e) => {
+                    return (
+                        Err(not_started(format!("serialize worker request: {e}"))),
+                        0,
+                        WorkerExit::SpawnFailed,
+                        None,
+                    )
+                }
             }
         };
         // A request the worker would refuse for its size never spawns one.
@@ -1314,7 +1321,7 @@ impl ProcessExecutor {
         let spawn_phase = phase_timing::stamp();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
+            Err(e) => return (Err(not_started(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
         };
         let spawned = spawn_phase.map(|s| s.stop());
         let worker_pid = child.id();
@@ -1346,7 +1353,7 @@ impl ProcessExecutor {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
         };
 
         // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
@@ -1363,7 +1370,7 @@ impl ProcessExecutor {
         if let Err(e) = writer {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
         }
         let stdin = match wrx.recv_timeout(deadline_at.saturating_duration_since(Instant::now())) {
             Ok((stdin, res)) => {
@@ -1443,7 +1450,7 @@ impl ProcessExecutor {
                             let _ = child.kill();
                             let _ = child.wait();
                             crate::request::mark_unknown_outcome();
-                            return (Err(host_err(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
+                            return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                         }
                     }
                 }
@@ -1507,7 +1514,7 @@ impl ProcessExecutor {
                         #[cfg(not(unix))]
                         let killed_by_signal = false;
                         let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                        (Err(host_err(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
+                        (Err(no_reply(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
                     }
                 };
             }
@@ -1540,7 +1547,7 @@ impl ProcessExecutor {
                 let killed_by_signal = false;
                 crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                return (Err(host_err(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
+                return (Err(no_reply(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
             }
         };
         if resp.unknown_outcome {
@@ -1810,6 +1817,25 @@ pub(crate) fn truncate_to(mut s: String, max: usize) -> String {
 
 fn host_err(detail: String) -> InvokeError {
     InvokeError::Remote { status: 500, code: "internal".to_string(), detail, over_limit: false }
+}
+
+/// What a caller reads when no worker ran the call, or one gave no reply the parent could use.
+const WORKER_NOT_STARTED_DETAIL: &str = "the host could not start a worker for this call";
+const WORKER_NO_REPLY_DETAIL: &str = "the worker running this call gave no usable reply; the call may have run";
+
+fn not_started(why: String) -> InvokeError {
+    worker_fault(WORKER_NOT_STARTED_DETAIL, &why)
+}
+
+fn no_reply(why: String) -> InvokeError {
+    worker_fault(WORKER_NO_REPLY_DETAIL, &why)
+}
+
+/// `why` may hold the operating system's words or quote the worker, so it goes to the operator's log alone.
+fn worker_fault(detail: &str, why: &str) -> InvokeError {
+    let why = crate::failure::log_safe(why);
+    tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "{why}");
+    host_err(detail.to_string())
 }
 
 /// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
@@ -4216,6 +4242,12 @@ mod tests {
             })
         };
         pe.set_worker_timeout_ms(6_000);
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()))
+        };
+        tracing::callsite::rebuild_interest_cache();
         let err = pe
             .invoke(
                 "pw/tmp:spin",
@@ -4228,9 +4260,11 @@ mod tests {
         watcher.join().unwrap();
         // A SIGKILLed worker writes no reply frame, so the exchange breaks: not the deadline's `Timeout`.
         assert!(
-            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("worker exchange: frame i/o")),
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail == WORKER_NO_REPLY_DETAIL),
             "the worker must die by the kill, not its own deadline: got {err:?}"
         );
+        let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+        assert!(lines.iter().any(|m| m.starts_with("worker exchange: frame i/o")), "{lines:?}");
         let planted = worker_tmp
             .lock()
             .unwrap()
