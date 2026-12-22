@@ -336,11 +336,11 @@ impl Catalog {
             return None;
         }
         let route = format!("{}:seal", restact::route::drop_empty_segments(object));
-        let listed = restact::http_verb::find_in(
-            self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v)),
-            &route,
-        );
-        if listed.is_some_and(|v| !is_mount_seal(v)) {
+        let listed = || self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v));
+        // Any matching mount entry wins: an upload that outranks it in the listing does not change
+        // which verb the host runs on a mount path.
+        let on_mount = restact::http_verb::find_in(listed().filter(|(_, v)| is_mount_seal(v)), &route).is_some();
+        if !on_mount && restact::http_verb::find_in(listed(), &route).is_some() {
             return None;
         }
         let mut result = CallToolResult::structured_error(
@@ -1608,11 +1608,26 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
             None,
         ));
     }
+    // The route is judged first, and a wrong `input` is answered here: serde's message would quote
+    // it, and it may be a secret sent to a misspelled `seal` route.
+    let member = |name: &str| arguments.as_ref().and_then(|args| args.get(name));
+    let route = match member("route").and_then(Value::as_str) {
+        Some(route) => {
+            require_non_empty("route", route)?;
+            // The one safe route builder (D24): a facet suffix is refused naming the dedicated
+            // tools, an unaddressable route is refused, and empty object segments are dropped.
+            Some(crate::mcp::route::invoke_route(route)?)
+        }
+        None => None,
+    };
+    if member("input").is_some_and(|input| !input.is_object() && !input.is_null()) {
+        return Err(McpError::invalid_params(
+            format!("invalid {tool_name} arguments: 'input' must be a JSON object; nothing was sent"),
+            None,
+        ));
+    }
     let mut args: CallVerbArgs = deserialize_args(arguments, tool_name)?;
-    require_non_empty("route", &args.route)?;
-    // The one safe route builder (D24): a facet suffix is refused naming the dedicated
-    // tools, an unaddressable route is refused, and empty object segments are dropped.
-    args.route = crate::mcp::route::invoke_route(&args.route)?;
+    args.route = route.unwrap_or(args.route);
     Ok(args)
 }
 

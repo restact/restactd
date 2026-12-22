@@ -81,6 +81,11 @@ async fn a_mount_seal_entry_gets_no_tool() {
     assert!(!tools.contains(&stale), "the mount seal entry is still a tool: {tools:?}");
     assert_eq!(tools.iter().filter(|n| n.contains("seal")).count(), 1, "only doc:seal: {tools:?}");
     assert!(tools.iter().any(|n| n.starts_with("doc") && n.contains("seal")), "{tools:?}");
+
+    let r = b.call(&stale, json!({"__path": "acme/secrets/gh", "value": CANARY}));
+    assert!(refused(&r), "{r}");
+    assert!(!r.to_string().contains(CANARY), "repeats the input: {r}");
+    assert!(sent(&h).is_empty(), "{:?}", sent(&h));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,17 +120,6 @@ async fn a_malformed_input_is_refused_without_repeating_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stale_mount_tool_name_sends_nothing() {
-    let stale = mount_tool_name().await;
-    let h = host(true, mount_verbs()).await;
-    let mut b = Bridge::start(&h.url);
-    let r = b.call(&stale, json!({"__path": "acme/secrets/gh", "value": CANARY}));
-    assert!(refused(&r), "{r}");
-    assert!(!r.to_string().contains(CANARY), "repeats the input: {r}");
-    assert!(sent(&h).is_empty(), "{:?}", sent(&h));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_templated_tool_cannot_reach_a_mount_seal() {
     // An upload of the same shape is a tool, and its `__path` can name a mount slot.
     let h = host(true, vec![entry(MOUNT_SEAL, NATIVE), entry("{a}/{b}/{c}:seal", "text/javascript")]).await;
@@ -146,6 +140,49 @@ async fn a_templated_tool_cannot_reach_a_mount_seal() {
         after.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect::<Vec<_>>(),
         [("POST", "/act/x/y/z:seal")]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_template_that_outranks_the_mount_entry_does_not_turn_the_rule_off() {
+    let h = host(true, vec![entry(MOUNT_SEAL, NATIVE), entry("acme/{a}/{b}:seal", "text/javascript")]).await;
+    let mut b = Bridge::start(&h.url);
+    let tool = names(&mut b).into_iter().find(|n| n.contains("seal")).expect("the upload's tool");
+    for name in ["call_action", "call_function"] {
+        let r = b.call(name, json!({"route": SLOT_SEAL, "input": {"value": CANARY}}));
+        assert_seal_refusal(&r, name);
+    }
+    let r = b.call(&tool, json!({"__path": "acme/secrets/gh", "value": CANARY}));
+    assert_seal_refusal(&r, "templated tool");
+    assert!(sent(&h).is_empty(), "{:?}", sent(&h));
+
+    // Off the mount the verb stays callable, both ways.
+    let r = b.call("call_action", json!({"route": "acme/x/y:seal"}));
+    assert!(!refused(&r), "{r}");
+    let r = b.call(&tool, json!({"__path": "acme/x/y"}));
+    assert!(!refused(&r), "{r}");
+    let got = sent(&h);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|r| r.method == "POST" && r.path == "/act/acme/x/y:seal"), "{got:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parse_error_never_quotes_the_input() {
+    let h = host(true, mount_verbs()).await;
+    let mut b = Bridge::start(&h.url);
+    for route in [
+        "acme/secrets/gh%3Aseal",
+        "acme/secrets/gh:se%61l",
+        "acme/secrets/gh:seal?x=1",
+        "acme/secrets/gh: seal",
+        "demo:act",
+    ] {
+        for tool in ["call_action", "call_function"] {
+            let r = b.call(tool, json!({"route": route, "input": CANARY}));
+            assert!(refused(&r), "{tool} {route}: {r}");
+            assert!(!r.to_string().contains(CANARY), "{tool} {route}: repeats the input: {r}");
+        }
+    }
+    assert!(sent(&h).is_empty(), "{:?}", sent(&h));
 }
 
 #[tokio::test(flavor = "multi_thread")]
