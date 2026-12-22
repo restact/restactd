@@ -122,6 +122,8 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+- With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
+- At the object cap, `set-at` and `set-at-if` on an object the caller may not read answer `quota`, as they do on an empty path, when the call is also about to create its bound object. `set-at` used to answer `not-found` there, which showed that the object exists.
 
 ### Compatibility
 
