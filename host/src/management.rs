@@ -2003,6 +2003,21 @@ pub(crate) fn native_property_refusal(
     Some(native_write_refusal(conflict, route))
 }
 
+/// Whether the server would accept a replacement of `route`'s code from this credential, where the code
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214).
+#[allow(dead_code)]
+pub(crate) fn may_replace_code(
+    state: &AppState,
+    principal: &Principal,
+    delegation: &Option<crate::delegation::Delegation>,
+    route: &str,
+    code_sha: &str,
+    lent: bool,
+) -> bool {
+    let _ = (state, principal, delegation, route, code_sha, lent);
+    false
+}
+
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
 /// policy (GET/PUT), meta (GET); `HEAD` rides each `GET`. Each access is governed by the verb's policy.
 #[allow(clippy::too_many_arguments)]
