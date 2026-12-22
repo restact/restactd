@@ -79,7 +79,8 @@ pub enum Class {
 
 /// Every built-in tool and its class. A discovered verb's tool is `Send` (`GET`/`POST /act/<obj>:<verb>`).
 const CLASSES: &[(&str, Class)] = &[
-    (tools::INVOKE_VERB_TOOL_NAME, Class::Send),
+    (tools::CALL_FUNCTION_TOOL_NAME, Class::Send),
+    (tools::CALL_ACTION_TOOL_NAME, Class::Send),
     (tools::PUT_OBJECT_TOOL_NAME, Class::Send),
     (tools::DELETE_OBJECT_TOOL_NAME, Class::Send),
     (tools::GET_OBJECT_TOOL_NAME, Class::Send),

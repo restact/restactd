@@ -3,10 +3,12 @@ status: accepted
 amends: [93, 100, 109, 139, 175]
 summary: >-
   The MCP facet admits a delegated token while delegation is on (feature mcp-delegated-tokens). Every tool reaches
-  its work through the HTTP plane's operations; invoke_verb gains the one missing check, refusing an action under a
+  its work through the HTTP plane's operations; the call tools gain the one missing check, refusing an action under a
   read-only grant once the route resolves and before policy. Listings show the subject's view. Sub-tokens stay refused.
 ---
 # ADR-0188 — The MCP facet admits delegated tokens (restactd#1848)
+
+Amended by [ADR-0211](0211-mcp-facet-six-tools.md): `invoke_verb` is replaced by `call_function` and `call_action`, so D3's read-only refusal is made by `call_action`, after the answer for a call of the wrong kind (amended 2026-12-21).
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text in D10, which changes the MCP draft, the Delegation draft, the feature-token registry and the x-restact schema's token list. **Amends:** ADR-0093 (D3: a delegated token is admitted at the facet where this
 token is advertised), ADR-0100 (D4: `restact.mcp.call_tool` gains a `restact.auth` child, so D4's "no dedicated

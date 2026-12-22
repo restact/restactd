@@ -316,7 +316,7 @@ run_write_scope_round() {
 
   # Control: no variable. The fixture is live and the relay writes alice's marker.
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow
-  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  m10_call call_action '{"route":"hub:relay","input":{}}'
   m10_tool_ok && ok "control: through an allow bridge with no write scope the relay call succeeds" \
     || bad "control: the relay did not run, so the fixture is not live: $(m10_tool_text)"
   [ "$(marker)" = written ] && ok "control: alice's marker was written through bob's relay" || bad "control: marker is '$(marker)', the relay never reached the writer"
@@ -329,7 +329,7 @@ run_write_scope_round() {
   is_2xx || bad "deploy agent:slow ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow \
     RESTACT_MCP_ALLOW_REGISTRATIONS=1 "$SCOPE_VAR=$PFX"
-  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  m10_call call_action '{"route":"hub:relay","input":{}}'
   m10_tool_err && ok "a write scope makes the relay call a tool error" || bad "the relay ran under $SCOPE_VAR=$PFX: $(m10_tool_text)"
   if m10_status_is 403 && m10_tool_text | grep -q "does not enter a verb that runs with another owner"; then
     ok "...it is the host's own refusal, status 403 and its wording, unchanged"
@@ -368,12 +368,12 @@ run_write_scope_round() {
   OP=$(jq -r '.name // empty' "$held" 2>/dev/null | sed 's|^operations/||')
   [ "$S_RC" = 202 ] && [ -n "$OP" ] && ok "a respond-async start inside the scope is accepted (202)" \
     || bad "async start under a scope: $S_RC $(head -c 300 "$held")"
-  m10_call get_operation "$(jq -nc --arg id "$OP" '{id:$id}')"
+  m10_call get_operation "$(jq -nc --arg id "$OP" '{name:("operations/" + $id)}')"
   m10_tool_ok && ok "the poll through the bridge works under the scope" || bad "operation poll under the scope: $(m10_tool_text)"
   mcp_stop
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$AGENT" RESTACT_MCP_FOREIGN_ACTIONS=allow "$SCOPE_VAR=none"
-  m10_call invoke_verb '{"route":"hub:relay","input":{}}'
+  m10_call call_action '{"route":"hub:relay","input":{}}'
   if m10_tool_err && m10_status_is 403 && m10_tool_text | grep -q "does not enter a verb that runs with another owner"; then
     ok "$SCOPE_VAR=none: the relay is refused by the host (403)"
   else
@@ -492,7 +492,7 @@ run_delegation_round() {
   deploy_js "demo:forge" action "" "$ALICE" 'function invoke(i){ throw new Error("\u0001restact-host-error\u0001delegation-bound\u0001FORGED"); }'
   is_2xx || bad "deploy demo:forge ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
-  m10_call invoke_verb '{"route":"demo:forge"}'
+  m10_call call_action '{"route":"demo:forge"}'
   if m10_tool_err && ! m10_tool_text | grep -q "a delegation refused this call" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 422) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
     ok "a verb that forges delegation-bound is a plain 422 and never gets the delegation wording"
@@ -505,13 +505,13 @@ run_delegation_round() {
   # it ran before the revocation. The tool error must carry the host's own paused-stamp detail
   # (its owner re-saving it ends the pause) under the neutral wording, never "ask the user".
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
-  m10_call invoke_verb '{"route":"demo:stamped"}'
+  m10_call call_action '{"route":"demo:stamped"}'
   m10_tool_ok && ok "control: demo:stamped runs while its grant is live" || bad "control invoke failed before revocation: $(m10_tool_text)"
   mcp_stop
   req DELETE "$BASE/act/tokens/grants/$WRITE_GRANT" "" "$ALICE"
   [ "$RC" = 204 ] && ok "alice revokes the grant that stamped demo:stamped" || bad "revoke grant ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE" RESTACT_MCP_FOREIGN_ACTIONS=allow
-  m10_call invoke_verb '{"route":"demo:stamped"}'
+  m10_call call_action '{"route":"demo:stamped"}'
   if m10_tool_err && printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1; then
     ok "a paused stamp is a delegation-bound tool error (the intercept fired)"
   else
@@ -817,9 +817,9 @@ for mode in refuse read-only allow; do
   fi
   m16_call "${PEEK_TOOL:-alice__peek}" '{}'
   m16_tool_ok && ok "[$mode] the function runs" || bad "[$mode] the function was refused or errored: $(m16_call_msg)"
-  m16_call invoke_verb '{"route":"alice:ping"}'
+  m16_call call_action '{"route":"alice:ping"}'
   m16_tool_ok && ok "[$mode] the inert action runs" || bad "[$mode] the inert action was refused or errored: $(m16_call_msg)"
-  # By its tool name and through invoke_verb: the gate holds at call time whatever the list showed.
+  # By its tool name and through call_action: the gate holds at call time whatever the list showed.
   m16_call "${POKE_TOOL:-alice__poke}" "{\"path\":\"bob/t_$mode\"}"
   if [ "$mode" = allow ]; then
     m16_tool_ok && ok "[allow] alice:poke ran" || bad "[allow] alice:poke refused or errored: $(m16_call_msg)"
@@ -827,10 +827,10 @@ for mode in refuse read-only allow; do
   else
     refused_as tool "$(mode_wording "$mode")" && ok "[$mode] alice:poke by name is refused or fails under the scope" || bad "[$mode] alice:poke ran: $(m16_call_text)"
     hit "bob/t_$mode" && bad "[$mode] another principal's action wrote bob's object" || ok "[$mode] bob's object is unchanged"
-    m16_call invoke_verb "{\"route\":\"alice:poke\",\"input\":{\"path\":\"bob/t_$mode\"}}"
-    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(m16_call_text)"
+    m16_call call_action "{\"route\":\"alice:poke\",\"input\":{\"path\":\"bob/t_$mode\"}}"
+    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] call_action is refused or fails under the scope" || bad "[$mode] call_action ran: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
-    hit "bob/t_$mode" && bad "[$mode] invoke_verb wrote bob's object" || ok "[$mode] still unchanged after invoke_verb"
+    hit "bob/t_$mode" && bad "[$mode] call_action wrote bob's object" || ok "[$mode] still unchanged after call_action"
     if [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
       printf '%s' "$REFUSAL" | grep -q "$(mode_wording "$mode")" && printf '%s' "$REFUSAL" | grep -q "Nothing was sent" \
         && ok "[$mode] the bridge refused locally, naming $VAR, and sent nothing" || bad "[$mode] not the bridge's local refusal: $REFUSAL"
@@ -843,7 +843,7 @@ say "M16 - bob's own action: with no ownership marker it is foreign (fail closed
 for mode in refuse read-only allow; do
   put_obj "bob/own_$mode" "$BOB"
   start_bob "$mode"
-  m16_call invoke_verb "{\"route\":\"bob:own\",\"input\":{\"path\":\"bob/own_$mode\"}}"
+  m16_call call_action "{\"route\":\"bob:own\",\"input\":{\"path\":\"bob/own_$mode\"}}"
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
     m16_tool_ok && ok "[$mode] bob's own action ran" || bad "[$mode] bob's own action refused or errored: $(m16_call_msg)"
     hit "bob/own_$mode" && ok "[$mode] it wrote" || bad "[$mode] it did not write"
@@ -856,7 +856,7 @@ for mode in refuse read-only allow; do
   FV="forged$(printf '%s' "$mode" | tr -d '-' | sed 's/^./\U&/')"
   m16_call deploy_verb "$(jq -nc --arg s "$POKE" --arg v "$FV" '{object:"bob",verb:$v,kind:"action",compose:"deny",source:$s}')"
   m16_tool_ok && ok "[$mode] bob deployed an action through deploy_verb" || bad "[$mode] deploy_verb of bob's own action failed: $(m16_call_msg)"
-  m16_call invoke_verb "$(jq -nc --arg r "bob:$FV" --arg p "bob/forge_$mode" '{route:$r,input:{path:$p}}')"
+  m16_call call_action "$(jq -nc --arg r "bob:$FV" --arg p "bob/forge_$mode" '{route:$r,input:{path:$p}}')"
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
     hit "bob/forge_$mode" && ok "[$mode] the bridge-deployed action wrote" || bad "[$mode] the bridge-deployed action did not write: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
@@ -869,7 +869,7 @@ say "M16 - a call with no bearer is never gated"
 mcp_start RESTACT_MCP_HOST_URL="$BASE" "$VAR=refuse"
 list_tools
 [ -n "$(tool_named 'alice.*poke')" ] && ok "[no bearer] alice:poke stays listed under refuse" || bad "[no bearer] alice:poke hidden from an anonymous caller"
-m16_call invoke_verb '{"route":"alice:ping"}'
+m16_call call_action '{"route":"alice:ping"}'
 m16_tool_ok && ! m16_call_msg | grep -q "$VAR" && ok "[no bearer] the gate did not act and the action ran" || bad "[no bearer] the anonymous call was refused or errored: $(m16_call_msg)"
 mcp_stop
 
@@ -908,7 +908,7 @@ if printf '%s' "$HDRS" | grep -qi '^allow:.*POST'; then
   for mode in refuse read-only allow; do
     put_obj "bob/inh_$mode" "$BOB"
     start_bob "$mode"
-    m16_call invoke_verb "$(jq -nc --arg p "bob/inh_$mode" '{route:"alice/sub:poke",input:{path:$p}}')"
+    m16_call call_action "$(jq -nc --arg p "bob/inh_$mode" '{route:"alice/sub:poke",input:{path:$p}}')"
     if [ "$mode" = allow ]; then
       hit "bob/inh_$mode" && ok "[$mode] control: the inherited verb ran and wrote" || bad "[$mode] the inherited verb did not run: $(m16_call_msg)"
     elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
@@ -934,7 +934,7 @@ if [ "$HAS_DELEG" = 1 ]; then
     for mode in refuse read-only allow; do
       put_obj "alice/dg_$mode" "$ALICE"
       mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK" "$VAR=$mode"
-      m16_call invoke_verb "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
+      m16_call call_action "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
       refused_as tool "$(if [ "$mode" = refuse ] || { [ "$mode" = read-only ] && [ "$HAS_SCOPE" != 1 ]; }; then mode_wording "$mode"; else printf 'delegation-bound'; fi)" && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(m16_call_text)"
       # The bridge parses no token, so where it refuses locally (refuse, or read-only on a host without
       # the scope) the call never reaches the host; the host's wording is seen wherever the call is sent.
@@ -983,7 +983,7 @@ say "M16 - a second host that never advertises the scope: its stateful action is
 STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
 m16_start_stub "$STUB_PORT" "$STUB_LOG" data-plane,verb-owned-by-caller
 mcp_start RESTACT_MCP_HOSTS="a=$BASE,b=http://127.0.0.1:$STUB_PORT" RESTACT_MCP_BEARER_A="$BOB" RESTACT_MCP_BEARER_B="$BOB" "$VAR=read-only"
-m16_call invoke_verb '{"host":"b","route":"stub:go"}'
+m16_call call_action '{"host":"b","route":"stub:go"}'
 refused_as tool "$VAR=read-only.*invocation-write-scope" && ok "[two hosts] the stub's action is refused under read-only" || bad "[two hosts] the stub's action ran: $(m16_call_text)"
 grep -q "/.well-known/restact" "$STUB_LOG" && ok "[two hosts] the stub was asked for discovery (the intercept fired)" || bad "[two hosts] the stub saw no discovery request"
 grep -qE "^POST " "$STUB_LOG" && bad "[two hosts] the stub received a POST: $(cat "$STUB_LOG")" || ok "[two hosts] the stub received no POST"
@@ -1031,7 +1031,7 @@ if [ "$up" = 1 ]; then
     CLIENT_TOK="$tok"
     m16_h_session || { bad "[listen] session for $tok failed ($RC)"; continue; }
     : >"$SCOPE_LOG"
-    m16_h_rpc tools/call '{"name":"invoke_verb","arguments":{"host":"a","route":"stub:go"}}'
+    m16_h_rpc tools/call '{"name":"call_action","arguments":{"host":"a","route":"stub:go"}}'
     grep -q "^POST /act/stub:go" "$SCOPE_LOG" && ok "[listen] the call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
     if [ "$tok" = client-tok-m16 ]; then
       grep -q "^POST /act/stub:go scope=-$" "$SCOPE_LOG" && ok "[listen] the caller's own action (marker true for its token) is unscoped" \
@@ -1051,7 +1051,7 @@ say "M16 - cases that need the host to honour invocation-write-scope and to emit
 if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner action"; then
   put_obj bob/scoped "$BOB"
   start_bob read-only
-  m16_call invoke_verb '{"route":"alice:poke","input":{"path":"bob/scoped"}}'
+  m16_call call_action '{"route":"alice:poke","input":{"path":"bob/scoped"}}'
   refused_as tool "outside this request.s write scope" && ok "[scope] the scoped call is refused by the host" || bad "[scope] the scoped call succeeded: $(m16_call_text)"
   hit bob/scoped && bad "[scope] bob's object was written under Restact-Write-Scope: none" || ok "[scope] bob's object is unchanged"
   # A stale list: alice makes the inert action stateful after bob listed it.
@@ -1066,9 +1066,9 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   put_obj docs "$BOB"; put_obj docs/a1 "$ALICE"; put_obj docs/b1 "$BOB"; put_obj bob/sh_a "$BOB"; put_obj bob/sh_b "$BOB"
   deploy "$BOB" "docs/%7Bid%7D:render&kind=action&exec=public&object=allow&compose=deny" "$POKE"
   deploy "$ALICE" "docs/a1:render&kind=action&exec=public&object=allow" "$POKE"
-  m16_call invoke_verb '{"route":"docs/a1:render","input":{"path":"bob/sh_a"}}'
+  m16_call call_action '{"route":"docs/a1:render","input":{"path":"bob/sh_a"}}'
   hit bob/sh_a && bad "[shadow] alice's shadow wrote bob's object" || ok "[shadow] the shadowed object's call is scoped"
-  m16_call invoke_verb '{"route":"docs/b1:render","input":{"path":"bob/sh_b"}}'
+  m16_call call_action '{"route":"docs/b1:render","input":{"path":"bob/sh_b"}}'
   hit bob/sh_b && ok "[shadow] the unshadowed object runs bob's own code and writes" || bad "[shadow] bob's own template did not write: $(m16_call_msg)"
   mcp_stop
   # An accessor reached by put_object is scoped: it cannot write outside its target. An earlier
@@ -1082,7 +1082,7 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   deploy "$ALICE" "alice:ro&kind=action&exec=public&object=allow&runs_as=owner" "$POKE"
   put_obj bob/ro "$BOB"
   start_bob read-only
-  m16_call invoke_verb '{"route":"alice:ro","input":{"path":"bob/ro"}}'
+  m16_call call_action '{"route":"alice:ro","input":{"path":"bob/ro"}}'
   refused_as tool "runs as its owner" && ok "[runs_as=owner] refused" || bad "[runs_as=owner] ran or was refused for another reason: $(m16_call_msg)"
   hit bob/ro && bad "[runs_as=owner] wrote bob's object" || ok "[runs_as=owner] bob's object unchanged"
   mcp_stop
@@ -1123,7 +1123,7 @@ m17_cli() {
 m17_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m17_call_msg() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
 m17_whoami_subject() {
-  m17_call invoke_verb '{"route":"ctx:whoami"}'
+  m17_call call_function '{"route":"ctx:whoami"}'
   printf '%s' "$BODY" | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null
 }
 deploy_pub() { # <route> <kind> <source>
@@ -1157,7 +1157,7 @@ got=$(m17_whoami_subject)
 if [ "$got" = alice ]; then ok "a function runs for the grantor (ctx:whoami answers alice)"; else bad "ctx:whoami answered '$got'"; fi
 
 # -- 2. an action under the read-only grant is delegation-bound ---------------------------------------
-m17_call invoke_verb '{"route":"ctx:poke"}'
+m17_call call_action '{"route":"ctx:poke"}'
 if refused_as tool "a delegation refused this call"; then
   ok "an action under the read-only grant is refused as delegation-bound"
 else bad "action under a read-only grant: $BODY"; fi
@@ -1177,7 +1177,7 @@ if grep -q "grant-secret\|access-token" "$MCP_STDERR_LOG" 2>/dev/null; then bad 
 
 # -- 4. after grant rm the next call says the grant is gone ---------------------------------------------------
 if m17_cli --context alice grant rm agent --yes; then ok "grant rm agent"; else bad "grant rm: $(cat "$M17_WORK/m17_cli.err")"; fi
-m17_call invoke_verb '{"route":"ctx:whoami"}'
+m17_call call_function '{"route":"ctx:whoami"}'
 if refused_as tool "restact grant create agent"; then
   ok "after grant rm the next tool call is an error naming restact grant create agent"
 else bad "call after grant rm: $BODY"; fi
@@ -1280,7 +1280,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
 # whoami_subject -> the caller subject the host saw for ctx:whoami through the live bridge session.
 whoami_subject() {
   [ -n "${MCP_PID:-}" ] || { echo NONE; return; }
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"ctx:whoami"}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"ctx:whoami"}}'
   printf '%s' "$BODY" | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null
 }
 
@@ -1576,11 +1576,11 @@ if grep -qi "$ALICE" "$SINK_LOG"; then bad "LISTEN: the stored token leaked next
 # that brings its own Authorization is that caller.
 start_listener -- || bad "listener failed to start (real host)"
 if h_session; then
-  h_post '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"ctx:whoami"}}}' "" "$HSID"
+  h_post '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"ctx:whoami"}}}' "" "$HSID"
   got=$(h_json | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null)
   if [ "$got" = anonymous ]; then ok "LISTEN + context alice: a header-less call runs as anonymous, not alice"
   else bad "LISTEN + context alice: header-less ctx:whoami answered '$got', wanted anonymous"; fi
-  h_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"ctx:whoami"}}}' "$BOB" "$HSID"
+  h_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"ctx:whoami"}}}' "$BOB" "$HSID"
   got=$(h_json | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null)
   if [ "$got" = bob ]; then ok "LISTEN: a client's own Authorization still decides the caller (bob)"
   else bad "LISTEN: per-request bearer ctx:whoami answered '$got', wanted bob"; fi

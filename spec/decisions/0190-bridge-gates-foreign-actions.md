@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0190 — The `restact mcp` bridge gates another principal's actions (restactd#1844)
 
+Amended by [ADR-0211](0211-mcp-facet-six-tools.md): `call_function` and `call_action` replace the bridge's `invoke_verb`, and both keep this gate (amended 2026-12-21).
+
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), who ruled on all seven points in "Rulings".
 **Amends:** nothing in the host. **Feature token:** none of its own; it reads the `invocation-write-scope` discovery feature and the
 ownership marker of restact/restact#222 (member and token names in D3). **Driven by:** restactd#1844.
