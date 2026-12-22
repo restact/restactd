@@ -2435,7 +2435,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // Object collection query (ADR-0029): `filter=key=value` keeps only objects
-    // whose readable property matches, and `read_mask=a,b` projects those values.
+    // whose readable property matches, and `readMask=a,b` projects those values.
     // Gated on the object-query feature. Draft §Object collection listing.
     r.run("OPT/OBJQUERY-01", Optional("object-query"), |c| {
         let h = [("content-type", "application/json")];
@@ -2444,7 +2444,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         stored(&c.send("PUT", "/act/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
-        let got = c.send("GET", "/act?filter=group=g&read_mask=name", &[], None)?;
+        let got = c.send("GET", "/act?filter=group=g&readMask=name", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
         let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
@@ -2458,10 +2458,43 @@ fn checks(r: &mut Runner, disc: &Resp) {
             .find(|o| o["path"] == "confq/1")
             .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
         if one["values"]["name"] != "one" {
-            return Err(format!("read_mask must project confq/1 name=one: {}", got.body));
+            return Err(format!("readMask must project confq/1 name=one: {}", got.body));
         }
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/act?filter=oops", &[], None)?, 400)
+    });
+    // `read_mask` is an alias of `readMask`. Both with one value count once; differing values are refused.
+    r.run("OPT/OBJQUERY-MASK-01", Optional("object-query"), |c| {
+        let h = [("content-type", "application/json")];
+        stored(&c.send("PUT", "/act/confm/1", &h, Some(br#"{"group":"confm","name":"one"}"#))?)?;
+        for query in [
+            "readMask=name",
+            "read_mask=name",
+            "readMask=name&read_mask=name",
+            "readMask=name%2Cgroup&read_mask=name,group",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            let one = v["objects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|o| o["path"] == "confm/1"))
+                .ok_or_else(|| format!("{query}: confm/1 missing from the listing: {}", got.body))?;
+            if one["values"]["name"] != "one" {
+                return Err(format!("{query} must project name=one: {}", got.body));
+            }
+        }
+        for query in [
+            "readMask=name&read_mask=group",
+            "read_mask=name&readMask=group",
+            "readMask=&read_mask=name",
+            "readMask=name&read_mask=",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 400).map_err(|e| format!("{query}: {e}"))?;
+            contains(&got.body, "invalid-input")?;
+        }
+        Ok(())
     });
     // An order-by property the caller may not read orders every row as absent, with the order-value
     // text("") (Objects, verb query). The control orders on a readable property, so a probe that never
@@ -11122,6 +11155,27 @@ fn is_delegation_bound(r: &Resp) -> Result<(), String> {
     Ok(())
 }
 
+/// A `403 delegation-bound` to the actor names grant `gid` in `restact_bound_by`, with the expiry its
+/// subject reads. A server may bound the list, so only its non-emptiness is assumed beyond that.
+fn names_binding_grant(r: &Resp, gid: &str, expires_at: u64) -> Result<(), String> {
+    is_delegation_bound(r)?;
+    let body = json_of(r);
+    let list = body["restact_bound_by"]
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| format!("restact_bound_by must be a non-empty array: {}", truncate(&r.body)))?;
+    for e in list {
+        let members = e.as_object().map(|o| o.len()).unwrap_or(0);
+        if members != 2 || !e["id"].is_string() || !e["expires_at"].is_u64() {
+            return Err(format!("each entry is exactly {{id, expires_at}}: {}", truncate(&e.to_string())));
+        }
+    }
+    if !list.iter().any(|e| e["id"] == gid && e["expires_at"] == expires_at) {
+        return Err(format!("no entry for grant {gid} expiring {expires_at}: {}", truncate(&r.body)));
+    }
+    Ok(())
+}
+
 fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
     const GRANTS: &str = "/act/tokens/grants";
     let opt = Level::Optional("delegated-tokens");
@@ -11297,10 +11351,31 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             grants_status(&bg, 201)?;
             let bg = grant_id(&bg)?;
             reap.add(bh, &bg);
-            grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let named = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            grants_status(&named, 201)?;
+            let g1 = grant_id(&named)?;
+            reap.add(ah, &g1);
+            let before = probe(c, &bg, &reap)?;
+            if before != [201, 200, sub_ok(200)] {
+                return Err(format!("before the exchange bob is not refused: {before:?}"));
+            }
+            status(&exchange_raw(c, &g1, raw_token(bh), TT_ACCESS, None)?, 200)?;
             let bound = probe(c, &bg, &reap)?;
             if bound != [403, 403, sub_ok(403)] {
                 return Err(format!("a live-grant actor's own bearer must be 403 delegation-bound: {bound:?}"));
+            }
+            // Each refusal names the binding grant, with the expiry its subject reads.
+            let read = grants_req(c, "GET", &format!("{GRANTS}/{g1}"), Some(ah), None)?;
+            grants_status(&read, 200)?;
+            let exp = json_of(&read)["expires_at"].as_u64().ok_or("the grant has no expires_at")?;
+            let post = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
+            names_binding_grant(&post, &g1, exp)?;
+            let one = format!("{GRANTS}/{bg}");
+            names_binding_grant(&grants_req(c, "PATCH", &one, Some(bh), Some(r#"{"label":"x"}"#))?, &g1, exp)?;
+            if has_psc {
+                let h = [("authorization", bh), ("content-type", "application/json")];
+                let mint = c.anonymous().send("POST", "/act/tokens/sub", &h, Some(br#"{"prefix":"dgnb/bobs"}"#))?;
+                names_binding_grant(&mint, &g1, exp)?;
             }
             // Revoking and reading are always allowed.
             grants_status(&grants_req(c, "GET", &format!("{GRANTS}/{bg}"), Some(bh), None)?, 200)?;
