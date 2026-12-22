@@ -5174,9 +5174,10 @@ fn gate_guest_codes(
 }
 
 /// Record a runner-minted code from a script frame, so the gate keeps it instead of calling it a forgery.
+/// `script-error` is skipped: the host does not reserve it, so the gate never looks it up.
 fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal: &DelegationRefusal) {
     if let Err(InvokeError::Guest { code, message }) = r {
-        if frame::RUNNER_CODES.contains(&code.as_str()) {
+        if code != "script-error" && frame::RUNNER_CODES.contains(&code.as_str()) {
             refusal.lock_safe().record(code, message);
         }
     }
@@ -9194,6 +9195,10 @@ mod frame_boundary_tests {
             let out = gate_guest_codes(guest(), &bare);
             assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is forgery");
         }
+        // The host does not reserve `script-error`, so there is nothing to attest.
+        let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
+        record_runner_refusal(&Err(InvokeError::Guest { code: "script-error".into(), message: "m".into() }), &refusal);
+        assert!(refusal.lock_safe().minted.is_empty(), "script-error is not recorded");
 
         // Forged suffixes never match reserved delegation codes.
         // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.

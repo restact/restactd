@@ -163,7 +163,7 @@ fn host_exc(code: &str, message: &str) -> MontyException {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 thread_local! {
     /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
@@ -1596,6 +1596,28 @@ mod tests {
             let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
             assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
             assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
+        let forged = b"def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01script-error\\x01x')\n";
+        let e = run(forged, b"").expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert_eq!(e.message, "the verb raised 'script-error', a code only the host may raise: x");
+
+        let e = run(b"def invoke(i):\n    raise ValueError('boom')\n", b"").expect_err("a plain raise");
+        assert_eq!(e.code, "script-error", "{}", e.message);
+        assert!(e.message.contains("boom"), "{}", e.message);
+
+        // A callee that really ended `script-error`, uncaught or raised again, keeps the code.
+        super::test_host::set_error("script-error", "callee boom");
+        for script in [
+            "def invoke(i):\n    return compose('a:b', '')\n",
+            "def invoke(i):\n    try:\n        compose('a:b', '')\n    except RuntimeError as e:\n        raise e\n",
+        ] {
+            let e = run(script.as_bytes(), b"").expect_err(script);
+            assert_eq!((e.code.as_str(), e.message.as_str()), ("script-error", "callee boom"), "{script}");
         }
     }
 
