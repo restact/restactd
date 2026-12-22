@@ -1264,7 +1264,9 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "Sent as Idempotency-Key on an action (POST) invocation, so a \
-                retried call is applied once on a host that honors it. Ignored for a function."
+                retried call is applied once on a host that honors it. Ignored for a function. \
+                A 409 request-in-flight means the first call is still running: repeat it with the \
+                same key, no sooner than its Retry-After. Do not retry a 409 conflict."
         }),
     );
     if multi_host {
