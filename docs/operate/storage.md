@@ -123,6 +123,8 @@ Listings and `obj.query` scan a path prefix as a byte range (`object_path ~>=~ $
 
 Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
 
+With `RESTACT_POLICY_INHERITANCE` on, also size the database's lock table: `max_locks_per_transaction` × `max_connections` should be at least 166 × N × `RESTACT_PG_LOCK_POOL_SIZE`. One lock-pool connection can hold 166 locks, and the table is shared by every database on the server; while it is full, new connections and writes fail. Two default nodes need 5,312, within the 6,400 of a stock server.
+
 ## Pick an executor
 
 The store decides where state lives. The executor decides where verb code runs. Both executors run the same components with the same limits, and the full conformance suite passes on each.

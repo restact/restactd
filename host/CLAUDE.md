@@ -110,7 +110,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
-  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The lock a write takes on its governing anchor, in two passes, is
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The locks a write takes in two passes, on its governing anchor and, for a creation, on its missing parents (folded past 4 segments), are
   `wasm_exec/governor_hold.rs` (ADR-0209). The compiled-unit count and
   instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
