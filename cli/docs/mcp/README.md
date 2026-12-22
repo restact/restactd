@@ -73,14 +73,14 @@ tool error carrying the problem JSON.
 An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
 `outputSchema` is the envelope `{status, location?, body?}`, the verb's declared output schema types `body`,
 and `structuredContent` is that envelope. A cross-origin `Location` is marked "(cross-origin; not followed)".
-`invoke_verb` on such a route returns the envelope too.
+`call_function` and `call_action` on such a route return the envelope too.
 The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its declared types is a tool
 error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
 `http`, `request_headers`, `http_produces` and `redirects` for such a verb.
 
 A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
-is no tool, `invoke_verb` refuses it, and `get_verb` and the deploy result say
-`reachable: "signed deliveries only"` with no `invoke_verb` recipe. `deploy_verb` takes `verify` (a
+is no tool, `call_function` and `call_action` refuse it, and `get_verb` and the deploy result say
+`reachable: "signed deliveries only"` with no `call_function` or `call_action` recipe. `deploy_verb` takes `verify` (a
 scheme, or `none`) and `verify_secret` (the secret reference), refused naming `webhook-verification`
 when the host lacks it. Naming a scheme on a create also sets `exec=public` and `llm=deny`, which the
 host requires: a webhook sender calls anonymously and the signature check is its authentication. It is
@@ -91,7 +91,7 @@ otherwise:
 
 | Tool | What it does | Needs |
 |---|---|---|
-| `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
+| `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). A route of the other kind is refused, naming the other tool. | |
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
@@ -108,7 +108,7 @@ otherwise:
 
 After a successful deploy, rollback or delete, the bridge sends `notifications/tools/list_changed`
 so the new tool appears in the agent's list. Some clients read the tool list once at connect and
-never refresh it; `invoke_verb` reaches a new verb in that case.
+never refresh it; `call_function` or `call_action` reaches a new verb in that case.
 
 **Resources.** Each object the caller can read is an MCP resource whose URI is the object's URL,
 and a `restact-object` resource template gives the URL shape. The bridge also serves
@@ -176,7 +176,7 @@ accepts only `1` or `true` (any case) or must be left unset.
   (per-host, shared or none). The bridge cannot tell which host issued a client's token,
   so a call addressed to host B sends the header to B.
   A listed tool can be unknown to the client's own token at call time. Such a client calls
-  the route through `invoke_verb` instead.
+  the route through `call_function` or `call_action` instead.
 
 A grant context (`restact grant create AGENT`, then `restact --context AGENT mcp`) is a stdio-only
 credential. The bridge exchanges the grant for a token the first time a call needs one and again
@@ -259,7 +259,7 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
   Unset leaves both tools out. Point it at a dedicated directory, not `$HOME`: `put_blob` reads any
   regular file under it and `get_blob` can replace one.
 - `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves, and the
-  largest success body `get_object`, `resources/read` and `invoke_verb` (or a verb's own tool)
+  largest success body `get_object`, `resources/read`, `call_function` and `call_action` (or a verb's own tool)
   return inline. A longer body is refused with an error that names this variable (an object read also
   points at `get_blob`), and the read stops at the cap. Default 26214400 (25 MiB).
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
@@ -273,7 +273,7 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 
 | Class | Tools | With the variable set |
 |---|---|---|
-| Send | `invoke_verb` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
+| Send | `call_function`, `call_action` and every discovered verb tool, `put_object`, `delete_object`, `get_object`, `get_provenance`, `get_access`, `get_policy`, `put_blob`, `get_blob` | the request carries the scope |
 | Plain | `list_objects`, `get_verb`, `verb_history`, `list_registrations`, `get_operation` | a safe read on a route that takes no scope: sent without it |
 | Refuse | `deploy_verb`, `delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, `create_schedule`, `create_subscription`, `delete_registration` | refused by the bridge, nothing sent |
 | Local | `host_features` | reads discovery only |
@@ -327,7 +327,7 @@ URL.
 ### Redirects
 
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
-the token or a request body elsewhere. `invoke_verb` and the tool of a plain verb report a `302` or
+the token or a request body elsewhere. `call_function`, `call_action` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
 `HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
@@ -346,9 +346,9 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.
 - **The agent cannot see a verb it just deployed.** The client cached the tool list. Have the agent
-  call it through `invoke_verb`.
+  call it through `call_function` or `call_action`.
 - **A verb is deployed but has no tool.** The server does not list it for this caller's token.
-  `invoke_verb` can still call it, and the server decides whether the caller may.
+  `call_function` or `call_action` can still call it, and the server decides whether the caller may.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
@@ -365,7 +365,7 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
 - **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
-  `deploy_verb`, `invoke_verb` and discovered-verb tools. Only a failure with no HTTP answer at all
+  `deploy_verb`, `call_function`, `call_action` and discovered-verb tools. Only a failure with no HTTP answer at all
   (connection refused, DNS, TLS), or a discovery document that does not parse or is larger than
   8 MiB, is a protocol error.
 

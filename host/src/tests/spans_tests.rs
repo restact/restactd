@@ -3127,7 +3127,7 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "invoke_verb",
+            "name": "call_action",
             "arguments": {"route": "spans:mcpEcho", "input": ARG_SENTINEL}
         }
     });
@@ -3165,7 +3165,7 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "invoke_verb",
+            "name": "call_action",
             "arguments": {"route": "spans:mcpParent", "input": "hi"}
         }
     });

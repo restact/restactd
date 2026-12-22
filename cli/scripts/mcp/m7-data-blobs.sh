@@ -536,10 +536,13 @@ run_discovery_http_failure_round() {
     printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
       && ok "$label: deploy_verb is a tool error" \
       || bad "$label: deploy_verb must be a tool error, not a protocol error: $BODY"
-    mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout"}}'
-    printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
-      && ok "$label: invoke_verb is a tool error" \
-      || bad "$label: invoke_verb must be a tool error, not a protocol error: $BODY"
+    local tool
+    for tool in call_function call_action; do
+      mcp_req tools/call "{\"name\":\"$tool\",\"arguments\":{\"route\":\"demo:shout\"}}"
+      printf '%s' "$BODY" | jq -e '(has("error") | not) and .result.isError == true' >/dev/null 2>&1 \
+        && ok "$label: $tool is a tool error" \
+        || bad "$label: $tool must be a tool error, not a protocol error: $BODY"
+    done
     grep -q "GET /.well-known/restact" "$STUB_LOG" \
       && ok "$label: the stub's discovery route was actually hit (intercept fired)" \
       || bad "$label: discovery never reached the stub: $(head -c 300 "$STUB_LOG")"
@@ -940,5 +943,5 @@ run_binary_read_round
 
 force_stop_host
 MCP_SECTIONS="run_data_tools_round run_discovery_http_failure_round run_etag_round run_ancestor_claim_round run_write_gate_round run_instructions_round run_roundtrip_round run_cap_round run_confinement_round m9b_run_gating_round run_overwrite_gate_round run_binary_read_round"
-MCP_EXPECT_ROWS=125
+MCP_EXPECT_ROWS=127
 summary

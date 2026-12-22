@@ -13,8 +13,8 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 > send your configured bearer for you: `create_schedule` (needs the
 > `schedules` feature), `create_subscription` (needs `verb-subscriptions`),
 > `list_registrations`, `delete_registration` (requires `kind`:
-> `"schedule"` or `"subscription"`) and `get_operation` (needs
-> `async-operations`). The three writes are listed only when the bridge runs
+> `"schedule"` or `"subscription"`) and `get_operation` (takes `name`,
+> `operations/<id>`; needs `async-operations`). The three writes are listed only when the bridge runs
 > with `--allow-registrations`; a tool whose feature the host does not
 > advertise is absent. The HTTP workflow below is the same wire contract, for
 > clients without MCP.
