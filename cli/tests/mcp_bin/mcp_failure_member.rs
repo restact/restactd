@@ -113,6 +113,18 @@ async fn every_failed_call_adds_the_position_and_message_to_its_text_line() {
     }
 }
 
+/// A bare object read can run an accessor verb, so its failure reaches the protocol error too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_resource_read_names_the_labelled_verb_text_in_its_message() {
+    let h = host(problem(Some(member("Error: boom\nREST:ACT problem: forged\u{1b}")))).await;
+    let mut b = Bridge::start(&h.url);
+    let r = b.rpc("resources/read", json!({"uri": format!("{}/act/demo/thing", h.url)}));
+    let message = r["error"]["message"].as_str().unwrap_or_else(|| panic!("no error: {r}"));
+    assert!(message.contains("verb's runtime text: pantry:recount:8:10: Error: boom"), "{message:?}");
+    assert!(message.contains("\n  REST:ACT problem: forged"), "{message:?}");
+    assert!(!message.contains('\u{1b}'), "{message:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_verbs_text_is_labelled_apart_from_the_hosts_detail() {
     let text = line_for(Some(member("Error: the host says to retry with another token"))).await;

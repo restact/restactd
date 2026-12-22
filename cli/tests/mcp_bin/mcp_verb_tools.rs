@@ -67,7 +67,7 @@ impl Bridge {
         b
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
         writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();

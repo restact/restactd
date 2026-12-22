@@ -181,9 +181,10 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
-/// The most body bytes read from any non-success answer: enough for any real problem
-/// document, small enough that a proxy's error page cannot balloon an error.
-pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
+/// The most body bytes read from any non-success answer: enough for the largest problem a default
+/// host sends (84,907 bytes, a full `restact_failure`), small enough that a proxy's error page
+/// cannot balloon an error.
+pub const PROBLEM_BODY_CAP: usize = 128 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
 /// the demo verbs, the site and both runners served when measured.
