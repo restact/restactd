@@ -23,6 +23,10 @@ use crate::tests::grants_tests::{call, create, token, Resp, SECRET};
 use crate::tests::sec_principal_tests::stock;
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
+/// This module's owner. Grant and sub-token mints are rate-limited per subject across the whole test
+/// process, so it shares none with other modules.
+const OWNER: &str = "fa-owner";
+
 fn py() -> bool {
     crate::tests::http_verb_py_tests::py_runner().is_some()
 }
@@ -51,21 +55,21 @@ async fn set_policy(st: &Arc<AppState>, who: &str, route: &str, policy: Value) {
 }
 
 /// Lets `carol` replace the code of `route`, which alice owns.
-async fn admit_carol(st: &Arc<AppState>, route: &str) {
-    set_policy(st, &token("alice"), route, json!({"write": ["owner", "sub:carol"], "execute": ["public"]})).await;
+async fn admit_carol(st: &Arc<AppState>, owner: &str, route: &str) {
+    set_policy(st, &token(owner), route, json!({"write": ["owner", "sub:carol"], "execute": ["public"]})).await;
 }
 
 /// A delegated access token by which `bob` acts for alice.
-async fn delegated(st: &Arc<AppState>, read_only: bool) -> String {
-    let g = create(st, &token("alice"), "bob", json!({ "read_only": read_only })).await;
+async fn delegated(st: &Arc<AppState>, owner: &str, read_only: bool) -> String {
+    let g = create(st, &token(owner), "bob", json!({ "read_only": read_only })).await;
     let id = g["id"].as_str().expect("grant id").to_string();
     let r = ok(xchg(st, &id, &token("bob"), ACCESS_TYPE).await);
     r.json["access_token"].as_str().expect("access_token").to_string()
 }
 
-async fn sub_token(st: &Arc<AppState>, prefix: &str) -> String {
-    put_object(st, &token("alice"), prefix, json!({"k": 1})).await;
-    let r = call(st, "POST", "/act/tokens/sub", Some(&token("alice")), Some(json!({ "prefix": prefix }))).await;
+async fn sub_token(st: &Arc<AppState>, owner: &str, prefix: &str) -> String {
+    put_object(st, &token(owner), prefix, json!({"k": 1})).await;
+    let r = call(st, "POST", "/act/tokens/sub", Some(&token(owner)), Some(json!({ "prefix": prefix }))).await;
     r.json["token"].as_str().unwrap_or_else(|| panic!("no sub-token: {}", r.text)).to_string()
 }
 
@@ -203,14 +207,15 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     _ => (n.clone(), format!("{n}:run")),
                 };
                 let native = (shape == Native).then(|| route.clone());
+                let owner = format!("own-{n}");
                 let st = bound_state(binding, |exec| {
                     if let Some(route) = &native {
-                        let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("alice"));
+                        let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(&owner));
                         spec.policy.write = vec![crate::policy::Subject::Public];
                         exec.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
                     }
                 });
-                let alice = token("alice");
+                let alice = token(&owner);
                 if shape == Hook {
                     put_object(&st, &alice, &n, json!({"k": 1})).await;
                 }
@@ -225,7 +230,7 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     deploy_js(&st, &alice, &route, extra, "function invoke(i){ return 'first'; }").await;
                 }
                 match shape {
-                    WriteCarol | RunsAsOwner | InvokerGrant | Hook => admit_carol(&st, &route).await,
+                    WriteCarol | RunsAsOwner | InvokerGrant | Hook => admit_carol(&st, &owner, &route).await,
                     WritePublic => {
                         set_policy(&st, &alice, &route, json!({"write": ["public"], "execute": ["public"]})).await
                     }
@@ -236,9 +241,9 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     Who::Carol => Some(token("carol")),
                     Who::Stranger => Some(token("dave")),
                     Who::Anonymous => None,
-                    Who::ReadOnlyDelegate => Some(delegated(&st, true).await),
-                    Who::WriteDelegate => Some(delegated(&st, false).await),
-                    Who::SubToken => Some(sub_token(&st, &n).await),
+                    Who::ReadOnlyDelegate => Some(delegated(&st, &owner, true).await),
+                    Who::WriteDelegate => Some(delegated(&st, &owner, false).await),
+                    Who::SubToken => Some(sub_token(&st, &owner, &n).await),
                 };
                 let (principal, delegation) = authenticated(&st, bearer.as_deref()).await;
                 let sha = if shape == Native { String::new() } else { code_sha(&st, &route) };
@@ -290,7 +295,7 @@ async fn a_store_fault_in_the_authority_test_withholds() {
     let fault = FaultStore::new(Arc::new(MemStore::new()));
     let st = state(fault.clone());
     let route = format!("{}:run", ns());
-    let alice = token("alice");
+    let alice = token(OWNER);
     deploy_js(&st, &alice, &route, "", "function invoke(i){ return 'ok'; }").await;
     let sha = code_sha(&st, &route);
     let (principal, delegation) = authenticated(&st, Some(&alice)).await;
@@ -313,18 +318,18 @@ async fn a_reduced_credential_of_the_owner_is_refused() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let alice = token("alice");
+        let alice = token(OWNER);
         let (a, b) = (format!("{n}/a:run"), format!("{n}/b:run"));
         for (route, text) in [(&a, format!("{MARK}-a")), (&b, format!("{MARK}-other-text"))] {
             let src = format!("function invoke(i){{\n throw new Error(\"{text}\");\n}}");
             deploy_kind(&st, &alice, route, "function", "", &src).await;
         }
         let what = format!("{name} read-only delegate");
-        let tok = delegated(&st, true).await;
+        let tok = delegated(&st, OWNER, true).await;
         let (ra, rb) = (get(&st, Some(&tok), &a).await, get(&st, Some(&tok), &b).await);
         assert_refused(&what, &ra, Failing::Js, &rb);
         // A path sub-token reaches no verb, so no failure is its to read.
-        let r = get(&st, Some(&sub_token(&st, &n).await), &a).await;
+        let r = get(&st, Some(&sub_token(&st, OWNER, &n).await), &a).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{name} sub-token: {}", r.text);
         assert_no_runtime_text(&format!("{name} sub-token"), &r);
         assert_script_member(&name, &get(&st, Some(&alice), &a).await, Failing::Js, &a, MARK);
@@ -365,7 +370,7 @@ async fn a_write_grantee_of_an_owner_only_verb_is_refused() {
             ("invoker grant", "&invoker=1&object=allow"),
         ] {
             let what = format!("{name} {shape}");
-            let (alice, carol) = (token("alice"), token("carol"));
+            let (alice, carol) = (token(OWNER), token("carol"));
             let mut routes = Vec::new();
             for text in [format!("{MARK}-a"), format!("{MARK}-other-text")] {
                 let n = ns();
@@ -374,7 +379,7 @@ async fn a_write_grantee_of_an_owner_only_verb_is_refused() {
                     _ => (format!("{n}:run"), format!("{n}:run")),
                 };
                 deploy_js(&st, &alice, &route, extra, &throwing(&text)).await;
-                admit_carol(&st, &route).await;
+                admit_carol(&st, OWNER, &route).await;
                 routes.push((route, at));
             }
             let (ra, rb) = pair(&st, Some(&carol), &routes[0].1, &routes[1].1).await;
@@ -392,7 +397,7 @@ async fn an_anonymous_caller_is_refused_even_where_write_is_public() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let alice = token("alice");
+        let alice = token(OWNER);
         let (a, b) = (format!("{n}a:run"), format!("{n}b:run"));
         for (route, text) in [(&a, format!("{MARK}-a")), (&b, format!("{MARK}-other-text"))] {
             deploy_js(&st, &alice, route, "", &throwing(&text)).await;
@@ -412,10 +417,10 @@ async fn an_idempotent_replay_is_tested_for_the_caller_who_replays() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let (alice, carol) = (token("alice"), token("carol"));
+        let (alice, carol) = (token(OWNER), token("carol"));
         let route = format!("{n}/a:run");
         deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
-        admit_carol(&st, &route).await;
+        admit_carol(&st, OWNER, &route).await;
         let first = run_keyed(&st, &carol, &route, "k-carol").await;
         assert_script_member(&format!("{name} carol"), &first, Failing::Js, &route, MARK);
         set_policy(&st, &alice, &route, json!({"write": ["owner"], "execute": ["public"]})).await;
@@ -424,7 +429,7 @@ async fn an_idempotent_replay_is_tested_for_the_caller_who_replays() {
 
         let first = run_keyed(&st, &alice, &route, "k-alice").await;
         assert_script_member(&format!("{name} alice"), &first, Failing::Js, &route, MARK);
-        let sub = sub_token(&st, &n).await;
+        let sub = sub_token(&st, OWNER, &n).await;
         let again = run_keyed(&st, &sub, &route, "k-alice").await;
         assert_no_runtime_text(&format!("{name} alice's sub-token"), &again);
     }
@@ -442,7 +447,7 @@ async fn the_test_is_made_on_the_failed_callee() {
                 continue;
             }
             let what = format!("{name} composed {how:?}");
-            let (alice, carol, bob) = (token("alice"), token("carol"), token("bob"));
+            let (alice, carol, bob) = (token(OWNER), token("carol"), token("bob"));
             let mut outers = Vec::new();
             let mut callees = Vec::new();
             for (by, text) in [(how, format!("{MARK}-c")), (how.other(), format!("{MARK}-other-text"))] {
@@ -475,7 +480,7 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
         return;
     }
     for (name, st, _keep) in worlds() {
-        let (alice, carol) = (token("alice"), token("carol"));
+        let (alice, carol) = (token(OWNER), token("carol"));
         let mut outers = Vec::new();
         let mut callees = Vec::new();
         for text in [format!("{MARK}-private"), format!("{MARK}-private-longer")] {
@@ -484,7 +489,7 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
             put_object(&st, &alice, &obj, json!({ "secret": text })).await;
             let peek = "function invoke(i){\n throw new Error(obj.get(\"secret\"));\n}";
             deploy_js(&st, &alice, &callee, "&object=allow", peek).await;
-            admit_carol(&st, &callee).await;
+            admit_carol(&st, OWNER, &callee).await;
             let src = format!("function invoke(i){{ return compose(\"{callee}\"); }}");
             deploy_js(&st, &alice, &outer, &format!("&runs_as=owner&calls={callee}"), &src).await;
             outers.push(outer);
@@ -495,7 +500,7 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
         let r = run(&st, Some(&alice), &outers[0]).await;
         assert_script_member(&format!("{name} the owner"), &r, Failing::Js, &callees[0], MARK);
         // The owner's own reduced credential does not carry the owner's full authority.
-        let delegate = delegated(&st, false).await;
+        let delegate = delegated(&st, OWNER, false).await;
         let (ra, rb) = pair(&st, Some(&delegate), &outers[0], &outers[1]).await;
         assert_refused(&format!("{name} the owner's delegate"), &ra, Failing::Js, &rb);
     }
@@ -512,7 +517,7 @@ async fn the_mcp_facet_shows_no_member() {
     st.mcp_enabled = true;
     let st = Arc::new(st);
     let route = format!("{}:run", ns());
-    let alice = token("alice");
+    let alice = token(OWNER);
     deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "call_action", "arguments": {"route": route}}});
@@ -543,7 +548,7 @@ async fn the_owner_reads_the_message_and_the_source_position() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let alice = token("alice");
+        let alice = token(OWNER);
         let route = format!("{n}/{{id}}:recount");
         deploy_js(&st, &alice, &route, "", "function invoke(i){\n    throw new Error('boom');\n}").await;
         let r = run(&st, Some(&alice), &format!("{n}/7:recount")).await;
@@ -566,7 +571,7 @@ async fn the_owner_reads_a_python_traceback_without_source_lines() {
     }
     for (name, st, _keep) in worlds() {
         let route = format!("{}:run", ns());
-        let alice = token("alice");
+        let alice = token(OWNER);
         let src = "def inner():\n    raise ValueError('nested')\n\ndef invoke(input):\n    return inner()\n";
         deploy(&st, &alice, &route, "text/x-python", "", src.as_bytes().to_vec()).await;
         let r = run(&st, Some(&alice), &route).await;
@@ -590,7 +595,7 @@ async fn the_owner_reads_a_traps_message_alone() {
         return;
     }
     for (name, st, _keep) in worlds() {
-        let alice = token("alice");
+        let alice = token(OWNER);
         let route = format!("{}a:run", ns());
         deploy_failing(&st, &alice, &route, Failing::Trap, MARK).await;
         let member = assert_member(&name, &run(&st, Some(&alice), &route).await, Failing::Trap);
@@ -611,7 +616,7 @@ async fn every_way_a_script_ends_in_error_has_a_message() {
         return;
     }
     let st = state(Arc::new(MemStore::new()));
-    let alice = token("alice");
+    let alice = token(OWNER);
     for (what, src, text) in [
         ("a thrown string", "function invoke(i){ throw 'plain-thrown'; }", "plain-thrown"),
         (
@@ -636,10 +641,10 @@ async fn a_write_grantee_and_a_write_delegate_read_the_member() {
     }
     for (name, st, _keep) in worlds() {
         let route = format!("{}a:run", ns());
-        let alice = token("alice");
+        let alice = token(OWNER);
         deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
-        admit_carol(&st, &route).await;
-        for (who, tok) in [("carol", token("carol")), ("write delegate", delegated(&st, false).await)] {
+        admit_carol(&st, OWNER, &route).await;
+        for (who, tok) in [("carol", token("carol")), ("write delegate", delegated(&st, OWNER, false).await)] {
             let what = format!("{name} {who}");
             assert_script_member(&what, &run(&st, Some(&tok), &route).await, Failing::Js, &route, MARK);
         }
@@ -677,7 +682,7 @@ async fn every_invocation_surface_answers_the_member_to_the_owner_alone() {
         return;
     }
     for (name, st, _keep) in worlds() {
-        let (alice, bob) = (token("alice"), token("bob"));
+        let (alice, bob) = (token(OWNER), token("bob"));
         for (surface, verb, kind, extra, entry) in [
             ("function GET", "run", "function", "", "invoke"),
             ("action POST", "run", "action", "", "invoke"),
@@ -718,7 +723,7 @@ async fn a_three_deep_chain_answers_about_the_innermost_verb() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let alice = token("alice");
+        let alice = token(OWNER);
         let (a, b, c) = (format!("{n}a:run"), format!("{n}b:run"), format!("{n}c:run"));
         deploy_js(&st, &alice, &c, "", &throwing(MARK)).await;
         for (route, callee) in [(&b, &c), (&a, &b)] {
@@ -738,7 +743,7 @@ async fn the_member_is_about_the_failure_that_was_passed_on() {
     }
     for (name, st, _keep) in worlds() {
         let n = ns();
-        let alice = token("alice");
+        let alice = token(OWNER);
         let (c1, c2) = (format!("{n}one:run"), format!("{n}two:run"));
         deploy_js(&st, &alice, &c1, "", &throwing("first-child")).await;
         deploy_js(&st, &alice, &c2, "", &throwing("second-child")).await;
@@ -773,7 +778,7 @@ async fn only_an_answer_with_the_member_is_marked_no_store() {
     }
     let st = state(Arc::new(MemStore::new()));
     let route = format!("{}a:run", ns());
-    let alice = token("alice");
+    let alice = token(OWNER);
     deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
     let refused = run(&st, Some(&token("bob")), &route).await;
     assert!(!no_store(&refused), "an answer without the member is as before: {:?}", refused.headers);
@@ -788,7 +793,7 @@ async fn an_isolating_host_answers_what_the_in_process_host_answers() {
     }
     let Some((isolated, _dir)) = isolated_state() else { return };
     let inproc = state(Arc::new(MemStore::new()));
-    let alice = token("alice");
+    let alice = token(OWNER);
     let bob = token("bob");
     let n = ns();
     let mut cells = vec![Failing::Js, Failing::Trap];
