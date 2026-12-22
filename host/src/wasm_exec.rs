@@ -3735,9 +3735,15 @@ impl HostState {
         // rolled back if the invocation later traps. Gated exactly as `set-at`
         // (cross-object write-policy intersection).
         self.scope_refusal(&path)?;
+        // As for `set-at`, except that a swap of the bound object is the pending creation itself.
+        let pending = self
+            .data
+            .as_ref()
+            .filter(|d| d.object_path != path)
+            .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         let row = self
             .ctx
-            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal)
+            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(object_write_error_to_ie)?;
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
