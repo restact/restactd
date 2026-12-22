@@ -353,7 +353,7 @@ and are kept in-process per node (never in PostgreSQL), so on a cluster each cap
 
 On a host with a secrets mount the server provides one verb, [`seal`](http-api.md#the-secrets-mounts-seal-verb), at
 the mount's own depth. It is the only way to write a value. It has no fuel or memory limit; the request deadline alone
-bounds it. A `5xx` on a rotation can leave the new value in use.
+bounds it.
 
 **Without authentication** every caller is anonymous, so discovery and `/openapi.json` list `seal` to nobody, yet the
 host answers it for any request that reaches it. A reference it creates is owned by `anonymous`, so anyone who can
