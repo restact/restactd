@@ -13,8 +13,8 @@
 //! length check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17); each holds the
 //! value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
-//! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
-//! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
+//! mediated mount (D4: `wasm_exec::data`'s `secret_seal`/
+//! `secret_mount_delete`), whose own authorization/creation-gate/lock
 //! logic lives in `wasm_exec::data` (it needs the per-object write lock and the
 //! governed-creation/manage-tightening gates that live there); this module
 //! carries the two backend adapters (the file backend here (D2, tranche a); the
@@ -821,15 +821,15 @@ pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
     if shadowed.len() > LINES {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: the server-provided seal answers in place of {} more verbs, not listed",
+            "warning: on the secrets mount the server-provided seal answers in place of {} more stored verbs, not listed",
             shadowed.len() - LINES
         );
     }
 }
 
 /// Is `object_path` under the host's configured secrets mount? The one answer the
-/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
-/// branch), so those sites cannot drift apart. Always `false` with no mount configured.
+/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the `seal` edge, the data plane's `PUT`
+/// refusal and `DELETE`), so those sites cannot drift apart. Always `false` with no mount configured.
 pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
     state.secrets_mount.as_deref().is_some_and(|pattern| mount_matches(pattern, object_path))
 }

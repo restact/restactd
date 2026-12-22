@@ -31,8 +31,8 @@ const FORWARD: &[&str] = &[
 pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {
     let path = path.strip_prefix("/act/").unwrap_or(path);
     let mut req = axum::http::Request::builder()
-        .method("PUT")
-        .uri(format!("/act/{path}"))
+        .method("POST")
+        .uri(format!("/act/{path}:seal"))
         .header(axum::http::header::CONTENT_TYPE, "application/json");
     if let Some(token) = token {
         req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -62,14 +62,15 @@ pub(crate) fn seal_core<E: crate::executors::Executor + ?Sized>(
     path: &str,
     value: &[u8],
 ) -> Result<bool, crate::wasm_exec::InvokeError> {
-    crate::executors::Executor::secret_mount_put(
+    crate::executors::Executor::secret_seal(
         exec,
         path,
         who,
         zeroize::Zeroizing::new(value.to_vec()),
-        crate::store::Attrs::new(),
-        &crate::Preconditions::default(),
+        None,
+        crate::ancestry_guard::CreateOrigin::REQUEST,
     )
+    .map(|sealed| sealed.created)
 }
 
 type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);

@@ -4,7 +4,7 @@
 /// status depends on the door.
 pub(crate) fn seal(base: &str, path: &str, value: &str, headers: &[(&str, &str)]) -> (u16, String) {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
-    let mut req = agent.put(&format!("{base}/act/{path}")).header("Content-Type", "application/json");
+    let mut req = agent.post(&format!("{base}/act/{path}:seal")).header("Content-Type", "application/json");
     for (name, v) in headers {
         req = req.header(*name, *v);
     }

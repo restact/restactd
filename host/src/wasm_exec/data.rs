@@ -815,60 +815,31 @@ impl WasmtimeExecutor {
         Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
     }
 
-    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the
-    /// mediation's entire authority-bearing logic. `value` forwards to the
-    /// configured backend (bumping its version) and is zeroized; the object
-    /// write that lands carries metadata only (R1). `other` is the request
-    /// body's non-reserved, non-`value` members — `data_plane_op` has already
-    /// refused any `$`-prefixed name alongside `value` (R2) and refused
-    /// `version` outright, so `other` never collides with what this method
-    /// itself manages.
+    /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend
+    /// (bumping its version) and is zeroized; the object write that lands carries metadata only (R1).
     ///
-    /// Routes through the SAME per-object write lock, creation-admission gate,
-    /// and manage-tightening checks an ordinary `$policy`-bearing PUT would
-    /// clear (`check_creation_gate`, `authorize_policy_write`, `check_object_write`) — so ACL,
-    /// governed-creation admission (D6: a mediated creation self-anchors under
-    /// branch 2, and a marked anchor makes it a manage act reserved to the
-    /// anchor's owner), size caps, and lifecycle hook/event firing (R6) all
-    /// apply exactly as they do to any other object write (D5's "for free"
-    /// claim) — reused, not reimplemented.
+    /// Routes through the SAME per-object write lock, creation-admission gate and manage-tightening checks an ordinary
+    /// `$policy`-bearing PUT would clear (`check_creation_gate`, `authorize_policy_write`, `check_object_write`), so
+    /// ACL, governed creation (a creation self-anchors, and a marked anchor makes it a manage act reserved to the
+    /// anchor's owner), size caps and lifecycle hooks apply as to any other object write. The execute policy is never
+    /// consulted.
     ///
-    /// Authorization is decided against a PLACEHOLDER incoming map carrying the
-    /// real key NAMES (`version`, `$create_time`, `$update_time`, and — on a
-    /// creation OR a legacy policy-less slot (rule 2) — `$policy`) but not yet the real backend-derived
-    /// VALUES: `check_object_write` decides purely on names, never values, so
-    /// this is exactly the decision the real map would produce, without
-    /// forwarding `value` to the backend until the write is known to be
-    /// authorized (R5: no side effect for a refused write). The backend forward
-    /// itself happens INSIDE the same lock that serializes every writer of this
-    /// reference, so the persisted `version` can never desync from the
-    /// backend's own counter under a race.
+    /// Authorization is decided against a PLACEHOLDER incoming map carrying the real key NAMES (`version`, and
+    /// `$policy` on a creation or a legacy policy-less slot) but not the backend-derived values: `check_object_write`
+    /// decides on names, so `value` is not forwarded until the write is known to be authorized (R5). The comparison,
+    /// the forward and the metadata write sit inside the lock that serializes every writer of this reference.
     ///
-    /// Every refusal, the object size cap included, is decided BEFORE the backend
-    /// write, so a refused creation or rotation leaves no backend value. A
-    /// caller who may not read an existing slot is answered `NotFound`, as for an
-    /// absent one; a reader who may not write it gets `Forbidden`.
-    pub fn secret_mount_put(
+    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may not read an
+    /// existing slot is answered `NotFound`, as for an absent one; a reader who may not write it gets `Forbidden`.
+    /// `if_version` is compared after every authorization gate; see [`check_if_version`].
+    pub(crate) fn secret_seal(
         &self,
         object_path: &str,
         principal: &Principal,
         value: Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.secret_mount_put_origin(object_path, principal, value, other, pre, CreateOrigin::REQUEST)
-    }
-
-    /// [`Self::secret_mount_put`] with the request's operator-exemption status.
-    pub fn secret_mount_put_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
+        if_version: Option<&str>,
         origin: CreateOrigin,
-    ) -> std::result::Result<bool, InvokeError> {
+    ) -> std::result::Result<Sealed, InvokeError> {
         refuse_over_cap(object_path)?;
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden("object path is empty or uses the reserved '@' namespace".into()));
@@ -880,6 +851,7 @@ impl WasmtimeExecutor {
             .ok_or_else(|| InvokeError::Trap("secrets mount is not configured on this host".into()))?;
         let caller = principal.label().to_string();
         let mut was_created = false;
+        let mut version = String::new();
         let mut restamp_done = false;
         let result = self.ctx.coordinator.with_locks(&[object_path], &mut || {
             let mut fresh = self
@@ -895,7 +867,7 @@ impl WasmtimeExecutor {
             // A slot with NO own `$policy` is stamped owner-only by this write
             // whether it is a birth or not: a slot created before value-less
             // creates were born owner-only (`$owner`, no `$policy`) still
-            // inherits the workspace grant, so the first mediated value write
+            // inherits the workspace grant, so the first seal
             // closes it. The audit op stays `rotate` for such a write (it is
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
@@ -913,24 +885,24 @@ impl WasmtimeExecutor {
 
             // Refusals independent of stored state come first, so they answer alike
             // for an existing slot and an absent path.
-            write_stateless_refusal(&self.ctx.registry, object_path, &other)?;
+            let mut probe = crate::store::Attrs::new();
+            write_stateless_refusal(&self.ctx.registry, object_path, &probe)?;
 
-            let mut probe = other.clone();
             probe.insert("version".to_string(), serde_json::Value::from(String::new()));
             if stamp_policy {
                 probe.insert("$policy".to_string(), serde_json::Value::from(String::new()));
             }
-            // What the same mediated PUT presents at an absent path: a creation always
+            // What the same write presents at an absent path: a creation always
             // establishes its own `$policy` (the birth record), whether or not this write does,
             // so the answer for a slot the caller may not read is decided by that same rule
             // wherever an anchor does or does not govern the path.
             let mut hide_probe = probe.clone();
             hide_probe.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
-            let free_check = |_: &crate::store::Attrs| check_mount_preconditions(object_path, pre, false);
+            let free_check = |_: &crate::store::Attrs| check_if_version(if_version, None, true);
             let free_pre: FreePre<'_> = Some(&free_check);
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
-            // ordinary PUT: a mediated creation self-anchors (D6.1) because it
+            // ordinary PUT: a creation self-anchors (D6.1) because it
             // is ABOUT to establish its own `$policy` below.
             self.ctx
                 .check_creation_gate(object_path, &fresh, principal, ownerless)?;
@@ -944,9 +916,8 @@ impl WasmtimeExecutor {
             // Evaluated BEFORE any backend I/O so a refused create never
             // rotates the backend. Runs only when this write stamps `$policy` (a
             // birth, or a legacy policy-less slot, rule 2); a later rotation never
-            // does: R2/D6.3 — post-birth, `$`-member writes stay off the
-            // mediated PUT path entirely. A caller who may not read an existing slot
-            // is answered as at an absent one, by these gates too.
+            // does. A caller who may not read an existing slot is answered as at
+            // an absent one, by these gates too.
             // The hidden presentation alone asks the absent-path question (empty attrs); the stored
             // slot's own owner counts only when this write stamps `$policy`.
             let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
@@ -981,20 +952,14 @@ filled: delete and recreate the slot as the anchor owner"
                 ));
             }
 
-            // The data-plane preconditions (restact#182). After every
-            // authorization gate above (RFC 9110 13.2.1) and before any backend
-            // I/O, so a refused write never rotates the backend. The mount's
-            // values are never readable, so only `If-None-Match: *` can apply.
-            check_mount_preconditions(object_path, pre, !was_created)?;
+            // After every authorization gate and before any backend I/O, so a refused write never rotates it.
+            check_if_version(if_version, fresh.str_of("version"), !hidden)?;
 
             // The size cap is checked on the candidate map BEFORE the backend
             // write, so a creation refused for size leaves no backend value. The
             // backend-derived members are stood in for by their widest forms.
             {
                 let mut candidate = fresh.clone();
-                for (name, val) in &other {
-                    candidate.insert(name.clone(), val.clone());
-                }
                 candidate.insert("version".to_string(), serde_json::Value::from(u64::MAX.to_string()));
                 // The widest instant the fixed-width renderer emits (9999-12-31T23:59:59Z).
                 candidate.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(253_402_300_799)));
@@ -1011,6 +976,10 @@ filled: delete and recreate the slot as the anchor owner"
             // The ancestor-creation guard: after every authorization gate, precondition and size check,
             // before any backend I/O, so a refused create leaves no backend value.
             self.ctx.admit_creation(object_path, principal, was_created, origin, "secret mount write")?;
+            // A verb the server provides starts no host call after its wall-clock limit.
+            if crate::wasm_exec::request_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(InvokeError::Timeout);
+            }
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -1023,7 +992,7 @@ filled: delete and recreate the slot as the anchor owner"
                 ))
             })?;
 
-            let mut incoming = other.clone();
+            let mut incoming = crate::store::Attrs::new();
             incoming.insert("version".to_string(), serde_json::Value::from(m.version.to_string()));
             incoming.insert("$create_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(m.created_at_unix)));
             incoming.insert("$update_time".to_string(), serde_json::Value::from(crate::secrets::rfc3339_utc(m.updated_at_unix)));
@@ -1076,6 +1045,7 @@ filled: delete and recreate the slot as the anchor owner"
                 purge_new();
                 return Err(store_fault(object_path, "write", &e));
             }
+            version = m.version.to_string();
             restamp_done = restamp;
             publish_write_event(&self.ctx, object_path, was_created, principal.subject.as_deref());
             Ok(())
@@ -1098,7 +1068,7 @@ filled: delete and recreate the slot as the anchor owner"
         // The lock is released BEFORE firing hooks — the same ordering
         // `write_object_props_pre` uses, for the same reentrancy reason.
         fire_write_hook(&self.ctx, object_path, was_created, principal);
-        Ok(was_created)
+        Ok(Sealed { created: was_created, version })
     }
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE`, one critical
@@ -1136,7 +1106,7 @@ filled: delete and recreate the slot as the anchor owner"
             None,
             &mut |_attrs| {
                 if *pre != crate::Preconditions::default() {
-                    check_mount_preconditions(object_path, pre, true)?;
+                    check_mount_preconditions(object_path, pre)?;
                 }
                 Ok(())
             },
@@ -2157,11 +2127,11 @@ impl ExecCtx {
         // carrying its OWN `$policy` stands only when owner-only (refused below). Stamped
         // here, UNDER the lock and BEFORE the gates below, so creation-admission
         // (self-anchoring) and the manage-tightening gate see exactly what the
-        // mediated value-bearing create (`secret_mount_put`) presents.
+        // creating seal (`secret_seal`) presents.
         let mut incoming = incoming.clone();
         let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
-        // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
+        // `check_creation_gate` and `secret_seal` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
         let mount_birth = !fresh.contains_key("$owner") && self.is_secret_mount_path(object_path);
@@ -3731,14 +3701,14 @@ impl ExecCtx {
         // ADR-0087 (fix round 2, I1): a buffered write never CREATES a secrets-mount
         // object — refused HERE, at the call, so the verb sees the error instead of
         // losing the write at commit (the commit-time recheck stays as the race
-        // backstop). Only an OWNED mount object (born through the mediated PUT or
+        // backstop). Only an OWNED mount object (born through the 'seal' verb or
         // a stamped write) may be written by a bound `set`.
         let resolved = self.registry.resolve_property(object_path, name);
         // Shared state writes no object, so the mount's birth rule does not reach it.
         let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
         if !shared_name && self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
-                "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
+                "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
             )));
         }
         match resolved {
@@ -4652,7 +4622,7 @@ impl ExecCtx {
     }
 
     /// [`Self::hide_unreadable`] for a write buffered by an atomic invocation, whose free path
-    /// also refuses to birth a secrets-mount object (born only through the mediated PUT).
+    /// also refuses to birth a secrets-mount object (born only through the 'seal' verb or a data-plane write).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable_buffered(
         &self,
@@ -4706,7 +4676,7 @@ impl ExecCtx {
             )?;
             if buffered_mount_birth && self.is_secret_mount_path(object_path) {
                 return Err(InvokeError::Forbidden(format!(
-                    "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
+                    "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                 )));
             }
             if let Some(check) = pre {
@@ -4860,15 +4830,36 @@ impl ExecCtx {
 /// the data plane answers it `400 invalid-input` (it is not a reserved code).
 pub(crate) const MALFORMED_PRECONDITION: &str = "malformed-precondition";
 
-/// The data-plane preconditions for a secrets-mount value, which has no ETag:
-/// `If-None-Match: *` refuses an existing value (`412`); a malformed header, any
-/// `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only after
-/// the caller's authority is established.
-fn check_mount_preconditions(
-    object_path: &str,
-    pre: &crate::Preconditions,
-    exists: bool,
+/// The outcome of a `seal`.
+pub(crate) struct Sealed {
+    /// Whether this seal created the reference. The edge answers `200` either way.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) created: bool,
+    pub(crate) version: String,
+}
+
+/// The one `ifVersion` refusal. It never states the current version.
+const VERSION_MISMATCH: &str = "the reference's version is not the one 'ifVersion' names, or you may not read it";
+
+/// `ifVersion` against the reference's stored `version`, as strings; `"0"` names a reference that has none, an absent
+/// one too. A caller who may not read the reference is refused without the comparison.
+fn check_if_version(
+    if_version: Option<&str>,
+    stored: Option<&str>,
+    readable: bool,
 ) -> std::result::Result<(), InvokeError> {
+    match if_version {
+        Some(want) if !readable || want != stored.unwrap_or("0") => {
+            Err(InvokeError::PreconditionFailed(VERSION_MISMATCH.into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The preconditions of a `DELETE` of a secrets-mount slot, which has no ETag: `If-None-Match: *` refuses the existing
+/// slot (`412`); a malformed header, any `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only after
+/// the caller's authority is established.
+fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> std::result::Result<(), InvokeError> {
     let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
     if let Some(m) = &pre.invalid {
         return Err(refuse(m.clone()));
@@ -4876,7 +4867,7 @@ fn check_mount_preconditions(
     if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
         return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
     }
-    if pre.is_create_only() && exists {
+    if pre.is_create_only() {
         return Err(InvokeError::PreconditionFailed(format!(
             "If-None-Match: * refused, /act/{object_path} already exists"
         )));
@@ -11308,23 +11299,6 @@ mod tests {
             assert_eq!(before.get("$create_time"), after.get("$create_time"), "birth-only");
             assert_eq!(before.get("$policy"), after.get("$policy"), "never re-stamped post-birth");
         }
-        /// R1: a rotation carries `other` (non-reserved) members through, exactly
-        /// like an ordinary PUT would — the mediation only special-cases `value`.
-        fn secret_mount_put_carries_other_members_through() {
-            let (exec, _backend) = exec_secrets();
-            let mut other = BTreeMap::new();
-            other.insert("label".to_string(), serde_json::Value::from("Stripe live key".to_string()));
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                other,
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
-            let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
-            assert_eq!(attrs.str_of("label"), Some("Stripe live key"));
-        }
         /// R3: authorization is the reference's own effective `$policy` — a
         /// stranger may not rotate (write-gated) or read (owner-only from birth).
         fn secret_mount_put_is_owner_gated_after_birth() {
@@ -11339,7 +11313,6 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone,
-            secret_mount_put_carries_other_members_through,
             secret_mount_put_is_owner_gated_after_birth,
         );
     }

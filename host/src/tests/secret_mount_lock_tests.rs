@@ -1,6 +1,6 @@
 //! The secrets-mount `DELETE` is one critical section: existence, delete authority, preconditions,
 //! the backend purge and the reference removal happen under one lock, so no concurrent rotate or
-//! re-create can interleave. A mount `PUT` that is refused leaves no backend value.
+//! re-create can interleave. A `seal` that is refused leaves no backend value.
 //!
 //! The interleavings are deterministic. [`GateBackend`] parks the deleting thread INSIDE its
 //! backend purge (before or after the key is removed), the test runs the competing operation on a
@@ -9,7 +9,7 @@
 //! lets it run to completion inside the window. The assertions are on the final state, so they
 //! hold for either ordering of a correct implementation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -206,22 +206,21 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
     }
 }
 
-/// A creation refused by the object size cap leaves no backend value.
+/// A seal the object size cap refuses forwards nothing to the backend. A seal writes metadata alone, so the slot
+/// here is already over the cap.
 #[test]
-fn an_oversized_mount_creation_leaves_no_backend_value() {
+fn a_seal_the_object_size_cap_refuses_leaves_no_backend_value() {
     let (exec, backend) = fixture();
-    let mut other = BTreeMap::new();
-    other.insert("notes".to_string(), serde_json::Value::from("x".repeat(2 * 1024 * 1024)));
-    let r = exec.secret_mount_put(
-        PATH,
-        &who("alice"),
-        Zeroizing::new(b"v1".to_vec()),
-        other,
-        &crate::Preconditions::default(),
+    let mut stored = crate::store::Attrs::new();
+    stored.insert("$owner".into(), "alice".into());
+    stored.insert("notes".into(), "x".repeat(2 * 1024 * 1024).into());
+    exec.store().put_attrs(PATH, &stored).expect("seed");
+    let r = put_value(&exec, &who("alice"), b"v1");
+    assert!(
+        matches!(r, Err(crate::wasm_exec::InvokeError::TooLarge(_))),
+        "an oversized slot must be refused, got {r:?}"
     );
-    assert!(r.is_err(), "an oversized creation must be refused, got {r:?}");
-    assert!(!backend.has(PATH), "a refused creation must not leave a backend value");
-    assert!(exec.object_get(PATH, &who("alice")).is_none(), "and no reference");
+    assert!(!backend.has(PATH), "a refused seal must not leave a backend value");
 }
 
 /// A creation whose reference write fails leaves no backend value: the backend value and the
@@ -293,47 +292,6 @@ fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
     bus.publish(PATH, "note", "{}");
     put_value(&exec, &who("alice"), b"v2").expect("rotate");
     assert_eq!(exec.store().get_attrs(PATH).expect("attrs").get("$replay-floor"), marked.get("$replay-floor"));
-}
-
-/// A rotation that changes a member the slot's own `prop:` read matcher names, or the host's `version`
-/// when a matcher names that, records the replay mark (ADR-0158 D11); one that changes neither does not.
-#[test]
-fn a_mount_rotation_that_changes_a_prop_matcher_member_carries_the_replay_mark() {
-    let (exec, _backend) = fixture();
-    let bus = exec.event_bus();
-    put_value(&exec, &who("alice"), b"v1").expect("create");
-    let mut stored = exec.store().get_attrs(PATH).expect("attrs");
-    stored.insert("team".to_string(), "bob".into());
-    stored.insert(
-        "$policy".to_string(),
-        r#"{"read":["owner","prop:team","prop:version"],"write":["owner"],"delete":["owner"]}"#.into(),
-    );
-    exec.store().put_attrs(PATH, &stored).expect("a stored record can name matchers");
-    let put = |team: Option<&str>| {
-        let mut m = BTreeMap::new();
-        if let Some(t) = team {
-            m.insert("team".to_string(), serde_json::Value::from(t));
-        }
-        exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v".to_vec()), m, &crate::Preconditions::default())
-    };
-    let mark = || exec.store().get_attrs(PATH).expect("attrs").get("$replay-floor").cloned();
-    let before = mark();
-    bus.publish(PATH, "note", "{}");
-    // The rotation bumps `version`, which a matcher names.
-    put(Some("bob")).expect("rotate");
-    let after_version = mark();
-    assert_ne!(after_version, before, "a changed `version` moves the mark");
-    // Drop the version matcher: now only `team` counts.
-    stored = exec.store().get_attrs(PATH).expect("attrs");
-    stored
-        .insert("$policy".to_string(), r#"{"read":["owner","prop:team"],"write":["owner"],"delete":["owner"]}"#.into());
-    exec.store().put_attrs(PATH, &stored).expect("narrow the matchers");
-    bus.publish(PATH, "note", "{}");
-    put(Some("bob")).expect("restate team");
-    assert_eq!(mark(), after_version, "restating `team` records no mark");
-    bus.publish(PATH, "note", "{}");
-    put(Some("carol")).expect("change team");
-    assert_ne!(mark(), after_version, "changing `team` moves the mark");
 }
 
 /// A mount write whose mark cannot be taken refuses and leaves no backend value on a creation.

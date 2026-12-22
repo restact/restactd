@@ -366,7 +366,7 @@ pub(crate) async fn serve(
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
-    // HTTP data plane, so `secret_mount_put`/`secret_mount_delete` are
+    // HTTP data plane, so `secret_seal`/`secret_mount_delete` are
     // unreachable there in the first place).
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);

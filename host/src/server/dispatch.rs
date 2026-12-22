@@ -617,6 +617,21 @@ async fn handle_act_inner(
     // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
     // resolution.
     telemetry::decide_graft(headers.get("traceparent").and_then(|v| v.to_str().ok()), !principal.is_anonymous());
+    // ADR-0087: the mount's `seal` is answered apart, ahead of everything that reads a body as a verb's input.
+    if property.is_none() && verb == "seal" && crate::secrets::is_mount_path(&state, obj) {
+        let request = crate::server::seal::SealRequest {
+            method: &method,
+            object_path: obj,
+            route: &route,
+            principal,
+            delegated: deleg.is_some(),
+            params: &params,
+            headers: &headers,
+            deadline: deadline.map(|d| d.0),
+            write_scope: write_scope.as_deref(),
+        };
+        return crate::server::seal::answer(&state, request, body).await;
+    }
     // ADR-0052: a write at a native verb's route, or one that would override it, is refused here, before the
     // body is parsed, the in-flight slot, the compile and the wasm permit, so it spends no quota and reads no
     // store. An anonymous caller on an authenticated host is 401 first, as everywhere.

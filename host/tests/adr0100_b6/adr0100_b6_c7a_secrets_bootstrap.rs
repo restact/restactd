@@ -1602,7 +1602,7 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         "v",
         &[("X-User", "mallory principal=root outcome=ok")],
     );
-    assert_eq!(status, 201, "the create itself must still succeed");
+    assert_eq!(status, 200, "the create itself must still succeed");
     host.settle();
 
     let stderr = host.stderr_text();
