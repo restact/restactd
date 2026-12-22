@@ -15,6 +15,7 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 - `object::delete`, `object::delete_at`, `object::remove_bytes` and `object::remove_bytes_at` wrap the `object` interface's functions of the same names; `delete` and `delete_at` (feature `object-delete`) delete an object under the authority a data-plane `DELETE` needs, and the `remove_bytes` pair (feature `object-binary-write`) removes only its binary value.
 - Package metadata (`description`, `repository`, `readme`, `documentation`, `keywords`, `categories`), a README with an example verb, crate-level docs and `[package.metadata.docs.rs]` settings so the crate can be published and documented on docs.rs (#497).
 - `http::request::api_root` wraps the `request` interface's `api-root`: the path of the API root a client reaches, the base URL's path prefix then `/act`. Needs a host that advertises `request-api-root`.
+- `http::request::query` and `query_all` wrap the `request` interface's `query` and `query-all`: the first value, or every value in order, of a query parameter the verb declared in `request_query`. Needs a host that advertises `verb-http-query`.
 
 ### Changed
 
