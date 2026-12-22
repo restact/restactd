@@ -6814,6 +6814,8 @@ pub struct WasmtimeExecutor {
     /// Set when a worker's restore could not list the deployments: it indexed nothing, so it answers every
     /// request with the store-fault refusal instead of running against an empty registry (ADR-0016).
     restore_fault: std::sync::atomic::AtomicBool,
+    /// See [`Self::set_request_deadline_ms`].
+    request_deadline_ms: u64,
 }
 
 impl ExecCtx {
@@ -7255,10 +7257,12 @@ impl WasmtimeExecutor {
         self.ctx.secrets_backend = Some(backend);
     }
 
-    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored routes it shadows.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn pin_secret_seal(&self, _pattern: &str) -> Vec<String> {
-        Vec::new()
+    /// The server's request deadline (`0` = none, which keeps the default), stated as the wall limit of the
+    /// server-provided `seal`.
+    pub(crate) fn set_request_deadline_ms(&mut self, ms: u64) {
+        if ms > 0 {
+            self.request_deadline_ms = ms;
+        }
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,

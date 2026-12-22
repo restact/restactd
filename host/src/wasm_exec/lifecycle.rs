@@ -529,7 +529,12 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
+        let exec = Self {
+            ctx,
+            store,
+            restore_fault: std::sync::atomic::AtomicBool::new(false),
+            request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+        };
         let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;

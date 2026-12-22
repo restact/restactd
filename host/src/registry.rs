@@ -482,6 +482,54 @@ struct Entries {
     dormant: std::collections::HashSet<u64>,
     /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
     deny_natives: HashMap<String, usize>,
+    /// The server-provided `seal` of the secrets mount, kept outside the trie because it outranks every
+    /// definition on the mount's paths and matches no other depth (ADR-0087).
+    pin: Option<Pin>,
+}
+
+/// The pinned entry and the mount pattern it answers, as configured.
+struct Pin {
+    pattern: String,
+    entry: Entry,
+}
+
+/// The one verb name the server pins.
+const PINNED_VERB: &str = "seal";
+
+impl Pin {
+    /// Whether `concrete` is a path on the mount.
+    fn on_mount(&self, concrete: &[&str]) -> bool {
+        crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
+    }
+
+    /// Whether every path the definition `(path, verb)` could serve at its own depth is on the mount, so it
+    /// serves none: a rendered `{id}` matches a wildcard of the mount and no literal.
+    fn covers(&self, path: &[Seg], verb: &str) -> bool {
+        verb == PINNED_VERB && crate::secrets::mount_matches(&self.pattern, &render_path(path))
+    }
+
+    /// Whether some mount path is one the definition `(path, verb)` would have served at its own depth.
+    fn overlaps(&self, path: &[Seg], verb: &str) -> bool {
+        verb == PINNED_VERB
+            && path.len() == self.entry.path.len()
+            && path.iter().zip(&self.entry.path).all(|(a, b)| match (a, b) {
+                (Seg::Lit(x), Seg::Lit(y)) => x == y,
+                _ => true,
+            })
+    }
+
+    /// How a write at `(q, verb)` collides with the pin: at its own pattern, or by creating a definition that
+    /// resolution would prefer to it on a mount path.
+    fn conflict(&self, q: &[Seg], verb: &str, creates: bool) -> Option<NativeConflict> {
+        if !self.overlaps(q, verb) {
+            return None;
+        }
+        match q.iter().zip(&self.entry.path).find(|(a, b)| a != b) {
+            None => Some(NativeConflict::Key),
+            Some((Seg::Lit(_), _)) if creates => Some(NativeConflict::Shadow),
+            Some(_) => None,
+        }
+    }
 }
 
 impl Entries {
@@ -556,8 +604,8 @@ impl Entries {
         let e = self.by_stamp.remove(&stamp)?;
         self.dormant.remove(&stamp);
         if e.is_native {
-            // The upload under a removed native is live again.
-            if let Some(s) = sibling {
+            // The upload under a removed native is live again, unless the pin covers the key.
+            if let Some(s) = sibling.filter(|_| !self.pin.as_ref().is_some_and(|p| p.covers(path, verb))) {
                 self.dormant.remove(&s);
             }
             if e.shadow_deny {
@@ -580,6 +628,25 @@ impl Entries {
         Some(e)
     }
 
+    /// The definition that answers `verb` on `concrete`, walking up the ancestry. On the mount, `seal` is the
+    /// server's at the path itself, and no ancestor on the mount lends its definition downward.
+    fn walk(&self, concrete: &[&str], verb: &str) -> Option<&Entry> {
+        let pin = self.pin.as_ref().filter(|_| verb == PINNED_VERB);
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            if let Some(p) = pin.filter(|p| p.on_mount(anc)) {
+                if anc_len == concrete.len() {
+                    return Some(&p.entry);
+                }
+                continue;
+            }
+            if let Some(e) = self.best(anc, verb) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
     fn put(&mut self, e: Entry) {
         let node = self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path);
@@ -590,6 +657,9 @@ impl Entries {
         // Of an upload and a native at one key, the upload is dormant.
         if let Some(s) = sibling {
             self.dormant.insert(if e.is_native { s } else { e.stamp });
+        }
+        if self.pin.as_ref().is_some_and(|p| p.covers(&e.path, &e.verb)) {
+            self.dormant.insert(e.stamp);
         }
         if e.is_native && e.shadow_deny {
             *self.deny_natives.entry(e.verb.clone()).or_default() += 1;
@@ -603,7 +673,9 @@ impl Entries {
     /// Drop every upload and keep the natives: they are the host's own registrations, not stored state, so
     /// a reset must not leave their keys open to a deployment.
     fn clear(&mut self) {
-        let natives: Vec<Entry> = std::mem::take(self).by_stamp.into_values().filter(|e| e.is_native).collect();
+        let old = std::mem::take(self);
+        self.pin = old.pin;
+        let natives: Vec<Entry> = old.by_stamp.into_values().filter(|e| e.is_native).collect();
         for e in natives {
             self.put(e);
         }
@@ -783,7 +855,45 @@ impl Registry {
             NativeWrite::Policy => r.get(&q, verb, false).is_none(),
             NativeWrite::Edit => false,
         };
+        if let Some(c) = r.pin.as_ref().and_then(|p| p.conflict(&q, verb, creates)) {
+            return Some(c);
+        }
         (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
+    }
+
+    /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the routes of the definitions
+    /// it takes paths from, sorted.
+    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<String> {
+        // Read as `mount_matches` reads it, so the pin and every mount check agree.
+        let path = split_segments(pattern)
+            .into_iter()
+            .map(|s| if crate::secrets::mount_matches(s, "x") { Seg::Wild } else { Seg::Lit(s.to_string()) })
+            .collect();
+        let entry = Entry {
+            path,
+            verb: PINNED_VERB.to_string(),
+            dv: Arc::new(dv),
+            is_native: true,
+            shadow_deny: true,
+            stamp: 0,
+        };
+        let pin = Pin { pattern: pattern.to_string(), entry };
+        let mut w = self.inner.write_safe();
+        let mut shadowed = Vec::new();
+        let mut covered = Vec::new();
+        for (stamp, e) in &w.by_stamp {
+            if pin.overlaps(&e.path, &e.verb) {
+                shadowed.push(render_route(&e.path, &e.verb));
+            }
+            if pin.covers(&e.path, &e.verb) {
+                covered.push(*stamp);
+            }
+        }
+        w.dormant.extend(covered);
+        w.pin = Some(pin);
+        shadowed.sort();
+        shadowed.dedup();
+        shadowed
     }
 
     fn insert_entry(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
@@ -832,34 +942,16 @@ impl Registry {
     /// up the hierarchy (target object → ancestors → root); the most-specific
     /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        // Deepest path (full path) first, down to the root (empty prefix).
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            // Within a level, the leftmost literal-versus-wildcard difference
-            // decides, so `counters/2` overrides `counters/{id}` — independent of
-            // insertion order (see `rank`).
-            if let Some(e) = r.best(anc, verb) {
-                return Some(e.dv.clone());
-            }
-        }
-        None
+        // Deepest path first, down to the root; within a level the leftmost literal-versus-wildcard
+        // difference decides, so `counters/2` overrides `counters/{id}` (see `rank`).
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| e.dv.clone())
     }
 
     /// Like `resolve`, but also returns the DEFINITION path the verb matched on
     /// (the pattern, e.g. `counters/{id}` or `site`). This is the object a
     /// `shared` data property's single value is stored against (ADR-0020).
     pub fn resolve_def(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String)> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = r.best(anc, verb) {
-                return Some((e.dv.clone(), render_path(&e.path)));
-            }
-        }
-        None
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(|e| (e.dv.clone(), render_path(&e.path)))
     }
 
     /// Like `resolve_def`, but ALSO returns the full deployed **route**
@@ -874,15 +966,10 @@ impl Registry {
     /// depends on that coincidence. Every field this method returns comes
     /// straight from the matched entry `e`.
     pub fn resolve_def_route(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String, String)> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = r.best(anc, verb) {
-                return Some((e.dv.clone(), render_path(&e.path), render_route(&e.path, &e.verb)));
-            }
-        }
-        None
+        self.inner
+            .read_safe()
+            .walk(&split_segments(object_path), verb)
+            .map(|e| (e.dv.clone(), render_path(&e.path), render_route(&e.path, &e.verb)))
     }
 
     /// Find the declaration of data property `name` on the object at
@@ -979,7 +1066,8 @@ impl Registry {
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.get(&pattern, verb, true).or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
+        let pinned = r.pin.as_ref().map(|p| &p.entry).filter(|e| e.verb == verb && e.path == pattern);
+        pinned.or_else(|| r.get(&pattern, verb, true)).or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
@@ -1077,6 +1165,10 @@ impl Registry {
                 names.push(e.verb.clone());
             }
         }
+        // The pin refuses every verb, so a mount path lists no `seal`; an entry that loses to it lists none either.
+        if let Some(p) = &r.pin {
+            names.retain(|n| n != PINNED_VERB || r.walk(&concrete, n).is_some_and(|e| !std::ptr::eq(e, &p.entry)));
+        }
         names.sort();
         names
     }
@@ -1132,6 +1224,10 @@ impl Registry {
         failed: impl Iterator<Item = &'a str>,
     ) -> bool {
         let key = |p: &[Seg]| (p.len(), rank(p));
+        let concrete = split_segments(object_path);
+        if verb == PINNED_VERB && self.inner.read_safe().pin.as_ref().is_some_and(|p| p.on_mount(&concrete)) {
+            return false;
+        }
         let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
         let resolved = key(&parse_pattern(&resolved));
         let mut failed = failed;
@@ -1170,15 +1266,7 @@ impl Registry {
 
     /// Build a descriptor for a single resolved verb (for the `meta` property).
     pub fn info(&self, object_path: &str, verb: &str) -> Option<VerbInfo> {
-        let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            if let Some(e) = r.best(anc, verb) {
-                return Some(verb_info_of(e));
-            }
-        }
-        None
+        self.inner.read_safe().walk(&split_segments(object_path), verb).map(verb_info_of)
     }
 
     /// The registrants of every deployed lifecycle hook.

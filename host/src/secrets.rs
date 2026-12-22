@@ -807,8 +807,15 @@ pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path:
 }
 
 /// The boot log: one warning per stored definition the server's `seal` shadows.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn warn_shadowed_seal(_routes: &[String]) {}
+pub(crate) fn warn_shadowed_seal(routes: &[String]) {
+    for route in routes {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: on the secrets mount the server-provided seal answers in place of the verb {}",
+            crate::egress::escape_field(route)
+        );
+    }
+}
 
 /// Is `object_path` under the host's configured secrets mount? The one answer the
 /// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
