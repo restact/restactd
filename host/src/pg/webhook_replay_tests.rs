@@ -425,7 +425,7 @@ async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
         .unwrap();
         // A cutoff of 0 is far in the past: the old prune tests would delete nothing with it.
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "the expired row went on the guard's own retain_until test");
         assert!(row(&b, 2).is_some(), "an unexpired row stays");
     })
@@ -517,7 +517,7 @@ async fn pg_a_pending_row_past_retain_until_inside_its_lease_is_kept() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_some(), "the prune keeps a pending row inside its lease");
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::InFlight, "and it is not taken over");
         assert!(g.webhook_accept(&id(1), &t), "the holder still commits");
@@ -535,7 +535,7 @@ async fn pg_a_lapsed_pending_row_past_retain_until_goes() {
         exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
         set_lapse(&b, 1, -1);
         let mut c = test_support::raw_connect(&u).await.expect("prune connection");
-        crate::pg::prune_tick(&mut c, 0).await;
+        crate::pg::prune_tick(&mut c, 0, 0).await;
         assert!(row(&b, 1).is_none(), "a lapsed pending row past retain_until is pruned");
     })
     .await;

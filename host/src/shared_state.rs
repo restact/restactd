@@ -57,8 +57,8 @@ pub(crate) enum IdemOutcome {
     /// The store could not say who holds the key — refuse with `503` `unavailable`; nothing runs.
     #[allow(dead_code)] // only a shared store can fail
     Unavailable,
-    /// The claim is taken and too old for any live request to hold it: its outcome is unknown, and the key is
-    /// never granted again (ADR-0050).
+    /// The claim is pending and older than the age bound: no outcome was recorded, and the key is not granted
+    /// again until retention removes it (ADR-0050).
     #[allow(dead_code)] // only a shared store can strand a claim
     Unknown,
     /// The in-process table is full of in-flight claims (none can be evicted without

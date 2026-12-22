@@ -513,7 +513,7 @@ async fn idem_gate_in(
             request_in_flight_problem(format!("a request with Idempotency-Key '{key}' is already in progress"), route)
         }
         IdemOutcome::Unavailable => claim_unavailable_problem(route),
-        IdemOutcome::Unknown => unknown_outcome_problem(route),
+        IdemOutcome::Unknown => stale_claim_problem(route),
         IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -532,6 +532,17 @@ async fn idem_gate_in(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route)
         }
     }))
+}
+
+/// A key claimed for longer than the age bound. A node with other limits may still be running it, so this claims
+/// only that no outcome was recorded (ADR-0050).
+fn stale_claim_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the first request with this Idempotency-Key recorded no outcome; it may have run or may still be running, and this key does not run it again. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
 }
 
 /// A key whose first request may or may not have run: never run again, and no `Retry-After`.

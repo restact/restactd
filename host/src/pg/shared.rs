@@ -1401,7 +1401,7 @@ mod tests {
             assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
             let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
-            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000).await });
+            let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000, 0).await });
             let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
             held.rollback().await.expect("release the held rows");
             let timed_out = waited.is_err();
@@ -1445,7 +1445,7 @@ mod tests {
         sqlx::query(trig).execute(&mut c).await.expect("create trigger");
         let now = crate::store::now_unix() as i64;
         sqlx::query(seed).bind(now).execute(&mut c).await.expect("seed");
-        crate::pg::prune_tick(&mut c, now - 1_000).await;
+        crate::pg::prune_tick(&mut c, now - 1_000, 0).await;
         let sizes: Vec<i64> = sqlx::query_scalar("SELECT n FROM delete_log").fetch_all(&mut c).await.expect("read log");
         let mut left: Vec<String> = sqlx::query_scalar(keys).fetch_all(&mut c).await.expect("survivors");
         left.sort();
