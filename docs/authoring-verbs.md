@@ -218,7 +218,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   stored object, except that under `atomic-invocation` and in an HTTP verb it reads back the writes this
   call still holds for it. An inherited value reflects the call's writes to the ancestor that holds it,
   and none is taken from an object the call deleted, but a child of the bound object does not see the bound
-  object's own `set` while it is still held. A property that is absent or not readable
+  object's own `set` or `remove` while it is still held, and after a held `delete()` a `set-at-if` on a child still
+  compares the deleted holder's value, so swap before the delete. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
