@@ -188,7 +188,14 @@ m0_failure_member_cells() {
   deploy_js "demo:fail" function "" "$WIZ_JWT" "$throws"
   rcs=$RC
   deploy_js "demo:bang" action "" "$WIZ_JWT" "$throws"
-  if [ "$rcs" = 201 ] && [ "$RC" = 201 ]; then ok "seed demo:fail and demo:bang as wiz (201)"; else bad "seed throwing verbs ($rcs, $RC): $BODY"; fi
+  rcs="$rcs $RC"
+  # Another principal must be able to run them, or it would be refused before the verb failed.
+  local v
+  for v in demo:fail demo:bang; do
+    req PUT "$BASE/act/$v/policy" '{"read":"public","execute":"public"}' "$WIZ_JWT"
+    is_2xx || rcs="$rcs $v:$RC"
+  done
+  if [ "$rcs" = "201 201" ]; then ok "seed demo:fail and demo:bang as wiz, execute public"; else bad "seed throwing verbs ($rcs): $BODY"; fi
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
   mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:fail"}}'
