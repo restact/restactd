@@ -20,7 +20,7 @@ x-restact schema, draft or registry change.
 The draft's "Cross-origin scripts" section asks a server that lets another origin's script call it to allow and expose
 the fields of the CORS Header Fields registry. restactd kept two hand-written lists that had fallen behind it, so a
 page could not read `Retry-After`, `Link`, `Allow` or `WWW-Authenticate`, `HEAD` was not an allowed method, and the
-slot `429`, the `503` and the `504` reached a page as a network error.
+slot `429`, the `504` and a `408` sent after the request deadline had also passed reached a page as a network error.
 
 ## Decisions
 
@@ -29,7 +29,9 @@ slot `429`, the `503` and the `504` reached a page as a network error.
   host's own field, which the registry lets a server add.
 - **D2. A bound row follows discovery.** The layer takes the set `discovery::advertised_features` returns, the one
   `service.features` is rendered from. The tokens the rows name are fixed by boot configuration, so the set is read
-  once.
+  once. `Content-Disposition` is the exception, listed on every host: the registry binds it to `verb-http-handler`, but
+  this host sends it on script-capable blobs and verb output without that feature, and a server may expose further
+  fields. No other bound row has a field the host sends or reads with its feature off.
 - **D3. `Allow` is exposed.** It is a registry row that every host binds. Discovery already tells any caller the same
   methods.
 - **D4. The CORS layer is outside the deadline and slot layers,** and still inside the unread-body and write-scope echo
@@ -54,8 +56,14 @@ slot `429`, the `503` and the `504` reached a page as a network error.
 ## Consequences
 
 - A preflight the layer answers takes no request slot and is not under the request deadline. It does no work past the
-  `Host` and origin checks: a header write, and for `Origin: null` one HMAC over the sub-token in the query (ADR-0092
-  D6). The connection cap and the header read deadline of ADR-0166 still bound it.
+  `Host` and origin checks and a header write. The connection cap and the header read deadline of ADR-0166 still bound
+  it.
+- Under a configured origin list, a `GET` or `HEAD` with `Origin: null` has the sub-token in its `Authorization` field
+  verified by the CORS layer (ADR-0092 D6), one HMAC that now runs before the slot step. The step already verifies
+  tokens there to classify the caller (ADR-0170 D6). Its preflight verifies nothing.
+- An `Origin: null` request is admitted by its credential, not by its origin, so "every response to an admitted origin"
+  does not reach one whose sub-token has expired: under a configured list it gets a `401` without
+  `Access-Control-Allow-Origin`. This decision does not change that.
 - A refused preflight goes through the slot step and the request deadline like any request, and reaches no handler. A
   browser's preflight carries no credential, so under authentication it counts against the anonymous share and can get
   that share's `429` instead. A permitted preflight stays outside the step, so refused ones cannot hold it back.
