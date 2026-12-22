@@ -2210,7 +2210,7 @@ fn persist_object_data_checked(
                         }
                         // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
                         if ctx.newly_governed(true, None, None)
-                            && !hold.admit(&d.object_path, anchor.as_deref(), principal.label())?
+                            && !hold.admit(&d.object_path, anchor.as_deref(), principal)?
                         {
                             return Ok(());
                         }
@@ -2782,7 +2782,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         let mut held = true;
         for (op, anchor) in &born {
             if ctx.newly_governed(true, None, None) {
-                held &= hold.admit(op, anchor.as_deref(), principal.label())?;
+                held &= hold.admit(op, anchor.as_deref(), principal)?;
             }
         }
         if !held {

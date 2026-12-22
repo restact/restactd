@@ -2,6 +2,7 @@
 //! run one after the other (ADR-0209).
 
 use super::{ExecCtx, InvokeError};
+use crate::auth::Principal;
 use crate::telemetry::facade::TARGET_ANCESTRY;
 use serde_json::Value;
 
@@ -22,7 +23,12 @@ impl GovernorHold<'_> {
     /// Ask before storing a write that makes `object` newly governed, `anchor` being its nearest
     /// marked anchor now. `Ok(true)`: store it. `Ok(false)`: store nothing, the body runs again with
     /// the anchor held. A second pass that finds another anchor, or none, is a `409 conflict`.
-    pub(super) fn admit(&mut self, object: &str, anchor: Option<&str>, who: &str) -> Result<bool, InvokeError> {
+    pub(super) fn admit(
+        &mut self,
+        object: &str,
+        anchor: Option<&str>,
+        principal: &Principal,
+    ) -> Result<bool, InvokeError> {
         if !self.second {
             let Some(anchor) = anchor else { return Ok(true) };
             self.seen.push((object.to_string(), anchor.to_string()));
@@ -36,11 +42,11 @@ impl GovernorHold<'_> {
             None if expected.is_none() => Ok(true),
             Some(a) if expected.is_none_or(|e| e == a) && held(a) => Ok(true),
             _ => {
+                let who = crate::egress::escape_field(principal.label());
                 tracing::warn!(
                     target: TARGET_ANCESTRY,
-                    "governing anchor changed: refused write of '{}' by {} (was below '{}')",
+                    "governing anchor changed: refused write of '{}' by {who} (was below '{}')",
                     crate::egress::escape_field(object),
-                    crate::egress::escape_field(who),
                     crate::egress::escape_field(expected.or(anchor).unwrap_or_default())
                 );
                 Err(InvokeError::Refused { code: "conflict".into(), detail: MOVED_DETAIL.into() })

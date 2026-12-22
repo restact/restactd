@@ -2340,7 +2340,7 @@ impl ExecCtx {
         // the store write, so a pass that stops here leaves nothing behind.
         if !check_only && self.newly_governed(was_created, policy_before.as_ref(), fresh.get("$policy")) {
             let anchor = if was_created { gate_anchor } else { self.marked_anchor_path(object_path)? };
-            if !hold.admit(object_path, anchor.as_deref(), caller)? {
+            if !hold.admit(object_path, anchor.as_deref(), principal)? {
                 return Ok((was_created, false));
             }
         }
@@ -2783,7 +2783,7 @@ impl ExecCtx {
             let len = bytes.len() as u64;
             let anchor = self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, len, inflight)?;
             // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
-            if self.newly_governed(created, None, None) && !hold.admit(path, anchor.as_deref(), principal.label())? {
+            if self.newly_governed(created, None, None) && !hold.admit(path, anchor.as_deref(), principal)? {
                 return Ok(());
             }
             // The ancestor-creation guard, before the blob lands.
