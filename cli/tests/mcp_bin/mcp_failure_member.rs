@@ -143,6 +143,22 @@ async fn a_long_member_is_cut_in_the_text_line_and_whole_in_structured_content()
     assert!(text.len() < 16 * 1024, "{} bytes of text", text.len());
 }
 
+/// The largest member the host builds at its default limits (`host/src/failure.rs`): a 4096-byte
+/// message and 32 frames, each naming the 1024-byte route, with characters JSON writes as six bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_largest_member_a_host_sends_is_forwarded_whole() {
+    let source = json!({"name": format!("{}:run", "r".repeat(1020))});
+    let frame = json!({"name": "\u{1}".repeat(128), "source": source, "line": 1, "column": 1});
+    let body = problem(Some(json!({
+        "message": "\u{1}".repeat(4096), "source": source, "line": 1, "column": 1,
+        "stackFrames": vec![frame; 32],
+    })));
+    let h = host(body.clone()).await;
+    let mut b = Bridge::start(&h.url);
+    let r = b.call("get_object", json!({"path": "demo/thing"}));
+    assert!(r["result"]["structuredContent"] == body, "the problem was cut: {} bytes sent", body.to_string().len());
+}
+
 /// Guard: fails if the line changes for a server without the member, or for a member with no usable
 /// message.
 #[tokio::test(flavor = "multi_thread")]
