@@ -86,6 +86,13 @@ when the host lacks it. Naming a scheme on a create also sets `exec=public` and 
 host requires: a webhook sender calls anonymously and the signature check is its authentication. It is
 the one place a call without verb admin sets `execute`; a redeploy never does. See DESIGN.md D33.
 
+On a server with a secrets mount (feature `secrets-management`), the mount's
+[`seal` verb](../../../docs/http-api.md#the-secrets-mounts-seal-verb) is no tool, and `call_function` and `call_action`
+refuse a `seal` route before sending anything, unless discovery lists an ordinary verb there: a secret value must not
+pass through a model. A person sets one outside the model's context, with `restact call <path>:seal -` (the input on
+stdin). `put_object` can write a reference's `verifiers` and `connectors`, never its value. This keeps an agent from
+sending a secret by habit; it is not a boundary against a caller with its own HTTP access.
+
 **Built-in tools.** These are always present unless a setting or a missing server feature says
 otherwise:
 

@@ -80,7 +80,7 @@ With `RESTACT_ISOLATION=process`, each request runs in a separate worker subproc
 A verb has no network access. When the host makes an outbound call on a verb's behalf, such as for the `llm` interface, the host does the work:
 
 - The destination must match an operator allowlist on the declared name. The host resolves it once, checks every resolved address against blocked ranges, and pins one, so DNS cannot rebind between check and use. Redirects are refused, and TLS verification is on.
-- The credential is stored as a secret, spliced in by the host at send time, and never visible to the verb. Secret values are zeroed on drop and never printed.
+- The credential is stored as a secret, spliced in by the host at send time, and never visible to the verb. Secret values are zeroed on drop and never printed. A value enters only through the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb), which no verb and neither MCP surface can call.
 - Request and response sizes, time and call counts are bounded and metered per principal.
 - A server configured with an egress allowlist but no secrets mount, or without a connector prefix, refuses to start.
 - Connector records must be governed so that only their owner can change them, both at call time and when they are created.
