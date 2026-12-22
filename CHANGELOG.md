@@ -9,6 +9,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Changed
 
+- **Breaking:** a credential that fails verification at `/mcp` is an HTTP `401` with `WWW-Authenticate`, no longer a tool error in an HTTP `200`, and a host that cannot check the credential right now answers an HTTP `503` or `500`. Every `POST /mcp` is authenticated, `initialize`, `tools/list` and notifications included, so a client with a token the server cannot verify no longer connects. A client that read the `401` from a tool result must read the HTTP status. A request without a credential stays anonymous, and a refusal by policy stays a tool error.
 - **Breaking:** the `invoke_verb` tool is replaced by `call_function` and `call_action`, in the `/mcp` facet and in `restact mcp`. There is no alias. Each takes the same `route` and `input`; a route of the other kind is a tool error that names the right tool. `Restact-Write-Scope` is read on either call tool. The bridge's `get_operation` takes `name` (`operations/<id>`) instead of `id`.
 - The field mask of the object listing is spelled `readMask` (`GET /act?readMask=title,kind`), and the `restact` client sends it that way. `read_mask` is still accepted as an alias, and a request that carries both with different values is refused `400 invalid-input`.
 - The conformance check `OPT/LEADSLASH-VERB` deploys its verbs without `event=allow`, so a host that does not implement the `event` capability can pass it.

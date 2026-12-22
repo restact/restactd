@@ -385,8 +385,7 @@ async fn c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off() 
     }
 }
 
-/// RED: the remote MCP facet runs the same chain; an OIDC delegated-aud bearer is an `unauthorized`
-/// tool error (the HS256 form already is).
+/// The remote MCP facet runs the same chain: a delegated-aud bearer is the HTTP `401` there too.
 async fn c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -406,25 +405,23 @@ async fn c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off() {
                     .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
                     .unwrap();
                 let resp = crate::build_router(st, Vec::new()).oneshot(r).await.expect("response");
+                let (status, headers) = (resp.status(), resp.headers().clone());
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                (text, json)
+                (status, headers, text, json)
             }
         };
-        let (t, c) = mcp(key.token("alice@example.com")).await;
+        let (_, _, t, c) = mcp(key.token("alice@example.com")).await;
         assert_eq!(c["result"]["isError"], json!(false), "[{n}] control: {t}");
         for (what, tok) in [
             ("hs256", hs256_delegated(json!(crate::auth::DELEGATED_AUD))),
             ("oidc", oidc_delegated(&key, json!(["restact-test", crate::auth::DELEGATED_AUD]))),
         ] {
-            let (t, r) = mcp(tok).await;
-            assert_eq!(r["result"]["isError"], json!(true), "[{n}] mcp {what}: {t}");
-            assert_eq!(
-                r["result"]["structuredContent"]["restact_code"],
-                json!("unauthorized"),
-                "[{n}] mcp {what}: {t}"
-            );
+            let (s, h, t, r) = mcp(tok).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] mcp {what}: {t}");
+            assert!(h.contains_key(header::WWW_AUTHENTICATE), "[{n}] mcp {what}: {h:?}");
+            assert_eq!(r["restact_code"], json!("unauthorized"), "[{n}] mcp {what}: {t}");
         }
     }
 }

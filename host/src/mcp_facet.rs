@@ -20,11 +20,10 @@
 //! on the default `LocalSessionManager` — admits it), which rmcp itself answers
 //! `405 Method Not Allowed` — no bespoke handling needed here for that half of D2.
 //!
-//! Authentication (D3) is the host's OWN identity chain, run per call inside
-//! [`RestactMcpServer::call_tool_core`] via `authenticate_in_span` (a `restact.auth`
-//! span around the `authenticate_request` every `/act` request runs) over
-//! headers recovered from the HTTP request `rmcp` threads into
-//! `RequestContext::extensions` (`extract_headers`). Path-scoped sub-tokens
+//! Authentication is the host's OWN identity chain, run once for every `POST /mcp` by
+//! [`authenticate_post`] before rmcp reads the message (ADR-0212). A refusal is the chain's own
+//! HTTP response; a success reaches the tool as a [`FacetIdentity`] in the extensions of the
+//! HTTP request head `rmcp` threads into `RequestContext::extensions`. Path-scoped sub-tokens
 //! (ADR-0092) are refused centrally, before any tool dispatch, per D3/D6: this
 //! facet does not replicate the HTTP plane's two DIFFERENT per-arm sub-token
 //! rules (`sub_tokens::enforce_object_scope` for the bare-object GET arm vs.
@@ -50,6 +49,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::{Method, StatusCode};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions, Implementation,
@@ -131,24 +131,59 @@ fn is_mount_seal(state: &AppState, object_path: &str, verb: &str) -> bool {
 /// Mount the facet at `/mcp` when `state.mcp_enabled` — else return `router`
 /// unchanged (no route, no discovery token, no dependency on `rmcp` at runtime
 /// beyond the inert `StreamableHttpService` value this branch never builds).
-pub(crate) fn mount(
-    router: axum::Router<Arc<AppState>>,
-    state: &Arc<AppState>,
-    recognises_delegation: bool,
-) -> axum::Router<Arc<AppState>> {
+pub(crate) fn mount(router: axum::Router<Arc<AppState>>, state: &Arc<AppState>) -> axum::Router<Arc<AppState>> {
     if !state.mcp_enabled {
         return router;
     }
     let factory_state = state.clone();
     let config = mcp_server_config(&state.host_allowlist);
     let service = StreamableHttpService::new(
-        move || Ok(RestactMcpServer { state: factory_state.clone(), recognises_delegation }),
+        move || Ok(RestactMcpServer { state: factory_state.clone() }),
         Arc::new(LocalSessionManager::default()),
         config,
     );
     router.merge(
-        axum::Router::new().nest_service("/mcp", service).layer(axum::middleware::from_fn(refuse_repeated_member)),
+        axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(axum::middleware::from_fn(refuse_repeated_member))
+            // Added last, so outermost: a bad credential costs no body read or parse.
+            .layer(axum::middleware::from_fn_with_state(state.clone(), authenticate_post)),
     )
+}
+
+/// Who one `POST /mcp` was authenticated as. Private to the facet, so only its layer can set it.
+#[derive(Clone)]
+struct FacetIdentity {
+    principal: Principal,
+    deleg: Option<crate::delegation::Delegation>,
+}
+
+/// Every `POST /mcp` is authenticated here, whatever it carries, and the chain's refusal is the
+/// response, so an MCP client sees the `401` it renews on (ADR-0212 D1-D4).
+async fn authenticate_post(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() == Method::POST {
+        match crate::authenticate_in_span(&state, req.headers()).await {
+            Ok((principal, deleg)) => {
+                req.extensions_mut().insert(FacetIdentity { principal, deleg });
+            }
+            Err(refusal) => return refusal,
+        }
+    }
+    next.run(req).await
+}
+
+/// The identity [`authenticate_post`] left on the request head. Its absence is a wiring fault, so
+/// fail closed: never anonymous, never a second authentication.
+fn facet_identity(extensions: &Extensions) -> Result<FacetIdentity, McpError> {
+    extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<FacetIdentity>())
+        .cloned()
+        .ok_or_else(|| McpError::internal_error("the request was not authenticated", None))
 }
 
 /// The largest `POST /mcp` body the facet reads. It is rmcp's own default
@@ -706,10 +741,15 @@ fn tool_catalog() -> Vec<Tool> {
 /// interior mutable state to reason about at all.
 struct RestactMcpServer {
     state: Arc<AppState>,
-    /// ADR-0109 D4: recognition is per router; whether the router this facet is mounted on recognises
-    /// delegated tokens. The rmcp session runs the tool call on its own task, so
-    /// the router's per-request flag does not reach it; the mount carries it.
-    recognises_delegation: bool,
+}
+
+/// What one `tools/call` takes from the HTTP request it arrived in.
+struct CallRequest {
+    identity: FacetIdentity,
+    headers: axum::http::HeaderMap,
+    version: Option<ProtocolVersion>,
+    deadline: Option<std::time::Instant>,
+    echo: Option<crate::write_scope::EchoSlot>,
 }
 
 impl ServerHandler for RestactMcpServer {
@@ -750,8 +790,8 @@ impl ServerHandler for RestactMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        // D4: no pagination, no per-caller/per-connection variation, no auth
-        // check — the catalog is fixed and identical for everyone.
+        // D4: no pagination and no per-caller/per-connection variation — the catalog is fixed
+        // and identical for everyone who gets past the credential check.
         // SEP-2549: `ttlMs` + `cacheScope` are REQUIRED on a `2026-07-28` list result
         // (rmcp keeps them `Option`, unset by default, so a strict peer rejects the
         // result). The catalog is identical for everyone, but stay conservative: never cache.
@@ -784,18 +824,22 @@ impl RestactMcpServer {
         params: CallToolRequestParams,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let headers = extract_headers(&context.extensions);
-        let deadline = context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
-            .map(|d| d.0);
-        let echo = context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|p| p.extensions.get::<crate::write_scope::EchoSlot>())
-            .cloned();
-        self.call_tool_core(params, headers, context.protocol_version(), deadline, echo, &context.ct).await
+        let request = CallRequest {
+            identity: facet_identity(&context.extensions)?,
+            headers: extract_headers(&context.extensions),
+            version: context.protocol_version(),
+            deadline: context
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
+                .map(|d| d.0),
+            echo: context
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .and_then(|p| p.extensions.get::<crate::write_scope::EchoSlot>())
+                .cloned(),
+        };
+        self.call_tool_core(params, request, &context.ct).await
     }
 
     /// The body of `tools/call` without the rmcp context, so a test can drive it with a token of its own.
@@ -803,19 +847,17 @@ impl RestactMcpServer {
     async fn call_tool_core(
         &self,
         params: CallToolRequestParams,
-        headers: axum::http::HeaderMap,
-        version: Option<ProtocolVersion>,
-        deadline: Option<std::time::Instant>,
-        echo: Option<crate::write_scope::EchoSlot>,
+        request: CallRequest,
         ct: &tokio_util::sync::CancellationToken,
     ) -> Result<CallToolResult, McpError> {
+        let CallRequest { identity: FacetIdentity { principal, deleg }, headers, version, deadline, echo } = request;
         // A call cancelled before it starts takes no permit and reads nothing; its result goes nowhere.
         if ct.is_cancelled() {
             return Err(cancelled());
         }
 
         // ADR-0187: only the two call tools take a write scope; another tool or a malformed value is a `400 invalid-input` tool
-        // error that runs nothing, before authentication. An applied scope is echoed on the HTTP response.
+        // error that runs nothing. An applied scope is echoed on the HTTP response.
         let name = params.name.as_ref();
         let write_scope = match crate::write_scope::parse_headers(&headers) {
             Parsed::Absent => None,
@@ -827,28 +869,6 @@ impl RestactMcpServer {
                 let applied = RequestWriteScope::new(scope, echo);
                 applied.applied();
                 Some(applied.scope)
-            }
-        };
-
-        // D3: the SAME identity chain the HTTP plane uses, run per call — an
-        // invalid bearer refuses here, before any tool-specific logic, exactly
-        // as it would on any `/act` request. It runs in a `restact.auth` span, as
-        // discovery's does, so a delegated call records its actor and grant id
-        // (ADR-0188 D8).
-        let (principal, deleg) = match crate::with_delegation_recognised(
-            self.recognises_delegation,
-            crate::authenticate_in_span(&self.state, &headers),
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(resp) => {
-                return Ok(response_to_tool_result(
-                    resp,
-                    version.as_ref(),
-                    &format!("{}/mcp", request_origin(&self.state, &headers)),
-                )
-                .await)
             }
         };
 
@@ -878,10 +898,6 @@ impl RestactMcpServer {
         // carry onto it via the log appender's request-root walk.
         crate::access_log("MCP", logged_tool_name(name), principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
-        // The refusals above can await, so look again before the first tool runs.
-        if ct.is_cancelled() {
-            return Err(cancelled());
-        }
         // A tool with no class, or an arm whose class differs from the tool's, is refused (ADR-0188 D9).
         let unknown = || McpError::invalid_params(format!("unknown tool '{name}'"), None);
         let Some(class) = tool_class(name) else { return Err(unknown()) };
@@ -1312,7 +1328,8 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::RestactMcpServer;
+    use super::{CallRequest, FacetIdentity, RestactMcpServer};
+    use crate::auth::Principal;
     use crate::policy::Policy;
     use crate::store::MemStore;
     use crate::tests::http_tests::{fresh_state, mk_state, with_mcp_enabled};
@@ -2178,20 +2195,22 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_and_pre_cancelled_call_handling() {
         let (state, store) = crate::tests::read_limiter_tests::built(false, 2, None, std::time::Duration::from_secs(1));
-        let server = RestactMcpServer { state: state.clone(), recognises_delegation: false };
+        let server = RestactMcpServer { state: state.clone() };
+        let anonymous = |params: &CallToolRequestParams| {
+            let request = CallRequest {
+                identity: FacetIdentity { principal: Principal::anonymous(), deleg: None },
+                headers: axum::http::HeaderMap::new(),
+                version: Some(ProtocolVersion::V_2025_11_25),
+                deadline: None,
+                echo: None,
+            };
+            (params.clone(), request)
+        };
 
         // Unknown tool with a long name -> INVALID_PARAMS.
         let active_ct = tokio_util::sync::CancellationToken::new();
-        let r = server
-            .call_tool_core(
-                CallToolRequestParams::new("x".repeat(200_000)),
-                axum::http::HeaderMap::new(),
-                Some(ProtocolVersion::V_2025_11_25),
-                None,
-                None,
-                &active_ct,
-            )
-            .await;
+        let (params, request) = anonymous(&CallToolRequestParams::new("x".repeat(200_000)));
+        let r = server.call_tool_core(params, request, &active_ct).await;
         assert!(matches!(&r, Err(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS), "got {r:?}");
 
         // Pre-cancelled call reads nothing and takes no permits.
@@ -2208,21 +2227,25 @@ mod tests {
             ("get_operation", json!({"name": "operations/op-1"})),
         ] {
             let params = CallToolRequestParams::new(name.to_string()).with_arguments(args.as_object().unwrap().clone());
-            let r = server
-                .call_tool_core(
-                    params,
-                    axum::http::HeaderMap::new(),
-                    Some(ProtocolVersion::V_2025_11_25),
-                    None,
-                    None,
-                    &ct,
-                )
-                .await;
+            let (params, request) = anonymous(&params);
+            let r = server.call_tool_core(params, request, &ct).await;
             assert!(r.is_err(), "{name}: a cancelled call must not dispatch");
         }
         assert!(store.recorded_reads().is_empty());
         assert_eq!(state.read_limiter.available().0, 2);
         assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
+    }
+
+    /// A request the layer never saw is an internal error, never the anonymous caller.
+    #[test]
+    fn a_tool_call_without_an_identity_is_an_internal_error() {
+        let bare = rmcp::model::Extensions::new();
+        let mut unmarked = rmcp::model::Extensions::new();
+        unmarked.insert(axum::http::Request::new(()).into_parts().0);
+        for extensions in [bare, unmarked] {
+            let r = super::facet_identity(&extensions).map(|_| ());
+            assert!(matches!(&r, Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR), "got {r:?}");
+        }
     }
 
     // ---- ADR-0187: the write scope on the facet ------------------------------------------------

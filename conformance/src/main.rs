@@ -1449,6 +1449,48 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
+    if gate(r, "OPT/MCP-RESULT-TEXT", "mcp-facet") && gate(r, "OPT/MCP-RESULT-TEXT", "data-plane") {
+        r.run("OPT/MCP-RESULT-TEXT", Level::Optional("mcp-facet"), |c| {
+            let u = run_uid();
+            let (obj, path) = (format!("mcpt{u}"), format!("mcpt{u}/o"));
+            let hj = [("content-type", "application/json")];
+            for p in [&obj, &path] {
+                stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(br#"{"b":1,"a":"x y"}"#))?)?;
+            }
+            // A success carries the bytes the HTTP response carries.
+            let same = |what: &str, uri: &str, tool: &str, args: serde_json::Value| -> Result<(), String> {
+                let before = c.send("GET", uri, &[], None)?;
+                status(&before, 200)?;
+                let v = mcp_call(c, None, tool, args)?;
+                let after = c.send("GET", uri, &[], None)?;
+                status(&after, 200)?;
+                if before.body != after.body {
+                    return Err(format!("control: two GETs of {uri} must agree"));
+                }
+                let text = mcp_only_text(&v, what)?;
+                if mcp_is_error(&v) || text != before.body || json_of(&before) != v["structuredContent"] {
+                    return Err(format!(
+                        "{what}: want the response's bytes as the text item; facet {v}, http {}",
+                        truncate(&before.body)
+                    ));
+                }
+                Ok(())
+            };
+            same("get_object", &format!("/act/{path}"), "get_object", serde_json::json!({"path": path}))?;
+            if has_js {
+                // Odd spacing and member order, so a re-serialised body does not pass.
+                let src = r#"function invoke(i){ return '{  "z": 1,\n "a" : [ ] }'; }"#;
+                let verb = format!("{obj}:fn");
+                let deploy = format!(
+                    "/act/modules?verb={verb}&kind=function&exec=public&lang=text/javascript&produces=application/json&wall_ms=30000"
+                );
+                status(&c.send("POST", &deploy, &[("content-type", "text/javascript")], Some(src.as_bytes()))?, 201)?;
+                same("call_function", &format!("/act/{verb}"), "call_function", serde_json::json!({"route": verb}))?;
+            }
+            let v = mcp_call(c, None, "get_object", serde_json::json!({"path": format!("mcpt{u}/absent")}))?;
+            mcp_refusal_text(&v, "get_object on an absent object")
+        });
+    }
     if gate(r, "OPT/MCP-WRONG-KIND", "mcp-facet")
         && gate(r, "OPT/MCP-WRONG-KIND", "data-plane")
         && gate(r, "OPT/MCP-WRONG-KIND", "object-data-access")
@@ -6171,6 +6213,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
+                "AUTHZ/MCP-BADTOKEN-401",
+                "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
                 "AUTHZ/OWNER-FIXED-VERB",
                 "AUTHZ/OWNER-CLIENT-SUBJECT",
@@ -10013,6 +10057,47 @@ fn authz_checks(
             Ok(None)
         });
     }
+    if gate(r, "AUTHZ/MCP-BADTOKEN-401", "mcp-facet") {
+        r.run("AUTHZ/MCP-BADTOKEN-401", Level::Optional("mcp-facet"), |c| {
+            let bad = "Bearer not.a.jwt";
+            let http = c.anonymous().send("POST", "/act/conf:run", &[("authorization", bad)], Some(b"echo x"))?;
+            status(&http, 401).map_err(|e| format!("basis: the HTTP route refuses the credential: {e}"))?;
+            let got = mcp_tool_call(c, bad, "list_verbs", serde_json::json!({}))?;
+            mcp_http_401(&got)?;
+            if !got.ctype.as_deref().is_some_and(|t| t.starts_with("application/problem+json")) {
+                return Err(format!("the refusal must be application/problem+json, got {:?}", got.ctype));
+            }
+            let (p, want) = (json_of(&got), json_of(&http));
+            if p["status"] != serde_json::json!(401) || p["restact_code"] != want["restact_code"] {
+                return Err(format!("the refusal must be the problem the HTTP call gets: {}", truncate(&got.body)));
+            }
+            let good = mcp_tool_result(&mcp_tool_call(c, &ah, "list_verbs", serde_json::json!({}))?)?;
+            if mcp_is_error(&good) {
+                return Err(format!("control: a good credential is admitted: {good}"));
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "AUTHZ/MCP-ANON-TOOL-ERROR", "mcp-facet") {
+        r.run("AUTHZ/MCP-ANON-TOOL-ERROR", Level::Optional("mcp-facet"), |c| {
+            let http = c.anonymous().send("POST", "/act/conf:secret", &[], Some(b"echo ok"))?;
+            status(&http, 401)?;
+            let args = serde_json::json!({"route": "conf:secret", "input": "echo ok"});
+            // A policy refusal is the call's outcome, so it stays inside a 200 answer.
+            let v = mcp_call(&c.anonymous(), None, "call_action", args.clone())?;
+            let (p, want) = (&v["structuredContent"], json_of(&http));
+            if p["status"] != want["status"] || p["restact_code"] != want["restact_code"] {
+                return Err(format!("the tool error must carry the problem the HTTP call got: {v}"));
+            }
+            mcp_refusal_text(&v, "anonymous call_action")?;
+            // Control: the owner's call reaches the verb. What the verb answers is its own business.
+            let owner = mcp_call(c, Some(&ah), "call_action", args)?;
+            if matches!(owner["structuredContent"]["status"].as_u64(), Some(401 | 403)) {
+                return Err(format!("control: the owner is not refused by the policy: {owner}"));
+            }
+            Ok(())
+        });
+    }
     // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
     // an object with `$policy.read:[owner]`; the owner reads it, a non-owner is
     // denied — indistinguishable from absent (404, no existence oracle). Gated on
@@ -13293,6 +13378,38 @@ fn mcp_tool_call(c: &Client, auth: &str, tool: &str, args: serde_json::Value) ->
     c.anonymous().send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))
 }
 
+/// The HTTP refusal of a credential that failed verification.
+fn mcp_http_401(r: &Resp) -> Result<(), String> {
+    status(r, 401)?;
+    let challenge = r.headers.iter().find(|(k, _)| k == "www-authenticate");
+    if challenge.is_none_or(|(_, v)| v.is_empty()) {
+        return Err("a 401 must carry a WWW-Authenticate field".into());
+    }
+    Ok(())
+}
+
+/// The one text item of a tool result that carries `structuredContent`.
+fn mcp_only_text<'a>(v: &'a serde_json::Value, what: &str) -> Result<&'a str, String> {
+    let texts: Vec<&str> = v["content"]
+        .as_array()
+        .map(|c| c.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect())
+        .unwrap_or_default();
+    match texts[..] {
+        [t] if v.get("structuredContent").is_some() => Ok(t),
+        _ => Err(format!("{what}: want structuredContent and exactly one text item: {v}")),
+    }
+}
+
+/// A refusal's text item says what its structured content says.
+fn mcp_refusal_text(v: &serde_json::Value, what: &str) -> Result<(), String> {
+    let text = mcp_only_text(v, what)?;
+    let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{what}: the text ({e}): {v}"))?;
+    if !mcp_is_error(v) || parsed != v["structuredContent"] {
+        return Err(format!("{what}: want a tool error whose text equals its structuredContent: {v}"));
+    }
+    Ok(())
+}
+
 /// The tool result of a call the server answered `200`.
 fn mcp_tool_result(r: &Resp) -> Result<serde_json::Value, String> {
     status(r, 200)?;
@@ -13490,24 +13607,9 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
                 grants_status(&grants_req(c, "DELETE", &format!("/act/tokens/grants/{g}"), Some(ah), None)?, 204)?;
                 std::thread::sleep(std::time::Duration::from_secs(latency_secs));
-                // Refused with 401, as an HTTP status or as the tool error.
+                // An HTTP 401, not a tool error: it is what makes a client renew its credential.
                 let after = mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?;
-                if after.status == 401 {
-                    return Ok(());
-                }
-                let v = mcp_tool_result(&after)?;
-                let sc = &v["structuredContent"];
-                if mcp_is_error(&v)
-                    && (sc["status"] == serde_json::json!(401)
-                        || sc["restact_code"] == serde_json::json!("unauthorized"))
-                {
-                    return Ok(());
-                }
-                Err(format!(
-                    "after the grant is deleted the token's next /mcp call must be a 401: {} {}",
-                    after.status,
-                    truncate(&after.body)
-                ))
+                mcp_http_401(&after).map_err(|e| format!("after the grant is deleted: {e}"))
             })();
             reap.reap(c);
             res
