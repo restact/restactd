@@ -164,6 +164,78 @@ m0_run_anonymous_round() {
   section_done m0_run_anonymous_round
 }
 
+# restact_failure (ADR-0214): the verb's owner reads the runtime message and position, another principal
+# who may call the verb does not. Synchronous calls, then operation reads.
+M0_MARK="m0-runtime-marker"
+
+# start_failing_op BEARER -> OP, the name of a finished respond-async run of demo:bang.
+start_failing_op() {
+  local done_
+  OP=$(curl -s -X POST -H 'Prefer: respond-async' -H "authorization: Bearer $1" "$BASE/act/demo:bang" | jq -r '.name // ""')
+  [ -n "$OP" ] || return 1
+  for _ in $(seq 1 200); do
+    req GET "$BASE/$OP" "" "$1"
+    done_=$(printf '%s' "$BODY" | jq -r '.done // false' 2>/dev/null)
+    [ "$done_" = true ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+m0_failure_member_cells() {
+  local throws="function invoke() { throw new Error(\"$M0_MARK\"); }" other rcs
+  other=$(mint_sub mallory)
+  deploy_js "demo:fail" function "" "$WIZ_JWT" "$throws"
+  rcs=$RC
+  deploy_js "demo:bang" action "" "$WIZ_JWT" "$throws"
+  if [ "$rcs" = 201 ] && [ "$RC" = 201 ]; then ok "seed demo:fail and demo:bang as wiz (201)"; else bad "seed throwing verbs ($rcs, $RC): $BODY"; fi
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:fail"}}'
+  if printf '%s' "$BODY" | jq -e --arg m "$M0_MARK" '
+        .result.isError == true
+        and (.result.structuredContent.restact_failure | .message == "Error: \($m)" and .source.name == "demo:fail")
+        and (.result.content[0].text | test("demo:fail:1:[0-9]+: Error: " + $m))' >/dev/null 2>&1; then
+    ok "failed call as the owner: restact_failure forwarded, position and message in the text line"
+  else
+    bad "failed call as the owner ($BODY)"
+  fi
+  if start_failing_op "$WIZ_JWT"; then
+    mcp_req tools/call "$(jq -nc --arg n "$OP" '{name:"get_operation",arguments:{name:$n}}')"
+  else
+    BODY="no finished operation: $BODY"
+  fi
+  if printf '%s' "$BODY" | jq -e --arg m "$M0_MARK" '
+        .result.structuredContent.error.restact_failure.message == "Error: \($m)"
+        and (.result.content[0].text | contains($m))' >/dev/null 2>&1; then
+    ok "get_operation as the owner carries restact_failure"
+  else
+    bad "get_operation as the owner ($BODY)"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$other" RESTACT_MCP_FOREIGN_ACTIONS=allow
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:fail"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.restact_code == "script-error"' >/dev/null 2>&1 \
+      && ! printf '%s' "$BODY" | grep -qE "$M0_MARK|restact_failure"; then
+    ok "failed call as another principal: no restact_failure, no runtime text"
+  else
+    bad "failed call as another principal ($BODY)"
+  fi
+  if start_failing_op "$other"; then
+    mcp_req tools/call "$(jq -nc --arg n "$OP" '{name:"get_operation",arguments:{name:$n}}')"
+  else
+    BODY="no finished operation: $BODY"
+  fi
+  if printf '%s' "$BODY" | jq -e '.result.structuredContent.error.restact_code == "script-error"' >/dev/null 2>&1 \
+      && ! printf '%s' "$BODY" | grep -qE "$M0_MARK|restact_failure"; then
+    ok "get_operation as another principal: no restact_failure, no runtime text"
+  else
+    bad "get_operation as another principal ($BODY)"
+  fi
+  mcp_stop
+}
+
 m0_run_auth_round() {
   js_runner_or_fail || return 0
   say "M0 — authenticated host: owner execute succeeds, anonymous denied (401), bridge stays up"
@@ -239,8 +311,10 @@ m0_run_auth_round() {
   else
     bad "tools/list after denial ($BODY)"
   fi
-
   mcp_stop
+
+  m0_failure_member_cells
+
   stop_host
   section_done m0_run_auth_round
 }
@@ -1946,5 +2020,5 @@ run_gated_bridge_round
 
 force_stop_host
 MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
-MCP_EXPECT_ROWS=124
+MCP_EXPECT_ROWS=129
 summary

@@ -17,6 +17,7 @@ mod deploy_requires;
 mod deploy_schemas;
 mod deploy_target_limit;
 mod env_token_fallback;
+mod failure_member;
 mod grant_cmd;
 mod grant_exchange;
 mod json_usage_error;
