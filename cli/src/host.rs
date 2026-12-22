@@ -561,7 +561,7 @@ impl HostClient {
             params.push(("filter", filter.to_string()));
         }
         if let Some(mask) = read_mask {
-            params.push(("read_mask", mask.to_string()));
+            params.push(("readMask", mask.to_string()));
         }
         // `object-listing-prefix` (ADR-0028 amendment L10): the head, form-encoded.
         if let Some(prefix) = prefix {
