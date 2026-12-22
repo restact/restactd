@@ -5,7 +5,8 @@
 #   check-image-pins.sh --list [ROOT]
 #     Prints every unique digest-pinned ref the pins check sees under ROOT, one per line, as
 #         <name:tag@sha256:digest> <file:line>
-#     (single space), the file:line being the first place the ref occurs. Exit 0.
+#     (single space), the file:line being the first place the ref occurs. Exit 0; 1 when a file cannot be parsed,
+#     naming it on stderr, with the refs of the rest still printed.
 #   check-image-pins-resolve.sh [ROOT]
 #     Asks each listed ref's registry whether its digest is still served and prints one line per ref:
 #         OK <ref>
@@ -168,6 +169,18 @@ mk
 printf 'FROM rust:1-bookworm AS b\n' > "$D/Dockerfile"
 OUT="$("$pins" --list "$D" 2>/dev/null)"
 [ -z "$OUT" ] && ok "--list: an unpinned ref is not listed" || bad "--list: listed an unpinned ref: $OUT"
+
+# A file the scan cannot parse may hold refs: --list says so and fails, and the check fails with it.
+mk
+printf 'FROM rust:1.99.1-bookworm@%s AS b\n' "$DA" > "$D/Dockerfile"
+printf 'services:\n  s:\n    image: [\n' > "$D/docker-compose.yml"
+OUT="$("$pins" --list "$D" 2>"$tmp/err")"; RC=$?
+[ "$RC" -eq 1 ] && ok "--list, an unparseable file: exit 1" || bad "--list, unparseable file: wanted exit 1, got $RC: $OUT"
+grep -qF 'docker-compose.yml' "$tmp/err" && ok "--list, an unparseable file: named on stderr" || bad "--list, unparseable file: not named: $(cat "$tmp/err")"
+has "rust:1.99.1-bookworm@$DA Dockerfile:1" && [ "$(printf '%s\n' "$OUT" | grep -c .)" -eq 1 ] && ok "--list, an unparseable file: stdout keeps the refs it read" || bad "--list, unparseable file: stdout: $OUT"
+fxline "registry-1.docker.io/library/rust@$DA" 200
+run "$D"
+[ "$RC" -eq 1 ] && grep -qF 'docker-compose.yml' "$tmp/err" && ok "an unparseable file fails the resolve check" || bad "unparseable file: resolve check: wanted exit 1 naming it, got $RC: $OUT $(cat "$tmp/err")"
 
 # A tree with no pinned ref is red: a scan that finds nothing is not a pass.
 mk

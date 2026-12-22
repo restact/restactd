@@ -249,8 +249,7 @@ else bad "helper invocation: wanted both -E and -P before check_actions_pinned.p
 # scripts/ci/requirements.txt is a hashed lock: every requirement pinned == with --hash=sha256:, and the
 # transitive dependencies of pyyaml and jsonschema present, so `pip install --require-hashes` accepts it.
 lock_check() { # file -> prints problems, exit 1 when any
-  local f="$1"; shift
-  python3 -I - "$f" "$@" <<'PYEOF'
+  python3 -I - "$1" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 # fold backslash continuations, drop comments and blanks
@@ -273,7 +272,7 @@ for l in logical:
         problems.append(f"not pinned == with --hash=sha256:<64 hex>: {l[:80]}")
         continue
     reqs[m.group(1).lower().replace("_", "-")] = m.group(2)
-for need in (sys.argv[2:] or ["pyyaml", "jsonschema", "attrs", "referencing", "rpds-py", "jsonschema-specifications"]):
+for need in ("pyyaml", "jsonschema", "attrs", "referencing", "rpds-py", "jsonschema-specifications"):
     if need not in reqs:
         problems.append(f"missing requirement: {need}")
 print("\n".join(problems))

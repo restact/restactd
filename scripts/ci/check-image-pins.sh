@@ -16,7 +16,8 @@
 #     In a Dockerfile a ref that is empty or still holds `$` after expansion (`${X#p}`) is a finding.
 #   docker-compose*.yml, compose*.yml, .github/workflows/*.y(a)ml, composite action.y(a)ml files (any depth): the
 #     PARSED YAML (not lines), so a value on the next line, an anchor and a quoted key are read correctly:
-#     `image:`, a scalar `container:`, and `uses: docker://`. A file that does not parse is an error.
+#     `image:` and `container:` (a scalar, or each item of a list) and `uses: docker://`. A file that does not
+#     parse is an error.
 #   workflows, composite actions (any depth, and every local `uses: ./x` target), scripts/**/*.sh,
 #     plugins/**/*.sh and any Makefile: the image argument of `docker [global options] [container|image]
 #     run|create|pull` (value-taking options skipped), `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit
@@ -52,7 +53,8 @@
 # Usage: check-image-pins.sh [--fix | --list] [ROOT] (any order). Exit 1 with `file:line: <ref>` per violation; exit 2 on an
 # unknown option.
 # --list prints every unique pinned ref the scan sees as `name:tag@sha256:<digest> file:line` (the first place it occurs,
-# in path order) and runs no rule; check-image-pins-resolve.sh asks each ref's registry whether it is still served.
+# in path order) and runs no rule; check-image-pins-resolve.sh asks each ref's registry whether it is still served. A
+# file that cannot be parsed is named on stderr with exit 1, the other files' refs still printed.
 # --fix (`make sync-image-pins`) first rewrites every copy that is not a tracked pin to the tracked ref of the same
 # image: the one with its tag if it has a tracked tag (a new digest), else the image's only tracked ref (a Dependabot
 # bump of tag and digest). A copy with no such ref (an untracked image, or a tag matching none of several tracked
@@ -108,9 +110,15 @@ GLOBAL_OPTS = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level
 # BuildKit sets these in every Dockerfile's global scope; an ARG of the same name cannot override them.
 AUTO_ARGS = ("BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT", "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT")
 bad = []
+unparsed = []  # the findings that mean refs may be missing from `refs`
 digests = {}  # name:tag -> {digest: first "file:line"}
 DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^{}]*)\}")
 DOCKER_HUB = re.compile(r"^(?:(?:index\.|registry-1\.)?docker\.io/)?(?:library/)?")
+
+def unread(msg):
+    """A file whose refs cannot all be read: a finding, and --list fails on it."""
+    bad.append(msg)
+    unparsed.append(msg)
 
 def check(rel, n, ref, strict=False):
     """strict (a Dockerfile ref, fully expanded): an empty ref or a leftover `$` is a finding, not an exemption."""
@@ -271,7 +279,7 @@ def compose(rel, text):
         docs = list(yaml.compose_all(text))
     except yaml.YAMLError as e:
         mk = getattr(e, "problem_mark", None)
-        bad.append(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
+        unread(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
         return
     accounted, seen = set(), set()
     folded = compose_folded[rel] = []
@@ -285,7 +293,13 @@ def compose(rel, text):
             for k, v in node.value:
                 if isinstance(k, yaml.ScalarNode):
                     if k.value in ("image", "container"):
-                        accounted.update((k.start_mark.line + 1, v.start_mark.line + 1))
+                        items = v.value if isinstance(v, yaml.SequenceNode) else []  # a list: a matrix axis
+                        for x in items:
+                            if isinstance(x, yaml.ScalarNode) and not marked(x):
+                                check(rel, x.start_mark.line + 1, x.value)
+                        # A list holding anything but scalars is not all checked: the line scan below reads it.
+                        if all(isinstance(x, yaml.ScalarNode) for x in items):
+                            accounted.update((k.start_mark.line + 1, v.start_mark.line + 1))
                     if k.value == "uses" and isinstance(v, yaml.ScalarNode) and v.value.startswith("./"):
                         local_uses.append(v.value)
                     if isinstance(v, yaml.ScalarNode) and not marked(k, v):
@@ -440,7 +454,7 @@ def guarded(rel, text):
     try:
         scan(rel, text)
     except (RecursionError, MemoryError):
-        bad.append(f"{rel}: refused (nesting or size beyond what the guard will parse)")
+        unread(f"{rel}: refused (nesting or size beyond what the guard will parse)")
 
 for d, dirs, files in os.walk(root):
     dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
@@ -481,7 +495,7 @@ while queue:
                 for val, off in compose_folded.get(rel, []):
                     shellish(rel, val, off)
             except (RecursionError, MemoryError):
-                bad.append(f"{rel}: refused (nesting or size beyond what the guard will parse)")
+                unread(f"{rel}: refused (nesting or size beyond what the guard will parse)")
             queue.extend(local_uses[before:])
 
 if LIST:
@@ -491,7 +505,9 @@ if LIST:
             first[ref] = (rel, n)
     for ref, (rel, n) in sorted(first.items()):
         print(f"{ref} {rel}:{n}")
-    sys.exit(0)
+    for msg in unparsed:
+        print(msg, file=sys.stderr)
+    sys.exit(1 if unparsed else 0)
 
 for nametag, ds in sorted(digests.items()):
     if len(ds) > 1:

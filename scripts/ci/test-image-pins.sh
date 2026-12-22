@@ -577,6 +577,22 @@ grep -qF 'v0.34.1' "$D/scripts/s.sh" && ok "fix: two tracked digests for one tag
 mk; trk "$D"; printf 'X=moby/buildkit:v0.34.1@%s # image-pin: local\nY=moby/buildkit:v0.34.1@%s\n' "$DG" "$DG" > "$D/scripts/s.sh"; "$guard" "$D" --fix >/dev/null 2>&1
 [ "$(grep -c 'v0.34.1' "$D/scripts/s.sh")" = 1 ] && ok "fix: --fix after ROOT works, and an image-pin: local line is left alone" || bad "fix: $(tr '\n' '|' < "$D/scripts/s.sh")"
 
+# A list of images (a matrix axis) is checked item by item; a value the parsed walk cannot check is left to the
+# line scan.
+mx_() { # want label needle text-under-matrix
+  wf_ "$1" "$2" "$3" "$(printf 'jobs:\n  j:\n    strategy:\n      matrix:\n%s' "$4")"; }
+mx_ fail "image: flow list"                      "postgres:15" '        image: [postgres:16, postgres:15]'
+mx_ fail "image: flow list of quoted items"      "alpine:3"    "        image: [\"redis:7\", 'alpine:3']"
+mx_ fail "image: multi-line flow list"           "ci.yml:7: busybox:1" "$(printf '        image: [\n          postgres:16@%s,\n          busybox:1\n        ]' "$DG")"
+mx_ fail "container: flow list"                  "node:20"     '        container: [node:20]'
+mx_ fail "image: block list"                     "ci.yml:6: postgres:16" "$(printf '        image:\n          - postgres:16')"
+mx_ fail "image: list, only the second item unpinned" "ci.yml:5: busybox:1" "        image: [postgres:16@$DG, busybox:1]"
+mx_ pass "image: fully pinned flow list"         ""            "        image: [postgres:16@$DG, redis:7@$DG]"
+mx_ pass "image: fully pinned multi-line list"   ""            "$(printf '        image: [\n          postgres:16@%s\n        ]' "$DG")"
+mx_ pass "image: list item with the local mark"  ""            "$(printf '        image:\n          - restactd:ci # image-pin: local\n          - postgres:16@%s' "$DG")"
+mx_ fail "image: a list inside the list"         "ci.yml:5:"   '        image: [[postgres:16]]'
+mx_ fail "image: a mapping inside the list"      "ci.yml:5:"   '        image: [{name: postgres:16}]'
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \
