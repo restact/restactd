@@ -23,6 +23,7 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 HTTP=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm  # the HTTP-verb fixture (verb-http-handler)
+HTTP_QUERY=examples/http-probe-query/target/wasm32-wasip1/release/http_probe_query.wasm  # the HTTP-verb fixture that also reads query parameters (verb-http-query)
 OBJPROBE=examples/obj-probe-wscope-sdk/target/wasm32-wasip2/release/obj_probe_wscope_sdk.wasm  # the write-scope checks' stranger's action (invocation-write-scope)
 OBJPROBE_EVENT=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm  # the publish check's probe (imports event)
 BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
@@ -95,6 +96,7 @@ build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component word-count || { echo "word-count build failed"; exit 2; }
 build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
 build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
+build_guest component http-probe-query || { echo "http-probe-query build failed"; exit 2; }
 build_guest sdk obj-probe-wscope-sdk || { echo "obj-probe-wscope-sdk build failed"; exit 2; }
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 build_guest sdk bytes-sdk || { echo "bytes-sdk build failed"; exit 2; }
@@ -137,7 +139,7 @@ export RESTACT_CORS_ALLOW_ORIGIN="$CORS_ORIGIN"
 # takes, plus any arguments (e.g. `--profile core`).
 conf() {
   RESTACT_CONFORMANCE_CORS_ORIGIN="$CORS_ORIGIN" RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
-    RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
+    RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_HTTP_QUERY="$HTTP_QUERY" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
     RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,verb-owned-by-caller,object-data-read,invocation-write-scope,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance,identity-subject-kind,object-set-subject'),$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -n "${HV_REQ-$HV_DEFAULT}" ] && echo mcp-delegated-tokens),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
@@ -219,6 +221,13 @@ run_against() {
     # restactd refuses a repeated single-value field; the check also accepts a combined read, so only this pins the host's 400.
     if [ -n "$FIX_COUNTER" ] && http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
+    fi
+    # Both ride along with verb-http-handler. OPT/HTTPV-API-ROOT deploys a JS verb, so they are asserted only
+    # with the JS runner (FIX_COUNTER is empty without it).
+    if [ -n "$FIX_COUNTER" ] && http_verbs_on; then
+      for id in OPT/HTTPV-LOCATION-RELATIVE OPT/HTTPV-API-ROOT; do
+        grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label): $id must PASS (a SKIP means verb-relative-location / request-api-root is not advertised, or the JS tier is down)"; RC=1; }
+      done
     fi
     # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
     # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
@@ -336,13 +345,15 @@ strict_leg() {
     env $MCP_ON RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator \
     RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} \
     ${atomic:+RESTACT_CONSISTENCY=atomic-invocation} ./target/debug/restactd
-  for run in core http-verbs read-tier coupled-authz; do
+  for run in core http-verbs read-tier coupled-authz object-delete; do
     out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-strictout.XXXXXX")"
     case "$run" in
       core) conf --profile core >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       http-verbs) RESTACT_CONFORMANCE_ONLY=OPT/HTTPV conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       read-tier) RESTACT_CONFORMANCE_ONLY='OBJ/READ-TIER-GET' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
       coupled-authz) RESTACT_CONFORMANCE_ONLY='AUTHZ/HOOK-CODE-OWNER-ONLY,AUTHZ/DELEG-ROLLBACK-RESTAMP' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
+      # A strict host advertises object-delete, so its OPT/OBJDELETE-* checks must PASS, not skip.
+      object-delete) RESTACT_CONFORMANCE_ONLY='OPT/OBJDELETE,OPT/OBJREMOVEBYTES' conf >"$out" 2>&1 || echo "FAIL ($label strict $run): the run failed" ;;
     esac
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     grep -E '^ +FAIL ' "$out"
@@ -352,6 +363,10 @@ strict_leg() {
       core) [ -z "$atomic" ] || grep -qE '^ +PASS CONS/ATOMIC-DISCARD ' "$out" || { echo "FAIL ($label strict $run): CONS/ATOMIC-DISCARD must PASS"; RC=1; } ;;
       http-verbs) grep -qE '^ +PASS OPT/HTTPV-' "$out" || { echo "FAIL ($label strict $run): no OPT/HTTPV-* check passed (all skipped proves nothing)"; RC=1; } ;;
       read-tier) grep -qE '^ +PASS OBJ/READ-TIER-GET ' "$out" || { echo "FAIL ($label strict $run): OBJ/READ-TIER-GET must PASS"; RC=1; } ;;
+      object-delete)
+        for id in OPT/OBJDELETE-01 OPT/OBJDELETE-READ OPT/OBJDELETE-STRICT OPT/OBJDELETE-PATTERN OPT/OBJDELETE-AUTHORITY OPT/OBJDELETE-NOTFOUND OPT/OBJDELETE-FUNCTION OPT/OBJREMOVEBYTES-01; do
+          grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (object-delete and object-binary-write are advertised)"; RC=1; }
+        done ;;
       coupled-authz)
         for id in AUTHZ/HOOK-CODE-OWNER-ONLY AUTHZ/DELEG-ROLLBACK-RESTAMP; do
           grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label strict $run): $id must PASS (a SKIP means its coupled variant did not run)"; RC=1; }

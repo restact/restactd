@@ -226,5 +226,12 @@ The bound `get` and `get-at` answer from the object as the call's own earlier wr
   call treats the object as existing. The owner may be another principal, who created the object in the meantime.
 - Unchanged: a buffered `set` of the bound object is not seen by a `get-at` of one of its children that
   inherits the name. The walk takes it from the stored record.
+
+A delete differs from a held `set`: a frame's `get` and `get-at` take no inherited value from an object that frame
+deleted, the bound object with a held `delete()` included, and a `delete-at` forgets remembered inherited values as a
+write does. An object created again at a path that `delete-at` removed counts as a holder. The `set-at-if` compare
+still reads committed state, so after a held `delete()` it compares a child against the deleted holder's value.
+(Paragraph approved by Nathan Byrd, 2026-12-22.)
+
 - A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
   read: one the running verb declares is loaded before it runs. `get-at` sees the stored one.

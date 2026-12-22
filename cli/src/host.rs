@@ -507,6 +507,7 @@ impl HostClient {
         route: &str,
         kind: VerbKind,
         input: Option<&Value>,
+        query: &[(String, String)],
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = self.verb_url(route, None)?;
@@ -514,6 +515,10 @@ impl HostClient {
             VerbKind::Function => self.client.get(&url),
             VerbKind::Action => self.client.post(&url),
         };
+        if !query.is_empty() {
+            // Each pair is its own parameter, so a repeated name stays repeated.
+            request = request.query(query);
+        }
         if let Some(body) = input {
             request = request.json(body);
         }
@@ -952,6 +957,8 @@ pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /act/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// Declared query parameters on an HTTP verb (ADR-0161, restactd#2206).
+pub const VERB_HTTP_QUERY: &str = "verb-http-query";
 /// `service.features` token: verbs may declare `inputSchema`/`outputSchema` (ADR-0137).
 pub const VERB_SCHEMAS: &str = "verb-schemas";
 /// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
@@ -1124,7 +1131,18 @@ impl HostCall<'_> {
     }
 
     pub async fn invoke(&self, route: &str, kind: VerbKind, input: Option<&Value>) -> anyhow::Result<Invocation> {
-        self.host.invoke(route, kind, input, &self.ctx()).await
+        self.host.invoke(route, kind, input, &[], &self.ctx()).await
+    }
+
+    /// `invoke` with query parameters (an HTTP verb's declared names, feature `verb-http-query`).
+    pub async fn invoke_with_query(
+        &self,
+        route: &str,
+        kind: VerbKind,
+        input: Option<&Value>,
+        query: &[(String, String)],
+    ) -> anyhow::Result<Invocation> {
+        self.host.invoke(route, kind, input, query, &self.ctx()).await
     }
 
     /// See [`RouteProbe`]: an unauthenticated `OPTIONS` on the route.

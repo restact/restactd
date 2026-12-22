@@ -107,13 +107,19 @@ impl Rig {
     }
 
     fn get_at(&self, path: &str, buffered: &ForeignBufs) -> Result<Option<serde_json::Value>, InvokeError> {
-        self.exec.ctx.object_get_at_checked(path, "p", &bob(), buffered)
+        self.exec.ctx.object_get_at_checked(path, "p", &bob(), Held { foreign: buffered, deleted_bound: None })
     }
 
     /// The bound `get` of `p`, which the invoking verb does not declare.
     fn bound_get(&self, path: &str, buffered: &ForeignBufs) -> Result<Option<serde_json::Value>, InvokeError> {
         let attrs = self.exec.ctx.store.get_attrs(path).expect("the bound record");
-        let found = self.exec.ctx.inherit_candidate(path, &attrs, &bob(), "p", buffered)?;
+        let found = self.exec.ctx.inherit_candidate(
+            path,
+            &attrs,
+            &bob(),
+            "p",
+            Held { foreign: buffered, deleted_bound: None },
+        )?;
         Ok(found.expect("p is an inheritable declaration").map(|(_, v)| v))
     }
 
@@ -357,6 +363,7 @@ fn a_buffered_ancestor_is_judged_on_its_buffer(store: &dyn Fn() -> Arc<dyn Store
                     wrote: buffer.iter().map(|(k, _)| k.to_string()).collect(),
                     pending_create: false,
                     ancestry_admitted: false,
+                    deleted: false,
                 },
             )]);
             let before = r.fs.get_attrs_log().len();
