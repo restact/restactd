@@ -195,7 +195,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   that the caller could read on that ancestor directly, else the declared default. This applies
   only to an object that exists, meaning one holding stored data of its own: on an absent object
   `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
-  own `set` on the object in the same invocation, the object counts as existing.
+  own `set` on the object in the same invocation, the object counts as existing. `get` sees the call's
+  own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
+  still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
+  value, which replaces an earlier `set` or `remove` of that name by this call.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).
@@ -208,11 +211,14 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
   does and under the same read gate, and every other name is a fresh read of the stored object, so a
   `set-at-if` retry loop on `path()` sees what other writers committed. A name the call wrote keeps
-  reading the buffered value, so such a loop converges only for names the call has not written. The
+  reading the buffered value until a `set-at-if` of it succeeds, so such a loop converges only for names
+  the call has not written. The
   exception: while the call is creating the object and the store does not hold it yet, an inherited member
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
   stored object, except that under `atomic-invocation` and in an HTTP verb it reads back the writes this
-  call still holds for it. A property that is absent or not readable
+  call still holds for it. An inherited value reflects the call's writes to the ancestor that holds it,
+  except that a child of the bound object does not see the bound object's own `set` while it is still
+  held. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
