@@ -13,6 +13,8 @@ summary: >-
 **Relates to:** ADR-0030, ADR-0085, ADR-0118, ADR-0143, ADR-0159. Adds the error code `governing-anchor` (`409`) to
 the Objects draft; no `wit/` change.
 
+Amended by [ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md): a write that makes an object newly governed holds the anchor, so it and the anchor's delete run one after the other.
+
 ## Context
 
 A marked anchor (`$policy` with `inherit: true`, ADR-0062) supplies the whole effective policy of every descendant
