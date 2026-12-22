@@ -262,7 +262,11 @@ pub(crate) mod anchor_delete_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]
+pub(crate) mod secret_seal_authz_tests;
+#[cfg(test)]
 pub(crate) mod secret_seal_registry_tests;
+#[cfg(test)]
+pub(crate) mod secret_seal_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_path_tests;
 // ADR-0149: a deploy under an accessor name carries the accessor-name notice.

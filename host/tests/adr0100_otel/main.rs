@@ -108,6 +108,8 @@ mod adr0100_logbridge_credential_leak;
 #[cfg(feature = "otel")]
 mod adr0100_otlp_tls;
 #[cfg(feature = "otel")]
+mod adr0100_seal_export;
+#[cfg(feature = "otel")]
 mod adr0799_otel_http_no_global_tls_provider;
 #[cfg(feature = "otel")]
 mod adr0799_otel_https_no_global_tls_provider;

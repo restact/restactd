@@ -2662,3 +2662,54 @@ fn adr0100_b6_sec_log_hygiene_batch_18() {
         sec_identity_key_disclosing_boot_never_prints_the_key,
     );
 }
+
+/// Sends one `seal` request body and returns the status.
+fn raw_seal(host: &HostProc, body: &str) -> u16 {
+    status_of(
+        http()
+            .post(&format!("{}/act/ws/w1/secrets/stripe-key:seal", host.base))
+            .header("Content-Type", "application/json")
+            .header(ID_HEADER, "alice")
+            .send(body),
+    )
+}
+
+/// No accepted or refused `seal` puts the value in a log, at the most verbose level (ADR-0087).
+#[test]
+fn sec_seal_value_never_reaches_a_log() {
+    const PLANT: &str = "c7sealplant9x";
+    const CANARY: &str = "c7sealcanary4f27b3e6";
+    let secrets = private_tempdir::private_tempdir();
+    let url = format!("file:{}", secrets.path().join("secrets.json").display());
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", url.as_str()),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
+        ("RESTACT_LOG", "trace"),
+        ("RESTACT_ACCESS_LOG", "1"),
+        ("RESTACT_ACCESS_LOG_INVOCATIONS", "1"),
+    ]);
+    // The capture sees what a request carries, before its silence about the value means anything.
+    host.get_with(&format!("/act/ws/{PLANT}/secrets/x"), Some((ID_HEADER, "alice")));
+    let planted = host.stderr_when(|s| s.contains(PLANT));
+    assert!(planted.contains(PLANT), "the planted marker never reached stderr:\n{planted}");
+
+    let cells = [
+        ("accepted", format!(r#"{{"value":"{CANARY}"}}"#), 200),
+        ("refused on ifVersion", format!(r#"{{"value":"{CANARY}","ifVersion":"9"}}"#), 412),
+        ("malformed", format!(r#"{{"value":"{CANARY}""#), 400),
+        ("a member named as the value", format!(r#"{{"value":"v","{CANARY}":1}}"#), 400),
+    ];
+    for (what, body, want) in &cells {
+        assert_eq!(raw_seal(&host, body), *want, "{what}");
+    }
+    // A last marked request, so every earlier line has been written by the time it is read.
+    host.get_with(&format!("/act/ws/{PLANT}-end/secrets/x"), Some((ID_HEADER, "alice")));
+    let stderr = host.stderr_when(|s| s.contains(&format!("{PLANT}-end")));
+    assert!(stderr.contains(&format!("{PLANT}-end")), "the closing marker is missing");
+    let stdout = host.stdout_when(|_| true);
+    for (name, text) in [("stderr", &stderr), ("stdout", &stdout)] {
+        let hit: Vec<&str> = text.lines().filter(|l| l.contains(CANARY)).take(3).collect();
+        assert!(hit.is_empty(), "the value reached {name}: {hit:?}");
+    }
+}
