@@ -44,9 +44,9 @@ reown, and a creation with no marked anchor above it are as before. The rule cov
 
 **D2. Two passes.** The anchor is known only once the object has been read under its own lock, and locks are taken in one
 sorted acquisition. The write therefore runs under the object's lock first. On the data plane, and in a write a verb
-makes at the call (`set-at` on another object at the `conditional` level, or `set-at-if`), a write that passes every
-authorization, precondition and size check and turns out to be newly governed stops before the ancestor-creation and storage checks and before it has stored, stamped or published
-anything. A bound `object.set` commit asks earlier, right after the creation gate and before it decides which names it
+makes at the call (`set-at` or `set-bytes-at` on another object at the `conditional` level, or `set-at-if`), a write
+that passes every authorization, precondition and size check and turns out to be newly governed stops before the
+ancestor-creation and storage checks and before it has stored, stamped or published anything. A bound `object.set` commit asks earlier, right after the creation gate and before it decides which names it
 may write or checks the size, so a creation whose names would all be dropped can still take the second pass or be
 refused `409`. An atomic commit asks after it has checked the whole set, the ancestor-creation check included, and
 before it stores or publishes anything. The write then releases its locks, takes the object's lock and the anchor's
@@ -108,7 +108,7 @@ file on the filesystem store and nothing on the others.
   first: the creation answers `409` `conflict`, or, with governed creation on and no anchor left, that rule's own refusal
   (D3). A cleared `$policy` and an un-marked nested anchor are ordered the same way.
 - A creation below a marked anchor runs its checks twice. On PostgreSQL that is one more
-  acquisition and release of the locks and one more read of the object and its ancestors. An update pays none.
+  acquisition and release of the locks and one more read of the object and its ancestors. An ordinary update pays none.
 - In-process and with file locks, creations below one anchor take turns. The filesystem store already serialized most of
   a creation, but not the bytes of a binary value: binary creations below one anchor serialize on the filesystem store,
   so two large ones write one after the other. With the in-process coordinator, a verb bound to the anchor can also wait
