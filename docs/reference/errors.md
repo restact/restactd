@@ -1,6 +1,6 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with two extension members, `restact_code` and `restact_verb`. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
+restactd reports errors as RFC 9457 problem documents with the extension members `restact_code` and `restact_verb`. Some refusals add a member of their own. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
 
 ## Response shape
 
@@ -25,6 +25,7 @@ content-type: application/problem+json
 | `detail` | A human-readable explanation. Safe to show to a user; it never echoes secrets. |
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
+| `restact_bound_by` | Only on the `403` `delegation-bound` that refuses the actor of a live grant it has exchanged: up to 16 `{id, expires_at}` entries for the grants that bind the caller. See [What the actor's refusal names](../http-api.md#what-the-actors-refusal-names). |
 
 Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 

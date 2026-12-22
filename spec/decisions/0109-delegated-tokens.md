@@ -352,6 +352,13 @@ grants stay allowed. The rule binds any principal that has exchanged a live gran
 for another person also cannot create grants or mint sub-tokens of their own while that grant lives and they
 have exchanged it.
 
+*Amended 2026-12-21 (restactd#2231): this refusal names the grants that bind the caller, in the problem member
+`restact_bound_by`, because the grants API shows a caller only the grants it made. An entry is a grant's `id` and
+`expires_at` and no other field, and the caller presented each `id` when it exchanged. This host lists at most 16,
+latest `expires_at` first and then by `id`, from the same read that decides the refusal. No other
+`delegation-bound` refusal has the member. The sub-token mint's refusal is `no-store`. Wire text: the Delegation
+draft, §Delegated tokens.*
+
 **Why the exchange is the line (E1).** A principal is bound only while it is the actor of a live grant **it
 has exchanged**; being named binds no one. Otherwise any authenticated principal could name another as the
 actor of a grant and keep it alive by renewal, and the principal it named would lose those acts with no notice

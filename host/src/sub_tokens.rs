@@ -251,20 +251,19 @@ pub(crate) async fn mint_sub_token(
     }
     // ADR-0109 D7: the actor of a live grant it has EXCHANGED may not mint a
     // sub-token, even with its own bearer. The one predicate the grants API uses
-    // (`grants::is_bound_actor`); being named binds no one (E1).
+    // (`grants::binding_grants`); being named binds no one (E1).
     if let Some(who) = principal.subject.clone() {
         let st = state.clone();
         let bound = tokio::task::spawn_blocking(move || {
-            crate::grants::is_bound_actor(st.store.as_ref(), &who, crate::store::now_unix())
+            crate::grants::binding_grants(st.store.as_ref(), &who, crate::store::now_unix())
         })
         .await;
         match bound {
-            Ok(Ok(false)) => {}
-            Ok(Ok(true)) => {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "delegation-bound",
-                    "a principal that is the actor of a live grant it has exchanged may not mint sub-tokens".into(),
+            Ok(Ok(grants)) if grants.is_empty() => {}
+            Ok(Ok(grants)) => {
+                return crate::grants::bound_actor_refusal(
+                    "a principal that is the actor of a live grant it has exchanged may not mint sub-tokens",
+                    &grants,
                     ROUTE,
                 )
             }

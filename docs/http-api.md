@@ -347,7 +347,7 @@ GET /act                                  # -> {"objects":[{"path":"docs/archite
 GET /act?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
 GET /act?prefix=library/book/             # only objects whose path begins with "library/book/"
 GET /act?filter=kind=note                 # only objects whose readable `kind` property == "note" (a stored string matches byte-for-byte; a non-string matches when its canonical JSON equals the literal, so `filter=n=5` matches both "5" and 5)
-GET /act?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
+GET /act?readMask=title,kind              # add a "values" map of just these readable properties to each entry
 ```
 
 `nextPageToken` is an opaque, sealed token the server issued for this listing and caller. It is
@@ -367,7 +367,9 @@ page; a different prefix, or none, is the same `400`. Send `prefix` only when di
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
 index, and path order is byte order, the same as on the in-memory and file stores.
 
-The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
+`read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+
+The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filter` that is not
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
@@ -1187,6 +1189,24 @@ These routes are brief here; the guides carry the worked examples.
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token, and an action under a read-only grant is refused `403` `delegation-bound` once its route resolves. A path-scoped sub-token is refused. |
+
+### What the actor's refusal names
+
+A principal that is the actor of a live grant it has exchanged is refused `403` `delegation-bound` on
+`POST` and `PATCH` of the grants API and on `POST /act/tokens/sub`, even with its own bearer token.
+`GET` and `DELETE` still work. The grants API lists only the grants a caller made, so the refusal
+names the grants that bind the caller in `restact_bound_by`:
+
+```json
+{"type":"about:blank","title":"Forbidden","status":403,"restact_code":"delegation-bound","restact_verb":"","detail":"a principal that is the actor of a live grant it has exchanged may not create or renew grants","restact_bound_by":[{"id":"…","expires_at":1797552000}]}
+```
+
+Each entry holds a grant's `id` and its `expires_at` in unix seconds, and nothing else from the grant.
+The array has at most 16 entries, the latest `expires_at` first and then by `id`. An array of 16 may be
+incomplete, but its first entry still shows when the last of the binding grants expires. To stop being
+bound, ask each grant's subject to revoke it, or wait until it expires. The subject can revoke a grant
+sooner or renew it, so the time is not a promise. No other `delegation-bound` refusal has this member,
+and the response is `Cache-Control: no-store`.
 
 ### Registration bodies and the schedule firing input
 
