@@ -987,7 +987,7 @@ async fn n3_an_exchange_patch_rate_limit_cases() {
 /// revokes, all three succeed again. Kills: the sub-token mint missing the
 /// refusal (the grants POST/PATCH sites are pinned by
 /// `grants_tests::deleg_actor_of_a_live_grant_cannot_mint_or_renew`), the refusal binding a
-/// merely-named actor, and a second predicate that is not `is_bound_actor`.
+/// merely-named actor, and a second predicate that is not `binding_grants`.
 async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
     for b in backends() {
         let n = b.name;
@@ -1059,7 +1059,7 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
     }
 }
 
-/// The sub-token mint calls `grants::is_bound_actor`, and nothing else: a grant
+/// The sub-token mint calls `grants::binding_grants`, and nothing else: a grant
 /// that only has `last_used_at` (never `exchanged_at`) does not bind; one that is
 /// exchanged but expired, or carries stored `prefixes`, does not bind; one that
 /// is exchanged and live does. Kills: a predicate reading `last_used_at`, one
@@ -1204,7 +1204,7 @@ async fn bound_by_sub_token_mint_refusal_is_no_store() {
 }
 
 /// Every other `delegation-bound` refusal names no grant, even when the caller's subject is
-/// itself a bound actor. A guard: it passes while no refusal carries the member.
+/// itself a bound actor.
 async fn bound_by_is_absent_from_every_other_delegation_bound_refusal() {
     let _g = client_lock().await;
     for b in backends() {

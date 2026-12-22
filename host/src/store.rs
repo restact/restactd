@@ -2782,7 +2782,7 @@ impl GrantRecord {
 
     /// Does this grant bind its actor under D7? Only a LIVE grant the actor has
     /// EXCHANGED does (E1): being named binds no one. The single
-    /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
+    /// definition; [`crate::grants::binding_grants`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
     }

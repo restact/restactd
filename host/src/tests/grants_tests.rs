@@ -1427,7 +1427,7 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let now = now_unix();
         let named = rec(&alice, &bob);
         b.store.put_grant(&named).unwrap();
-        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(), "[{n}] named only");
+        assert!(crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(), "[{n}] named only");
         // Each layer is pinned on its own: the record predicate and the store lookup.
         assert!(!named.binds_its_actor(now), "[{n}] record predicate: live but unexchanged");
         assert!(
@@ -1439,16 +1439,16 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         x.exchanged_at = Some(now);
         b.store.put_grant(&x).unwrap();
         assert!(
-            !crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            !crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
             "[{n}] live and exchanged"
         );
         assert!(
-            crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap().is_empty(),
+            crate::grants::binding_grants(b.store.as_ref(), &bob, x.expires_at + 1).unwrap().is_empty(),
             "[{n}] expired releases"
         );
         b.store.delete_grant(&named.id).unwrap();
         assert!(
-            crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            crate::grants::binding_grants(b.store.as_ref(), &bob, now).unwrap().is_empty(),
             "[{n}] revoked releases"
         );
     }
@@ -1578,7 +1578,7 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
 /// The host's documented bound on `restact_bound_by` entries.
 const BOUND_BY_MAX: usize = 16;
 
-/// An exchanged, live grant of `subject` naming `actor`, expiring `ttl` seconds from now.
+/// An exchanged, live grant of `subject` naming `actor`, expiring at `expires_at`.
 fn put_bound(store: &Arc<dyn Store>, subject: &str, actor: &str, id: &str, expires_at: u64) {
     let mut g = rec(subject, actor);
     g.id = id.to_string();
@@ -1679,15 +1679,35 @@ async fn bound_by_holds_at_most_sixteen_latest_entries() {
         let tag = uniq("g");
         let base = now_unix() + 3600;
         let id = |i: usize| format!("{tag}-{i:02}");
-        // 00..14 expire latest first; 15 and 16 tie at the cut, so the id decides which one stays.
-        let expiry = |i: usize| base + 100 * (BOUND_BY_MAX - i.min(BOUND_BY_MAX - 1)) as u64;
+        // Expiry rises with id, against the stores' id order, so a cut made before the sort keeps the
+        // wrong ones. 00 and 01 tie at the cut, so the id decides which one stays.
+        let expiry = |i: usize| base + 100 * i.max(1) as u64;
         for i in (0..=BOUND_BY_MAX).rev() {
             put_bound(&b.store, &uniq("alice"), &bob, &id(i), expiry(i));
         }
         let list = bound_by(&st, &bt, "no-such-grant", &obj, n).await;
-        let want: Vec<Value> = (0..BOUND_BY_MAX).map(|i| entry(&id(i), expiry(i))).collect();
+        let want: Vec<Value> = (2..=BOUND_BY_MAX).rev().chain([0]).map(|i| entry(&id(i), expiry(i))).collect();
         assert_eq!(list, want, "[{n}] {} live grants", BOUND_BY_MAX + 1);
     }
+}
+
+/// Every store returns grants in id order, so the tie-break needs rows that are not.
+fn bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in() {
+    let expires_at = now_unix() + 3600;
+    let rows = ["c", "a", "d", "b"].map(|id| {
+        let mut g = rec("alice", "bob");
+        g.id = id.to_string();
+        g.expires_at = expires_at;
+        g
+    });
+    let got = serde_json::to_value(crate::grants::bound_by_entries(rows.to_vec())).expect("serialize");
+    let want: Vec<Value> = ["a", "b", "c", "d"].iter().map(|id| entry(id, expires_at)).collect();
+    assert_eq!(got, Value::Array(want));
+}
+
+#[test]
+fn bound_by_order_cases() {
+    crate::tests::test_support::run_cases!(bound_by_ties_are_broken_by_id_whatever_order_the_rows_come_in);
 }
 
 async fn bound_by_lists_only_the_callers_own_exchanged_live_grants() {

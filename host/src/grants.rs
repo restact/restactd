@@ -89,6 +89,8 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
 
 /// The most entries `restact_bound_by` holds.
 pub(crate) const BOUND_BY_MAX: usize = 16;
+// A refusal to a bound actor always names at least one grant.
+const _: () = assert!(BOUND_BY_MAX >= 1);
 
 /// One `restact_bound_by` entry. These two members are all a refusal may carry of a grant.
 #[derive(serde::Serialize)]
@@ -98,23 +100,26 @@ pub(crate) struct BoundBy {
 }
 
 /// The grants that bind `subject` by D7: the LIVE ones it has EXCHANGED as actor (ADR-0109
-/// E1), so empty means not bound. Latest expiry first, then id, so a list cut at
-/// [`BOUND_BY_MAX`] still shows when the caller is free at the earliest.
+/// E1), so empty means not bound.
 /// The one predicate of the grants `POST` / `PATCH` and sub-token mint refusals.
-pub(crate) fn is_bound_actor(
+pub(crate) fn binding_grants(
     store: &dyn crate::store::Store,
     subject: &str,
     now: u64,
 ) -> std::io::Result<Vec<BoundBy>> {
-    let mut bound: Vec<BoundBy> = store
-        .exchanged_grants_for_actor(subject)?
-        .into_iter()
-        .filter(|g| g.binds_its_actor(now))
-        .map(|g| BoundBy { id: g.id, expires_at: g.expires_at })
-        .collect();
-    bound.sort_by(|a, b| b.expires_at.cmp(&a.expires_at).then_with(|| a.id.cmp(&b.id)));
-    bound.truncate(BOUND_BY_MAX);
-    Ok(bound)
+    let mut bound = store.exchanged_grants_for_actor(subject)?;
+    bound.retain(|g| g.binds_its_actor(now));
+    Ok(bound_by_entries(bound))
+}
+
+/// Latest expiry first, then id, so a list cut at [`BOUND_BY_MAX`] still shows when the caller is
+/// free at the earliest. It does not rely on the store's order.
+pub(crate) fn bound_by_entries(grants: Vec<GrantRecord>) -> Vec<BoundBy> {
+    let mut entries: Vec<BoundBy> =
+        grants.into_iter().map(|g| BoundBy { id: g.id, expires_at: g.expires_at }).collect();
+    entries.sort_by(|a, b| b.expires_at.cmp(&a.expires_at).then_with(|| a.id.cmp(&b.id)));
+    entries.truncate(BOUND_BY_MAX);
+    entries
 }
 
 /// The D7 refusal to a bound actor, naming its grants in `restact_bound_by`. `no-store`: it holds grant ids.
@@ -329,7 +334,7 @@ async fn gate(
     if mutating {
         let st = state.clone();
         let who = subject.clone();
-        let bound = blocking(move || is_bound_actor(st.store.as_ref(), &who, now_unix())).await?;
+        let bound = blocking(move || binding_grants(st.store.as_ref(), &who, now_unix())).await?;
         if !bound.is_empty() {
             return Err(bound_actor_refusal(
                 "a principal that is the actor of a live grant it has exchanged may not create or renew grants",
