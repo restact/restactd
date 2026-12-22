@@ -56,10 +56,18 @@ curl -sS -X POST "$BASE/mcp" \
 
 | Tool | What it does |
 |---|---|
-| `list_verbs` | Lists the same verbs as the caller's discovery document, including each route and its descriptor. |
-| `invoke_verb` | Calls a concrete route with an optional `input` object. Functions run as `GET`, actions as `POST`. Only this tool accepts the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope) on the request. Any other message carrying it gets `400`. |
+| `list_verbs` | Lists the same verbs as the caller's discovery document, including each route and its descriptor. A `seal` verb on the [secrets mount](../configuration.md#mediated-egress) is left out. |
+| `call_function` | Calls a function by its concrete route with an optional `input` object, as `GET` would. |
+| `call_action` | Calls an action the same way, as `POST` would. An action can change data. |
+| `get_operation` | Reads an [asynchronous operation](../http-api.md#async-operations) you started, by its `name`, exactly `operations/<id>` with no leading `/`. |
 | `list_objects` | Lists readable objects, like `GET /act`. End a `prefix` with `/`. Keep paging while there's a `nextPageToken`, even if a page is empty. |
 | `get_object` | Reads one object by `path`. |
+
+Every tool but `call_action` is marked read-only, so a client can ask you before it runs an action. A call of the
+wrong kind is refused and names the other tool. A call always returns the verb's final result; `get_operation` is
+for an operation you started over HTTP with `Prefer: respond-async`. Only `call_function` and `call_action` accept
+the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope). Any other message carrying it
+gets `400`.
 
 On this server, [create the library](../start/quickstart.md#create-the-library)
 and follow the quickstart through [changing the rule](../start/quickstart.md#change-the-rule-at-the-same-url).
@@ -69,7 +77,7 @@ Then call the updated function through the endpoint.
 curl -sS -X POST "$BASE/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"library:shortlist","input":{"maxPages":300}}}}'
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"library:shortlist","input":{"maxPages":300}}}}'
 ```
 
 Look for `["Dune Messiah"]` in the tool's text result. An HTTP client can connect
@@ -132,7 +140,7 @@ On a shared server, choose a [grant context](#limit-what-an-agent-can-change).
 | MCP tool or resource | What it does |
 |---|---|
 | Verb tools | Expose individual verbs from the caller's discovery document. Schemas come from the verb first, then OpenAPI when available. Signed webhooks require signed delivery and have no tool. |
-| `invoke_verb` | Call a verb by route, even if it was added after the client last fetched the tool list. |
+| `call_function`, `call_action` | Call a function or an action by route, even if it was added after the client last fetched the tool list. |
 | `deploy_verb`, `delete_verb` | Add, change or remove a verb. After a deployment the bridge sends `notifications/tools/list_changed` so the client can refresh its tools. |
 | `get_verb`, `verb_history`, `rollback_verb` | Inspect a verb and restore earlier code. |
 | `list_objects`, `get_object`, `put_object`, `delete_object` | List, read, write or delete objects. The bridge also exposes objects as MCP resources. |

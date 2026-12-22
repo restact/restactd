@@ -353,7 +353,7 @@ async fn vnd_wasm_tier_composition_and_forgery() {
 // ---- the /mcp facet (ADR-0093) -------------------------------------------------------------------
 
 async fn mcp_invoke(st: &Arc<AppState>, route: &str) -> Value {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": route}}});
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "call_action", "arguments": {"route": route}}});
     let req = Request::builder()
         .method("POST")
         .uri("/mcp")

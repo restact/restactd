@@ -14,7 +14,7 @@ POST /act/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=tr
 | `verify` | `github` \| `stripe` \| `slack` \| `standard-webhooks` \| `none` | the scheme the host checks before the verb runs; `none` clears it |
 | `verify_secret` | a reference under the host's secrets mount | the key; the reference's `verifiers` member must list this route and owner |
 
-Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`; on a host with mediated egress a script verb is granted it by default, so pass `llm=deny`, and its call tree cannot call `set-at-if`. The result's `http.verify` names the scheme and reference.
+Requires `http=true`, `kind=action`, a concrete route (no `{id}`), `exec=public`, `redirects` none, and a non-anonymous owner. The object must exist under strict binding. A redeploy that omits `verify` keeps it; `verify=none` clears it and, for a verb that runs as its owner, needs an explicit `runs_as`. Only the verb's owner may set, keep or clear it. A verify-gated verb cannot hold `llm`: never deploy one with `llm=allow`, and pass `llm=deny` when a redeploy turns a verb that holds `llm` into a receiver, since omitting the flag keeps the stored grant. Its call tree cannot call `set-at-if`. The result's `http.verify` names the scheme and reference.
 
 ## The secret reference
 

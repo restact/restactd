@@ -37,7 +37,7 @@ fn mcp_call(base: &str, bearer: Option<&str>, id: i64, route: &str) -> (u16, Str
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/call",
-        "params": {"name": "invoke_verb", "arguments": {"route": route, "input": "hi"}}
+        "params": {"name": "call_action", "arguments": {"route": route, "input": "hi"}}
     });
     let auth = bearer.map(|b| format!("Bearer {b}"));
     let mut h = vec![

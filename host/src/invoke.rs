@@ -1685,17 +1685,23 @@ async fn get_operation_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    read_operation(&state, &principal, &id)
+}
+
+/// The answer of `GET /operations/{id}` to an authenticated principal; the `/mcp` facet's
+/// `get_operation` reads through it too.
+pub(crate) fn read_operation(state: &AppState, principal: &crate::auth::Principal, id: &str) -> Response {
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
-    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(principal, id) {
         return resp;
     }
-    let not_found = || problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id);
-    if state.is_anonymous_under_auth(&principal) {
+    let not_found = || problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), id);
+    if state.is_anonymous_under_auth(principal) {
         return not_found();
     }
-    match state.shared.op_get(&id, principal.label()) {
-        Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
+    match state.shared.op_get(id, principal.label()) {
+        Some(op) => json_response(StatusCode::OK, operation_json(id, &op)),
         None => not_found(),
     }
 }

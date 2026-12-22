@@ -39,7 +39,7 @@ with *Foundation* saved as the last pick. Keep the same `BASE` and make sure
 
 If you've [connected an MCP client](#3-connect-an-mcp-client), try this prompt.
 
-> Use `invoke_verb` to call `library:shortlist` with input `{"maxPages":300}`.
+> Use `call_function` to call `library:shortlist` with input `{"maxPages":300}`.
 > Which books can we finish in 300 pages or fewer?
 
 You can also make the tool call yourself. These messages start an MCP session
@@ -49,7 +49,7 @@ over standard input and output, then ask the bridge to call the function.
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"book-club","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"library:shortlist","input":{"maxPages":300}}}}' |
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_function","arguments":{"route":"library:shortlist","input":{"maxPages":300}}}}' |
   restact --url "$BASE" mcp
 ```
 
@@ -102,7 +102,7 @@ printf '%s\n' \
 
 The bridge turns the route pattern into a tool name. The tool takes an extra
 argument, `__path`, to select the counter. The bridge also offers tools such as
-`invoke_verb`, `get_object` and, by default, `deploy_verb`.
+`call_function`, `call_action`, `get_object` and, by default, `deploy_verb`.
 
 ## 3. Connect an MCP client
 
@@ -150,7 +150,7 @@ restact --url "$BASE" get counters/a
 {"n":2}
 ```
 
-If the client cached an older tool list, it can call `invoke_verb` with
+If the client cached an older tool list, it can call `call_action` with
 `{"route":"counters/a:bump"}` instead. Each call increments the counter.
 
 ## 5. Let the agent deploy a verb
@@ -169,7 +169,7 @@ with these arguments.
 ```
 
 The bridge tells the client the tool list changed. Ask it to call
-`counters_-id-__reset` with `{"__path":"counters/a"}`, or `invoke_verb` with
+`counters_-id-__reset` with `{"__path":"counters/a"}`, or `call_action` with
 `{"route":"counters/a:reset"}`. Read the counter again to verify `{"n":0}`.
 
 On this open local server the calls are anonymous. With a bearer token the
