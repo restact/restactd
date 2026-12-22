@@ -65,7 +65,7 @@ The authorization checks need one token per subject, signed so the server accept
 | `RESTACT_TOKEN_CLIENT` | A subject that starts with `client:`, for the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | Alice's subject with `aud: ["restact-delegated"]`, validly signed and unexpired. `CORE/RESERVED-DELEG-AUD-01` expects a server that does not advertise `delegated-tokens` to refuse it with `401`; it skips on a server that advertises the feature, or when the variable is unset. |
 | `RESTACT_TOKEN_DELEG_REG`, `RESTACT_TOKEN_DELEG_DOOR` | Optional separate owner tokens for the two delegated registration checks. Without them those checks reuse the shared token and wait 61 seconds first, to stay under the grant routes' rate limit of 30 writes per subject per minute. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the secret-value check and the born-owner-only check (`OPT/SECRETS-BIRTH-POLICY`). |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | A path under the secrets mount, for the delegated secret-value check (`AUTHZ/DELEG-SECRET-VALUE`) and the `OPT/SECRETS-*` checks. The checks write fake secrets under names that start with it and delete them. |
 
 ## How checks are gated
 
@@ -127,7 +127,7 @@ Every check id maps to one document of the specification, except the few `restac
 | Delegation | Yes | Delegated tokens, client actors, grants, operator ownership recovery, path-scoped sub-tokens and the provenance facet. They need the per-subject tokens above, so they skip without them. |
 | HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
-| Connectors | Yes | `OPT/SECRETS-BIRTH-POLICY` checks that the secrets mount refuses a new reference with a policy broader than owner-only, with or without a value. |
+| Connectors | Yes | The secrets mount: the `seal` verb (`OPT/SECRETS-SEAL`, `-IFVERSION`, `-REFUSALS`, `-DISCOVERY`, `-OFF-MOUNT`, `-DEPLOY`), the refusal of `value` on a `PUT` (`OPT/SECRETS-PUT-VALUE`), and an owner-only policy on a new reference (`OPT/SECRETS-BIRTH-POLICY`). |
 | Presentation | Yes | The view role in discovery (a function whose `produces` is the UI type by type and subtype, a reserved name excluded) and the refusal of an action that declares the UI type. |
 | MCP | Yes | Four checks cover the server's `/mcp` facet. It rejects path-scoped sub-tokens. With `mcp-delegated-tokens`, it enforces read-only, write and revoked grants as over HTTP. Without it, the server refuses delegated tokens with `403 delegation-bound`. The `restact mcp` bridge has separate black-box tests. |
 
