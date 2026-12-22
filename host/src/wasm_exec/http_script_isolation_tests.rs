@@ -174,6 +174,8 @@ fn deploy_calling(
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
         http: http.then(|| HttpDecl {
+            request_query: Vec::new(),
+            request_query_any: false,
             request_headers: Vec::new(),
             produces: Vec::new(),
             redirects: Redirects::None,
