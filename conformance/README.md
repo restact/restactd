@@ -87,6 +87,13 @@ applies only to the table.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
+- **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
+  of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
+  `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
+  server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
+  without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
+  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
+  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture

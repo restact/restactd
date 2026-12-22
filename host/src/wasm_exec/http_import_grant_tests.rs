@@ -121,7 +121,7 @@ fn the_conformance_probe_imports_no_gated_op() {
 }
 
 /// The second fixture carries every op that needs a token of its own, so a host test that exercises
-/// `publish`, `set-at-if`, `remove` or `set-bytes-at` deploys it.
+/// `publish`, `set-at-if`, `remove`, `delete` or `set-bytes-at` deploys it.
 #[test]
 fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
     let got = plugin_imports(&gated_probe_bytes());
@@ -130,7 +130,23 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
         ("request", &["method", "header"]),
         ("response", &["set-status", "set-header", "set-content-type"]),
         ("event", &["publish"]),
-        ("object", &["set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
+        (
+            "object",
+            &[
+                "get",
+                "get-at",
+                "path",
+                "set",
+                "set-at",
+                "set-at-if",
+                "remove",
+                "remove-at",
+                "set-bytes-at",
+                "set-subject-at",
+                "delete",
+                "delete-at",
+            ],
+        ),
         ("compose", &["invoke"]),
     ]);
     assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");

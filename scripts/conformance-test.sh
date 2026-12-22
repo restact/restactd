@@ -232,6 +232,10 @@ run_against() {
     # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
     # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
     [ -z "$FIX_COUNTER" ] || grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # Needs a token: the host ignores an anonymous caller's Idempotency-Key.
+    if [ -n "$FIX_COUNTER" ] && [ -n "$ALICE" ] && ! grep -qE '^ +PASS OPT/IDEM-IN-FLIGHT ' "$out"; then
+      echo "FAIL ($label): OPT/IDEM-IN-FLIGHT must PASS (a SKIP means the check could not hold a run open or the key was ignored)"; RC=1
+    fi
     # A Python guest row skips when the server's subset refuses its script; on this host that would hide a regression.
     if [ -f "$PYRUNNER" ]; then
       local skipped; skipped="$(grep -E '^ +SKIP OPT/PYG-' "$out")"
@@ -406,7 +410,7 @@ webhook_leg() {
       OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-REGISTRATION AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
-  if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 5 ]; then echo "FAIL ($label webhook): all five OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
+  if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
   grep -E '^(fatal|error)' "$out" || true
   rm -f "$out"
   stop_host

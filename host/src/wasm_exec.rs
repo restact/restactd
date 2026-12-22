@@ -1900,7 +1900,8 @@ struct ObjData {
     /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
     /// the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: crate::store::Attrs,
-    /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
+    /// The instance attrs as stored: the snapshot plus this frame's own swaps (after one
+    /// that created the object, the row it committed), never a buffered write. The
     /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
     /// against this, as the commit and the data plane decide against stored state.
     stored_instance: crate::store::Attrs,
@@ -1914,7 +1915,8 @@ struct ObjData {
     blob_holds: HashMap<String, (String, u64, String)>,
     /// FOREIGN-path write buffers (ADR-0046, atomic-invocation mode only): a
     /// `set-at` to a non-bound path lands here — snapshot loaded on first touch,
-    /// overlaid with this invocation's writes (`get-at` reads through it) — and
+    /// overlaid with this invocation's writes (`get-at` and the inherited walk of
+    /// `get`/`get-at` read through it) — and
     /// commits with the rest of the write set at frame success. Empty (and the
     /// foreign `set-at` commits synchronously) under the default `conditional`
     /// level, keeping that path byte-identical.
@@ -1923,6 +1925,7 @@ struct ObjData {
     /// `$owner` is stamped only at commit, so until then the invocation's effective
     /// writer is the PENDING CREATOR and resolves as the object's ACL `owner` for
     /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
+    /// A bound swap stores the object, which ends this.
     pending_create: bool,
     /// The ancestor-creation guard's answer for the bound object's creation, decided at the
     /// first creating `set` of this invocation and reused by every later one: `None` = not
@@ -1931,6 +1934,7 @@ struct ObjData {
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
+    /// A write this frame makes to another object forgets them all (`forget_inherited`).
     inherited: BTreeMap<String, (String, serde_json::Value)>,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
@@ -1942,6 +1946,23 @@ struct ObjData {
     closed_paths: std::collections::BTreeSet<String>,
 }
 
+impl ObjData {
+    /// This frame's first swap on an object it loaded as absent. `row` is what the swap committed, whose
+    /// `$owner` may be another principal's; the writes still buffered lie over it.
+    fn adopt_created(&mut self, row: crate::store::Attrs) {
+        let mut view = row.clone();
+        for name in &self.wrote_instance {
+            match self.instance_attrs.get(name) {
+                Some(v) => view.insert(name.clone(), v.clone()),
+                None => view.remove(name),
+            };
+        }
+        self.instance_attrs = view;
+        self.stored_instance = row;
+        self.pending_create = false;
+    }
+}
+
 /// A written name still in the overlay (a binary value's reference keys count); a tombstone alone
 /// leaves nothing (ADR-0127 D5).
 fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
@@ -1949,6 +1970,10 @@ fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
 }
 
 impl ObjData {
+    fn held(&self) -> Held<'_> {
+        Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
+    }
+
     /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
     fn pending_created(&self) -> std::collections::BTreeSet<String> {
         let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
@@ -1979,6 +2004,24 @@ struct ForeignBuf {
     /// This frame deleted the object: it commits as a deletion in the write set, or as nothing when the frame
     /// was the object's pending creator.
     deleted: bool,
+}
+
+/// A frame's foreign write buffers by path; empty below atomic-invocation.
+type ForeignBufs = BTreeMap<String, ForeignBuf>;
+
+/// What a frame's held writes change for the ancestor walk of an inherited value. A held foreign delete is
+/// an emptied buffer; the held delete of the bound object is named apart, since the store still has its record.
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    foreign: &'a ForeignBufs,
+    deleted_bound: Option<&'a str>,
+}
+
+static NO_FOREIGN: ForeignBufs = ForeignBufs::new();
+
+impl Held<'static> {
+    /// Committed state only.
+    const NOTHING: Self = Held { foreign: &NO_FOREIGN, deleted_bound: None };
 }
 
 /// Max DISTINCT foreign paths one invocation may buffer writes to under
@@ -3636,7 +3679,7 @@ impl HostState {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)?
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
                     d.inherit_checked.insert(name.clone());
                     if let Some(hv) = found {
@@ -3764,20 +3807,21 @@ impl HostState {
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
-        // the same gates over the buffered view.
-        if self.atomic() {
-            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
-                return self.ctx.object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
-            }
+        // the same gates over the buffered view, as does an ancestor of the path.
+        let held = self.data.as_ref().map_or(Held::NOTHING, ObjData::held);
+        if let Some(buf) = held.foreign.get(&path) {
+            let (attrs, pending) = (&buf.attrs, buf.pending_create);
+            return self.ctx.object_get_at_in(&path, &name, &self.principal, attrs, pending, held);
         }
-        self.ctx.object_get_at_checked(&path, &name, &self.principal)
+        self.ctx.object_get_at_checked(&path, &name, &self.principal, held)
     }
 
-    /// `get-at` of the bound path: names this call wrote or removed come from its buffer, the rest from a fresh
-    /// store read, so a `set-at-if` loop on `path()` sees committed values (ADR-0080 amendment). Until the store
-    /// holds an object this call created, `get`'s existence rule decides the unwritten instance names (restact#539),
-    /// so an inherited member reads as `get` does and a swap on it cannot match before the object is stored. A
-    /// `shared` name is the definition's state, not the object's, so it is always a fresh read.
+    /// `get-at` of the bound path: names this call has a buffered write or removal of come from the buffer, the
+    /// rest (a swapped one included) from a fresh store read, so a `set-at-if` loop on `path()` sees committed
+    /// values (ADR-0080 amendment). Until the store holds an object this call created, `get`'s existence rule
+    /// decides the unwritten instance names (restact#539), so an inherited member reads as `get` does and a swap
+    /// on it cannot match before the object is stored. A `shared` name is the definition's state, not the
+    /// object's, so it is always a fresh read.
     fn get_at_bound(
         &mut self,
         path: &str,
@@ -3795,7 +3839,16 @@ impl HostState {
         {
             return self.get_value(name);
         }
-        self.ctx.object_get_at_checked(path, &name, &self.principal)
+        self.ctx.object_get_at_checked(path, &name, &self.principal, d.held())
+    }
+
+    /// Drop everything resolved for inherited members: a write this frame made to another object may have
+    /// changed which holder supplies a value, or who may read it (a `prop:` matcher names another member).
+    fn forget_inherited(&mut self) {
+        if let Some(d) = self.data.as_mut() {
+            d.inherited.clear();
+            d.inherit_checked.clear();
+        }
     }
 
     /// A host call that starts after the frame's wall takes no effect: it is refused before it touches the
@@ -3842,7 +3895,9 @@ impl HostState {
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
         if self.atomic() {
-            return self.buffer_foreign_set(path, name, value, check_only);
+            self.buffer_foreign_set(path, name, value, check_only)?;
+            self.forget_inherited();
+            return Ok(());
         }
         // Default (`conditional`) level: the foreign write runs as the caller and
         // commits synchronously, gated exactly as a data-plane PUT by that caller
@@ -3856,7 +3911,9 @@ impl HostState {
             .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
-            .map_err(object_write_error_to_ie)
+            .map_err(object_write_error_to_ie)?;
+        self.forget_inherited();
+        Ok(())
     }
 
     fn set_at_if_value(
@@ -3920,7 +3977,26 @@ impl HostState {
         if self.path_closed(&path) {
             return Err(write_after_delete_refusal());
         }
-        self.ctx.object_set_at_if(&path, &name, value, expected, &self.principal).map_err(object_write_error_to_ie)
+        let row = self
+            .ctx
+            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal)
+            .map_err(object_write_error_to_ie)?;
+        // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
+        // takes it; an earlier buffered write of the name must not be shown or committed over it.
+        match self.data.as_mut().filter(|d| d.object_path == path) {
+            Some(d) => {
+                d.wrote_instance.remove(&name);
+                match row.filter(|_| d.pending_create) {
+                    Some(row) => d.adopt_created(row),
+                    None => {
+                        d.stored_instance.insert(name.clone(), value.clone());
+                        d.instance_attrs.insert(name, value);
+                    }
+                }
+            }
+            None => self.forget_inherited(),
+        }
+        Ok(())
     }
 }
 
@@ -4656,15 +4732,10 @@ impl HostState {
             self.call_stack.committed_blob_removed(&path);
         }
         if let Some(d) = self.data.as_mut() {
-            // A deleted holder no longer gives the bound object its inherited values: resolve them afresh.
-            let gone: Vec<String> =
-                d.inherited.iter().filter(|(_, (holder, _))| holder == &path).map(|(n, _)| n.clone()).collect();
-            for name in gone {
-                d.inherited.remove(&name);
-                d.inherit_checked.remove(&name);
-            }
             d.closed_paths.insert(path);
         }
+        // A deleted holder no longer gives the bound object its inherited values: resolve them afresh.
+        self.forget_inherited();
         Ok(())
     }
 }
@@ -5067,15 +5138,12 @@ impl rest_act::plugin::object::Host for HostState {
                 return Err(removal_after_delete_refusal());
             }
             if self.atomic() {
-                return self.buffer_foreign_remove(path, name);
+                self.buffer_foreign_remove(path, name)?;
+            } else {
+                self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
             }
-            self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
-            // The removal may have exposed an ancestor's value to an `inherit` property of the
-            // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
-            if let Some(d) = self.data.as_mut() {
-                d.inherited.remove(&name);
-                d.inherit_checked.remove(&name);
-            }
+            // The removal may have exposed a farther holder's value, or the default.
+            self.forget_inherited();
             Ok(())
         })())
     }
@@ -5682,9 +5750,10 @@ impl HostState {
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
 /// Codes whose status the host decides from machinery a native verb does not run: the quota
-/// ledger and the request deadline, and `object-binding`, which only a delete's shared body mints. A native
-/// that returns one is judged as a forgery unless that machinery raised it in the tree (ADR-0147, ADR-0052).
-const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout", "object-binding"];
+/// ledger, the request deadline, the claim store, and `object-binding`, which only a delete's shared body
+/// mints. A native that returns one is judged as a forgery unless that machinery raised it in the tree
+/// (ADR-0147, ADR-0052).
+const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout", "object-binding", "request-in-flight"];
 
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
@@ -7457,8 +7526,8 @@ fn invoke_native(
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }
-        // A native verb is host code: what it refuses with is the host's word, except the codes the
-        // quota and deadline machinery decides; those reach the record only when it raised them.
+        // A native verb is host code: what it refuses with is the host's word, except the codes in
+        // `HOST_TRACKED_CODES`; those reach the record only when the host's own machinery raised them.
         if let Err(g) = &result {
             if !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
                 delegation_refusal.lock_safe().record(&g.code, &g.message);
@@ -9636,6 +9705,9 @@ mod http_response_tests;
 
 #[cfg(test)]
 pub(crate) mod http_commit_tests;
+
+#[cfg(test)]
+mod read_your_writes_tests;
 
 #[cfg(test)]
 mod http_probe;

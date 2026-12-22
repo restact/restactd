@@ -1799,14 +1799,16 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
 /// parsing is a superset of the strict-script syntax the runner uses at invoke,
 /// so this never rejects a valid verb (it only tolerates `import`/`export`, which
-/// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
-/// the host maps to 422.
+/// then fail at invoke). Returns an empty payload on success, a `syntax-error`, or `memory-limit`
+/// when the parse overflowed the stack; the host maps both to 422.
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
     let (rt, _, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
         Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
+        // The engine's flag decides, never the text: a source too deep for the parser has no position to report.
+        Err(_) if stack_overflowed(&ctx) => Err(stack_limit()),
         Err(e) => Err(err("syntax-error", e.to_string())),
     })
 }

@@ -254,6 +254,10 @@ own cap is tested before the host's, and an identity already present answers bef
 - **Claim capacity:** `SharedState::claim_capacity()` sizes the node's claim limiter, which bounds the blocking hops that claim
   and release idempotency keys and replay identities, and that start an asynchronous operation. Mem and Fs take the trait default (16); PostgreSQL returns its query pool's
   size (`RESTACT_PG_POOL_SIZE`), since a claim hop holds one query connection.
+- **Idempotency claims on PostgreSQL** have no lease. A pending row older than `idem_live_secs` (the webhook lease, the
+  request timeout and a margin) reads as an unknown outcome, and the prune removes a pending row only past both that
+  bound and the retention. A claim the store cannot answer for is `IdemOutcome::Unavailable` (`503`, nothing runs),
+  never `InProgress`.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.
 

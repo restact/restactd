@@ -371,12 +371,27 @@ mod no_guest_code {
         let e = fail(run_with_tick_cap(b"function invoke(i){ while(true){} }", b"", 1), "spin");
         assert_eq!(e.code, "cpu-budget");
 
-        // Deeply nested parser input is a syntax-error with engine text, not a trap.
-        // A deploy-time compile of a source nested deep enough to overflow the parser answers a `syntax-error`
-        // carrying the engine's text ("Error: Maximum call stack size exceeded"), not a trap.
-        let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
-        let e = fail(validate(src.as_bytes()), "deeply nested source");
-        assert_eq!(e.code, "syntax-error", "{}", e.message);
-        assert!(e.message.contains("Maximum call stack size exceeded"), "{}", e.message);
+        // A source that overflows the parser at deploy answers what a run of it would, not a `syntax-error`.
+        let parens = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
+        let blocks = format!("function invoke(i){{ {}{} return 1; }}", "{".repeat(5000), "}".repeat(5000));
+        for (what, src) in [("closed parens", parens), ("nested blocks", blocks), ("unclosed [", "[".repeat(5000))] {
+            let e = fail(validate(src.as_bytes()), what);
+            assert_eq!((e.code.as_str(), e.message.as_str()), ("memory-limit", STACK_LIMIT_DETAIL), "{what}");
+        }
+
+        // Controls: the engine's overflow flag decides, not the message words, so an ordinary syntax error and
+        // the regexp compiler's own depth refusal stay `syntax-error` with engine text.
+        let plain = "function invoke(i){\n  var = ;\n}".to_string();
+        let worded = "import 'Maximum call stack size exceeded';".to_string();
+        let regex = format!("function invoke(i){{ return /{}a{}/.test('a'); }}", "(?:".repeat(5000), ")".repeat(5000));
+        for (what, src, text) in [
+            ("plain syntax error", plain, "at verb:2:7"),
+            ("an error that quotes the engine's words", worded, "Maximum call stack size exceeded"),
+            ("deeply nested regexp", regex, "stack overflow"),
+        ] {
+            let e = fail(validate(src.as_bytes()), what);
+            assert_eq!(e.code, "syntax-error", "{what}: {}", e.message);
+            assert!(e.message.contains(text), "{what}: {}", e.message);
+        }
     }
 }

@@ -614,6 +614,8 @@ Several of the draft's rules meet the engine as it stands:
       - If that updates no row, the claim was lost to a lapse: the verb does not run, and the
         delivery answers as `webhook_claim` would now answer for that identity (`InFlight` → `409`;
         `Accepted` → the `200` replay).
+        *(Amended 2026-12-21, [ADR-0050](0050-postgres-active-active-backend.md): a row that is gone, or a
+        database that does not answer, is instead `503` `unavailable`, and the claim is released.)*
       - An accept or release that updates no row writes a `claim-lost` audit line.
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution
@@ -972,15 +974,13 @@ Several of the draft's rules meet the engine as it stands:
 
 ## Amendment 2026-12-20 — relative `Location` and the API root (restactd#2237)
 
-The HTTP Verbs draft (restact/restact PR 343) adds a relative `Location` and `request.api-root` (a maintainer
-approved the `wit/` addition for this issue only); they refine D11 and D13 and ride on `verb-http-handler`'s
-switch as tokens `verb-relative-location` and `request-api-root`.
+The HTTP Verbs draft (restact/restact PR 343) adds a relative `Location` and `request.api-root` (a maintainer approved the `wit/` addition for
+this issue only); they refine D11 and D13 and ride on `verb-http-handler`'s switch as tokens `verb-relative-location` and `request-api-root`.
 
-- **The host sends the resolved value.** A reference (non-empty, no leading `/`, backslash, space, control
-  character or `%2F`/`%5C`) is resolved with the `url` crate against the placeholder origin plus the request's
-  path and query, accepted only on that origin with a path not beginning `//`, and sent as the resolved path,
-  query and fragment, as form 1 is. A first segment
-  holding `:` is refused (begin it with `./`). The 2048-byte bound is on the verb's value, not its resolution.
+- **The host sends the resolved value.** A reference (non-empty, no leading `/`, backslash, space, control character or `%2F`/`%5C`) is resolved
+  with the `url` crate against the placeholder origin plus the request's path and query, accepted only on that origin with a path not beginning
+  `//`, and sent as the resolved path, query and fragment, as form 1 is. A first segment holding `:` is refused (begin it with `./`). The
+  2048-byte bound is on the verb's value, not its resolution.
 - **The isolation parent re-runs the check (D13):** the worker reports the verb's text (`WireHttp.location`)
   and the entry carries the target (`WireHttpEntry.target`) with its query masked (ADR-0207); the parent resolves it and serves its own result.
 - **Synthetic frames resolve against their route.** A route entry's root uses the request target; a composed
