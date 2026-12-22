@@ -69,3 +69,6 @@ config has an empty root set. The OTLP `https://` endpoint now gets this client 
 SDK's own. An embedding app may therefore install any provider, before or after using the library, and
 `CryptoProvider::get_default()` stays unset unless it does. No `main` installs one either: nothing the binaries
 link needs a process default.
+
+The host's and the conformance runner's `ureq` agents are also given `ring` explicitly. `ureq` is built without a
+provider of its own, so that `aws-lc-rs` stays out of the build.

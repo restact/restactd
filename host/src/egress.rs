@@ -5359,15 +5359,29 @@ mod tests {
         ]
     }
 
-    /// The one line the scan lets through: `ureq_tls.rs` hands ureq the crypto provider, which it
-    /// takes no other way. Matched on the file and the whole line.
-    fn provider_line(root: &std::path::Path) -> (std::path::PathBuf, String) {
-        (root.join("ureq_tls.rs"), format!("ureq::Agent::config_builder().tls{}(tls)", "_config"))
+    /// The code of `ureq_tls.rs`, comment and blank lines aside: the one place TLS is configured, because ureq
+    /// takes the crypto provider no other way. Built by `format!` so this file does not match a needle.
+    fn provider_helper() -> String {
+        [
+            "use std::sync::Arc;",
+            "pub(crate) fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {",
+            "#[allow(deprecated)]",
+            "let provider = Arc::new(rustls::crypto::ring::default_provider());",
+            "let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();",
+            &format!("ureq::Agent::config_builder().tls{}(tls)", "_config"),
+            "}",
+        ]
+        .join("\n")
+    }
+
+    /// `text` without blank lines and `//` comment lines, each line trimmed.
+    fn code_lines(text: &str) -> String {
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect::<Vec<_>>().join("\n")
     }
 
     /// Scan every `.rs` file under `root` for the TLS-verification-override
     /// needles this host must never contain (D5.3: "no option disables
-    /// verification"). Every line of every scanned file, except [`provider_line`].
+    /// verification"). Every line of every scanned file; `ureq_tls.rs` instead passes only as [`provider_helper`].
     ///
     /// Round 1 had a `break` here that stopped scanning the whole file at
     /// the FIRST line naming the test — fixed to `continue` in round 2 (I1),
@@ -5385,16 +5399,19 @@ mod tests {
     /// changes nothing else — every test stays green.
     fn scan_source_for_disallowed_tls_overrides(root: &std::path::Path) -> Vec<String> {
         let needles = forbidden_tls_needles();
-        let (provider_file, provider_code) = provider_line(root);
+        let provider_file = root.join("ureq_tls.rs");
         let mut offenders = Vec::new();
         for path in rs_files_under(root) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            for (n, line) in text.lines().enumerate() {
-                if path == provider_file && line.trim() == provider_code {
-                    continue;
+            if path == provider_file {
+                if code_lines(&text) != provider_helper() {
+                    offenders.push(format!("{}: differs from the pinned provider helper", path.display()));
                 }
+                continue;
+            }
+            for (n, line) in text.lines().enumerate() {
                 for needle in &needles {
                     if line.contains(needle.as_str()) {
                         offenders.push(format!("{}:{}: {needle}", path.display(), n + 1));
@@ -5461,16 +5478,31 @@ mod tests {
                 "a needle planted on a file's LAST line must still be reported: {offenders:?}"
             );
         }
-        fn the_provider_line_passes_only_in_its_own_file_and_only_whole() {
+        fn the_provider_helper_passes_only_as_written_and_only_in_its_own_file() {
+            let real =
+                std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ureq_tls.rs"))
+                    .expect("read the helper");
             let tmp = tempfile::tempdir().expect("tempdir");
-            let (helper, line) = provider_line(tmp.path());
-            let off = forbidden_tls_needles()[4].clone();
-            std::fs::write(&helper, format!("    {line}\n    {line} // {off}\n")).expect("write helper");
-            std::fs::write(tmp.path().join("other.rs"), format!("{line}\n")).expect("write other");
+            let helper = tmp.path().join("ureq_tls.rs");
+            std::fs::write(&helper, &real).expect("write helper");
+            assert_eq!(scan_source_for_disallowed_tls_overrides(tmp.path()), Vec::<String>::new());
+            let ring = "rustls::crypto::ring::default_provider()";
+            for (what, from, to) in [
+                ("use_sni", ".build();", ".use_sni(false).build();"),
+                ("provider", ".build();", ".provider(Default::default()).build();"),
+                ("client_cert", ".build();", ".client_cert(None).build();"),
+                ("an altered CryptoProvider", ring, "altered(rustls::crypto::ring::default_provider())"),
+            ] {
+                assert!(real.contains(from), "{what}: nothing to edit");
+                std::fs::write(&helper, real.replace(from, to)).expect("write helper");
+                let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+                assert!(offenders.iter().any(|o| o.contains("ureq_tls.rs")), "{what}: {offenders:?}");
+            }
+            std::fs::write(&helper, &real).expect("write helper");
+            std::fs::write(tmp.path().join("other.rs"), &real).expect("write other");
             let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
-            assert!(offenders.iter().any(|o| o.contains("ureq_tls.rs:2:")), "{offenders:?}");
-            assert!(offenders.iter().any(|o| o.contains("other.rs:1:")), "{offenders:?}");
-            assert!(!offenders.iter().any(|o| o.contains("ureq_tls.rs:1:")), "{offenders:?}");
+            assert!(offenders.iter().any(|o| o.contains("other.rs")), "{offenders:?}");
+            assert!(!offenders.iter().any(|o| o.contains("ureq_tls.rs")), "{offenders:?}");
         }
         fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
             // R1 (fix round 3): round 2 kept a one-line exemption — any line
@@ -5504,7 +5536,7 @@ mod tests {
             nothing_in_this_host_touches_rustls_certificate_verification,
             the_rustls_guard_keeps_scanning_past_its_own_self_reference_line,
             a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line,
-            the_provider_line_passes_only_in_its_own_file_and_only_whole,
+            the_provider_helper_passes_only_as_written_and_only_in_its_own_file,
         );
     }
 
