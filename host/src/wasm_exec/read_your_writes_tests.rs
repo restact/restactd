@@ -551,7 +551,13 @@ fn a_swap_on_an_object_another_principal_created_keeps_its_owner() {
         let at = format!("{leg:?}");
         let r = Rig::build(leg, level, None, Some(1000), true);
         // Bob's holdings leave little of his cap; alice holds nothing.
-        r.seed_as("t/held", "bob", json!({"pad": "x".repeat(800)}));
+        // Only binary values count toward the storage cap.
+        let blob = vec![b'x'; 800];
+        let sha = crate::store::sha256_hex(&blob);
+        r.store.put_blob(&sha, &blob).expect("bob's blob");
+        let binary = json!({"$blob": sha, "$blob-type": "application/octet-stream", "$blob-size": 800});
+        r.seed_as("t/held", "bob", binary);
+        f.eq(&at, "bob's holdings", r.store.owner_stored_bytes("bob").expect("held"), 800);
         // Bob's anchor lets alice write below it; what he creates there is still his.
         let policy = r#"{"read":["sub:alice","sub:bob"],"write":["sub:alice","sub:bob"],"inherit":true}"#;
         let held = [("$policy".to_string(), json!(policy))].into_iter().collect();
@@ -736,6 +742,31 @@ fn a_holder_write_is_read_back_in_an_http_frame_and_after_set_subject_at() {
                 f.eq(&at, "stored holder", r.stored("t/h", "value"), json!(new));
             }
         }
+    }
+    f.done();
+}
+
+/// The swap that creates the object leaves the call's buffered writes in place: still read, and stored with it.
+#[test]
+fn a_creating_swap_keeps_what_the_call_had_buffered() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::new(leg, level);
+        r.put("t/o:run", &[]);
+        let q = json!({"op": "set", "name": "q", "value": "w"});
+        let ops = [q, swap_new(), json!({"op": "get", "name": "q"})];
+        f.out(&at, r.run("t/o:run", &ops), "get=w;");
+        f.eq(&at, "stored q", r.stored("t/o", "q"), json!("w"));
+        f.eq(&at, "stored value", r.stored("t/o", "value"), json!("v2"));
+
+        let at = format!("{leg:?}/bytes");
+        let r = Rig::new(leg, level);
+        r.put("t/o:run", &[]);
+        f.out(&at, r.run("t/o:run", &[bytes_own("a", 5), swap_new()]), "");
+        let sha = crate::store::sha256_hex(b"aaaaa");
+        f.eq(&at, "stored blob", r.stored("t/o", "$blob"), json!(sha));
+        f.eq(&at, "stored value", r.stored("t/o", "value"), json!("v2"));
     }
     f.done();
 }
