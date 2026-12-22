@@ -537,8 +537,8 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
 - An uncaught exception is a `422` `script-error` with a fixed `detail`. Its message and source
   position are in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message), sent only to
-  a caller who may replace the verb's code. The host's log records them too, so don't put secrets in
-  error messages. To tell every caller something, return an error with a code the verb may raise.
+  a caller who may replace the verb's code. When a lifecycle hook, a schedule or a
+  subscription firing fails they go to the host's log too, so don't put secrets in error messages. To tell every caller something, return an error with a code the verb may raise.
 - The source is parsed on every invoke. There is no persistent bytecode cache; each invocation
   re-evaluates the stored script. Keep hot scripts small.
 - The runner is trusted (TCB). Every JS verb shares the one runner component, so a script's

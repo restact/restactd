@@ -477,7 +477,7 @@ The script failed the syntax check at deploy time:
 {"detail":"Error: invalid property name\n    at verb:1:19\n","restact_code":"invalid-source","status":422,"title":"Unprocessable Entity",…}
 ```
 
-The `detail` carries the interpreter's message and position. For JavaScript nested too deeply to parse it reads `source rejected during validation:` and the limit, `script stack limit exceeded` or `memory limit exceeded`, with no position: flatten the nesting. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`, and a WebAssembly trap as `trap`. Both have a fixed `detail`. To see what the runtime said, call as someone who may replace the verb's code and read `restact_failure` ([Errors](../reference/errors.md#a-failed-verbs-runtime-message)), or look in the host's log.
+The `detail` carries the interpreter's message and position. For JavaScript nested too deeply to parse it reads `source rejected during validation:` and the limit, `script stack limit exceeded` or `memory limit exceeded`, with no position: flatten the nesting. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`, and a WebAssembly trap as `trap`. Both have a fixed `detail`. To see what the runtime said, call as someone who may replace the verb's code and read `restact_failure` ([Errors](../reference/errors.md#a-failed-verbs-runtime-message)). For a failed lifecycle hook, schedule or subscription firing, look in the host's log.
 
 ### `501` feature not supported
 

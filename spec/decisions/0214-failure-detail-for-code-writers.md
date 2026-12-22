@@ -66,6 +66,9 @@ owner is the one recorded when the verb failed, so a later reown does not hand t
 
 **D8. Composition.** A calling verb gets the code and the fixed sentence. If it passes both on, the outer answer
 carries the callee's failure and the test is made on the callee, whatever the caller may do to the outer verb.
+The host keeps the last failure of each kind in a frame, so a verb that passes on an earlier child's error after a
+later child failed the same way gets the later child's failure attached. The test is still made on the verb that
+failure names.
 
 **D9. Operations.** The failure is stored beside `error`, never in it (on PostgreSQL the nullable column
 `operations.failure`, without the log text). Each poll, listing and cancel tests the credential that reads. A read
@@ -120,6 +123,8 @@ HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line show
   not on lent authority, or that gives a false owner for it. A worker that has escaped the guest already writes the call's output.
 - A script can forge the message and position its own writers see.
 - Error text is at rest in the operations table until the row is pruned, as before.
+- An operation settled by a node older than migration 0024 keeps the text in `error.detail`, for every reader of the
+  operation, until it is pruned (one hour by default). The migration does not scrub it.
 - A JavaScript error's class name is missing; the runner drops it.
 
 ## References

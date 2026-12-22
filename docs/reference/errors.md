@@ -185,7 +185,7 @@ On a host with no authentication an anonymous caller can replace the code of an 
 
 A verb that calls another receives the callee's code and the fixed sentence, never the runtime's message, whoever is calling. If it passes that error on unchanged, the outer answer carries `restact_failure` about the callee, and the test is made on the callee: a caller who may replace the callee gets it even without write access to the verb they called. A verb that catches the error and returns words of its own has made its own error.
 
-The host's log still records the runtime's text, so keep secrets out of error messages. The `restact` command line and the `restact mcp` bridge print the member with the error. The host's `/mcp` endpoint sends the fixed sentence alone.
+The host's log records the runtime's text only when a lifecycle hook, a schedule or a subscription firing fails. Keep secrets out of error messages all the same. The `restact` command line and the `restact mcp` bridge print the member with the error. The host's `/mcp` endpoint sends the fixed sentence alone.
 
 ## Codes outside the registry
 
