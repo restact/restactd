@@ -1311,7 +1311,7 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
-    if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") {
+    if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") && gate(r, "OPT/LEADSLASH-MCP", "data-plane") {
         r.run("OPT/LEADSLASH-MCP", Level::Optional("mcp-facet"), |c| {
             let hj = [("content-type", "application/json")];
             for p in ["conflsm/a/1", "conflsm/a/2"] {
@@ -1404,14 +1404,21 @@ fn mcp_operation_schema(c: &Client, auth: Option<&str>) -> Result<(), String> {
 fn mcp_settled_get(c: &Client, loc: &str, headers: &[(&str, &str)]) -> Result<Resp, String> {
     let mut got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
     for _ in 0..150 {
-        if got.body.contains(r#""done":true"#) {
-            break;
+        status(&got, 200)?;
+        if json_of(&got)["done"] == serde_json::json!(true) {
+            return Ok(got);
         }
         std::thread::sleep(Duration::from_millis(100));
         got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
     }
-    status(&got, 200)?;
-    Ok(got)
+    Err("operation did not complete within 15s".into())
+}
+
+const OP_EVICTED: &str = "the server evicted the completed operation after one read";
+
+/// A server may evict a completed operation once it was read: is it gone over HTTP too?
+fn mcp_op_evicted(c: &Client, loc: &str, headers: &[(&str, &str)]) -> Result<bool, String> {
+    Ok(c.send_ref("GET", loc, "/act/conf:run", headers, None)?.status == 404)
 }
 
 fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
@@ -1505,6 +1512,9 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
             let id = c.location_id(&loc, "/act/conf:run").ok_or("the Location names no operation id")?;
             let got = mcp_settled_get(c, &loc, &[])?;
             let v = mcp_call(c, None, "get_operation", serde_json::json!({"name": format!("operations/{id}")}))?;
+            if mcp_is_error(&v) && mcp_op_evicted(c, &loc, &[])? {
+                return Ok(Some(OP_EVICTED.into()));
+            }
             if mcp_is_error(&v) || v["structuredContent"] != json_of(&got) {
                 return Err(format!(
                     "get_operation must answer what the GET answers; facet {v}, http {}",
@@ -9124,7 +9134,7 @@ fn authz_checks(
         Ok(())
     });
     if gate(r, "AUTHZ/MCP-OPERATION-OWNER", "mcp-facet") && gate(r, "AUTHZ/MCP-OPERATION-OWNER", "async-operations") {
-        r.run("AUTHZ/MCP-OPERATION-OWNER", Level::Optional("mcp-facet"), |c| {
+        r.run_cond("AUTHZ/MCP-OPERATION-OWNER", |c| {
             let start = c.send(
                 "POST",
                 "/act/conf:run",
@@ -9137,6 +9147,9 @@ fn authz_checks(
             let name = format!("operations/{id}");
             let done = mcp_settled_get(c, &loc, &[("authorization", ah.as_str())])?;
             let own = mcp_call(c, Some(&ah), "get_operation", serde_json::json!({"name": name}))?;
+            if mcp_is_error(&own) && mcp_op_evicted(c, &loc, &[("authorization", ah.as_str())])? {
+                return Ok(Some(OP_EVICTED.into()));
+            }
             if mcp_is_error(&own) || own["structuredContent"] != json_of(&done) {
                 return Err(format!(
                     "control: the owner reads its operation as its GET does; facet {own}, http {}",
@@ -9153,7 +9166,7 @@ fn authz_checks(
                     truncate(&http.body)
                 ));
             }
-            Ok(())
+            Ok(None)
         });
     }
     // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
@@ -11927,7 +11940,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         ("authorization", auth),
                         ("content-type", "application/json"),
                         ("accept", "application/json, text/event-stream"),
-                        ("mcp-protocol-version", "2025-11-25"),
+                        ("mcp-protocol-version", "2025-06-18"),
                     ];
                     any(c).send("POST", "/mcp", &h, Some(call))
                 };
@@ -12389,7 +12402,7 @@ fn mcp_tool_call(c: &Client, auth: &str, tool: &str, args: serde_json::Value) ->
         ("authorization", auth),
         ("content-type", "application/json"),
         ("accept", "application/json, text/event-stream"),
-        ("mcp-protocol-version", "2025-11-25"),
+        ("mcp-protocol-version", "2025-06-18"),
     ];
     c.anonymous().send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))
 }
