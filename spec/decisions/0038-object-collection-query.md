@@ -2,7 +2,7 @@
 status: accepted
 summary: >-
   `GET /v1` accepts `filter=<key>=<value>` (AIP-160 minimal: single-property equality on a readable property)
-  and `read_mask=<a>,<b>` (AIP-161: project values into a `values` map), advertised as `object-query`. Both
+  and `readMask=<a>,<b>` (AIP-161: project values into a `values` map), advertised as `object-query`. Both
   operate on the caller's ACL-filtered view, so listing stays a subset of what `GET /v1/<obj>` reveals.
 ---
 # ADR-0038 — Object collection query (`filter=` + `read_mask=` on `GET /v1`)
@@ -76,5 +76,5 @@ ADR-0071).
 
 The listing parameter is `readMask`, matching the AIP camelCase of [ADR-0011](0011-alignment-google-aip-jsonapi.md).
 `read_mask`, as written above, is an accepted alias. A request carrying both with identical decoded values is
-read as carrying one; with different decoded values it is `400 invalid-input` and neither wins, so a client or
-an intermediary that checks one spelling cannot be bypassed with the other.
+read as carrying one; with different decoded values it is `400 invalid-input` and neither wins.
+The alias alone is accepted, so an intermediary that inspects the mask checks both spellings.

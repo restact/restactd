@@ -1140,7 +1140,7 @@ impl HostCall<'_> {
         self.list_objects_query(page_size, page_token, None, None, None).await
     }
 
-    /// `list_objects` with the `filter`/`read_mask` query parameters and the
+    /// `list_objects` with the `filter`/`readMask` query parameters and the
     /// `object-listing-prefix` `prefix` (the head only; callers check the token).
     pub async fn list_objects_query(
         &self,
