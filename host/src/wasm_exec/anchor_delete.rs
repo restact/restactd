@@ -135,6 +135,9 @@ impl ExecCtx {
         let mut nearer: HashSet<String> = HashSet::new();
         let mut cursor = None;
         let mut visited = 0usize;
+        // A live isolation worker may have stored objects this process's cached index lacks. The
+        // caller's lock on the anchor means each of those writes has finished (ADR-0209).
+        self.store.note_foreign_write();
         loop {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err(InvokeError::Timeout);

@@ -51,6 +51,8 @@ pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     park: Mutex<Option<Arc<Park>>>,
     park_get: Mutex<Option<(String, Arc<Park>)>>,
+    park_put_attrs: Mutex<Option<(String, Arc<Park>)>>,
+    park_delete_attrs: Mutex<Option<(String, Arc<Park>)>>,
     fail: Mutex<HashSet<String>>,
     /// `(path, n, seen)`: the `n`th (1-based) `get_attrs(path)` errors, every other read succeeds.
     fail_nth: Mutex<Option<(String, usize, usize)>>,
@@ -106,6 +108,8 @@ impl FaultStore {
             inner,
             park: Mutex::new(None),
             park_get: Mutex::new(None),
+            park_put_attrs: Mutex::new(None),
+            park_delete_attrs: Mutex::new(None),
             fail: Mutex::new(HashSet::new()),
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
@@ -263,6 +267,19 @@ impl FaultStore {
         *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
         p
     }
+    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` naming `path`, parks before it reaches the inner
+    /// store, until the returned handle is released (30 s backstop).
+    pub(crate) fn park_next_put_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_put_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
+    /// As [`park_next_put_attrs`](Self::park_next_put_attrs), for `delete_attrs(path)`.
+    pub(crate) fn park_next_delete_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_delete_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
     /// Arm: the NEXT `object_children` call parks before it reaches the inner store, until the returned
     /// handle is released (30 s backstop).
     pub(crate) fn park_next_object_children(&self) -> Arc<Park> {
@@ -360,6 +377,23 @@ impl FaultStore {
     fn trip(&self) {
         if self.panic_faults.load(Ordering::SeqCst) {
             panic!("INJECTED-PANIC-SECRET store fault");
+        }
+    }
+    /// Park here if `slot` is armed for a path `is` accepts, until released (30 s backstop).
+    fn park_if(slot: &Mutex<Option<(String, Arc<Park>)>>, is: impl Fn(&str) -> bool) {
+        let parked = {
+            let mut g = slot.lock().unwrap();
+            if g.as_ref().is_some_and(|(path, _)| is(path)) {
+                g.take().map(|(_, k)| k)
+            } else {
+                None
+            }
+        };
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
         }
     }
     /// How many `get_attrs` errors were actually injected.
@@ -542,6 +576,7 @@ impl Store for FaultStore {
             self.trip();
             return Err(io::Error::other("injected put_attrs failure"));
         }
+        Self::park_if(&self.park_put_attrs, |path| path == p);
         self.inner.put_attrs(p, a)
     }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
@@ -550,9 +585,11 @@ impl Store for FaultStore {
             self.trip();
             return Err(io::Error::other("injected put_attrs_batch failure"));
         }
+        Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
         self.inner.put_attrs_batch(w)
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
+        Self::park_if(&self.park_delete_attrs, |path| path == p);
         self.inner.delete_attrs(p)
     }
     fn object_cap(&self) -> Option<u64> {
