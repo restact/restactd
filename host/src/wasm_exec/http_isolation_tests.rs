@@ -976,6 +976,39 @@ fn listed_redirect_origins_hold_under_isolation() {
     }
 }
 
+/// A `#f` Location keeps the request's query, which counts against the 8192-byte header total, and the worker
+/// holds that query masked: both backends serve exactly 8192 bytes, and refuse one byte more without committing or
+/// marking the outcome unknown. Kills: a mask that encodes shorter than the request's own query.
+#[test]
+fn a_fragment_location_meets_the_header_total_alike_on_both_backends() {
+    let mut refusals = Vec::new();
+    for be in backends() {
+        let r = Rig::new(be, "conditional");
+        let w = world(&r, Some(decl()), &[]);
+        let path = format!("/act/{}", w.route);
+        // `'` is sent as `%27`; the pad brings the field name and value to exactly 8192 bytes.
+        let pad = 8192 - "location".len() - path.len() - "?".len() - 3 * 2000 - "#f".len();
+        let go = |ctx: &Arc<crate::request::RequestContext>, pad: usize, value: &str| {
+            let target = format!("{path}?{}{}", "'".repeat(2000), "a".repeat(pad));
+            let ops = [set(value), status(201), header("location", "#f"), body("")];
+            let e = entry("POST").with_target(&target);
+            let input = serde_json::to_vec(&ops).unwrap();
+            crate::request::with_request(ctx.clone(), || r.exec.invoke_http(&w.route, None, &who("alice"), input, e))
+        };
+        let o =
+            go(&edge_ctx(&[]), pad, "v1").unwrap_or_else(|e| panic!("[{be:?}] 8192 bytes are within the total: {e:?}"));
+        let sent: usize = o.headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+        assert_eq!(sent, 8192, "[{be:?}]");
+        let ctx = edge_ctx(&[]);
+        let (st, code, detail, _) = served(go(&ctx, pad + 1, "v2").expect_err("one byte over the total"));
+        assert_eq!((st, code.as_str()), (500, "invalid-verb-response"), "[{be:?}] {detail}");
+        assert!(!ctx.unknown_outcome(), "[{be:?}] a plain refusal, not a worker-integrity breach");
+        assert_eq!(r.value(&w.bound).as_deref(), Some("v1"), "[{be:?}] the refused run committed nothing");
+        refusals.push(detail);
+    }
+    assert_eq!(refusals[0], refusals[1], "the two backends refuse with one detail");
+}
+
 /// The server's request-header configuration with the default ceiling, as the switch alone gives it.
 fn header_cfg(
     deny_identity: &[crate::http_verb::IdentityHeader],

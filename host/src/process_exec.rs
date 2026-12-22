@@ -2653,6 +2653,19 @@ mod tests {
         }
     }
 
+    /// The worker checks header sizes against a masked target (ADR-0207), so a reference resolved against it must be
+    /// as long as one resolved against the request's own, or the two checks disagree at the limit.
+    #[test]
+    fn a_masked_query_resolves_to_the_same_length_as_the_requests_own() {
+        use crate::http_verb::response::{check_location_at, RedirectGrant};
+        for query in ["q='''", "q=\x7f", "q=é€𝄞", "q=[]{}|", "q=%2", "q=a b\"<>", ""] {
+            let target = format!("/act/c:place?{query}");
+            let len = |t: &str| check_location_at("#f", RedirectGrant::None, &[], t).unwrap().len();
+            let masked = masked_query(&target);
+            assert_eq!(len(&masked), len(&target), "{query:?} masked as {masked}");
+        }
+    }
+
     #[test]
     fn the_parent_serves_its_own_resolution_of_a_workers_location_text() {
         let run = http_run("/act/a/c:place");
