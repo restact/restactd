@@ -2,8 +2,8 @@
 //! tool answers (ADR-0100 D3). Installed as the server installs it, in a child, so the default and the
 //! `otel` build each run their own composition.
 //!
-//! Mutants: pass every line in `no_mcp_payloads`; match the `rmcp` target exactly; leave the filter off
-//! either build's stderr layer.
+//! Mutants: pass every line in `no_mcp_payloads`; match the `rmcp` target exactly, or every target that
+//! starts with it; leave the filter off either build's stderr layer.
 
 use std::process::Command;
 
@@ -11,7 +11,14 @@ use std::process::Command;
 mod fresh_process;
 
 const CHILD: &str = "RESTACT_TEST_RMCP_TRACE_CHILD";
-const LINES: [&str; 5] = ["root-trace-line", "sub-trace-line", "root-debug-line", "sub-debug-line", "other-trace-line"];
+const LINES: [&str; 6] = [
+    "root-trace-line",
+    "sub-trace-line",
+    "root-debug-line",
+    "sub-debug-line",
+    "neighbour-trace-line",
+    "other-trace-line",
+];
 
 fn child() {
     let config = restactd::telemetry::TelemetryConfig::from_env();
@@ -20,6 +27,7 @@ fn child() {
     tracing::trace!(target: "rmcp::service", "sub-trace-line");
     tracing::debug!(target: "rmcp", "root-debug-line");
     tracing::debug!(target: "rmcp::service", "sub-debug-line");
+    tracing::trace!(target: "rmcp_gateway", "neighbour-trace-line");
     tracing::trace!(target: "another_crate", "other-trace-line");
 }
 
@@ -30,7 +38,7 @@ fn rmcp_trace_lines_are_dropped_whatever_restact_log_says() {
         return;
     }
     let test = "adr0100_rmcp_trace::rmcp_trace_lines_are_dropped_whatever_restact_log_says";
-    let debugs: &[&str] = &["root-debug-line", "sub-debug-line", "other-trace-line"];
+    let debugs: &[&str] = &["root-debug-line", "sub-debug-line", "neighbour-trace-line", "other-trace-line"];
     for (directive, shown) in [
         ("trace", debugs),
         ("rmcp=trace,another_crate=trace", debugs),

@@ -850,7 +850,7 @@ where
 /// failed verb's text. Those lines are dropped whatever `RESTACT_LOG` says (ADR-0214).
 pub(crate) fn no_mcp_payloads() -> FilterFn {
     FilterFn::new(|meta: &tracing::Metadata<'_>| {
-        !(*meta.level() == tracing::Level::TRACE && meta.target().starts_with("rmcp"))
+        !(*meta.level() == tracing::Level::TRACE && meta.target().split("::").next() == Some("rmcp"))
     })
 }
 
