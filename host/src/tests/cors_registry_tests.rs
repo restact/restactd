@@ -73,6 +73,7 @@ async fn answers(allow: &str, features: &BTreeSet<String>) -> (HeaderMap, Header
         crate::auth::TrustedHeaders::default(),
         None,
         features,
+        &Default::default(),
     )
     .expect("CORS on");
     let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);

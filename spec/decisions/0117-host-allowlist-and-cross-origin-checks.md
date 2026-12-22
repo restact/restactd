@@ -157,7 +157,9 @@ send no `Origin`.
   delegation scope, span, Host guard, cross-origin guard and handlers. `CorsLayer` answers a preflight
   `OPTIONS` before the guards see it. That is acceptable: a rebinding attack is same-origin to the
   browser and sends no preflight, and a preflight response carries no data.
-  `CorsLayer` now sits outside the request timeout and the slot step ([ADR-0213](0213-cors-field-registry.md)).
+  Amended by [ADR-0213](0213-cors-field-registry.md): `CorsLayer` now sits outside the request timeout and the slot
+  step, and answers only a preflight whose `Host` the guard permits. A refused one gets the guard's `403` or `400`
+  (Chris Byrd ruled, 2026-12-21).
 - Configuration is resolved once, before `AppState` is built. `AppState` gains the Host allowlist
   (off, or a list) and the parsed CORS origins (off, any, or a list); `cors_layer` and both guards read
   the same parse.

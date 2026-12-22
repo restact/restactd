@@ -45,7 +45,10 @@ fn send(h: &HostProc, method: &str, path: &str, extra: &[(&str, &str)], body: &s
     let addr = h.base.trim_start_matches("http://");
     let mut s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(30))).expect("read timeout");
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    if !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
     for (k, v) in extra {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -253,4 +256,70 @@ fn the_outer_deadline_504_and_the_cut_body_408_are_readable() {
     let other = ask(&h, "POST", "/act/cors2236:spin", &[("Origin", "http://other.example")], "loop");
     assert_eq!(other.status, 403, "control: an unlisted origin's write is refused: {:?}", other.headers);
     assert!(!other.headers.contains_key("access-control-allow-origin"));
+}
+
+/// A preflight carrying exactly these `Host` lines.
+fn preflight_as(h: &HostProc, hosts: &[&str], path: &str) -> Answer {
+    let mut extra = vec![("Origin", ORIGIN), ("Access-Control-Request-Method", "PUT")];
+    extra.extend(hosts.iter().map(|v| ("Host", *v)));
+    ask(h, "OPTIONS", path, &extra, "")
+}
+
+/// The `Host` guard's problem answer: neither the CORS layer nor a handler answered.
+fn assert_guard_refused(a: &Answer, status: u16, what: &str) {
+    assert_eq!(a.status, status, "{what}: {:?}", a.headers);
+    assert_eq!(a.headers.get("content-type").map(String::as_str), Some("application/problem+json"), "{what}");
+    for name in ["access-control-allow-methods", "access-control-allow-headers", "allow"] {
+        assert!(!a.headers.contains_key(name), "{what}: {name} in {:?}", a.headers);
+    }
+}
+
+fn assert_preflight_answered(a: &Answer, what: &str) {
+    assert_eq!(a.status, 200, "{what}: {:?}", a.headers);
+    assert!(a.list("access-control-allow-methods").contains("put"), "{what}: {:?}", a.headers);
+}
+
+#[test]
+fn a_preflight_the_host_guard_refuses_is_not_answered_by_cors() {
+    let h = HostProc::start(&[
+        ("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN),
+        ("RESTACT_ALLOWED_HOSTS", "api.example"),
+        ("RESTACT_MCP", "1"),
+    ]);
+    for path in ["/act", "/act/no/such/object", "/nowhere", "/mcp"] {
+        assert_guard_refused(&preflight_as(&h, &["evil.example"], path), 403, path);
+    }
+    let target = preflight_as(&h, &["api.example"], "http://evil.example/act");
+    assert_guard_refused(&target, 403, "the request target's authority");
+    assert_guard_refused(&preflight_as(&h, &["a@evil.example"], "/act"), 400, "malformed Host");
+    assert_guard_refused(&preflight_as(&h, &["api.example", "api.example"], "/act"), 400, "repeated Host");
+    for host in ["api.example", "API.example:8443", "127.0.0.1"] {
+        assert_preflight_answered(&preflight_as(&h, &[host], "/act"), host);
+    }
+    for probe in ["/healthz", "/readyz"] {
+        assert_preflight_answered(&preflight_as(&h, &["evil.example"], probe), probe);
+    }
+}
+
+#[test]
+fn a_preflight_is_answered_for_any_host_when_the_allowlist_is_off() {
+    let h = HostProc::start(&[("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN), ("RESTACT_ALLOWED_HOSTS", "*")]);
+    assert_preflight_answered(&preflight_as(&h, &["evil.example"], "/act"), "any Host");
+}
+
+/// A refused preflight takes a slot like any request; a permitted one never does, so forged ones cannot starve it.
+#[test]
+fn a_refused_preflight_takes_a_slot_and_cannot_starve_a_permitted_one() {
+    let h = authed(&[("RESTACT_ALLOWED_HOSTS", "api.example")]);
+    let held = fill_anonymous_share(&h);
+    let refused = preflight_as(&h, &["evil.example"], "/act");
+    assert_eq!(refused.status, 429, "{:?}", refused.headers);
+    assert_preflight_answered(&preflight_as(&h, &["api.example"], "/act"), "with the share full");
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while preflight_as(&h, &["evil.example"], "/act").status == 429 {
+        assert!(Instant::now() < deadline, "the slot never came back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_guard_refused(&preflight_as(&h, &["evil.example"], "/act"), 403, "after the share frees");
 }

@@ -191,39 +191,39 @@ fn cors_fields(list: CorsList, features: &std::collections::BTreeSet<String>) ->
 
 type RequestMap = fn(axum::extract::Request) -> axum::extract::Request;
 
-/// Marks an `OPTIONS` that is not a preflight while it passes the CORS layer.
+/// Marks an `OPTIONS` the CORS layer must not answer while it passes that layer.
 #[derive(Clone, Copy)]
-struct PlainOptions;
+struct MaskedOptions;
 
-// tower-http answers every `OPTIONS` as a preflight; one without `Origin` and `Access-Control-Request-Method` is
-// discovery's and has to reach the router, so it crosses the CORS layer as `TRACE`.
-fn hide_plain_options(mut req: axum::extract::Request) -> axum::extract::Request {
+// tower-http answers every `OPTIONS` as a preflight. One without `Origin` and `Access-Control-Request-Method` is
+// discovery's, and one the `Host` guard refuses is that guard's (ADR-0213); both cross the CORS layer as `TRACE`.
+fn mask_options(mut req: axum::extract::Request, hosts: &origin_guard::HostAllowlist) -> axum::extract::Request {
     use axum::http::header::{ACCESS_CONTROL_REQUEST_METHOD, ORIGIN};
     let preflight = req.headers().contains_key(ORIGIN) && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD);
-    if req.method() == Method::OPTIONS && !preflight {
-        req.extensions_mut().insert(PlainOptions);
+    if req.method() == Method::OPTIONS && (!preflight || hosts.refusal(req.uri(), req.headers()).is_some()) {
+        req.extensions_mut().insert(MaskedOptions);
         *req.method_mut() = Method::TRACE;
     }
     req
 }
 
-fn restore_plain_options(mut req: axum::extract::Request) -> axum::extract::Request {
-    if req.extensions_mut().remove::<PlainOptions>().is_some() {
+fn unmask_options(mut req: axum::extract::Request) -> axum::extract::Request {
+    if req.extensions_mut().remove::<MaskedOptions>().is_some() {
         *req.method_mut() = Method::OPTIONS;
     }
     req
 }
 
-/// tower-http's CORS layer, kept from answering an `OPTIONS` that is not a preflight.
+/// tower-http's CORS layer, answering only the preflights `mask_options` leaves to it.
 #[derive(Clone)]
-pub(crate) struct CorsStack(tower_http::cors::CorsLayer);
+pub(crate) struct CorsStack<F>(tower_http::cors::CorsLayer, F);
 
-impl<S> tower::Layer<S> for CorsStack {
-    type Service = MapRequest<tower_http::cors::Cors<MapRequest<S, RequestMap>>, RequestMap>;
+impl<S, F: Clone> tower::Layer<S> for CorsStack<F> {
+    type Service = MapRequest<tower_http::cors::Cors<MapRequest<S, RequestMap>>, F>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        let restored = MapRequest::new(inner, restore_plain_options as RequestMap);
-        MapRequest::new(self.0.layer(restored), hide_plain_options as RequestMap)
+        let unmasked = MapRequest::new(inner, unmask_options as RequestMap);
+        MapRequest::new(self.0.layer(unmasked), self.1.clone())
     }
 }
 
@@ -236,6 +236,7 @@ impl<S> tower::Layer<S> for CorsStack {
 ///   `HeaderValue`; unparseable entries are dropped). An all-unparseable list still
 ///   yields a layer that simply matches no origin.
 ///
+/// A preflight is answered only for a `Host` that `hosts` permits.
 /// The request and response header lists are the registry rows `features` binds. `allow_credentials` is
 /// intentionally NEVER set: auth is by bearer token, not cookies, so no credentials are reflected — which is what
 /// keeps `*` legal (the CORS spec forbids `*` together with credentials).
@@ -245,7 +246,8 @@ pub(crate) fn cors_layer(
     trusted_headers: auth::TrustedHeaders,
     jwt_max_ttl: Option<u64>,
     features: &std::collections::BTreeSet<String>,
-) -> Option<CorsStack> {
+    hosts: &origin_guard::HostAllowlist,
+) -> Option<CorsStack<impl Fn(axum::extract::Request) -> axum::extract::Request + Clone + Send + Sync + 'static>> {
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
     let origin = if matches!(cors_origins, origin_guard::CorsOrigins::Off) {
@@ -294,7 +296,8 @@ pub(crate) fn cors_layer(
         .expose_headers(cors_fields(CorsList::Expose, features));
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
-    Some(CorsStack(layer))
+    let hosts = hosts.clone();
+    Some(CorsStack(layer, move |req| mask_options(req, &hosts)))
 }
 
 #[cfg(test)]
@@ -323,6 +326,7 @@ mod cors_tests {
                 auth::TrustedHeaders::default(),
                 cap,
                 &crate::tests::cors_registry_tests::every_token(),
+                &Default::default(),
             )
             .expect("CORS on");
             let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -351,6 +355,7 @@ mod cors_tests {
             auth::TrustedHeaders::default(),
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("CORS on");
         let router = get(|| async { "ok" }).options(|method: axum::http::Method| async move {
@@ -396,7 +401,8 @@ mod cors_tests {
                 None,
                 no_trusted(),
                 None,
-                &crate::tests::cors_registry_tests::every_token()
+                &crate::tests::cors_registry_tests::every_token(),
+                &Default::default()
             )
             .is_none(),
             "unset env var → CORS off"
@@ -410,7 +416,8 @@ mod cors_tests {
                 None,
                 no_trusted(),
                 None,
-                &crate::tests::cors_registry_tests::every_token()
+                &crate::tests::cors_registry_tests::every_token(),
+                &Default::default()
             )
             .is_none(),
             "empty/whitespace env var → CORS off"
@@ -425,6 +432,7 @@ mod cors_tests {
             no_trusted(),
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("set env var → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -464,6 +472,7 @@ mod cors_tests {
             no_trusted(),
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("`*` → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -502,6 +511,7 @@ mod cors_tests {
             no_trusted(),
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("set env var → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -680,6 +690,7 @@ mod cors_tests {
             trusted,
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("set env var → CORS on");
         let app2 = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer2);
@@ -730,6 +741,7 @@ mod cors_tests {
             auth::TrustedHeaders::default(),
             None,
             &crate::tests::cors_registry_tests::every_token(),
+            &Default::default(),
         )
         .expect("CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);

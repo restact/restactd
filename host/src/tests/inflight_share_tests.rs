@@ -734,6 +734,7 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
         Default::default(),
         None,
         &crate::tests::cors_registry_tests::every_token(),
+        &Default::default(),
     )
     .expect("a CORS layer");
     let (app, _) = guard(real_app(&st, &gate), &st, limits(4, Some(2)), false);

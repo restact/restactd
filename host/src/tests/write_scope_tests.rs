@@ -516,6 +516,7 @@ fn the_cors_layer_lists_the_field_both_ways() {
         crate::auth::TrustedHeaders::default(),
         None,
         &crate::tests::cors_registry_tests::every_token(),
+        &Default::default(),
     )
     .expect("CORS on");
     let app = axum::Router::new().route("/act", axum::routing::get(|| async { "ok" })).layer(layer);

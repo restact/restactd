@@ -1007,6 +1007,7 @@ pub(crate) async fn serve(
     let grants_live = grants::delegation_live(&state);
     let slot_state = state.clone();
     let cors_features = crate::discovery::advertised_features(&state);
+    let cors_hosts = state.host_allowlist.clone();
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
     let probe_app =
@@ -1116,9 +1117,10 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    // Outside the deadline and slot layers, so their refusals carry the fields too and a preflight takes no slot
-    // (ADR-0213).
-    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl, &cors_features);
+    // Outside the deadline and slot layers, so their refusals carry the fields too and an answered preflight takes no
+    // slot (ADR-0213).
+    let cors =
+        cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl, &cors_features, &cors_hosts);
     let app = if let Some(cors) = cors { app.layer(cors) } else { app };
 
     // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
