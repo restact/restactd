@@ -1012,25 +1012,13 @@ pub(crate) async fn serve(
     // answer, and the shares take the budget the state holds.
     let grants_live = grants::delegation_live(&state);
     let slot_state = state.clone();
+    let cors_features = crate::discovery::advertised_features(&state);
+    let cors_hosts = state.host_allowlist.clone();
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
     let probe_app =
         probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes);
-
-    // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
-    // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
-    // same-origin-only posture. Enable it ONLY when a browser client served from
-    // another origin must call the API directly: the playground (examples/playground)
-    // is one, so `make run` sets RESTACT_CORS_ALLOW_ORIGIN to its origins. Safe to enable
-    // because the host authenticates with bearer tokens, not ambient cookies: we
-    // never set `allow_credentials`, so no credentials are reflected and CORS
-    // grants no new authority (an attacker page could already make these requests
-    // from a non-browser client — CORS only governs whether a *browser* lets the
-    // page read the response). `*` therefore stays legal.
-    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl);
-    let cors_on = cors.is_some();
-    let app = if let Some(cors) = cors { app.layer(cors) } else { app };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
     // applied outside the timeout so excess requests queue before any work; the timeout
@@ -1103,20 +1091,12 @@ pub(crate) async fn serve(
                 if body_cut.load(std::sync::atomic::Ordering::Relaxed)
                     && (outer_elapsed || resp.status().is_client_error())
                 {
-                    // Keep the CORS headers the inner layer put on the replaced response, so a
-                    // browser client can read the 408.
-                    let mut cut = problem(
+                    return problem(
                         StatusCode::REQUEST_TIMEOUT,
                         "timeout",
                         "request body exceeded the deadline".into(),
                         "/act",
                     );
-                    for (k, v) in resp.headers() {
-                        if k.as_str().starts_with("access-control-") || k == axum::http::header::VARY {
-                            cut.headers_mut().append(k.clone(), v.clone());
-                        }
-                    }
-                    return cut;
                 }
                 resp
             },
@@ -1127,12 +1107,28 @@ pub(crate) async fn serve(
     let app = if max_inflight > 0 {
         app.layer(server::inflight::layer(
             slot_state,
-            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots, cors: cors_on },
+            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots },
             grants_live,
         ))
     } else {
         app
     };
+    // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
+    // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
+    // same-origin-only posture. Enable it ONLY when a browser client served from
+    // another origin must call the API directly: the playground (examples/playground)
+    // is one, so `make run` sets RESTACT_CORS_ALLOW_ORIGIN to its origins. Safe to enable
+    // because the host authenticates with bearer tokens, not ambient cookies: we
+    // never set `allow_credentials`, so no credentials are reflected and CORS
+    // grants no new authority (an attacker page could already make these requests
+    // from a non-browser client — CORS only governs whether a *browser* lets the
+    // page read the response). `*` therefore stays legal.
+    // Outside the deadline and slot layers, so their refusals carry the fields too and an answered preflight takes no
+    // slot (ADR-0213).
+    let cors =
+        cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl, &cors_features, &cors_hosts);
+    let app = if let Some(cors) = cors { app.layer(cors) } else { app };
+
     // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
     // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
     let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));

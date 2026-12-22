@@ -129,10 +129,14 @@ HV_DEFAULT=; http_verbs_on && HV_DEFAULT=verb-http-handler,mcp-facet
 # The MCP facet rides along with the switch, so the facet's HTTP-verb checks run rather than skip (ADR-0161 D15).
 MCP_ON=; http_verbs_on && MCP_ON=RESTACT_MCP=1
 
+# Every host this script starts allows this origin, so CORE/CORS-01 runs on each backend instead of skipping.
+CORS_ORIGIN=http://conformance.example
+export RESTACT_CORS_ALLOW_ORIGIN="$CORS_ORIGIN"
+
 # One conformance run against the host `run_against` started: every fixture and token the suite
 # takes, plus any arguments (e.g. `--profile core`).
 conf() {
-  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+  RESTACT_CONFORMANCE_CORS_ORIGIN="$CORS_ORIGIN" RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" RESTACT_FIX_OBJPROBE="$OBJPROBE" RESTACT_FIX_OBJPROBE_EVENT="$OBJPROBE_EVENT" RESTACT_FIX_BYTES="$BYTES" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \

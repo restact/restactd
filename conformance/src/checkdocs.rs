@@ -148,6 +148,7 @@ macro_rules! rows {
 
 pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "ACL/PROP-MATCHER" Core "Authorization policy";
+    "CORE/CORS-01" Core "Cross-origin scripts";
     "AUTHZ/ANCESTOR-CLAIM" Objects "Object Binding";
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME" Objects "Object Binding";
     "AUTHZ/ANCHOR-DELETE" Objects "Prefix-inherited object policy";
