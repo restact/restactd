@@ -325,9 +325,21 @@ published before it. Cross-node replay (`Last-Event-ID`, first-subscribe replay)
 once, so a node answers it only when it knows that. A failed statement or an exhausted race in
 `idem_claim` and `webhook_claim`, and a webhook start that fails or finds its row gone, answer
 `Unavailable`: `503` `unavailable` with `Retry-After: 1`, and nothing runs. A row still pending under
-another holder stays `InFlight`. A pending idempotency row has no lease, so one left by a node that
-stopped, or by a claim whose reply was lost after it committed, still answers `request-in-flight`
-until the prune removes it.
+another holder stays `InFlight`. A failed random source, or a replay-log write fault on a filesystem
+host, is the same `Unavailable`, not a full guard. After a failed claim statement the node deletes, by its
+fresh holder token, any pending row the statement left: best effort, and it can name no other holder's row.
+
+A pending idempotency row has no lease, and no request holds one left by a node that stopped, a failed
+commit or release, or a claim whose reply was lost after it committed. So a pending row older than any
+live request can hold it is an unknown outcome: `409` `conflict` with no `Retry-After`, and the claim
+is still never granted again. The bound is the webhook lease (95 s at the defaults), plus
+`RESTACT_REQUEST_TIMEOUT_MS` rounded up to a second for the wait for a wasm permit (the default 60 s
+stands in when the timeout is off), plus 30 s: 185 s at the defaults. The database clock stamps the row
+and measures its age. A `respond-async` start commits its key once the run is spawned, so a long run
+holds no pending row. The bound is an estimate: a request queued longer on a host with no timeout, or a
+run that outlasts it, reads as unknown, which runs nothing twice, and its late commit still stores the
+result for later repeats. The node that reads the row applies its own settings, so nodes should share
+them. The prune still removes the row after `RESTACT_PG_RETENTION_SECS`, and the key is then new.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md
