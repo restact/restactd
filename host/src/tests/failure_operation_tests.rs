@@ -586,6 +586,9 @@ async fn a_python_operation_keeps_the_position() {
 
 #[cfg(feature = "postgres")]
 mod pg {
+    // The guard serialises the tests that share one database.
+    #![allow(clippy::await_holding_lock)]
+
     use std::sync::RwLockReadGuard;
 
     use super::*;

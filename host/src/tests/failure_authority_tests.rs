@@ -1150,13 +1150,7 @@ async fn put_code(st: &Arc<AppState>, headers: &HeaderMap, route: &str) -> (bool
 }
 
 /// Records a disagreement between `may_replace_code` and the replacement, and returns the replacement's answer.
-async fn agree(
-    st: &Arc<AppState>,
-    headers: HeaderMap,
-    route: &str,
-    cell: &str,
-    wrong: &mut Vec<String>,
-) -> bool {
+async fn agree(st: &Arc<AppState>, headers: HeaderMap, route: &str, cell: &str, wrong: &mut Vec<String>) -> bool {
     let auth = crate::edge_auth::authenticate_request_inner(st, &headers);
     let (p, _, d) = crate::server::middleware::with_delegation_recognised(true, auth).await.expect("a credential");
     let sha = st.store.deployment(route).expect("read").map(|r| r.source_sha256.unwrap_or(r.sha256));
@@ -1192,7 +1186,8 @@ async fn the_authority_test_agrees_for_attribute_matchers() {
         deploy_js(&st, &alice, &route, "", "function invoke(i){ return 'first'; }").await;
         set_policy(&st, &alice, &route, json!({"write": [matcher], "execute": ["public"]})).await;
         let plain = agree(&st, bearer(&token("carol")), &route, &format!("{matcher} without"), &mut wrong).await;
-        let with = agree(&st, bearer(&token_with("carol", claims)), &route, &format!("{matcher} with"), &mut wrong).await;
+        let with =
+            agree(&st, bearer(&token_with("carol", claims)), &route, &format!("{matcher} with"), &mut wrong).await;
         assert!(with && !plain, "setup: {matcher} admits only the holder");
     }
 
