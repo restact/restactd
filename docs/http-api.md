@@ -1190,6 +1190,24 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of a deployed `seal` there is `403` `forbidden`, answered before the wrong-kind check (with none deployed, the call is `404` `verb-not-deployed`). A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
 
+### What the actor's refusal names
+
+A principal that is the actor of a live grant it has exchanged is refused `403` `delegation-bound` on
+`POST` and `PATCH` of the grants API and on `POST /act/tokens/sub`, even with its own bearer token.
+`GET` and `DELETE` still work. The grants API lists only the grants a caller made, so the refusal
+names the grants that bind the caller in `restact_bound_by`:
+
+```json
+{"type":"about:blank","title":"Forbidden","status":403,"restact_code":"delegation-bound","restact_verb":"","detail":"a principal that is the actor of a live grant it has exchanged may not create or renew grants","restact_bound_by":[{"id":"…","expires_at":1797552000}]}
+```
+
+Each entry holds a grant's `id` and its `expires_at` in unix seconds, and nothing else from the grant.
+The array has at most 16 entries, the latest `expires_at` first and then by `id`. An array of 16 may be
+incomplete, but its first entry still shows when the last of the binding grants expires. To stop being
+bound, ask each grant's subject to revoke it, or wait until it expires. The subject can revoke a grant
+sooner or renew it, so the time is not a promise. No other `delegation-bound` refusal has this member,
+and the response is `Cache-Control: no-store`.
+
 ### Registration bodies and the schedule firing input
 
 A registration body is strict. `POST /act/schedules` takes `target` and `intervalSeconds`;
