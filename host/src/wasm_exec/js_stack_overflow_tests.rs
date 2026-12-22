@@ -68,8 +68,8 @@ fn rig(be: Be) -> Option<(Arc<dyn Executor>, tempfile::TempDir)> {
     Some((exec, dir))
 }
 
-fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
-    let opts = DeployOptions {
+fn opts() -> DeployOptions {
+    DeployOptions {
         http: None,
         kind: VerbKind::Function,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
@@ -89,8 +89,11 @@ fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
         requires: Vec::new(),
         schemas: Default::default(),
         stamp: Default::default(),
-    };
-    exec.deploy_source(route, src.as_bytes(), opts).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+    }
+}
+
+fn deploy(exec: &Arc<dyn Executor>, route: &str, src: &str) {
+    exec.deploy_source(route, src.as_bytes(), opts()).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
 }
 
 fn call(exec: &Arc<dyn Executor>, route: &str) -> std::result::Result<Vec<u8>, (u16, String, String)> {
@@ -254,31 +257,30 @@ fn a_source_nested_deeper_than_the_parser_can_follow_is_refused_at_deploy_on_bot
     let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
     for be in [Be::InProc, Be::Proc] {
         let Some((exec, _dir)) = rig(be) else { return };
-        let opts = DeployOptions {
-            http: None,
-            kind: VerbKind::Function,
-            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
-            allowed_calls: HashSet::new(),
-            source_media_type: "text/javascript".to_string(),
-            policy: Policy::default_for("alice"),
-            grant_compose: false,
-            grant_data: false,
-            grant_event: false,
-            grant_llm: false,
-            produces: None,
-            runs_as_owner: false,
-            invoker_grant: false,
-            paused: false,
-            deployed_by: None,
-            description: None,
-            requires: Vec::new(),
-            schemas: Default::default(),
-            stamp: Default::default(),
-        };
-        let r = exec.deploy_source("jso:deep", src.as_bytes(), opts);
+        let r = exec.deploy_source("jso:deep", src.as_bytes(), opts());
         match r {
             Err(DeployError::InvalidSource(m)) => assert!(!m.is_empty(), "[{be:?}] the refusal carries a detail"),
             other => panic!("[{be:?}] expected InvalidSource, got {:?}", other.err()),
         }
+    }
+}
+
+// Nested blocks reach the runner's own stack check before the host's trap, so the runner answers `memory-limit`
+// at validation; that is still the source's fault (422 `invalid-source`), not a server error.
+#[test]
+fn a_parse_overflow_the_runner_reports_is_invalid_source_on_both_backends() {
+    let src = format!("function invoke(i){{ {}{} return 1; }}", "{".repeat(3000), "}".repeat(3000));
+    for be in [Be::InProc, Be::Proc] {
+        let Some((exec, _dir)) = rig(be) else { return };
+        match exec.deploy_source("jso:blocks", src.as_bytes(), opts()) {
+            Err(DeployError::InvalidSource(m)) => {
+                assert_eq!(m, format!("source rejected during validation: {RUNNER_DETAIL}"), "[{be:?}]");
+            }
+            other => panic!("[{be:?}] expected InvalidSource, got {:?}", other.err().map(|e| e.to_string())),
+        }
+        let gone = call(&exec, "jso:blocks").expect_err("a refused deploy stores nothing");
+        assert_eq!(gone.0, 404, "[{be:?}] {gone:?}");
+        deploy(&exec, "jso:ok", OK);
+        assert_eq!(call(&exec, "jso:ok").as_deref(), Ok(&b"fine"[..]), "[{be:?}] the host keeps deploying");
     }
 }
