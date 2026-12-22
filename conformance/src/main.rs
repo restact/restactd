@@ -1225,12 +1225,13 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
         r.run("OPT/LEADSLASH-VERB", Level::Optional("composition"), |c| {
             let ns = format!("conflsv{}", run_uid());
             let hj = [("content-type", "application/json")];
-            evt_deploy(c, &format!("{ns}/t:ran"), br#"function invoke(i){ return "ran"; }"#)?;
+            // Neither verb publishes, so neither names `event`: a host without the capability refuses `event=allow`.
+            dp_deploy(c, &format!("{ns}/t:ran"), br#"function invoke(i){ return "ran"; }"#)?;
             let src = br#"function invoke(i){ var a = JSON.parse(i);
               if (a.op === "set") { obj.setAt(a.p, "k", "one"); return "ok"; }
               if (a.op === "call") { return compose(a.p, ""); }
               return JSON.stringify(obj.getAt(a.p, "k")); }"#;
-            evt_deploy(c, &format!("{ns}:io&calls={ns}/t:ran"), src)?;
+            dp_deploy(c, &format!("{ns}:io&calls={ns}/t:ran"), src)?;
             let io = |op: &str, p: String| {
                 let body = serde_json::json!({"op": op, "p": p}).to_string();
                 c.send("POST", &format!("/act/{ns}:io"), &hj, Some(body.as_bytes()))
