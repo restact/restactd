@@ -13871,9 +13871,9 @@ mod tests {
             assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "the bound object is unchanged");
             assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
         }
-        /// ADR-0214: a write another call made first refuses the atomic commit. That is the verb's
-        /// conflict, not a fault of the host's, so it is not worded or logged as one.
-        fn an_atomic_commit_refusal_is_not_reported_as_a_host_fault() {
+        /// A write another call made first discards the atomic commit: the discard is logged, not as a
+        /// fault of the host's, the call succeeds (ADR-0046) and nothing of the write set is stored.
+        fn a_discarded_atomic_commit_is_logged_and_the_call_succeeds() {
             use tracing_subscriber::layer::SubscriberExt;
             let narrowed = acl_pdef("once", PropScope::Instance, Subject::Public, Subject::Public);
             let shared = acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public);
@@ -13902,14 +13902,15 @@ mod tests {
                     put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
                 }
 
+                let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
+                let before = (stored("m1/1"), stored("@shared/m1/1"));
+
                 let logs = crate::telemetry::test_capture::CaptureLayer::new();
                 let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
                 tracing::callsite::rebuild_interest_cache();
-                let e = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None)
-                    .err()
-                    .unwrap_or_else(|| panic!("{key}: the commit is refused"));
-                let (_, code, detail) = crate::http_util::invoke_error_parts(e);
-                assert_ne!(detail, crate::failure::HOST_FAULT_DETAIL, "{key}: {code}");
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None);
+                assert!(r.is_ok(), "{key}: {r:?}");
+                assert_eq!((stored("m1/1"), stored("@shared/m1/1")), before, "{key}: the write set was stored");
                 let lines: Vec<String> =
                     logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
                 assert!(lines.iter().any(|m| m.contains("commit DISCARDED")), "the refusal ran: {lines:?}");
@@ -13917,7 +13918,7 @@ mod tests {
             }
         }
         crate::tests::test_support::run_cases!(
-            an_atomic_commit_refusal_is_not_reported_as_a_host_fault,
+            a_discarded_atomic_commit_is_logged_and_the_call_succeeds,
             s450_conditional_commit_rechecks_the_size_cap_on_shared_state,
             vr784_both_commit_paths_refuse_a_reserved_tombstone,
             vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer,
