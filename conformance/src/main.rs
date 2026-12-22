@@ -1227,12 +1227,13 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
         r.run("OPT/LEADSLASH-VERB", Level::Optional("composition"), |c| {
             let ns = format!("conflsv{}", run_uid());
             let hj = [("content-type", "application/json")];
-            evt_deploy(c, &format!("{ns}/t:ran"), br#"function invoke(i){ return "ran"; }"#)?;
+            // Neither verb publishes, so neither names `event`: a host without the capability refuses `event=allow`.
+            dp_deploy(c, &format!("{ns}/t:ran"), br#"function invoke(i){ return "ran"; }"#)?;
             let src = br#"function invoke(i){ var a = JSON.parse(i);
               if (a.op === "set") { obj.setAt(a.p, "k", "one"); return "ok"; }
               if (a.op === "call") { return compose(a.p, ""); }
               return JSON.stringify(obj.getAt(a.p, "k")); }"#;
-            evt_deploy(c, &format!("{ns}:io&calls={ns}/t:ran"), src)?;
+            dp_deploy(c, &format!("{ns}:io&calls={ns}/t:ran"), src)?;
             let io = |op: &str, p: String| {
                 let body = serde_json::json!({"op": op, "p": p}).to_string();
                 c.send("POST", &format!("/act/{ns}:io"), &hj, Some(body.as_bytes()))
@@ -2269,7 +2270,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // Object collection query (ADR-0029): `filter=key=value` keeps only objects
-    // whose readable property matches, and `read_mask=a,b` projects those values.
+    // whose readable property matches, and `readMask=a,b` projects those values.
     // Gated on the object-query feature. Draft §Object collection listing.
     r.run("OPT/OBJQUERY-01", Optional("object-query"), |c| {
         let h = [("content-type", "application/json")];
@@ -2278,7 +2279,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         stored(&c.send("PUT", "/act/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
-        let got = c.send("GET", "/act?filter=group=g&read_mask=name", &[], None)?;
+        let got = c.send("GET", "/act?filter=group=g&readMask=name", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
         let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
@@ -2292,10 +2293,43 @@ fn checks(r: &mut Runner, disc: &Resp) {
             .find(|o| o["path"] == "confq/1")
             .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
         if one["values"]["name"] != "one" {
-            return Err(format!("read_mask must project confq/1 name=one: {}", got.body));
+            return Err(format!("readMask must project confq/1 name=one: {}", got.body));
         }
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/act?filter=oops", &[], None)?, 400)
+    });
+    // `read_mask` is an alias of `readMask`. Both with one value count once; differing values are refused.
+    r.run("OPT/OBJQUERY-MASK-01", Optional("object-query"), |c| {
+        let h = [("content-type", "application/json")];
+        stored(&c.send("PUT", "/act/confm/1", &h, Some(br#"{"group":"confm","name":"one"}"#))?)?;
+        for query in [
+            "readMask=name",
+            "read_mask=name",
+            "readMask=name&read_mask=name",
+            "readMask=name%2Cgroup&read_mask=name,group",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            let one = v["objects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|o| o["path"] == "confm/1"))
+                .ok_or_else(|| format!("{query}: confm/1 missing from the listing: {}", got.body))?;
+            if one["values"]["name"] != "one" {
+                return Err(format!("{query} must project name=one: {}", got.body));
+            }
+        }
+        for query in [
+            "readMask=name&read_mask=group",
+            "read_mask=name&readMask=group",
+            "readMask=&read_mask=name",
+            "readMask=name&read_mask=",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 400).map_err(|e| format!("{query}: {e}"))?;
+            contains(&got.body, "invalid-input")?;
+        }
+        Ok(())
     });
     // An order-by property the caller may not read orders every row as absent, with the order-value
     // text("") (Objects, verb query). The control orders on a readable property, so a probe that never
@@ -4044,6 +4078,122 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 unchecked.push("the caught-error and unchanged-value probe, because the server refused its seed write".to_string());
             }
             Ok(Note(format!("not checked: {}", unchecked.join("; "))))
+        });
+    }
+
+    // `query` reads committed state while `get` sees the invocation's buffered write (draft §What a read
+    // sees). A write to the bound object is buffered at every consistency level, so no level is gated on; the
+    // checks assume a PUT is visible to the next request.
+    if gate(r, "OPT/OBJQUERY-COMMITTED-01", "object-data-access")
+        && js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJQUERY-COMMITTED-01", "verb-object-query")
+    {
+        let coupled = advertised_binding(&disc.body) == "strict";
+        let self_path = disc.body.contains("\"object-self-path\"");
+        r.run("OPT/OBJQUERY-COMMITTED-01", Optional("verb-object-query"), |c| {
+            let base = format!("confcommitq{}", run_uid());
+            let src = br#"function invoke(i){ var p = JSON.parse(i).prefix; obj.set("k","new");
+                var q = function(o){ o.prefix = p; o.limit = 50; return obj.query(o).objects; };
+                return JSON.stringify({ all: q({orderBy:"k"}), old: q({predicate:{key:"k",value:"old"}}),
+                    fresh: q({predicate:{key:"k",value:"new"}}), get: obj.get("k"),
+                    at: typeof obj.path === "function" ? obj.getAt(obj.path(), "k") : null }); }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
+            let input = serde_json::json!({"prefix": format!("{base}/")}).to_string();
+            let j = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{base}/1"), &j, Some(br#"{"k":"old"}"#))?)?;
+            let read = |body: &str| -> Result<serde_json::Value, String> {
+                serde_json::from_str(body).map_err(|e| format!("{e}: {}", truncate(body)))
+            };
+            let row = |page: &serde_json::Value, path: &str| -> Option<serde_json::Value> {
+                page.as_array()?.iter().find(|o| o["path"] == path).cloned()
+            };
+            let committed = |id: &str| -> Result<(), String> {
+                let got = c.send("GET", &format!("/act/{base}/{id}"), &[], None)?;
+                status(&got, 200)?;
+                match read(&got.body)?["k"] == "new" {
+                    true => Ok(()),
+                    false => Err(format!("control: the write to {id} must commit: {}", truncate(&got.body))),
+                }
+            };
+
+            let got = c.send("POST", &format!("/act/{base}/1:w"), &[], Some(input.as_bytes()))?;
+            status(&got, 200)?;
+            let v = read(&got.body)?;
+            let own = format!("{base}/1");
+            if v["get"] != "new" {
+                return Err(format!("obj.get must see the buffered write: {}", truncate(&got.body)));
+            }
+            if self_path && v["at"] != "new" {
+                return Err(format!(
+                    "obj.getAt of the bound path must see the buffered write: {}",
+                    truncate(&got.body)
+                ));
+            }
+            for page in ["all", "old"] {
+                let r = row(&v[page], &own)
+                    .ok_or_else(|| format!("`{page}` must hold the committed row: {}", truncate(&got.body)))?;
+                if r["properties"]["k"] != "old" {
+                    return Err(format!("`{page}` must carry the committed value: {}", truncate(&got.body)));
+                }
+            }
+            if row(&v["all"], &own).is_some_and(|r| r["orderValue"] != "old") {
+                return Err(format!("the row must order on the committed value: {}", truncate(&got.body)));
+            }
+            if row(&v["fresh"], &own).is_some() {
+                return Err(format!("a predicate on the buffered value must not match: {}", truncate(&got.body)));
+            }
+            committed("1")?;
+
+            // A create: the object holds nothing committed, so it has no row.
+            let got = c.send("POST", &format!("/act/{base}/2:w"), &[], Some(input.as_bytes()))?;
+            if coupled && got.status == 404 {
+                return Ok(Note(
+                    "create not checked: the coupled server refused a verb on an absent object".to_string(),
+                ));
+            }
+            status(&got, 200)?;
+            let v = read(&got.body)?;
+            let absent = format!("{base}/2");
+            if v["get"] != "new" {
+                return Err(format!("obj.get must see the buffered create: {}", truncate(&got.body)));
+            }
+            // The other object committed `new` above, so `fresh` holds its row and not this one's.
+            if row(&v["fresh"], &own).is_none() {
+                return Err(format!("control: a committed row must match its predicate: {}", truncate(&got.body)));
+            }
+            if ["all", "old", "fresh"].iter().any(|p| row(&v[*p], &absent).is_some()) {
+                return Err(format!("an object the write would create must have no row: {}", truncate(&got.body)));
+            }
+            committed("2")?;
+            Ok(Note("checked an existing object and a create".to_string()))
+        });
+    }
+
+    // `shape` and `shapeAt` read committed state (draft §What a read sees). `getBytes` after `setBytes`
+    // is not checked here: no scripting tier binds `set-bytes` and no fixture does both in one invocation.
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJSHAPE-COMMITTED-01", "object-data-access") {
+        r.run("OPT/OBJSHAPE-COMMITTED-01", Optional("object-data-access"), |c| {
+            let base = format!("confcommits{}", run_uid());
+            let src = br#"function invoke(i){ var p = JSON.parse(i).path; obj.set("fresh","v");
+                return JSON.stringify({ own: obj.shape().properties, at: obj.shapeAt(p).properties, get: obj.get("fresh") }); }"#;
+            dp_deploy(c, &format!("{base}/%7Bid%7D:w"), src)?;
+            let path = format!("{base}/1");
+            let j = [("content-type", "application/json")];
+            stored(&c.send("PUT", &format!("/act/{path}"), &j, Some(br#"{"kept":"1"}"#))?)?;
+            let input = serde_json::json!({ "path": path }).to_string();
+            let got = c.send("POST", &format!("/act/{path}:w"), &[], Some(input.as_bytes()))?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("{e}: {}", truncate(&got.body)))?;
+            if v["get"] != "v" {
+                return Err(format!("obj.get must see the buffered write: {}", truncate(&got.body)));
+            }
+            for k in ["own", "at"] {
+                let names = v[k].as_array().ok_or_else(|| format!("`{k}` must list properties: {}", truncate(&got.body)))?;
+                if !names.iter().any(|n| n == "kept") || names.iter().any(|n| n == "fresh") {
+                    return Err(format!("`{k}` must list committed properties only: {}", truncate(&got.body)));
+                }
+            }
+            let after = c.send("GET", &format!("/act/{path}"), &[], None)?;
+            status(&after, 200).and_then(|_| contains(&after.body, "fresh"))
         });
     }
 
@@ -11293,6 +11443,27 @@ fn is_delegation_bound(r: &Resp) -> Result<(), String> {
     Ok(())
 }
 
+/// A `403 delegation-bound` to the actor names grant `gid` in `restact_bound_by`, with the expiry its
+/// subject reads. A server may bound the list, so only its non-emptiness is assumed beyond that.
+fn names_binding_grant(r: &Resp, gid: &str, expires_at: u64) -> Result<(), String> {
+    is_delegation_bound(r)?;
+    let body = json_of(r);
+    let list = body["restact_bound_by"]
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| format!("restact_bound_by must be a non-empty array: {}", truncate(&r.body)))?;
+    for e in list {
+        let members = e.as_object().map(|o| o.len()).unwrap_or(0);
+        if members != 2 || !e["id"].is_string() || !e["expires_at"].is_u64() {
+            return Err(format!("each entry is exactly {{id, expires_at}}: {}", truncate(&e.to_string())));
+        }
+    }
+    if !list.iter().any(|e| e["id"] == gid && e["expires_at"] == expires_at) {
+        return Err(format!("no entry for grant {gid} expiring {expires_at}: {}", truncate(&r.body)));
+    }
+    Ok(())
+}
+
 fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
     const GRANTS: &str = "/act/tokens/grants";
     let opt = Level::Optional("delegated-tokens");
@@ -11468,10 +11639,31 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             grants_status(&bg, 201)?;
             let bg = grant_id(&bg)?;
             reap.add(bh, &bg);
-            grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let named = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            grants_status(&named, 201)?;
+            let g1 = grant_id(&named)?;
+            reap.add(ah, &g1);
+            let before = probe(c, &bg, &reap)?;
+            if before != [201, 200, sub_ok(200)] {
+                return Err(format!("before the exchange bob is not refused: {before:?}"));
+            }
+            status(&exchange_raw(c, &g1, raw_token(bh), TT_ACCESS, None)?, 200)?;
             let bound = probe(c, &bg, &reap)?;
             if bound != [403, 403, sub_ok(403)] {
                 return Err(format!("a live-grant actor's own bearer must be 403 delegation-bound: {bound:?}"));
+            }
+            // Each refusal names the binding grant, with the expiry its subject reads.
+            let read = grants_req(c, "GET", &format!("{GRANTS}/{g1}"), Some(ah), None)?;
+            grants_status(&read, 200)?;
+            let exp = json_of(&read)["expires_at"].as_u64().ok_or("the grant has no expires_at")?;
+            let post = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
+            names_binding_grant(&post, &g1, exp)?;
+            let one = format!("{GRANTS}/{bg}");
+            names_binding_grant(&grants_req(c, "PATCH", &one, Some(bh), Some(r#"{"label":"x"}"#))?, &g1, exp)?;
+            if has_psc {
+                let h = [("authorization", bh), ("content-type", "application/json")];
+                let mint = c.anonymous().send("POST", "/act/tokens/sub", &h, Some(br#"{"prefix":"dgnb/bobs"}"#))?;
+                names_binding_grant(&mint, &g1, exp)?;
             }
             // Revoking and reading are always allowed.
             grants_status(&grants_req(c, "GET", &format!("{GRANTS}/{bg}"), Some(bh), None)?, 200)?;

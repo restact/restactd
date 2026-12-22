@@ -169,6 +169,46 @@ def invoke(input):
 
 The host clamps `limit` to a per-call maximum. See [Store and query object data](object-data.md) for ordering, predicates and the cursor.
 
+### What a read sees after a write
+
+`obj.get` and `obj.get_at` see what this call has already written. `obj.query`, `obj.shape` and `obj.shape_at` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+
+On the bound object, `set` and `remove` are held until the call succeeds. `set_at` and `remove_at` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+
+```python
+def invoke(input):
+    obj.set("status", "closed")
+    page = obj.query(prefix="tickets/", predicate={"key": "status", "value": "open"})
+    return {
+        "get": obj.get("status"),
+        "open": [row.path for row in page.objects],
+    }
+```
+
+```sh
+curl -X PUT -H 'Content-Type: application/json' --data '{"status":"open"}' localhost:8080/act/tickets/1
+curl -X PUT -H 'Content-Type: application/json' --data '{"status":"open"}' localhost:8080/act/tickets/2
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @close.py \
+  'localhost:8080/act/modules?verb=tickets/%7Bid%7D:close&kind=action&lang=text/x-python'
+curl -X POST localhost:8080/act/tickets/1:close
+```
+
+The verb writes `closed` and then queries for `open` tickets. `obj.get` answers with the new value, and the query still lists `tickets/1`:
+
+```json
+{"get":"closed","open":["tickets/1","tickets/2"]}
+```
+
+The write committed when the call returned, so calling `close` on `tickets/2` afterwards no longer lists `tickets/1`:
+
+```sh
+curl -X POST localhost:8080/act/tickets/2:close
+```
+
+```json
+{"get":"closed","open":["tickets/2"]}
+```
+
 ## Ask a model
 
 `llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant (deploy it with `llm=allow`) and cannot be a `function`. The request is one dict:

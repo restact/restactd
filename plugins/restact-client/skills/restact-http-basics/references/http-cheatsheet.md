@@ -83,7 +83,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`); any verb removes one with `remove-bytes`; a verb deletes an object with `delete`/`delete-at` (`object-delete`) |
 | List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
-| Query refinement | `GET /act?filter=kind=note&read_mask=title,kind` | feature `object-query` |
+| Query refinement | `GET /act?filter=kind=note&readMask=title,kind` | feature `object-query` |
 | Read effective policy | `GET /act/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
 | Read your own access | `GET /act/<obj>?meta=access` | feature `object-access-read`; `{read,write,delete,manage}` booleans for the caller; advisory, `no-store`, no `ETag`; a non-reader gets the `404` a `GET` gives |
 | SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |

@@ -77,4 +77,4 @@ Budget failures are ordinary HTTP errors with an RFC 9457 problem body.
 }
 ```
 
-The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` commits at the call. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.
+The full list of codes is in [Errors and status codes](../reference/errors.md). Writes to the verb's own object are merged only if the invocation succeeds, so a verb that runs out of budget leaves them unwritten. A write to another object with `set-at` commits at the call, except in an HTTP verb, which holds it until it returns. With `RESTACT_CONSISTENCY=atomic-invocation`, the whole write set of an invocation, including those, commits together or not at all.

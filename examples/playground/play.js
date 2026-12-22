@@ -98,7 +98,7 @@ const OPTIONAL_FEATURES = [
   ["data-plane", "data plane"],
   ["query-input", "query input"],
   ["object-listing", "object listing"],
-  ["object-query", "object query (filter/read_mask)"],
+  ["object-query", "object query (filter/readMask)"],
   ["binary-values", "binary values"],
   ["object-binary", "binary verb capability"],
   ["object-binding", "object binding"],

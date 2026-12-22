@@ -488,7 +488,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
-    /// readable object's FULL readable map (callers project `read_mask`) in order, plus
+    /// readable object's FULL readable map (callers project `readMask`) in order, plus
     /// a continuation cursor when more remain. Backs `GET /act` and the native `query`
     /// capability (ADR-0052). ACL is enforced exactly as `object_get` — listing ⊆
     /// readable.

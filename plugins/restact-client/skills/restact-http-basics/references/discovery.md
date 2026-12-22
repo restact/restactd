@@ -65,7 +65,7 @@ owner-only, `403` for others).
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-data-read` | verbs reading object data (`get`, `get-at`; the other reads under their own tokens); restactd advertises it with `object-data-access` |
-| `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`read_mask=` |
+| `object-listing` / `object-query` | `GET /act` collection / `?filter=`+`readMask=` |
 | `object-listing-prefix` | `GET /act?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |
 | `object-delete` | verb `delete` / `delete-at` |
@@ -86,7 +86,7 @@ owner-only, `403` for others).
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /act/subscriptions` |
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
-| `delegated-tokens` | grants API `/act/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /act/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens) |
+| `delegated-tokens` | grants API `/act/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /act/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token or delegated token gets `403` `delegation-bound` on the grants API and the exchange, and the actor of a live grant it has exchanged gets it on `POST`/`PATCH` of grants (and on minting sub-tokens), with `restact_bound_by`: `[{id, expires_at}]` for the grants binding it (at most 16, latest expiry first) |
 | `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /act/tokens/grants/redeem` |
 | `identity-actor` | `identity.actor()` returns `delegated` under a delegation (the actor id on a disclosing host) |
 | `mcp-delegated-tokens` | the `/mcp` facet admits a delegated token, each tool bounded as the equivalent HTTP request (a read-only grant refuses an action there); with `mcp-facet` and `delegated-tokens`; a path-scoped sub-token stays refused |

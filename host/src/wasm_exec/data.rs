@@ -1349,7 +1349,7 @@ impl ExecCtx {
     /// READABLE attrs (a denied property never matches — no info leak), and OVER-FETCH
     /// batches until the page (`limit`) fills or the store is exhausted (so ACL drops
     /// after the store's `LIMIT` never silently truncate a page). Returns each object's
-    /// FULL readable map (callers project `read_mask`) + the next cursor (`None` when
+    /// FULL readable map (callers project `readMask`) + the next cursor (`None` when
     /// exhausted). Backs both `GET /act` (`object_list.rs`) and the native `query`
     /// capability (ADR-0052).
     ///
