@@ -37,7 +37,7 @@ pub(crate) fn delegation_recognised() -> bool {
 }
 
 /// Run `fut` as a request served by a router whose recognition is `recognised`
-/// (for a facet whose handler runs on a task of its own, such as `/mcp`).
+/// (for a caller outside the router's own scope, such as the anonymous-share classifier).
 pub(crate) async fn with_delegation_recognised<F: std::future::Future>(recognised: bool, fut: F) -> F::Output {
     DELEGATION_RECOGNISED.scope(recognised, fut).await
 }

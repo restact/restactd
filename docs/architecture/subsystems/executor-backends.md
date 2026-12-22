@@ -20,6 +20,7 @@ sources:
   - path: host/src/pg/store.rs
   - path: host/src/pg/coordinator.rs
   - path: host/src/pg/shared.rs
+  - path: host/src/wasm_exec/governor_hold.rs
   - path: host/src/shared_state.rs
   - path: host/src/webhook_replay.rs
   - path: host/src/webhook_replay_fs.rs
@@ -28,6 +29,7 @@ sources:
   - path: spec/decisions/0180-workers-hold-no-compile-cache-key.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
+  - path: spec/decisions/0209-a-write-below-a-governing-anchor-holds-the-anchor.md
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
@@ -142,6 +144,12 @@ fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
 locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
 verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+
+With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
+through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass
+once the first has found the anchor (`wasm_exec/governor_hold.rs`, ADR-0209). PostgreSQL holds the anchor with
+`pg_advisory_lock_shared`, so creations below one anchor do not wait for each other; the other coordinators keep the
+default and take it exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
 (no reconcile mutex, no floor), and resolves wildcard definitions before the section with
