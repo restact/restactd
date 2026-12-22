@@ -90,7 +90,7 @@ The deploy is refused when a rule is not met. The detail names the rule:
 
 | Refusal | Cause |
 |---|---|
-| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A script verb is granted `llm` by default on a host with mediated egress, so deploy a receiver with `llm=deny` |
+| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A new verb holds `llm` only with `llm=allow`, so leave that out; a redeploy that omits the flag keeps the stored grant, so send `llm=deny` when you turn a verb that holds `llm` into a receiver |
 | `403` `secret-not-mount` | `verify_secret` is not under the secrets mount |
 | `403` `secret-denied` | the reference does not exist or you may not read it, answered alike |
 | `403` `secret-not-bound` | the reference's `verifiers` member does not list this route and owner; the detail gives the entry to add |

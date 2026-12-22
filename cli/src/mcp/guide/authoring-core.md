@@ -103,7 +103,7 @@ anything). Without it a verb answers `200` with its output.
 - **`request_query`.** `handle` can read only the query parameters you list
   (`request.query("limit")`; `request.query_all` for a repeated one). `"*"` accepts and drops the
   rest. Needs the host's `verb-http-query` feature, and `http`; not allowed with `verify`. A caller sends them
-  in the `__query` argument of the verb's tool (or `invoke_verb`'s `query`), never in the body.
+  in the `__query` argument of the verb's tool (or the `query` argument of `call_function`/`call_action`), never in the body.
 - **The tool result** is `{status, location?, body?}` in `structuredContent`; read what
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,
@@ -128,8 +128,9 @@ child it created in `Location`.
 A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
 (`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
 the secrets mount whose `verifiers` member lists this route and owner), plus `http: true`,
-an action, a concrete route, `exec: public` and `llm: "deny"` (a script verb is granted `llm`
-by default on a host with mediated egress, and a receiver may not hold it). Only on a host
+an action, a concrete route and `exec: public`. A receiver may not hold `llm`: a new verb
+does not hold it unless deployed with `llm: "allow"`, but a redeploy keeps a stored grant, so
+pass `llm: "deny"` when you turn a verb that holds it into a receiver. Only on a host
 whose discovery lists `webhook-verification`.
 The host checks the signature and refuses a replay before the verb
 runs, so the verb sees only verified deliveries. It never lists as a tool: the deploy result

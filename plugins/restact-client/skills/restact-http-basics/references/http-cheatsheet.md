@@ -156,6 +156,13 @@ the caller's execute permission first and then runs the verb as its owner.
 
 Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501`.
 
+## Browser calls from another origin
+Only on a host that lists the page's origin (`RESTACT_CORS_ALLOW_ORIGIN`). A script may send `Authorization`,
+`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope` and `Last-Event-ID`, and
+read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on refusals too. A field tied to a
+feature is listed only while the feature is advertised. A verb's declared request headers are not allowed cross-origin.
+A preflight to a `Host` the server does not serve gets `403`, like any request.
+
 ## Discovery & health
 
 | What | Request |

@@ -703,9 +703,9 @@ say "JavaScript capability gating + resource bounds (ADR-0024)"
 if [ -f "$RUNNER" ]; then
   JS='Content-Type: text/javascript'; M="$B/act/modules"
   # restactd#932: smoke runs with no egress configured, so a plain script action
-  # (no llm= param, default grant) can never reach a model and its descriptor must
+  # (no llm= flag, so llm is withheld) can never reach a model and its descriptor must
   # not claim it: no rest-act:plugin/llm, networkAccess "none" (discovery and :meta).
-  check_code "deploy plain js action jllm:plain (default llm grant)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain&kind=action&lang=text/javascript&$WALL"
+  check_code "deploy plain js action jllm:plain (no llm flag: withheld)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return 1; }' "$M?verb=jllm:plain&kind=action&lang=text/javascript&$WALL"
   check_json "no-egress host: plain js action lists no llm (discovery)" \
     "'rest-act:plugin/llm' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'jllm:plain')['capabilities']['interfaces']" \
     "$B/.well-known/restact"

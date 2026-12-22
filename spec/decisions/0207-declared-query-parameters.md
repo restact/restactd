@@ -102,7 +102,7 @@ HTTP verb while the token is advertised. `/openapi.json` gives each declared nam
 `restact call --query K=V` refuses `access_token` and a `_` name always, and `input` on a POST, with exit 2 and nothing sent; a name
 outside the verb's `requestQuery` (without `*`) is refused the same way when discovery lists the route, mirroring `--header`. The
 `restact mcp` bridge gives each HTTP verb tool whose host advertises the token a reserved `__query` argument (not top-level
-properties), `invoke_verb` an optional `query` object, and `deploy_verb` `request_query`. `__query` is checked against the verb's
+properties), `call_function` and `call_action` an optional `query` object, and `deploy_verb` `request_query`. `__query` is checked against the verb's
 declaration on every verb tool (a `*`-only verb's tool offers none but takes one and sends it in the URL); it is the bridge's only
 where the tool offers it, and a verb whose own input schema names `__query` and whose tool offers none gets it as its own input
 (listed with a warning). An empty-name or `=x` pair is refused as undeclared.
@@ -144,7 +144,7 @@ the feature enum, `httpVerb.requestQuery` (an array of at most 17 strings, 16 na
 ## Channel reach
 
 HTTP API: the refusal on every verb call, deploy, discovery and `/openapi.json`. `restact`: `deploy --request-query`, `call --query`
-checks. `restact mcp`: `__query`, `invoke_verb.query`, `deploy_verb.request_query`. Plugins: the cheat-sheets. The in-host `/mcp`
+checks. `restact mcp`: `__query`, `call_function.query`, `call_action.query`, `deploy_verb.request_query`. Plugins: the cheat-sheets. The in-host `/mcp`
 facet has no query channel, by design.
 
 ## Residual risk

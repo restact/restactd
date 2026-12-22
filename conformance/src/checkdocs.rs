@@ -148,6 +148,7 @@ macro_rules! rows {
 
 pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "ACL/PROP-MATCHER" Core "Authorization policy";
+    "CORE/CORS-01" Core "Cross-origin scripts";
     "AUTHZ/ANCESTOR-CLAIM" Objects "Object Binding";
     "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME" Objects "Object Binding";
     "AUTHZ/ANCHOR-DELETE" Objects "Prefix-inherited object policy";
@@ -203,6 +204,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
@@ -461,6 +463,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
     "OPT/LEADSLASH-VERB" Core "Composition";
+    "OPT/MCP-GET-OPERATION" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";

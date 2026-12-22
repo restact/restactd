@@ -158,7 +158,7 @@ shows how to write one. What a client sees:
 - **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`),
   and `/openapi.json` lists the statuses its kind and grant admit, its declared request header fields as header
   parameters (not `Accept`, `Content-Type` or `Authorization`), its declared query names as query parameters and a `Location` response header on `302` and `303`.
-- **MCP facet.** `invoke_verb` answers with `structuredContent` `{status, location?, body?}` at every status; `400`
+- **MCP facet.** `call_function` and `call_action` answer with `structuredContent` `{status, location?, body?}` at every status; `400`
   and above is a tool error that opens "the verb answered NNN". A body that is not UTF-8 has no `body` member and
   follows as one base64 content item.
 
@@ -861,7 +861,7 @@ entry, not inside `verb`, so `:verb/meta` (whose `route` and `verb` equal the en
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
 for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
 dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
-the same entries.
+the same entries, except that it leaves out a `seal` verb on the secrets mount.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
@@ -940,7 +940,7 @@ nothing runs. The limit of 16 is fixed.
 
 **Where it applies.** A verb invocation (a function accepts and echoes it and changes nothing, since it writes nothing) and
 an object-data request, including its own `PUT`, `PATCH` and `DELETE`. On a `/mcp` request it is read on the `POST` that carries a
-`tools/call` of `invoke_verb`; any other tool answers a `400` tool error, and any other `/mcp` message that carries the field
+`tools/call` of `call_function` or `call_action`; any other tool answers a `400` tool error, and any other `/mcp` message that carries the field
 is HTTP `400`. On every other route, including a `:verb/<property>` route, the field is `400 invalid-input`.
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
@@ -1020,10 +1020,16 @@ actor's identity.
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
 `403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets
-`400 invalid-input`. A request that is not `GET`/`HEAD`/`OPTIONS`, or any request to `/mcp`, is refused with
+`400 invalid-input`. A CORS preflight is no exception. A request that is not `GET`/`HEAD`/`OPTIONS`, or any request to `/mcp`, is refused with
 `403 forbidden` when a browser marks it cross-origin (`Sec-Fetch-Site`, else `Origin` against the request's
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
+
+With `RESTACT_CORS_ALLOW_ORIGIN` set, the host answers a preflight (an `OPTIONS` with `Origin` and
+`Access-Control-Request-Method`) with a permitted `Host` `200` on every path without authentication; any other
+`OPTIONS` answers as it does without the variable. Every response to an admitted origin, a refusal included, exposes the same
+header fields, among them `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`; the two lists are
+in the `RESTACT_CORS_ALLOW_ORIGIN` row of [Configuration](configuration.md).
 
 A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every route and method, reads and
 deletes included, before authentication; the query string is not checked, because verb input travels there.
@@ -1217,7 +1223,7 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
-| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token, and an action under a read-only grant is refused `403` `delegation-bound` once its route resolves. A path-scoped sub-token is refused. |
+| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of a deployed `seal` there is `403` `forbidden`, answered before the wrong-kind check (with none deployed, the call is `404` `verb-not-deployed`). A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
 
 ### What the actor's refusal names
 

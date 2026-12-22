@@ -399,10 +399,9 @@ pub async fn deploy_impl(
         } else {
             host.post_module_params(&params, &args.language_or_default(), &args.source).await
         };
-        // A new verb is granted `llm` unless it withholds it; the host never grants a function
-        // `llm` (the D12 criterion is structural, not a source scan).
         let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
-        // A new verb holds `llm` only when the deployment names it (ADR-0205).
+        // A new verb holds `llm` only when the deployment allows it (ADR-0205), and the host never
+        // grants a function `llm` (the D12 criterion is structural, not a source scan).
         let llm = kind == "action" && args.llm.as_deref() == Some("allow") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
@@ -493,8 +492,15 @@ pub async fn deploy_impl(
                     None => host_gated,
                 },
             };
-            let result =
-                deploy_success_result(&route, tool_name.as_deref(), body, created, &warnings, &host_warnings, gated);
+            let result = deploy_success_result(
+                (&route, args.kind),
+                tool_name.as_deref(),
+                body,
+                created,
+                &warnings,
+                &host_warnings,
+                gated,
+            );
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -1000,7 +1006,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 }
 
 fn deploy_success_result(
-    route: &str,
+    (route, kind): (&str, VerbKind),
     tool_name: Option<&str>,
     mut host_body: Value,
     created: bool,
@@ -1010,16 +1016,19 @@ fn deploy_success_result(
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
-    // invoke_verb recipe (for clients whose tool list was cached at connect time and
-    // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
-    // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
-    // into a one-call self-verification for a caching client.
+    // call_function / call_action recipe (for clients whose tool list was cached at connect
+    // time and will never show the new tool; see DESIGN.md's M8 section). The pointer is
+    // what turns "deployed but uncallable" into a one-call self-verification.
     // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
+    let call_tool = match kind {
+        VerbKind::Function => tools::CALL_FUNCTION_TOOL_NAME,
+        VerbKind::Action => tools::CALL_ACTION_TOOL_NAME,
+    };
     let text = if let (false, None) = (gated, tool_name) {
         // The name tied with another route's, so no tool is listed for this one.
         format!(
             "Deployed '{route}' to the REST:ACT host. No MCP tool is listed for it (its name \
-             is claimed by another route); call it with the invoke_verb tool and route '{route}'."
+             is claimed by another route); call it with the {call_tool} tool and route '{route}'."
         )
     } else if gated {
         format!(
@@ -1032,7 +1041,7 @@ fn deploy_success_result(
         format!(
             "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
              '{tool_name}' once tools/list_changed has been picked up — or immediately \
-             via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+             via the {call_tool} tool with route '{route}' (no tools/list round-trip \
              needed; use that if '{tool_name}' does not appear in your tool list)."
         )
     };
@@ -1410,7 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn deploy_and_delete_success_contested_names_and_host_body() {
-        // Deploy success names route, encoded tool, invoke_verb, and meaningful host body.
+        // Deploy success names route, encoded tool, call_function, and meaningful host body.
         let (url, _h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
@@ -1423,7 +1432,8 @@ mod tests {
                 .unwrap();
         assert!(changed && res.is_error != Some(true));
         let txt = hint_text(&res);
-        assert!(txt.contains("demo:shout") && txt.contains("demo__shout") && txt.contains("invoke_verb"), "{txt}");
+        assert!(txt.contains("demo:shout") && txt.contains("demo__shout") && txt.contains("call_function"), "{txt}");
+        assert!(!txt.contains("invoke_verb") && !txt.contains("call_action"), "{txt}");
         let sc = res.structured_content.unwrap();
         assert_eq!(
             (&sc["route"], &sc["tool"], &sc["host"]),
@@ -2818,7 +2828,7 @@ mod m9_deploy_tests {
 
     #[tokio::test]
     async fn webhook_verify_gate_deploy_defaults_clearing_and_reachable() {
-        // Verify-gated create sets exec=public, llm=deny, reports signed deliveries only & omits tool/invoke_verb.
+        // Verify-gated create sets exec=public, llm=deny, reports signed deliveries only & omits tool/call_action.
         let h = host_for(webhook_features(World::absent())).await;
         let (res, changed) =
             deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
@@ -2830,7 +2840,7 @@ mod m9_deploy_tests {
             (Some("public"), Some("deny"))
         );
         assert_eq!(structured(&res)["reachable"], json!(SIGNED_ONLY));
-        assert!(!all_text(&res).contains("invoke_verb") && structured(&res).get("tool").is_none());
+        assert!(!all_text(&res).contains("call_action") && structured(&res).get("tool").is_none());
 
         // Ungated keeps recipe; no scheme -> no implicit exec/llm; explicit exec beats default.
         for extra in
@@ -2840,7 +2850,7 @@ mod m9_deploy_tests {
             let (res, _) = deploy(&h, extra.clone()).await;
             let q = query(&one_post(&h));
             assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}");
-            assert!(structured(&res).get("reachable").is_none() && all_text(&res).contains("invoke_verb"), "{extra}");
+            assert!(structured(&res).get("reachable").is_none() && all_text(&res).contains("call_action"), "{extra}");
         }
         let h = host_for(webhook_features(World::absent())).await;
         deploy(
@@ -2860,7 +2870,7 @@ mod m9_deploy_tests {
         assert!(
             h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code"))
                 && structured(&res)["reachable"] == json!(SIGNED_ONLY)
-                && !all_text(&res).contains("invoke_verb")
+                && !all_text(&res).contains("call_action")
         );
 
         let h = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;

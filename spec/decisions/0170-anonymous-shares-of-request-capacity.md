@@ -106,6 +106,8 @@ anonymous.
      credentials, so it would be classed anonymous, and while the share was full every authenticated cross-origin
      client's preflight would fail. The CORS layer answers every `OPTIONS` itself, without the router, so the request
      takes its permit only for that answer. With CORS off, `OPTIONS` reaches the router and stays classified.
+     [ADR-0213](0213-cors-field-registry.md) replaces this branch: the CORS layer sits outside the slot step, so a
+     preflight takes no permit and the step does not look at `OPTIONS`.
 7. **Answers.** A request refused by a share gets `429` with `restact_code` `quota` and `Retry-After: 1`. The slot
    share's detail is "too many requests from unauthenticated callers are in progress; retry later"; the body share's,
    by declared length or part-way, is "the server's buffer for request bodies from unauthenticated callers is full;

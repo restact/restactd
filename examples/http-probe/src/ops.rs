@@ -1,6 +1,6 @@
 //! The op interpreter both probe fixtures share: `examples/http-probe` (what the HTTP Verbs checks deploy) and
 //! `examples/http-probe-gated` and `examples/http-probe-query` include this file. Its input is a JSON array of ops, run in order, or
-//! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `invoke_verb`); the payload it
+//! `{"ops": [...]}` for a caller that can only send an object (the MCP facet's `call_action`); the payload it
 //! returns is the text the `body` and `compose` ops append.
 //!
 //!   {"op":"set-status","value":<u16>}                  -> response.set-status

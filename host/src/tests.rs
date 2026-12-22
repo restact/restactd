@@ -43,6 +43,9 @@ pub(crate) mod compile_lazy_tests;
 /// The loaded-component charge holds against hostile component shapes.
 #[cfg(test)]
 pub(crate) mod component_charge_w1_tests;
+/// ADR-0213: the CORS lists against a pinned copy of the header field registry.
+#[cfg(test)]
+pub(crate) mod cors_registry_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
@@ -187,6 +190,8 @@ pub(crate) mod late_verdict_tests;
 pub(crate) mod live_floor_tests;
 #[cfg(test)]
 pub(crate) mod live_lag_gap_tests;
+#[cfg(test)]
+pub(crate) mod mcp_six_tools_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
 /// A native verb's descriptor advertises its wall and no memory or compute limit.

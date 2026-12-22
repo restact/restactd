@@ -22,7 +22,7 @@ pub(crate) enum EntryKind {
     Route,
     /// An accessor a data-plane request dispatched to.
     Accessor,
-    /// The MCP facet's `invoke_verb`.
+    /// The MCP facet's `call_function` and `call_action`.
     Facet,
 }
 
