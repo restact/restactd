@@ -152,7 +152,7 @@ scales to dozens of verbs sharing one helper file).
 - **Invoke time**: an uncaught exception is `422` `script-error` with a fixed
   `detail`. The message and source position are in the `restact_failure` member,
   sent only to a caller who may replace the verb's code (that is your debugging
-  channel). Never put secrets in error messages: the host log keeps them too.
+  channel). Never put secrets in error messages: the host log keeps those of failed hooks and firings.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
   uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's

@@ -273,7 +273,7 @@ function invoke(i) { throw new Error("nope: " + i); }
 {"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"column":49,"line":1,"message":"Error: nope: x","source":{"name":"js:boom"},"stackFrames":[{"column":49,"line":1,"name":"invoke","source":{"name":"js:boom"}}]},"restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
-Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. The host's log records the text too, so keep secrets out of error messages.
+Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. A failed lifecycle hook, schedule or subscription firing also writes the text to the host's log. Keep secrets out of error messages.
 
 A failure inside a host capability (a denied write, a failed `setAtIf`, an undeclared `compose`) is also a catchable exception, but it has no `.code` property. The code travels inside the message, between SOH characters (`\u0001`). Use this helper to read it, and rethrow what you do not handle:
 

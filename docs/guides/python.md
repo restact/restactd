@@ -293,7 +293,7 @@ This assumes a `util:shout` verb exists, such as the one in [Write verbs in Java
 
 ## Handle errors
 
-An uncaught exception becomes a `422` with `restact_code: script-error` and a fixed `detail`. The exception and the line it came from are in `restact_failure`, sent only to a caller who may replace the verb's code; see [Errors](../reference/errors.md#a-failed-verbs-runtime-message). The host's log records the traceback, so keep secrets out of messages.
+An uncaught exception becomes a `422` with `restact_code: script-error` and a fixed `detail`. The exception and the line it came from are in `restact_failure`, sent only to a caller who may replace the verb's code; see [Errors](../reference/errors.md#a-failed-verbs-runtime-message). A failed lifecycle hook, schedule or subscription firing also writes the traceback to the host's log. Keep secrets out of messages.
 
 A failure in a host capability, such as a denied write or an undeclared `compose`, raises `RuntimeError`. The structured code is inside the message, between `\u0001` characters:
 
