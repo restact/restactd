@@ -23,7 +23,7 @@ object-binding-test.sh 384 6
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
 parent-dumpable-test.sh 86 4
-postgres-test.sh 728 6
+postgres-test.sh 745 6
 py-parity-test.sh 317 2
 query-test.sh 284 5
 quota-deploy-test.sh 63 0

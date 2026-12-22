@@ -1891,6 +1891,44 @@ for r in 1 2 3 4 5 6; do
 done
 [ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
   || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+
+# A swap beside the bound object's pending creation: the pending one holds a slot, and a swap on the bound
+# object itself does not take a second.
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RSW='function invoke(i){ obj.set("k","v"); try { obj.setAtIf("'"$RTAG"'/sw-to/" + i,"k","s",undefined); return "swapped"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  ROWN='function invoke(i){ if (i.indexOf("set-") === 0) obj.set("k","v"); obj.setAtIf(obj.path(),"q","s",undefined); return "swapped"; }'
+  for v in go own; do
+    case "$v" in go) src="$RSW" ;; own) src="$ROWN" ;; esac
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" \
+      "$A/act/modules?verb=$RTAG/sw/%7Bid%7D:$v&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+    setup_ok "R: deploy $RTAG/sw/{id}:$v"
+  done
+  rsw_call() { # rsw_call <label> <subject> <id>:<verb> <input> <want-output>
+    hreq -X POST -H "Authorization: Bearer $(mint "$2")" --data-binary "$4" "$A/act/$RTAG/sw/$3"
+    [ "$HCODE" = 200 ] && case "$HBODY" in *"$5"*) ok "R: $1"; return ;; esac
+    bad "R: $1: HTTP $HCODE body='$HBODY' (want 200 $5)"
+  }
+  rsw_has() { # rsw_has <label> <subject> <path> <want-member>
+    hreq -H "Authorization: Bearer $(mint "$2")" "$A/act/$RTAG/$3"
+    case "$HBODY" in *"$4"*) ok "R: $1" ;; *) bad "R: $1: HTTP $HCODE body='$HBODY' (want $4)" ;; esac
+  }
+  # Each subject holds two of its three slots first.
+  for s in c s n; do
+    for n in 1 2; do
+      c=$(rput "$A" "sw$s$RTAG" "$RTAG/held/$s$n"); [ "$c" = 201 ] && ok "R: swap subject $s holds object $n" || bad "R: swap subject $s, object $n: HTTP $c"
+    done
+  done
+  rsw_call "one slot left: a swap creating a second object is refused at the call" "swc$RTAG" c:go c caught:quota
+  c=$(code_of -H "Authorization: Bearer $(mint "swc$RTAG")" "$A/act/$RTAG/sw-to/c")
+  [ "$c" = 404 ] && ok "R: ... the swap stored nothing" || bad "R: the refused swap left an object (HTTP $c)"
+  rsw_has "... and the bound object is stored" "swc$RTAG" sw/c '"k":"v"'
+  rsw_call "one slot left: set then a swap on the bound object is admitted" "sws$RTAG" s:own set- swapped
+  rsw_has "... the swapped member is stored" "sws$RTAG" sw/s '"q":"s"'
+  rsw_has "... and the set one" "sws$RTAG" sw/s '"k":"v"'
+  rsw_call "one slot left: a swap alone creates the bound object" "swn$RTAG" n:own swap swapped
+  rsw_has "... which is stored" "swn$RTAG" sw/n '"q":"s"'
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the swap cells of phase R"; fi
 stop_hosts
 
 # ============================================================================
