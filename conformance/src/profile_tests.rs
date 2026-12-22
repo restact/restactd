@@ -322,13 +322,11 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/JSG-ERR-MALFORMED-CODE",
     "OPT/JSG-ERR-OWN-CODE",
     "OPT/JSG-ERR-RETHROW",
-    "OPT/JSG-ERR-SCRIPT-ERROR-CODE",
     "OPT/JSG-ERR-SERVER-CODE",
     "OPT/JSG-ERR-THROW",
     "OPT/JSG-HANDLE-ABSENT",
     "OPT/JSG-HANDLE-APPLY",
     "OPT/JSG-HANDLE-REFUSED",
-    "OPT/JSG-HANDLE-SYMBOL-KEY",
     "OPT/JSG-HTTP-HANDLE",
     "OPT/JSG-HTTP-INVOKE",
     "OPT/JSG-INPUT-EMPTY",
@@ -345,7 +343,6 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PYG-ERR-MALFORMED-CODE",
     "OPT/PYG-ERR-OWN-CODE",
     "OPT/PYG-ERR-RETHROW",
-    "OPT/PYG-ERR-SCRIPT-ERROR-CODE",
     "OPT/PYG-ERR-SERVER-CODE",
     "OPT/PYG-ERR-THROW",
     "OPT/PYG-HANDLE-ABSENT",
@@ -357,6 +354,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PYG-INPUT-UTF8",
     "OPT/PYG-INVOKE",
     "OPT/PYG-PLAIN-HANDLE",
+    "OPT/PYG-RETURN-BIG-INT",
     "OPT/PYG-RETURN-BYTES",
     "OPT/PYG-RETURN-JSON",
     "OPT/PYG-RETURN-NONE",
@@ -1041,12 +1039,11 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
 ];
 
 /// The script guest contracts' `handle` checks, in `guest_contract.rs`.
-const SCRIPT_HANDLE_ROWS: [&str; 14] = [
+const SCRIPT_HANDLE_ROWS: [&str; 13] = [
     "OPT/JSG-ASYNC-HANDLE",
     "OPT/JSG-HANDLE-ABSENT",
     "OPT/JSG-HANDLE-APPLY",
     "OPT/JSG-HANDLE-REFUSED",
-    "OPT/JSG-HANDLE-SYMBOL-KEY",
     "OPT/JSG-HTTP-HANDLE",
     "OPT/JSG-HTTP-INVOKE",
     "OPT/JSG-PLAIN-HANDLE",
@@ -1067,6 +1064,11 @@ fn script_handle_rows_and_token_gates() {
         assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
         let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
         assert!(gated.is_some_and(|s| s.contains("Some(HTTP_TOKEN)")), "{id} is not gated on verb-http-handler");
+    }
+    // The cells that obtain a refusal from `compose`.
+    for id in ["OPT/JSG-ERR-CAUGHT", "OPT/JSG-ERR-RETHROW", "OPT/PYG-ERR-CAUGHT", "OPT/PYG-ERR-RETHROW"] {
+        let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
+        assert!(gated.is_some_and(|s| s.contains("Some(\"composition\")")), "{id} is not gated on composition");
     }
 }
 

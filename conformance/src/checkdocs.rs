@@ -393,13 +393,11 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JSG-ERR-MALFORMED-CODE" Core "Errors";
     "OPT/JSG-ERR-OWN-CODE" Core "Errors";
     "OPT/JSG-ERR-RETHROW" Core "Errors";
-    "OPT/JSG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/JSG-ERR-SERVER-CODE" Core "Errors";
     "OPT/JSG-ERR-THROW" Core "Errors";
     "OPT/JSG-HANDLE-ABSENT" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-APPLY" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-REFUSED" HttpVerbs "The guest contract";
-    "OPT/JSG-HANDLE-SYMBOL-KEY" HttpVerbs "The guest contract";
     "OPT/JSG-HTTP-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-HTTP-INVOKE" HttpVerbs "The guest contract";
     "OPT/JSG-INPUT-EMPTY" Core "Verb code: source and executable";
@@ -416,7 +414,6 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PYG-ERR-MALFORMED-CODE" Core "Errors";
     "OPT/PYG-ERR-OWN-CODE" Core "Errors";
     "OPT/PYG-ERR-RETHROW" Core "Errors";
-    "OPT/PYG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/PYG-ERR-SERVER-CODE" Core "Errors";
     "OPT/PYG-ERR-THROW" Core "Errors";
     "OPT/PYG-HANDLE-ABSENT" HttpVerbs "The guest contract";
@@ -428,6 +425,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PYG-INPUT-UTF8" Core "Verb code: source and executable";
     "OPT/PYG-INVOKE" Core "Verb code: source and executable";
     "OPT/PYG-PLAIN-HANDLE" HttpVerbs "The guest contract";
+    "OPT/PYG-RETURN-BIG-INT" Core "Verb code: source and executable";
     "OPT/PYG-RETURN-BYTES" Core "Verb code: source and executable";
     "OPT/PYG-RETURN-JSON" Core "Verb code: source and executable";
     "OPT/PYG-RETURN-NONE" Core "Verb code: source and executable";

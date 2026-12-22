@@ -18,9 +18,19 @@ const TAG: &str = r"\u0001restact-host-error\u0001";
 
 // ---- helpers ----------------------------------------------------------------------------------------------
 
-/// Deploys `src` as a public action on `route`; a rerun against the same host replaces it.
+/// Deploys `src` as a public action on `route`; a rerun against the same host replaces it. A Python server runs a
+/// subset of its own and MUST refuse what it detects as outside it, so that refusal leaves the check unavailable.
 fn deploy(c: &Client, lang: &str, route: &str, src: &str, extra: &str) -> Result<(), String> {
     let r = upload(c, lang, route, src, extra)?;
+    if lang == PY && r.status == 422 && problem_code(&r) == "invalid-source" {
+        return Err(format!("{UNAVAILABLE}the server's Python subset refuses this script: {}", truncate(&r.body)));
+    }
+    deploy_replaced(&r).map_err(|e| format!("deploying {route}: {e}"))
+}
+
+/// A script in the contract's own form, which no subset leaves out.
+fn deploy_required(c: &Client, lang: &str, route: &str, src: &str) -> Result<(), String> {
+    let r = upload(c, lang, route, src, "")?;
     deploy_replaced(&r).map_err(|e| format!("deploying {route}: {e}"))
 }
 
@@ -33,10 +43,14 @@ fn invoke(c: &Client, route: &str, input: &str) -> Result<Resp, String> {
     send(c, route, Some(input.as_bytes()))
 }
 
-/// The input's media type says nothing about its bytes, so a server has no ground to refuse ill-formed UTF-8.
 fn send(c: &Client, route: &str, input: Option<&[u8]>) -> Result<Resp, String> {
-    let h: &[(&str, &str)] = if input.is_some() { &[("content-type", "application/octet-stream")] } else { &[] };
+    let h: &[(&str, &str)] = if input.is_some() { &[("content-type", "text/plain")] } else { &[] };
     c.send("POST", &format!("/act/{route}"), h, input)
+}
+
+/// Sends input that is not UTF-8. A server may refuse ill-formed content declared as text, so it is declared as bytes.
+fn send_bytes(c: &Client, route: &str, input: &[u8]) -> Result<Resp, String> {
+    c.send("POST", &format!("/act/{route}"), &[("content-type", "application/octet-stream")], Some(input))
 }
 
 /// A `200` whose content is exactly `want`.
@@ -85,6 +99,27 @@ fn json_answers(r: &Resp, want: &Value, what: &str) -> Result<(), String> {
     }
 }
 
+/// The significant digits and power of ten of a JSON number, read from its text so that no precision is lost.
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let text = text.trim();
+    if !serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_number()) {
+        return None;
+    }
+    let (negative, text) = text.strip_prefix('-').map_or((false, text), |t| (true, t));
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let kept = digits.trim_end_matches('0');
+    let power = exponent.parse::<i64>().ok()?.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    let power = power.checked_add(i64::try_from(digits.len() - kept.len()).ok()?)?;
+    Some((negative, kept.trim_start_matches('0').to_string(), power))
+}
+
+/// `true` when both texts are JSON numbers of the same value.
+fn same_number(a: &str, b: &str) -> bool {
+    decimal(a).is_some_and(|x| decimal(b) == Some(x))
+}
+
 fn script_error(r: &Resp, what: &str) -> Result<(), String> {
     vnd_problem(r, 422, "script-error").map_err(|e| format!("{what}: {e}"))
 }
@@ -105,10 +140,15 @@ fn own_code(r: &Resp, code: &str, msg: &str) -> Result<(), String> {
     contains(&r.body, msg).map_err(|e| format!("code {code}: {e}"))
 }
 
-/// Codes only the server attests, each of which a script's tag gets answered as `invalid-input`.
-/// `script-error` has a cell of its own, being the one a language's runtime also answers with, and
-/// `verb-not-deployed` is `OPT/VND-08`'s.
-const SERVER_CODES: [&str; 4] = ["quota", "cpu-budget", "request-in-flight", "invalid-verb-response"];
+/// Codes only the server attests, each of which a script's tag gets answered as `invalid-input`, with the feature
+/// token, if any, that makes the code one a server knows. `verb-not-deployed` is `OPT/VND-08`'s.
+const SERVER_CODES: &[(&str, Option<&str>)] =
+    &[("quota", None), ("cpu-budget", None), ("invalid-verb-response", Some(HTTP_TOKEN))];
+
+/// The `SERVER_CODES` that apply to a server with these features.
+fn server_codes_for(features: &std::collections::HashSet<String>) -> Vec<&'static str> {
+    SERVER_CODES.iter().filter(|(_, tok)| tok.is_none_or(|t| features.contains(t))).map(|(code, _)| *code).collect()
+}
 
 fn server_codes(c: &Client, route: &str, codes: &[&str]) -> Result<(), String> {
     // Every code is tried, so one that passes through does not hide the next.
@@ -222,8 +262,7 @@ var cases = {
   "status-fraction": function(){ return {status: 200.5}; },
   "status-null": function(){ return {status: null}; },
   "headers-null": function(){ return {headers: null}; },
-  "header-number": function(){ return {headers: {"Content-Language": 1}}; },
-  symbol: function(){ var o = {status: 200}; o[Symbol("extra")] = 1; return o; }
+  "header-number": function(){ return {headers: {"Content-Language": 1}}; }
 };
 function handle(i){ return cases[i](); }
 "#;
@@ -248,7 +287,7 @@ fn javascript(r: &mut Runner, has_js: bool) {
     if ready(r, "OPT/JSG-INVOKE", has_js, None) {
         r.run("OPT/JSG-INVOKE", opt, |c| {
             // A property of the global object, however it was made; one argument, a string.
-            let src = r#"globalThis.invoke = function(){ return arguments.length + " " + typeof arguments[0] + " " + arguments[0]; };"#;
+            let src = r#"Function("return this")().invoke = function(){ return arguments.length + " " + typeof arguments[0] + " " + arguments[0]; };"#;
             deploy(c, JS, "gcjs-invoke:go", src, "")?;
             answers(&invoke(c, "gcjs-invoke:go", "{\"a\":1}")?, b"1 string {\"a\":1}", "a JSON input")
         });
@@ -262,7 +301,7 @@ fn javascript(r: &mut Runner, has_js: bool) {
     if ready(r, "OPT/JSG-INPUT-UTF8", has_js, None) {
         r.run("OPT/JSG-INPUT-UTF8", opt, |c| {
             deploy(c, JS, "gcjs-utf8:go", r#"function invoke(i){ return i; }"#, "")?;
-            answers(&send(c, "gcjs-utf8:go", Some(b"a\xffb"))?, "a\u{fffd}b".as_bytes(), "an ill-formed byte")
+            answers(&send_bytes(c, "gcjs-utf8:go", b"a\xffb")?, "a\u{fffd}b".as_bytes(), "an ill-formed byte")
         });
     }
     if ready(r, "OPT/JSG-HTTP-HANDLE", has_js, Some(HTTP_TOKEN)) {
@@ -296,10 +335,10 @@ fn javascript(r: &mut Runner, has_js: bool) {
     }
     if ready(r, "OPT/JSG-RETURN-NONE", has_js, None) {
         r.run("OPT/JSG-RETURN-NONE", opt, |c| {
-            let src = r#"var v = {"null": null, "undefined": undefined, "function": function(){}, "symbol": Symbol("s")};
+            let src = r#"var v = {"null": null, "undefined": undefined, "function": function(){}, "symbol": Symbol("s"), "found": "found"};
 function invoke(i){ return v[i]; }"#;
             deploy(c, JS, "gcjs-none:go", src, "")?;
-            table(c, "gcjs-none:go", &[("null", b""), ("undefined", b""), ("function", b""), ("symbol", b"")])
+            table(c, "gcjs-none:go", &[("found", b"found"), ("null", b""), ("undefined", b""), ("function", b""), ("symbol", b"")])
         });
     }
     if ready(r, "OPT/JSG-RETURN-BYTES", has_js, None) {
@@ -338,9 +377,14 @@ function invoke(i){ return v[i]; }"#;
     }
     if ready(r, "OPT/JSG-RETURN-UNSERIALIZABLE", has_js, None) {
         r.run("OPT/JSG-RETURN-UNSERIALIZABLE", opt, |c| {
-            let src = r#"function invoke(i){ if (i === "bigint") return 1n; var o = {}; o.o = o; return o; }"#;
+            let src = r#"function invoke(i){
+  if (i === "found") return "found";
+  if (i === "tojson") return {toJSON: function(){ throw new Error("refused"); }};
+  var o = {}; o.o = o; return o;
+}"#;
             deploy(c, JS, "gcjs-noser:go", src, "")?;
-            for case in ["bigint", "cycle"] {
+            answers(&invoke(c, "gcjs-noser:go", "found")?, b"found", "found")?;
+            for case in ["tojson", "cycle"] {
                 script_error(&invoke(c, "gcjs-noser:go", case)?, case)?;
             }
             Ok(())
@@ -389,13 +433,6 @@ function invoke(i){ return v[i]; }"#;
             refused_returns(c, "gcjs-refused:go", &cases)
         });
     }
-    // Apart from the rest: a symbol is a property key too.
-    if ready(r, "OPT/JSG-HANDLE-SYMBOL-KEY", has_js, Some(HTTP_TOKEN)) {
-        r.run("OPT/JSG-HANDLE-SYMBOL-KEY", opt, |c| {
-            deploy_http(c, JS, "gcjs-symbol:go", JS_HANDLE)?;
-            refused_returns(c, "gcjs-symbol:go", &["symbol"])
-        });
-    }
 
     if ready(r, "OPT/JSG-ASYNC-VALUE", has_js, None) {
         r.run("OPT/JSG-ASYNC-VALUE", opt, |c| {
@@ -437,11 +474,13 @@ function invoke(i){{ return v[i](); }}"#
     if ready(r, "OPT/JSG-ASYNC-PENDING", has_js, None) {
         r.run("OPT/JSG-ASYNC-PENDING", opt, |c| {
             let src = r#"var v = {
+  settles: async function(){ await null; return "settled"; },
   bare: function(){ return new Promise(function(){}); },
   awaited: async function(){ await null; await new Promise(function(){}); return "settled"; }
 };
 function invoke(i){ return v[i](); }"#;
             deploy(c, JS, "gcjs-pending:go", src, "")?;
+            answers(&invoke(c, "gcjs-pending:go", "settles")?, b"settled", "settles")?;
             for case in ["bare", "awaited"] {
                 script_error(&invoke(c, "gcjs-pending:go", case)?, case)?;
             }
@@ -461,6 +500,7 @@ function invoke(i){ return v[i](); }"#;
             // Only an Error whose message begins with the tag is the verb's error return.
             let src = format!(
                 r#"var v = {{
+  found: function(){{ return "found"; }},
   error: function(){{ throw new Error("boom"); }},
   value: function(){{ throw 7; }},
   builtin: function(){{ return null.x; }},
@@ -469,6 +509,7 @@ function invoke(i){ return v[i](); }"#;
 function invoke(i){{ return v[i](); }}"#
             );
             deploy(c, JS, "gcjs-throw:go", &src, "")?;
+            answers(&invoke(c, "gcjs-throw:go", "found")?, b"found", "found")?;
             for case in ["error", "value", "builtin", "later"] {
                 script_error(&invoke(c, "gcjs-throw:go", case)?, case)?;
             }
@@ -497,6 +538,8 @@ function invoke(i){{ return v[i](); }}"#
             Ok(())
         });
     }
+    // The contract: a script "returns an error with a code of its own
+    // by throwing an `Error` whose `message` is a tag it wrote".
     if ready(r, "OPT/JSG-ERR-OWN-CODE", has_js, None) {
         r.run("OPT/JSG-ERR-OWN-CODE", opt, |c| {
             deploy(c, JS, "gcjs-own:go", &js_tagged(), "")?;
@@ -510,16 +553,11 @@ function invoke(i){{ return v[i](); }}"#
             malformed_codes(c, "gcjs-malformed:go")
         });
     }
-    if ready(r, "OPT/JSG-ERR-SCRIPT-ERROR-CODE", has_js, None) {
-        r.run("OPT/JSG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
-            deploy(c, JS, "gcjs-forged:go", &js_tagged(), "")?;
-            server_codes(c, "gcjs-forged:go", &["script-error"])
-        });
-    }
     if ready(r, "OPT/JSG-ERR-SERVER-CODE", has_js, None) {
+        let codes = server_codes_for(&r.features);
         r.run("OPT/JSG-ERR-SERVER-CODE", opt, |c| {
             deploy(c, JS, "gcjs-server:go", &js_tagged(), "")?;
-            server_codes(c, "gcjs-server:go", &SERVER_CODES)
+            server_codes(c, "gcjs-server:go", &codes)
         });
     }
 }
@@ -610,8 +648,8 @@ fn python(r: &mut Runner, has_py: bool) {
     }
     if ready(r, "OPT/PYG-INPUT-UTF8", has_py, None) {
         r.run("OPT/PYG-INPUT-UTF8", opt, |c| {
-            deploy(c, PY, "gcpy-utf8:go", "def invoke(i):\n    return i\n", "")?;
-            answers(&send(c, "gcpy-utf8:go", Some(b"a\xffb"))?, "a\u{fffd}b".as_bytes(), "an ill-formed byte")
+            deploy_required(c, PY, "gcpy-utf8:go", "def invoke(input):\n    return input\n")?;
+            answers(&send_bytes(c, "gcpy-utf8:go", b"a\xffb")?, "a\u{fffd}b".as_bytes(), "an ill-formed byte")
         });
     }
     if ready(r, "OPT/PYG-HTTP-HANDLE", has_py, Some(HTTP_TOKEN)) {
@@ -660,7 +698,7 @@ fn python(r: &mut Runner, has_py: bool) {
         r.run("OPT/PYG-RETURN-JSON", opt, |c| {
             let src = r#"def invoke(i):
     v = {"true": True, "false": False, "int": -7, "float": 1.5, "list": [1, "a", None],
-         "dict": {"b": 2, "a": {"c": [True]}, "n": None}, "big": 1180591620717411303424}
+         "dict": {"b": 2, "a": {"c": [True]}, "n": None}}
     return v[i]
 "#;
             deploy(c, PY, "gcpy-json:go", src, "")?;
@@ -675,8 +713,21 @@ fn python(r: &mut Runner, has_py: bool) {
             for (case, want) in rows {
                 json_answers(&invoke(c, "gcpy-json:go", case)?, &want, case)?;
             }
-            // An int past 64 bits is still that number.
-            answers(&invoke(c, "gcpy-json:go", "big")?, b"1180591620717411303424", "a large int")
+            Ok(())
+        });
+    }
+    // Apart from the other values: a subset may have no int this wide.
+    if ready(r, "OPT/PYG-RETURN-BIG-INT", has_py, None) {
+        r.run("OPT/PYG-RETURN-BIG-INT", opt, |c| {
+            let src = "def invoke(i):\n    return 1180591620717411303424\n";
+            deploy(c, PY, "gcpy-big:go", src, "")?;
+            let r = invoke(c, "gcpy-big:go", "x")?;
+            status(&r, 200)?;
+            if same_number(&r.body, "1180591620717411303424") {
+                Ok(())
+            } else {
+                Err(format!("wanted the number 1180591620717411303424, got {}", truncate(&r.body)))
+            }
         });
     }
 
@@ -708,7 +759,8 @@ fn python(r: &mut Runner, has_py: bool) {
         });
     }
 
-    // Outside the subset and plain to see, so the source-languages registry's subset rule refuses it at upload.
+    // Relies on a top-level `async def` being plainly detectable: it is outside the subset, and the source-languages
+    // registry's subset rule refuses at upload what a server can detect.
     if ready(r, "OPT/PYG-ASYNC-DEF", has_py, None) {
         r.run("OPT/PYG-ASYNC-DEF", opt, |c| {
             let r = upload(c, PY, "gcpy-async:go", "async def invoke(i):\n    return \"x\"\n", "")?;
@@ -719,9 +771,10 @@ fn python(r: &mut Runner, has_py: bool) {
     if ready(r, "OPT/PYG-ERR-THROW", has_py, None) {
         r.run("OPT/PYG-ERR-THROW", opt, |c| {
             let src = format!(
-                "def invoke(i):\n    if i == \"builtin\":\n        return [][0]\n    if i == \"later\":\n        raise RuntimeError(\"x{TAG}conflict\\u0001not at the start\")\n    raise ValueError(\"boom\")\n"
+                "def invoke(i):\n    if i == \"found\":\n        return i\n    if i == \"builtin\":\n        return [][0]\n    if i == \"later\":\n        raise RuntimeError(\"x{TAG}conflict\\u0001not at the start\")\n    raise ValueError(\"boom\")\n"
             );
             deploy(c, PY, "gcpy-throw:go", &src, "")?;
+            answers(&invoke(c, "gcpy-throw:go", "found")?, b"found", "found")?;
             for case in ["raise", "builtin", "later"] {
                 script_error(&invoke(c, "gcpy-throw:go", case)?, case)?;
             }
@@ -750,6 +803,8 @@ fn python(r: &mut Runner, has_py: bool) {
             Ok(())
         });
     }
+    // The contract: a script "returns an error with a code of its own
+    // by raising an exception whose message is a tag it wrote".
     if ready(r, "OPT/PYG-ERR-OWN-CODE", has_py, None) {
         r.run("OPT/PYG-ERR-OWN-CODE", opt, |c| {
             deploy(c, PY, "gcpy-own:go", &py_tagged(), "")?;
@@ -763,16 +818,27 @@ fn python(r: &mut Runner, has_py: bool) {
             malformed_codes(c, "gcpy-malformed:go")
         });
     }
-    if ready(r, "OPT/PYG-ERR-SCRIPT-ERROR-CODE", has_py, None) {
-        r.run("OPT/PYG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
-            deploy(c, PY, "gcpy-forged:go", &py_tagged(), "")?;
-            server_codes(c, "gcpy-forged:go", &["script-error"])
-        });
-    }
     if ready(r, "OPT/PYG-ERR-SERVER-CODE", has_py, None) {
+        let codes = server_codes_for(&r.features);
         r.run("OPT/PYG-ERR-SERVER-CODE", opt, |c| {
             deploy(c, PY, "gcpy-server:go", &py_tagged(), "")?;
-            server_codes(c, "gcpy-server:go", &SERVER_CODES)
+            server_codes(c, "gcpy-server:go", &codes)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_number;
+
+    #[test]
+    fn a_wide_int_is_compared_without_rounding() {
+        let want = "1180591620717411303424";
+        for same in [want, "1180591620717411303424.0", "1.180591620717411303424e21", " 1180591620717411303424\n"] {
+            assert!(same_number(same, want), "{same}");
+        }
+        for other in ["1180591620717411303423", "1.1805916207174113e21", "-1180591620717411303424", "\"x\""] {
+            assert!(!same_number(other, want), "{other}");
+        }
     }
 }

@@ -219,6 +219,12 @@ run_against() {
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
     fi
     grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # A Python guest row skips when the server's subset refuses its script; on this host that would hide a regression.
+    if [ -f "$PYRUNNER" ]; then
+      local skipped; skipped="$(grep -E '^ +SKIP OPT/PYG-' "$out")"
+      http_verbs_on || skipped="$(printf '%s' "$skipped" | grep -v "feature 'verb-http-handler' not advertised")"
+      [ -z "$skipped" ] || { echo "FAIL ($label): every OPT/PYG-* check must run with the Python runner present:"; echo "$skipped"; RC=1; }
+    fi
     rm -f "$out"
   else
     conf
