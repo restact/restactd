@@ -259,12 +259,11 @@ pub(crate) async fn mint_sub_token(
         })
         .await;
         match bound {
-            Ok(Ok(false)) => {}
-            Ok(Ok(true)) => {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "delegation-bound",
-                    "a principal that is the actor of a live grant it has exchanged may not mint sub-tokens".into(),
+            Ok(Ok(grants)) if grants.is_empty() => {}
+            Ok(Ok(grants)) => {
+                return crate::grants::bound_actor_refusal(
+                    "a principal that is the actor of a live grant it has exchanged may not mint sub-tokens",
+                    &grants,
                     ROUTE,
                 )
             }

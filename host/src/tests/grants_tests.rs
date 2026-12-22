@@ -1427,7 +1427,7 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let now = now_unix();
         let named = rec(&alice, &bob);
         b.store.put_grant(&named).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] named only");
+        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(), "[{n}] named only");
         // Each layer is pinned on its own: the record predicate and the store lookup.
         assert!(!named.binds_its_actor(now), "[{n}] record predicate: live but unexchanged");
         assert!(
@@ -1438,13 +1438,19 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         let mut x = named.clone();
         x.exchanged_at = Some(now);
         b.store.put_grant(&x).unwrap();
-        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] live and exchanged");
         assert!(
-            !crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap(),
+            !crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] live and exchanged"
+        );
+        assert!(
+            crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap().is_empty(),
             "[{n}] expired releases"
         );
         b.store.delete_grant(&named.id).unwrap();
-        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] revoked releases");
+        assert!(
+            crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap().is_empty(),
+            "[{n}] revoked releases"
+        );
     }
 }
 
