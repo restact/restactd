@@ -1134,6 +1134,9 @@ fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub
             }
         }
         ("PUT", p) if p.starts_with("/act/confsecrets/") => Reply::json(201, json!({})),
+        ("POST", p) if p.starts_with("/act/confsecrets/") && p.ends_with(":seal") => {
+            Reply::json(200, json!({"version": "1"}))
+        }
         ("POST", p) if p.ends_with(":recv") => Reply::json(
             403,
             json!({"title": "forbidden", "restact_code": "signature-invalid", "detail": "this route accepts only signed deliveries: missing-header"}),
@@ -1233,10 +1236,12 @@ fn webhook_stub(mode: WhMode) -> (stub::Stub, WhLog) {
                 Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input", "detail": "refused"}))
             }
             ("POST", "/act/modules") => Reply::json(201, json!({})),
-            ("PUT", p) if p.starts_with("/act/confsecrets/") => {
+            ("PUT", p) if p.starts_with("/act/confsecrets/") => Reply::json(201, json!({})),
+            ("POST", p) if p.starts_with("/act/confsecrets/") && p.ends_with(":seal") => {
                 let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                secrets.lock().unwrap().insert(p.to_string(), v["value"].as_str().unwrap_or("").to_string());
-                Reply::json(201, json!({}))
+                let path = p.trim_end_matches(":seal").to_string();
+                secrets.lock().unwrap().insert(path, v["value"].as_str().unwrap_or("").to_string());
+                Reply::json(200, json!({"version": "1"}))
             }
             (_, p) if deleted && p.ends_with("/code") && mode == WhMode::VerbDeleteFails => {
                 Reply::json(500, json!({"title": "boom"}))
@@ -1293,10 +1298,11 @@ const WH_CHECKS: [(&str, &str); 5] = [
 /// The value written to each secret in a run, by secret name.
 fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
     log.iter()
-        .filter(|(m, t, _)| m == "PUT" && t.starts_with("/act/confsecrets/"))
+        .filter(|(m, t, _)| m == "POST" && t.starts_with("/act/confsecrets/") && t.ends_with(":seal"))
         .map(|(_, t, b)| {
             let v: Value = serde_json::from_slice(b).unwrap();
-            (t.trim_start_matches("/act/confsecrets/").to_string(), v["value"].as_str().unwrap().to_string())
+            let name = t.trim_start_matches("/act/confsecrets/").trim_end_matches(":seal");
+            (name.to_string(), v["value"].as_str().unwrap().to_string())
         })
         .collect()
 }
@@ -1469,7 +1475,7 @@ fn webhook_teardown_on_fail_pass_and_refused_deploy() {
         let entries = wh_entries(&log);
         for (id, name) in WH_CHECKS {
             assert_ne!(r.tag(id), "PASS", "{id}: {}", r.dump());
-            let put = wh_pos(&entries, "PUT", &format!("/act/confsecrets/{name}"))
+            let put = wh_pos(&entries, "POST", &format!("/act/confsecrets/{name}:seal"))
                 .unwrap_or_else(|| panic!("{id}: no secret write"));
             assert!(
                 wh_pos(&entries, "DELETE", &format!("/act/confsecrets/{name}")).is_some_and(|i| i > put),

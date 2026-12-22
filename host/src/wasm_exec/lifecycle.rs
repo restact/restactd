@@ -529,7 +529,12 @@ impl WasmtimeExecutor {
             // `serve()`'s boot interlock has produced it.
             egress: None,
         };
-        let exec = Self { ctx, store, restore_fault: std::sync::atomic::AtomicBool::new(false) };
+        let exec = Self {
+            ctx,
+            store,
+            restore_fault: std::sync::atomic::AtomicBool::new(false),
+            request_deadline_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+        };
         let restore = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker)
             .then(|| crate::phase_timing::worker("registry_restore"));
         exec.load_from_store(role)?;
@@ -884,19 +889,20 @@ impl WasmtimeExecutor {
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
         // Drop entries the store no longer carries (a peer removed them during a gap), each
         // re-checked against the store with an indexed single-row read first.
-        for d in self.ctx.registry.descriptors() {
-            let (object_path, verb) = split_route(&d.route);
-            if want.contains(&d.route) || !self.ctx.registry.exists_exact_uploaded(object_path, verb) {
-                continue; // in the store, or a native default (never stored)
+        // Dormant uploads too: their property declarations stay in force until they are dropped.
+        for route in self.ctx.registry.uploaded_routes() {
+            let (object_path, verb) = split_route(&route);
+            if want.contains(&route) {
+                continue;
             }
-            match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
+            match self.store.deployment(&crate::registry::canonical_route(&route)) {
                 Ok(None) => {
                     let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
                     self.ctx.drop_unreferenced(gone);
                 }
                 Ok(Some(_)) => {}
                 Err(e) => {
-                    let route = crate::egress::escape_field(&d.route);
+                    let route = crate::egress::escape_field(&route);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: registry reconcile kept '{route}': store re-check failed: {e}"

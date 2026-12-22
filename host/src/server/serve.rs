@@ -366,7 +366,7 @@ pub(crate) async fn serve(
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
-    // HTTP data plane, so `secret_mount_put`/`secret_mount_delete` are
+    // HTTP data plane, so `secret_seal`/`secret_mount_delete` are
     // unreachable there in the first place).
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);
@@ -444,6 +444,14 @@ pub(crate) async fn serve(
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
     builder.apply(&wexec);
+    // The secrets mount's `seal` (ADR-0087), pinned over what the store already indexed.
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS)
+        .map_err(|e| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            BootError::refused(e)
+        })?;
+    wexec.set_request_deadline_ms(request_timeout_ms);
+    crate::secrets::warn_shadowed_seal(&wexec.pin_configured_secret_seal());
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
@@ -769,11 +777,9 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         BootError::refused(e)
     };
-    let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
     let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
     // 0 = unbounded; a cap of 0 or above u32::MAX makes `POST /admin/reset` refuse, since it cannot hold the budget.
     let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
-    let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
     let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
     let body_budget = body_budget::from_env().map_err(boot_fatal)?;
     match &body_budget {
@@ -1339,10 +1345,11 @@ fn install_compile_ceiling(
         tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
     }
     // The strict reader the rest of boot uses, so a malformed value refuses here with the same line.
-    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", 60_000).map_err(|e| {
-        tracing::error!(target: TARGET, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", wasm_exec::DEFAULT_REQUEST_TIMEOUT_MS)
+        .map_err(|e| {
+            tracing::error!(target: TARGET, "fatal: {e}");
+            BootError::refused(e)
+        })?;
     if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
         tracing::warn!(
             target: TARGET,

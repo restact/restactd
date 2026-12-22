@@ -131,21 +131,27 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 
 ## 4. Store a secret
 
-Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
+Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)). The value is written by the mount's [`seal` verb](../http-api.md#the-secrets-mounts-seal-verb). The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A `PUT` binds the secret to the connector:
 
 ```sh
 export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
-TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
-  http://localhost:8080/act/ws/1/secrets/key
+export RESTACT_TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
+export RESTACT_URL=http://localhost:8080
+TOKEN=$RESTACT_TOKEN
+printf 'sk-live-EXAMPLE-0123456789abcdef' > key.txt     # stands in for your credential file
+
+# expect "application/x-native": the mount's own seal, not a verb someone deployed
+cargo run -q -p restact -- discover --raw |
+  jq '.verbs[] | select(.route == "ws/{id}/secrets/{id}:seal") | .verb.sourceMediaType'
+
+jq -Rs '{value: rtrimstr("\n")}' < key.txt | cargo run -q -p restact -- call ws/1/secrets/key:seal -
 
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"connectors":"[\"ws/1/connectors/api\"]"}' \
   http://localhost:8080/act/ws/1/secrets/key
 ```
 
-The first creates the secret and answers `201`; the second updates it and answers `204`. Reading the secret back returns metadata only:
+The secret reaches `seal` on stdin, so it is in no argument list. Make the discovery check before you send any real secret: a mistyped path can reach someone else's verb. `seal` answers `200` with `{"version":"1"}` and the `PUT` answers `204`. Reading the secret back returns metadata only:
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/key
@@ -157,7 +163,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/act/ws/1/secrets/ke
 
 No request returns the value. Another user asking for the same path gets `404`.
 
-A reference is born owner-only. A creating write at the mount, with or without `value`, may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty `read` list falls back to the public default, so it counts as broader; an `inherit` mark is not judged. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
+A reference is born owner-only. A creating `PUT` at the mount may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty `read` list falls back to the public default, so it counts as broader; an `inherit` mark is not judged. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
 
 ## 5. Create a connector
 
