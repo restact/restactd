@@ -962,6 +962,7 @@ impl WasmtimeExecutor {
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             own: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
+            failed_children: Default::default(),
             data: None,
             request: None,
         };
@@ -1378,6 +1379,10 @@ fn validation_failure(e: InvokeError) -> DeployError {
         InvokeError::Guest { code, message } if code == "syntax-error" => DeployError::InvalidSource(message),
         InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
         InvokeError::Internal(m) => DeployError::Internal(m),
+        // Validation runs none of the script, and the uploader wrote it, so the engine's text may go back.
+        InvokeError::VerbFailed(f) => {
+            DeployError::InvalidSource(format!("source rejected during validation: {}: {}", f.code(), f.log_text()))
+        }
         e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
     }
 }

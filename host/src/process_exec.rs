@@ -1749,13 +1749,10 @@ impl ProcessExecutor {
                     .and_then(WireOutcomeTag::to_invoke_outcome)
                     .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
             );
+            let code = resp.code.unwrap_or_else(|| "internal".to_string());
+            let detail = crate::failure::worker_detail(&code, resp.detail.unwrap_or_default());
             (
-                Err(InvokeError::Remote {
-                    status: resp.status.unwrap_or(500),
-                    code: resp.code.unwrap_or_else(|| "internal".to_string()),
-                    detail: resp.detail.unwrap_or_default(),
-                    over_limit: false,
-                }),
+                Err(InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }),
                 consumed,
                 WorkerExit::Ok,
                 wire_outcome,

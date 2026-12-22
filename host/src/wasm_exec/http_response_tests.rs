@@ -269,9 +269,9 @@ fn sticky_refusal_guest_error_and_trap_precedence() {
     // Trap wins over refused setter.
     let r = http_action(&e, "pb/trap");
     let alone = run(&e, &r, vec![json!({"op": "trap"})]).expect_err("control: the probe traps");
-    assert!(matches!(alone, InvokeError::Trap(_)), "{alone:?}");
+    assert!(matches!(alone, InvokeError::VerbFailed(ref f) if f.code() == "trap"), "{alone:?}");
     let got = run(&e, &r, vec![status(500), json!({"op": "trap"})]).expect_err("trap");
-    assert!(matches!(got, InvokeError::Trap(_)), "a trap wins over a refusal: {got:?}");
+    assert!(matches!(got, InvokeError::VerbFailed(ref f) if f.code() == "trap"), "a trap wins over a refusal: {got:?}");
 }
 
 // ---- the assembled response ----
@@ -435,7 +435,7 @@ fn content_type_declared_and_failed_frame_discards_channels() {
     assert_eq!(ct.0.as_deref(), Some("text/csv"), "control: a successful return writes the channel");
     assert!(ct.1.is_some(), "control: a successful return writes the status channel");
     let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "trap"})]);
-    assert!(matches!(r, Err(InvokeError::Trap(_))), "{r:?}");
+    assert!(matches!(r, Err(InvokeError::VerbFailed(ref f)) if f.code() == "trap"), "{r:?}");
     assert_eq!(ct, (None, None), "a trap discards what the verb set");
     let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "fail", "code": "invalid-input", "message": "m"})]);
     assert!(matches!(r, Err(InvokeError::Guest { .. })), "{r:?}");

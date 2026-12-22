@@ -792,6 +792,9 @@ pub enum InvokeError {
     /// way, so a host rule with its own registered code does not need a bespoke
     /// variant per rule.
     Refused { code: String, detail: String },
+    /// A verb stopped with a trap, or a script raised an error it did not handle (ADR-0214).
+    /// `Trap` is only the host's own fault.
+    VerbFailed(Box<crate::failure::Failure>),
 }
 
 impl std::fmt::Display for InvokeError {
@@ -820,6 +823,17 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            InvokeError::VerbFailed(failure) => failure.fmt(f),
+        }
+    }
+}
+
+impl InvokeError {
+    /// The text for the operator's log, which alone may hold what the runtime said.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            InvokeError::VerbFailed(failure) => format!("{}: {}", failure.code(), failure.log_text()),
+            other => other.to_string(),
         }
     }
 }

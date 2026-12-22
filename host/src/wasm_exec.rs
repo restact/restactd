@@ -30,6 +30,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
+use crate::failure::{ChildFailures, Failure, FailureKind};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
@@ -1586,7 +1587,7 @@ pub(crate) fn fire_hook(
         // `[guest …]` log line's own message already gets (`escape_for_
         // audit`: closes the newline vector, leaves spaces alone since
         // nothing follows this field).
-        let e_str = e.to_string();
+        let e_str = e.log_line();
         // A refusal's text names no principal, so the line names the registrant.
         let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
             format!(" registrant='{}'", crate::egress::escape_field(&owner))
@@ -1833,6 +1834,8 @@ struct HostState {
     own: CapSet,
     /// Sub-invocations this instance has started.
     fan_out: u32,
+    /// The failures of this frame's direct children, for a verb that passes one on unchanged.
+    failed_children: crate::failure::ChildFailures,
     /// Object-data working state (ADR-0023), present only when this verb is
     /// granted the `object` capability. The snapshot is loaded once before the
     /// guest runs; writes are buffered and merged back on success — no store
@@ -3369,6 +3372,11 @@ impl HostState {
         }
         match core_result {
             Ok(bytes) => Ok(bytes),
+            Err(InvokeError::VerbFailed(failure)) => {
+                let error = ie(failure.code(), failure.detail().to_string());
+                self.failed_children.keep(failure);
+                Err(error)
+            }
             Err(e) => Err(invoke_error_to_ie(e)),
         }
     }
@@ -5007,9 +5015,9 @@ impl HostState {
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
 /// Codes whose status the host decides from machinery a native verb does not run: the quota
-/// ledger and the request deadline. A native that returns one is judged as a forgery unless that
-/// machinery raised it in the tree (ADR-0147, ADR-0052).
-const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout"];
+/// ledger, the request deadline and a verb's failure to run. A native that returns one is judged as a
+/// forgery unless that machinery raised it in the tree (ADR-0147, ADR-0052, ADR-0214).
+const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout", "trap", "script-error"];
 
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
@@ -5144,7 +5152,12 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::BadRequest(m) => ie("invalid-input", m),
-        InvokeError::Trap(m) => ie("trap", m),
+        InvokeError::Trap(m) => {
+            crate::failure::log_host_fault(&m);
+            ie("trap", crate::failure::host_fault_detail(&m).to_string())
+        }
+        // A failure keeps its code and its fixed sentence; what the runtime said never reaches a guest.
+        InvokeError::VerbFailed(failure) => ie(failure.code(), failure.detail().to_string()),
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
@@ -5251,7 +5264,7 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
         Err(back) => err = back,
     }
     if let Some(e) = err.downcast_ref::<HttpGlobalTrap>() {
-        return InvokeError::Trap(e.to_string());
+        return guest_trap(&e.to_string());
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
         return match e {
@@ -5277,10 +5290,34 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
             // The wasm stack is bounded guest memory: unbounded recursion is the verb
             // exhausting its memory, answered `memory-limit` (507) like a heap overrun.
             wasmtime::Trap::StackOverflow => InvokeError::OutOfMemory,
-            _ => InvokeError::Trap(format!("{trap:?}")),
+            _ => guest_trap(&format!("{trap:?}")),
         };
     }
-    InvokeError::Trap(err.to_string())
+    guest_trap(&err.to_string())
+}
+
+/// The guest's run ended in a trap. `InvokeError::Trap` is left for the host's own faults.
+fn guest_trap(text: &str) -> InvokeError {
+    InvokeError::VerbFailed(Box::new(Failure::trap(text)))
+}
+
+/// What a frame ended in: a child's failure passed on unchanged stays that failure, and a script
+/// runner's `script-error` becomes this frame's (ADR-0214).
+fn frame_outcome(
+    r: std::result::Result<Vec<u8>, InvokeError>,
+    children: &mut ChildFailures,
+    script: bool,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    match r {
+        Err(InvokeError::Guest { code, message }) => Err(match children.passed_on(&code, &message) {
+            Some(child) => InvokeError::VerbFailed(child),
+            None if script && code == FailureKind::ScriptError.code() => {
+                InvokeError::VerbFailed(Box::new(Failure::script_error(&message)))
+            }
+            None => InvokeError::Guest { code, message },
+        }),
+        other => other,
+    }
 }
 
 fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
@@ -5471,7 +5508,7 @@ fn instantiate_and_call(
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
-        return (Err(InvokeError::Trap(e.to_string())), store, None);
+        return (Err(InvokeError::Internal(format!("the fuel budget could not be set: {e}"))), store, None);
     }
     // Compiled code saves the fuel counter to the store only at calls, returns, `unreachable` and out-of-gas,
     // so after any `wasmtime::Trap` the reading is stale and every other error comes from a host call, which saved
@@ -6178,6 +6215,8 @@ fn invoke_core_resolved(
         None => input,
         Some(src) => frame(run_mode(&dv), ctx.source_bytes(src)?.as_slice(), &input),
     };
+    // What a failure of this frame is stamped with: the code that ran.
+    let code_sha = dv.source_sha256.clone().unwrap_or_else(|| dv.sha256.clone());
 
     // Cycle + depth checks against the shared call stack.
     {
@@ -6294,6 +6333,7 @@ fn invoke_core_resolved(
                 effective,
                 own,
                 fan_out: 0,
+                failed_children: Default::default(),
                 data,
                 request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
@@ -6313,8 +6353,13 @@ fn invoke_core_resolved(
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store, None);
                 };
-                let (mut r, mut store, trap_ran) =
+                let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let state = store.data_mut();
+                let mut r = frame_outcome(r, &mut state.failed_children, dv.source_sha256.is_some());
+                if let Err(InvokeError::VerbFailed(failure)) = &mut r {
+                    failure.place(&state.route_pattern, &code_sha, lent);
+                }
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {
                     if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
@@ -6736,6 +6781,7 @@ fn invoke_native(
         effective,
         own: effective,
         fan_out: 0,
+        failed_children: Default::default(),
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
@@ -6789,7 +6835,10 @@ fn invoke_native(
                             store_fault = Some(InvokeError::Timeout);
                             ie("timeout", "the commit ran past its wall-clock deadline".into())
                         }
-                        other => ie("trap", other.to_string()),
+                        other => {
+                            crate::failure::log_host_fault(&other.to_string());
+                            ie("trap", crate::failure::HOST_FAULT_DETAIL.to_string())
+                        }
                     });
                 }
             }
@@ -6803,7 +6852,8 @@ fn invoke_native(
     if let Some(e) = store_fault {
         return Err(e);
     }
-    result.map_err(|g| guest_error(g.code, g.message))
+    let result = result.map_err(|g| guest_error(g.code, g.message));
+    frame_outcome(result, nctx.failed_children(), false)
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -8223,6 +8273,7 @@ mod llm_call_site_tests {
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             own: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,
+            failed_children: Default::default(),
             data: None,
             request: None,
             script_heap: None,
@@ -8493,6 +8544,7 @@ mod script_blob_read_tests {
             effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
             own: CapSet { compose: false, data: object_grant, event: false, llm: false },
             fan_out: 0,
+            failed_children: Default::default(),
             data: bound.map(|p| ObjData {
                 object_path: p.to_string(),
                 def_path: p.to_string(),
@@ -9017,7 +9069,17 @@ mod frame_boundary_tests {
     #[test]
     fn attested_host_codes_tree_scopes_and_runner_refusals() {
         // Unminted host codes (including `internal`) become invalid-input naming the forged code.
-        for c in ["unauthorized", "quota", "cpu-budget", "timeout", "property-final", "egress-denied", "internal"] {
+        for c in [
+            "unauthorized",
+            "quota",
+            "cpu-budget",
+            "timeout",
+            "property-final",
+            "egress-denied",
+            "internal",
+            "trap",
+            "script-error",
+        ] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => {
                     assert_eq!(code, "invalid-input", "unminted {c}");
@@ -9034,7 +9096,7 @@ mod frame_boundary_tests {
             }
         }
         // Raisable and unreserved codes are the verb's own.
-        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed", "script-error"] {
+        for c in ["invalid-input", "forbidden", "not-found", "conflict", "probe-failed"] {
             match gate(c, &[]) {
                 InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), (c, "m")),
                 other => panic!("{other:?}"),

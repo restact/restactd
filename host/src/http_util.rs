@@ -139,7 +139,13 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         BadRequest(m) => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
         Remote { code, detail, .. } => (restact_status(&code), code, detail),
-        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+        // Only a fault of the host's own reaches here: a guest's trap is a `VerbFailed`.
+        Trap(m) => {
+            crate::failure::log_host_fault(&m);
+            (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), crate::failure::host_fault_detail(&m).into())
+        }
+        // ADR-0214: the fixed sentence; what the runtime said never reaches `detail`.
+        VerbFailed(failure) => (restact_status(failure.code()), failure.code().into(), failure.detail().into()),
         // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
         // never a fallback to storing the value. `unavailable` is minted under
         // the frozen draft §Errors table's own extension point ("Additional
@@ -188,6 +194,7 @@ const REGISTERED_CODES: &[&str] = &[
     "invalid-input",
     "delegation-bound",
     "trap",
+    "script-error",
     "application-error",
     // The `llm` discovery codes the draft registers.
     "connector-kind-mismatch",
@@ -314,6 +321,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("budget-ungoverned", 403, false),
     ("budget-exhausted", 429, false),
     ("trap", 500, false),
+    ("script-error", 422, false),
     ("internal", 500, false),
     ("invalid-input", 422, true),
     ("application-error", 422, false),
