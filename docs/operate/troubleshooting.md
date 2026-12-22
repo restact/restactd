@@ -477,7 +477,7 @@ The script failed the syntax check at deploy time:
 {"detail":"Error: invalid property name\n    at verb:1:19\n","restact_code":"invalid-source","status":422,"title":"Unprocessable Entity",…}
 ```
 
-The `detail` carries the interpreter's message and position. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`.
+The `detail` carries the interpreter's message and position. For JavaScript nested too deeply to parse it reads `source rejected during validation:` and the limit, `script stack limit exceeded` or `memory limit exceeded`, with no position: flatten the nesting. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`.
 
 ### `501` feature not supported
 
