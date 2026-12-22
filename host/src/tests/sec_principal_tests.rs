@@ -593,7 +593,7 @@ async fn sp276_oidc_anonymous_subject_is_refused() {
     }
 }
 
-/// The remote MCP facet runs the same identity chain per tool call.
+/// The remote MCP facet runs the same identity chain.
 async fn sp276_mcp_facet_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -612,17 +612,19 @@ async fn sp276_mcp_facet_anonymous_subject_is_refused() {
                     .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
                     .unwrap();
                 let resp = crate::build_router(st, Vec::new()).oneshot(r).await.expect("response");
+                let (status, headers) = (resp.status(), resp.headers().clone());
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
                 let text = String::from_utf8_lossy(&bytes).to_string();
                 let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                (text, json)
+                (status, headers, text, json)
             }
         };
-        let (t, c) = mcp(token("alice")).await;
+        let (_, _, t, c) = mcp(token("alice")).await;
         assert_eq!(c["result"]["isError"], json!(false), "[{n}] control: {t}");
-        let (t, r) = mcp(token("anonymous")).await;
-        assert_eq!(r["result"]["isError"], json!(true), "[{n}] {t}");
-        assert_eq!(r["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] {t}");
+        let (s, h, t, r) = mcp(token("anonymous")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {t}");
+        assert!(h.contains_key(header::WWW_AUTHENTICATE), "[{n}] {h:?}");
+        assert_eq!(r["restact_code"], json!("unauthorized"), "[{n}] {t}");
     }
 }
 

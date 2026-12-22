@@ -531,3 +531,77 @@ async fn get_operation_takes_no_write_scope() {
         tool_with(&h.st, None, &[(crate::write_scope::FIELD, "none")], "get_operation", json!({"name": name})).await;
     problem(&v, 400, "invalid-input", "scope on get_operation");
 }
+
+// ---- the text item beside structured content ------------------------------------------------
+
+/// The bytes the HTTP route answers with.
+async fn http_bytes(st: &Arc<AppState>, method: &str, uri: &str) -> String {
+    let body = if method == "GET" { Body::empty() } else { Body::from("{}") };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// The one text item of a result that carries `structuredContent`.
+fn only_text<'a>(v: &'a Value, what: &str) -> &'a str {
+    assert!(v["result"].get("structuredContent").is_some(), "{what}: no structuredContent: {v}");
+    let texts: Vec<&str> = v["result"]["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{what}: {v}"))
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| b["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts.len(), 1, "{what}: exactly one text item: {v}");
+    texts[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_structured_result_has_one_text_item_saying_the_same() {
+    let h = host(false, false);
+    let (s, _, v) = request(&h.st, "PUT", "/act/texts/one", None, &[], Some(json!({"b": 1, "a": "x"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let operation = start(&h.st, None, "op:done").await;
+    settled(&h.st, None, &operation).await;
+
+    // Success: the bytes the HTTP route answers with.
+    for (name, args, method, uri) in [
+        ("call_function", json!({"route": "k:fun"}), "GET", "/act/k:fun".to_string()),
+        ("call_action", json!({"route": "op:done"}), "POST", "/act/op:done".to_string()),
+        ("get_operation", json!({"name": operation}), "GET", format!("/{operation}")),
+        ("get_object", json!({"path": "texts/one"}), "GET", "/act/texts/one".to_string()),
+        ("list_objects", json!({}), "GET", "/act".to_string()),
+    ] {
+        let v = tool(&h.st, None, name, args).await;
+        assert_eq!(v["result"]["isError"], false, "{name}: {v}");
+        assert_eq!(only_text(&v, name), http_bytes(&h.st, method, &uri).await, "{name}");
+    }
+
+    // No HTTP response holds these bytes, and a refusal's text is compared as a value.
+    let v = tool(&h.st, None, "list_verbs", json!({})).await;
+    let same = |v: &Value, what: &str| {
+        let text: Value = serde_json::from_str(only_text(v, what)).unwrap_or_else(|_| panic!("{what}: {v}"));
+        assert_eq!(text, v["result"]["structuredContent"], "{what}: {v}");
+    };
+    same(&v, "list_verbs");
+    let scope: &[(&str, &str)] = &[(crate::write_scope::FIELD, "none")];
+    for (name, args, fields) in [
+        ("call_function", json!({"route": "no:such"}), &[][..]),
+        ("call_action", json!({"route": "k:fun"}), &[][..]),
+        ("get_operation", json!({"name": "operations/op-absent"}), &[][..]),
+        ("get_object", json!({"path": "texts/absent"}), &[][..]),
+        ("list_objects", json!({}), scope),
+        ("list_verbs", json!({}), scope),
+    ] {
+        let v = tool_with(&h.st, None, fields, name, args).await;
+        assert_eq!(v["result"]["isError"], true, "{name}: {v}");
+        same(&v, name);
+    }
+}

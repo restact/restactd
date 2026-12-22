@@ -91,7 +91,8 @@ Give the agent a revocable [grant](../cli.md#grants). A read-only grant still
 lets it read what you can read, including other people's text. It can call
 functions. The built-in endpoint lists actions even when a read-only grant
 would refuse the call with `403 delegation-bound`. After you revoke the grant,
-the next call returns `unauthorized`. Check for `mcp-delegated-tokens` in discovery
+the next request to `/mcp` is an HTTP `401`, as is any request with a token the server
+cannot verify, such as an expired one. Check for `mcp-delegated-tokens` in discovery
 before using a delegated token at `/mcp`. The endpoint refuses path-scoped sub-tokens.
 
 For the CLI and the stdio bridge, use a [signed-in context](../cli.md#choosing-the-server)

@@ -23,7 +23,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
 A verb is a function or an action. A function has no side effects, is called with `GET`, and its responses can be cached. An action may write data and is called with `POST`. You choose the kind at deploy time.
 
-1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string.
+1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string. The bytes are decoded as UTF-8, with each ill-formed sequence replaced by U+FFFD, and a call with no input passes `""`.
 
    ```js
    // hello.js
@@ -71,7 +71,7 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged, so it needs `produces=text/plain`. An object or array is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). To accept binary input, use a [Rust verb](rust.md).
+A string passes through unchanged, so it needs `produces=text/plain`. An object, array, number or boolean is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body, and so does a function or a symbol returned on its own. A BigInt or a value with a cycle fails the call `422` `script-error`. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). To accept binary input, use a [Rust verb](rust.md).
 
 Replace the source. A `PUT …/code` keeps the verb's declared `produces`, so this change deploys again with `POST` and no `produces`, which puts the script default, `application/json`, back:
 
@@ -284,7 +284,7 @@ function hostCode(e) {
 }
 ```
 
-If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place keeps the code only if its message carries the tag, and otherwise gives a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
 

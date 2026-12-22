@@ -1340,10 +1340,8 @@ async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
     }
 }
 
-/// M8 on the MCP facet: the facet is mounted per router, and the tool call runs on
-/// the rmcp session's own task, so the router's recognition flag must be carried
-/// by the mount. On a router that does not recognise delegation (dark), a delegated
-/// token is an ordinary authentication failure (`unauthorized`), never D7's
+/// M8 on the MCP facet: on a router that does not recognise delegation (dark), a delegated
+/// token is an ordinary authentication failure, the HTTP `401` with `unauthorized`, never D7's
 /// `delegation-bound`: that router knows no delegated tokens. Kills: a facet that
 /// recognises delegation whatever its router does.
 async fn m8_mcp_facet_follows_its_routers_recognition() {
@@ -1363,11 +1361,12 @@ async fn m8_mcp_facet_follows_its_routers_recognition() {
             .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
             .unwrap();
         let r = raw(crate::build_router_assembled(st.clone(), Vec::new(), false), req).await;
-        assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {}", r.text);
-        assert_ne!(
-            r.json["result"]["structuredContent"]["restact_code"],
-            json!("delegation-bound"),
-            "[{n}] a dark router does not recognise the token: {}",
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
+        assert!(r.headers.contains_key(header::WWW_AUTHENTICATE), "[{n}] {:?}", r.headers);
+        assert_eq!(
+            r.json["restact_code"],
+            json!("unauthorized"),
+            "[{n}] a dark router knows no delegated tokens: {}",
             r.text
         );
     }

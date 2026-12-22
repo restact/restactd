@@ -1,7 +1,7 @@
 //! ADR-0188: the MCP facet admits a delegated token (`mcp-delegated-tokens`) and runs it
 //! exactly as the HTTP verb route does. A write grant's action runs with the same provenance
 //! actor and the same `caller.actor()`; a read-only grant's action invocation (plain or HTTP
-//! verb) is the HTTP POST's refusal; a revoked grant is a `401` tool error at the facet. The
+//! verb) is the HTTP POST's refusal; a revoked grant is the HTTP `401` at the facet. The
 //! native-verb cases (reads, ordering, the tool classification) are in `delegation_edge_tests.rs`.
 //!
 //! Compiled as a child of [`super`] (`delegation_stamp_tests`), reusing its world. Every test
@@ -204,8 +204,8 @@ async fn mcpd_read_only_grant_cannot_invoke_an_action_through_the_facet_under_pr
 }
 
 /// A revoked grant is refused `401` at the facet on the next call, like every other surface
-/// (ADR-0188 D1); before the revoke the same token is admitted. The facet authenticates inside
-/// the tool call, so the refusal is a tool error, as for any bearer it refuses.
+/// (ADR-0188 D1); before the revoke the same token is admitted. A credential that fails
+/// verification is an HTTP refusal, never a tool error, so a client can renew it.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcpd_revoked_grant_is_401_at_the_facet() {
     for b in bk() {
@@ -226,23 +226,13 @@ async fn mcpd_revoked_grant_is_401_at_the_facet() {
             http.text
         );
         let r = mcp(&w, &dt, "list_verbs", json!({})).await;
-        // The facet authenticates inside the tool call, so the `401` is a tool error, as for any
-        // refused bearer at the facet; the HTTP status stays `200`.
-        assert_eq!(r.status, StatusCode::OK, "[{n}] a revoked grant: {}", r.text);
-        assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] a revoked grant: {}", r.text);
-        assert_eq!(
-            r.json["result"]["structuredContent"]["restact_code"],
-            json!("unauthorized"),
-            "[{n}] a revoked grant: {}",
-            r.text
-        );
-        assert_eq!(r.json["result"]["structuredContent"]["status"], json!(401), "[{n}] a revoked grant: {}", r.text);
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] a revoked grant: {}", r.text);
+        assert!(r.headers.contains_key(header::WWW_AUTHENTICATE), "[{n}] {:?}", r.headers);
+        let ct = r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert_eq!(ct, "application/problem+json", "[{n}] {}", r.text);
+        assert_eq!(r.json["restact_code"], json!("unauthorized"), "[{n}] {}", r.text);
         for k in ["type", "title", "status", "detail"] {
-            assert_eq!(
-                r.json["result"]["structuredContent"][k], http.json[k],
-                "[{n}] the facet's refusal of a revoked grant is the HTTP problem ({k}): facet {}, http {}",
-                r.json["result"]["structuredContent"], http.json
-            );
+            assert_eq!(r.json[k], http.json[k], "[{n}] the facet's refusal is the HTTP problem ({k}): {}", r.text);
         }
     }
 }

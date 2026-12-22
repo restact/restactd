@@ -211,18 +211,25 @@ run_against() {
   local label="$1"; shift
   say "Backend: $label"
   start_host "$label" "$@"
-  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && [ -n "$FIX_COUNTER" ]; then
-    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
-    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] && { [ -n "$FIX_COUNTER" ] || [ -f "$PYRUNNER" ]; }; then
     local out; out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-full.XXXXXX")"
     conf >"$out" 2>&1
     sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
     cat "$out"
     # restactd refuses a repeated single-value field; the check also accepts a combined read, so only this pins the host's 400.
-    if http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
+    if [ -n "$FIX_COUNTER" ] && http_verbs_on && ! grep -qE '^ +PASS OPT/HTTPV-REQUEST-ACCESS .*refused 400 invalid-input' "$out"; then
       echo "FAIL ($label): OPT/HTTPV-REQUEST-ACCESS must PASS refused 400 (a SKIP means verb-http-handler is not advertised; a combined read means the host stopped refusing a repeated field)"; RC=1
     fi
-    grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # OPT/DATAPLANE-04 is the suite's only assertion that a read-denied property is absent from a data-plane GET, and it
+    # reports unavailable instead of failing when `props` is not served, so a skip here would lose that assertion.
+    [ -z "$FIX_COUNTER" ] || grep -qE '^ +PASS OPT/DATAPLANE-04 ' "$out" || { echo "FAIL ($label): OPT/DATAPLANE-04 must PASS (a SKIP means props is not served)"; RC=1; }
+    # A Python guest row skips when the server's subset refuses its script; on this host that would hide a regression.
+    if [ -f "$PYRUNNER" ]; then
+      local skipped; skipped="$(grep -E '^ +SKIP OPT/PYG-' "$out")"
+      http_verbs_on || skipped="$(printf '%s' "$skipped" | grep -v "feature 'verb-http-handler' not advertised")"
+      [ -z "$skipped" ] || { echo "FAIL ($label): every OPT/PYG-* check must run with the Python runner present:"; echo "$skipped"; RC=1; }
+      grep -qE '^ +PASS OPT/PYG-' "$out" || { echo "FAIL ($label): no OPT/PYG-* check passed with the Python runner present"; RC=1; }
+    fi
     rm -f "$out"
   else
     conf
