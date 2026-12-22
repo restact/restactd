@@ -9073,6 +9073,9 @@ mod js_heap_cap_tests;
 mod js_stack_overflow_tests;
 
 #[cfg(test)]
+mod runner_limit_tests;
+
+#[cfg(test)]
 mod pre_cache_tests;
 
 #[cfg(test)]

@@ -284,6 +284,13 @@ handle_cells() { # handle_cells <label> <tier: js|py>
   hdep "[$p/$t] deploy the undefined-status handle" "h$t-undef:act" "$mt" "$lang" "$undef_src"
   r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/h$t-undef:act")"
   expect "[$p/$t] a returned undefined/None status leaves the setter's 202" 202 '' '' "$r"
+  if [ "$t" = js ]; then
+    # Only the JavaScript runner mints a limit code of its own.
+    local oom_src='function handle(i){ try { response.setStatus(401); } catch (e) {} function r(n){ return r(n+1) + 1; } return r(0); }'
+    hdep "[$p/$t] deploy the handle that overflows its stack after a refused setter" "h$t-oom:act" "$mt" "$lang" "$oom_src"
+    r="$(curl -gs -w '\n%{http_code}' -X POST -d x "$B/act/h$t-oom:act")"
+    expect "[$p/$t] the runner's memory-limit outlives a refused setter" 507 'memory-limit' 'invalid-verb-response' "$r"
+  fi
 }
 
 open_matrix() { # open_matrix <label> <iso>
