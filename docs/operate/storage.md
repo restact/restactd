@@ -115,7 +115,7 @@ Every node needs the same authentication settings. For HS256, set the same `REST
 
 Behavior when the database misbehaves:
 
-- An idempotency claim fails closed: the request gets `409`.
+- An idempotency claim fails closed: the request gets `503` `unavailable` with `Retry-After: 1` and nothing runs. A signed webhook delivery whose replay guard cannot be read or written gets the same.
 - The cross-node quota read fails open, and the host logs `restact.pg.quota read_failed fail_open=true`.
 - `/readyz` runs a `SELECT 1`. Use it as the readiness probe so a node that lost its database link is taken out of rotation. Use `/healthz` as the liveness probe. See [Observability](observability.md#health-and-readiness).
 

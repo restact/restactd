@@ -40,10 +40,11 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
   network flakes and duplicated agents. A synchronous run that ended in an error
   normally keeps no result, so a repeat after a `500`, `503` or `504` runs the
   action again.
-- A repeat while the first request is still running → `409`; once it has
+- A repeat while the first request is still running → `409` `request-in-flight`
+  with `Retry-After: 1` (repeat with the same key, no sooner than that); once it has
   finished, a repeat replays its result whatever the body. A request whose
-  client timed out or disconnected keeps its key until its verb ends: `409`
-  meanwhile, then a replay. Under process isolation a worker lost without a reply leaves its key at `409` ("lost before it answered"), and so does a store fault at the commit when the host can't tell what was written: read back the state the call would have changed, and send a new key only if the write is missing.
+  client timed out or disconnected keeps its key until its verb ends:
+  `request-in-flight` meanwhile, then a replay. Under process isolation a worker lost without a reply leaves its key at `409` `conflict` ("lost before it answered"), and so does a store fault at the commit when the host can't tell what was written: read back the state the call would have changed, and send a new key only if the write is missing.
 - `503` `unavailable` while the whole server's table of in-flight keys is full;
   `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
   Retry with backoff.

@@ -108,7 +108,7 @@ compat (e.g. `de_string_or_vec`) is preserved verbatim.
 | Events | `INSERT … RETURNING seq` (bigserial = cluster-wide id) + `NOTIFY restact_events '<seq>'` (a tiny pointer, dodging the ~8 KB NOTIFY cap); every node `LISTEN`s, `SELECT`s the row, and `publish_local`s it — SSE + subscription loops work unchanged on top |
 | Schedules | a **due-based CAS** `UPDATE registrations SET last_fired_unix=now WHERE id=$id AND last_fired_unix + interval <= now RETURNING last_fired_unix` — the winner is whichever node's UPDATE still finds the DB row due (NOT a per-node `prev`, which goes stale), so exactly one node fires per interval AND any node fails over if the usual one dies. Updates only the denormalized column (no per-fire jsonb rewrite; `registrations()` reads the column). A `NOTIFY restact_registrations` + per-node reconcile loop keeps every node's live set current, so a schedule registered on one node is known cluster-wide |
 | Subscriptions | advance the subscription's `subscription_cursors` row when it is below the event's seq (`INSERT … ON CONFLICT DO UPDATE … WHERE seq < $2 RETURNING`) — one node fires each (sub, event) once cluster-wide, in seq order; the cursor lives as long as its subscription, so nothing prunes it |
-| Idempotency | a single-statement claim-or-read CTE (`INSERT … ON CONFLICT DO NOTHING` + a co-selected current state); fails **closed** (→ 409) on a DB error so a blip can't double-execute a side effect; `UPDATE` on done, conditional `DELETE` on failure (matches the RAII `IdemClaim` drop) |
+| Idempotency | a single-statement claim-or-read CTE (`INSERT … ON CONFLICT DO NOTHING` + a co-selected current state); fails **closed** (→ 503) on a DB error so a blip can't double-execute a side effect; `UPDATE` on done, conditional `DELETE` on failure (matches the RAII `IdemClaim` drop) |
 | Async ops | rows; owner-scoped `WHERE`; `op_settle … WHERE NOT cancelled` so a cross-node cancel wins a race |
 | Quota | `INSERT … ON CONFLICT (tenant) DO UPDATE SET fuel=fuel+$, calls=calls+1 RETURNING` |
 
@@ -151,8 +151,8 @@ connection is held separately from the query pool.
   stall a hot key cluster-wide; the pool `acquire_timeout` + a `run_blocking` recv deadline back it.
 - **Per-seam DB-error degradation policy.** On a DB error each seam fails in the safer direction for
   its risk: `claim_subscription_fire` fails **closed** (skip — a missed delivery beats a duplicate
-  side effect); `idem_claim` fails **closed** (→ `InProgress`, so the HTTP layer 409s and the client
-  retries: a transient blip during a double-submit must not let BOTH
+  side effect); `idem_claim` fails **closed** (→ `Unavailable`, so the HTTP layer answers `503` `unavailable` with
+  `Retry-After: 1` and the client retries: a transient blip during a double-submit must not let BOTH
   side-effecting actions run, so a refusal beats a double-execute); `op_create` is fail-closed
   (`Saturated`). Quota is the sole fail-**open** seam — the cumulative cap is a soft circuit breaker,
   so a blip opens it (logged `restact.pg.quota read_failed fail_open=true`) rather than blocking
@@ -319,6 +319,15 @@ subscription, bounded by `RESTACT_MAX_SUBSCRIPTIONS`, and nothing prunes it. Mig
 connected, so a node attempts only events published after it connected and a restart delivers nothing
 published before it. Cross-node replay (`Last-Event-ID`, first-subscribe replay) still comes from
 `event_log`. Delivery is live-only on every backend. Mem and Fs are unchanged.
+
+**Amendment (2026-12-21, restactd#2230): a claim that could not be made is not one in flight.**
+`409` `request-in-flight` tells a client that another run holds its key or delivery and will run at most
+once, so a node answers it only when it knows that. A failed statement or an exhausted race in
+`idem_claim` and `webhook_claim`, and a webhook start that fails or finds its row gone, answer
+`Unavailable`: `503` `unavailable` with `Retry-After: 1`, and nothing runs. A row still pending under
+another holder stays `InFlight`. A pending idempotency row has no lease, so one left by a node that
+stopped, or by a claim whose reply was lost after it committed, still answers `request-in-flight`
+until the prune removes it.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

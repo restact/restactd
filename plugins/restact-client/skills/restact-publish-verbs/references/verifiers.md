@@ -43,10 +43,11 @@ Timestamps must be within 300 s of the host clock. Svix sends `svix-*` names by 
 |---|---|
 | verb ran | the verb's own status |
 | same signed delivery after a commit | `200`, empty body, `Restact-Webhook-Replay: 1`; verb not run |
-| same delivery while the first runs | `409 conflict` |
+| same delivery while the first runs | `409 request-in-flight`, `Retry-After: 1` |
 | bad or missing header, stale time, wrong signature | `403 signature-invalid`, detail ends in the reason |
 | key, binding or owner read unconfirmed | `503 unavailable`, `Retry-After: 1` |
 | replay guard full | `503 unavailable`, no `Retry-After`; the detail names the variable to raise |
+| the replay guard's store not answering, or the claim lost before the verb started | `503 unavailable`, `Retry-After: 1`; the verb did not run |
 | owner's webhook account spent, or its share of the claims this node is starting | `429 quota` |
 | the node's claim capacity full for 1 s | `503 unavailable`, `Retry-After: 1` |
 

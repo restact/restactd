@@ -51,7 +51,8 @@ Every connection the host opens runs at `READ COMMITTED`, whatever the database 
 
 **Clocks.** Nodes need NTP, each within 60 seconds of the database's clock. The webhook replay guard ages identities (retention, claim lapse, prune) by the database's clock; each node checks a delivery's timestamp against its own clock.
 
-**Degradation on a DB error.** The idempotency claim **fails closed** (`409`), and the cross-node
+**Degradation on a DB error.** The idempotency claim and the webhook replay guard **fail closed** (`503`
+`unavailable` with `Retry-After: 1`; nothing runs), and the cross-node
 quota read **fails open** (logged as `restact.pg.quota read_failed fail_open=true`). The prune is
 leader-elected: one node per tick, via `pg_try_advisory_lock`.
 
