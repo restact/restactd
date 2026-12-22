@@ -281,7 +281,7 @@ def compose(rel, text):
         mk = getattr(e, "problem_mark", None)
         unread(f"{rel}:{mk.line + 1 if mk else 0}: unparseable YAML, cannot verify image refs")
         return
-    accounted, seen = set(), set()
+    accounted, unverified, seen = set(), set(), set()
     folded = compose_folded[rel] = []
     def marked(*nodes):
         return any(MARK in lines[x.start_mark.line] for x in nodes if x.start_mark.line < len(lines))
@@ -297,9 +297,13 @@ def compose(rel, text):
                         for x in items:
                             if isinstance(x, yaml.ScalarNode) and not marked(x):
                                 check(rel, x.start_mark.line + 1, x.value)
-                        # A list holding anything but scalars is not all checked: the line scan below reads it.
-                        if all(isinstance(x, yaml.ScalarNode) for x in items):
-                            accounted.update((k.start_mark.line + 1, v.start_mark.line + 1))
+                        at = (k.start_mark.line + 1, v.start_mark.line + 1)
+                        accounted.update(at)
+                        # A flow mapping, or a flow list holding anything but scalars, is not all checked here: the
+                        # line scan below reads its lines, whatever else is on them.
+                        if isinstance(v, yaml.CollectionNode) and v.flow_style and (isinstance(v, yaml.MappingNode)
+                                or not all(isinstance(x, yaml.ScalarNode) for x in items)):
+                            unverified.update(at)
                     if k.value == "uses" and isinstance(v, yaml.ScalarNode) and v.value.startswith("./"):
                         local_uses.append(v.value)
                     if isinstance(v, yaml.ScalarNode) and not marked(k, v):
@@ -318,7 +322,7 @@ def compose(rel, text):
     # Reverse pass: an `image:` / `container:` line no parsed key accounts for (a compose file a `run:` block
     # writes) is checked by its text.
     for n, line in enumerate(lines, 1):
-        if n in accounted or MARK in line or line.lstrip().startswith("#"):
+        if n in accounted - unverified or MARK in line or line.lstrip().startswith("#"):
             continue
         m = IMG_LINE.match(line)
         if m:

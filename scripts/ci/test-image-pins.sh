@@ -592,6 +592,14 @@ mx_ pass "image: fully pinned multi-line list"   ""            "$(printf '      
 mx_ pass "image: list item with the local mark"  ""            "$(printf '        image:\n          - restactd:ci # image-pin: local\n          - postgres:16@%s' "$DG")"
 mx_ fail "image: a list inside the list"         "ci.yml:5:"   '        image: [[postgres:16]]'
 mx_ fail "image: a mapping inside the list"      "ci.yml:5:"   '        image: [{name: postgres:16}]'
+ml_() { # want label needle matrix-value, all on one line
+  wf_ "$1" "$2" "$3" "$(printf 'jobs:\n  j:\n    strategy:\n      matrix: %s' "$4")"; }
+ml_ fail "image: a one-line mapping value"       "ci.yml:4:"   '{image: {name: postgres:16}}'
+ml_ fail "image: a nested list beside a pinned container" "ci.yml:4:" "{image: [[postgres:16]], container: node:20@$DG}"
+ml_ fail "image: a nested list beside a pinned image" "ci.yml:4:" "{include: [{image: postgres:16@$DG}, {image: [[redis:7]]}]}"
+mx_ pass "image: an empty list"                  ""            '        image: []'
+ml_ pass "image: one-line pinned refs"           ""            "{include: [{image: postgres:16@$DG}, {container: {image: node:20@$DG}}]}"
+wf_ pass "container: a block mapping with an aliased pinned image" "" "$(printf 'x: &img postgres:16@%s\njobs:\n  j:\n    container:\n      image: *img' "$DG")"
 
 # The real tree.
 run "$root"
