@@ -45,8 +45,9 @@ async fn run_keyed(st: &Arc<AppState>, who: &str, route: &str, key: &str) -> Res
 }
 
 async fn put_object(st: &Arc<AppState>, who: &str, path: &str, body: Value) {
+    let body_text = body.to_string();
     let r = stock(st, "PUT", &format!("/act/{path}"), Some(who), &[], Some(body)).await;
-    assert!(r.status.is_success(), "setup PUT {path}: {} {}", r.status, r.text);
+    assert!(r.status.is_success(), "setup PUT {path} {body_text}: {} {}", r.status, r.text);
 }
 
 async fn set_policy(st: &Arc<AppState>, who: &str, route: &str, policy: Value) {
@@ -68,7 +69,9 @@ async fn delegated(st: &Arc<AppState>, owner: &str, read_only: bool) -> String {
 }
 
 async fn sub_token(st: &Arc<AppState>, owner: &str, prefix: &str) -> String {
-    put_object(st, &token(owner), prefix, json!({"k": 1})).await;
+    // The prefix must be an object the owner can read; one that another owns already is.
+    let at = format!("/act/{prefix}");
+    stock(st, "PUT", &at, Some(&token(owner)), &[], Some(json!({"k": 1}))).await;
     let r = call(st, "POST", "/act/tokens/sub", Some(&token(owner)), Some(json!({ "prefix": prefix }))).await;
     r.json["token"].as_str().unwrap_or_else(|| panic!("no sub-token: {}", r.text)).to_string()
 }
@@ -165,6 +168,12 @@ enum Shape {
     InvokerGrant,
     Hook,
     Native,
+    /// `write` names carol and not the owner.
+    WriteNarrowed,
+    /// The anchor object's `$policy` no longer lets the verb's owner write it.
+    AnchorShut,
+    /// A root-scope verb, on a host whose named operator is the verb's owner.
+    RootScope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,7 +199,18 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
     let mut wrong = Vec::new();
     let (mut accepted, mut refused) = (0, 0);
     for binding in [ObjectBinding::Implicit, ObjectBinding::Strict] {
-        for shape in [Plain, WriteCarol, WritePublic, RunsAsOwner, InvokerGrant, Hook, Native] {
+        for shape in [
+            Plain,
+            WriteCarol,
+            WritePublic,
+            RunsAsOwner,
+            InvokerGrant,
+            Hook,
+            Native,
+            WriteNarrowed,
+            AnchorShut,
+            RootScope,
+        ] {
             for who in [
                 Who::Owner,
                 Who::Carol,
@@ -200,15 +220,21 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                 Who::WriteDelegate,
                 Who::SubToken,
             ] {
+                // A coupled binding mode admits no root-scope verb.
+                if shape == RootScope && binding == ObjectBinding::Strict {
+                    continue;
+                }
                 let cell = format!("{binding:?} {shape:?} {who:?}");
                 let n = ns();
                 let (obj, route) = match shape {
                     Hook => (format!("{n}/1"), format!("{n}/{{id}}:onCreate")),
+                    RootScope => (n.clone(), format!("{{id}}:r{n}")),
                     _ => (n.clone(), format!("{n}:run")),
                 };
                 let native = (shape == Native).then(|| route.clone());
                 let owner = format!("own-{n}");
-                let st = bound_state(binding, |exec| {
+                let operator = (shape == RootScope).then(|| owner.clone());
+                let st = bound_state(binding, operator, |exec| {
                     if let Some(route) = &native {
                         let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(&owner));
                         spec.policy.write = vec![crate::policy::Subject::Public];
@@ -234,7 +260,14 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     WritePublic => {
                         set_policy(&st, &alice, &route, json!({"write": ["public"], "execute": ["public"]})).await
                     }
-                    Plain | Native => {}
+                    WriteNarrowed => {
+                        set_policy(&st, &alice, &route, json!({"write": ["sub:carol"], "execute": ["public"]})).await
+                    }
+                    AnchorShut => {
+                        let shut = json!({"k": 1, "$policy": {"read": ["public"], "write": ["sub:carol"]}});
+                        put_object(&st, &alice, &obj, shut).await
+                    }
+                    Plain | Native | RootScope => {}
                 }
                 let bearer = match who {
                     Who::Owner => Some(alice.clone()),
@@ -270,7 +303,11 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
     assert!(wrong.is_empty(), "{} cells disagree:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-fn bound_state(binding: ObjectBinding, natives: impl FnOnce(&WasmtimeExecutor)) -> Arc<AppState> {
+fn bound_state(
+    binding: ObjectBinding,
+    operator: Option<String>,
+    natives: impl FnOnce(&WasmtimeExecutor),
+) -> Arc<AppState> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     natives(&exec);
@@ -278,6 +315,9 @@ fn bound_state(binding: ObjectBinding, natives: impl FnOnce(&WasmtimeExecutor)) 
         crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(SECRET.to_vec()), Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
+    if let Some(sub) = operator {
+        st.reset_policy = Some(vec![crate::policy::Subject::Sub(sub)]);
+    }
     let st = Arc::new(st);
     if let Some(js) = js_runner() {
         crate::bootstrap::bootstrap_js_runner(&st, &js);
