@@ -330,6 +330,8 @@ fn connect_inner(
 ) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
+    // Only the serving parent claims keys, and it refuses a malformed value at boot.
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", crate::DEFAULT_REQUEST_TIMEOUT_MS);
     let backend = PgBackend::connect_sized(url, sizes)?;
     spawn_prune_loop(&backend);
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
@@ -343,7 +345,7 @@ fn connect_inner(
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
-        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay).with_request_timeout(request_timeout_ms)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(backend.clone())))),
         event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds, head)),
     })
@@ -920,6 +922,9 @@ mod budget_tests;
 
 #[cfg(test)]
 mod webhook_replay_tests;
+
+#[cfg(test)]
+mod idem_age_tests;
 
 #[cfg(test)]
 mod webhook_account_tests;

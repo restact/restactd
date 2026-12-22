@@ -48,6 +48,7 @@ pub struct PgSharedState {
     /// globally unique across nodes even though the counter resets per process.
     op_counter: AtomicU64,
     replay: ReplayState,
+    idem_live_secs: u64,
 }
 
 /// This node's replay-guard configuration and its cached counts. The counts are refreshed from the
@@ -78,10 +79,44 @@ impl CachedCount {
     }
 }
 
+/// Whole-second stamps and a step of the database clock.
+const IDEM_AGE_MARGIN_SECS: u64 = 30;
+
+#[cfg(test)]
+thread_local! {
+    /// Loses this thread's next webhook claim reply after the statement has committed.
+    pub(crate) static LOSE_CLAIM_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The oldest a pending claim can be while a live request still holds it: its wait for a wasm permit, which
+/// the request timeout bounds, then its run, bounded as a webhook lease is. With the timeout off the default
+/// stands in, so a longer wait reads as an unknown outcome, which never runs anything twice (ADR-0050).
+pub(crate) fn idem_live_secs(lease_secs: u64, request_timeout_ms: u64) -> u64 {
+    let wait_ms = if request_timeout_ms == 0 { crate::DEFAULT_REQUEST_TIMEOUT_MS } else { request_timeout_ms };
+    lease_secs.saturating_add(wait_ms.div_ceil(1000)).saturating_add(IDEM_AGE_MARGIN_SECS)
+}
+
 /// Owners tracked in the count cache before it is dropped and refilled.
 const MAX_CACHED_OWNERS: usize = 4096;
 
 impl PgSharedState {
+    /// Best effort: on a failure the row lapses. No row is the usual case, so it is not a lost claim.
+    fn drop_unanswered_claim(&self, id: &ReplayId, token: &HolderToken) {
+        let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
+        let r = self.backend.block(async move {
+            sqlx::query("DELETE FROM webhook_replay WHERE id = $1 AND holder = $2 AND state = 'pending'")
+                .bind(id_b)
+                .bind(holder_b)
+                .execute(&pool)
+                .await
+                .map(|_| ())
+                .map_err(to_io)
+        });
+        if let Err(e) = r {
+            self.replay_error("release", &e);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
         use crate::webhook_replay::{ReplayCaps, DEFAULT_HOST_CAP};
@@ -94,8 +129,15 @@ impl PgSharedState {
         Self {
             backend,
             op_counter: AtomicU64::new(0),
+            idem_live_secs: idem_live_secs(cfg.lease_secs, crate::DEFAULT_REQUEST_TIMEOUT_MS),
             replay: ReplayState { cfg, counts: Mutex::new(ReplayCounts::default()) },
         }
+    }
+
+    /// This node's request timeout, which bounds how long a claim holder waits to run.
+    pub(crate) fn with_request_timeout(mut self, request_timeout_ms: u64) -> Self {
+        self.idem_live_secs = idem_live_secs(self.replay.cfg.lease_secs, request_timeout_ms);
+        self
     }
 
     fn replay_error(&self, op: &str, e: &io::Error) {
@@ -210,36 +252,40 @@ impl SharedState for PgSharedState {
         let pool = self.backend.pool();
         let ck_s = ck_key(ck);
         let owner = ck_owner(ck).to_string();
-        let now = crate::store::now_unix() as i64;
+        let live = self.idem_live_secs.min(i64::MAX as u64) as i64;
         let outcome: io::Result<IdemOutcome> = self.backend.block(async move {
             // Only a proven insert grants the claim. `inserted` is read from the CTE, which is the only
             // place that sees this statement's own insert; the row subqueries run on the statement's
             // snapshot, so they miss both that insert and a conflicting one another node committed after
             // the snapshot was taken (the insert found it at its conflict check and did nothing). A missed row therefore
             // is not an absent one: it is read again in a new statement, which takes a fresh snapshot.
+            // The stamp and the age are both the database's time, so no node's clock enters.
             for _ in 0..3 {
-                let (inserted, state, result): (bool, Option<String>, Option<Vec<u8>>) = sqlx::query_as(
-                    "WITH ins AS ( \
-                         INSERT INTO idempotency (ck, state, owner, created_at) \
-                         VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
-                     ) \
-                     SELECT EXISTS (SELECT 1 FROM ins), \
-                            (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
-                            (SELECT i.result FROM idempotency i WHERE i.ck = $1)",
-                )
-                .bind(&ck_s)
-                .bind(&owner)
-                .bind(now)
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)?;
+                let (inserted, state, result, age): (bool, Option<String>, Option<Vec<u8>>, Option<i64>) =
+                    sqlx::query_as(
+                        "WITH ins AS ( \
+                             INSERT INTO idempotency (ck, state, owner, created_at) \
+                             VALUES ($1, 'pending', $2, extract(epoch FROM now())::bigint) \
+                             ON CONFLICT (ck) DO NOTHING RETURNING 1 \
+                         ) \
+                         SELECT EXISTS (SELECT 1 FROM ins), \
+                                (SELECT i.state FROM idempotency i WHERE i.ck = $1), \
+                                (SELECT i.result FROM idempotency i WHERE i.ck = $1), \
+                                (SELECT extract(epoch FROM now())::bigint - i.created_at FROM idempotency i WHERE i.ck = $1)",
+                    )
+                    .bind(&ck_s)
+                    .bind(&owner)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
                 if inserted {
                     return Ok(IdemOutcome::Claimed);
                 }
-                let seen = match state {
-                    Some(state) => Some((state, result)),
-                    None => sqlx::query_as::<_, (String, Option<Vec<u8>>)>(
-                        "SELECT state, result FROM idempotency WHERE ck = $1",
+                let seen = match (state, age) {
+                    (Some(state), Some(age)) => Some((state, result, age)),
+                    _ => sqlx::query_as::<_, (String, Option<Vec<u8>>, i64)>(
+                        "SELECT state, result, extract(epoch FROM now())::bigint - created_at \
+                         FROM idempotency WHERE ck = $1",
                     )
                     .bind(&ck_s)
                     .fetch_optional(&pool)
@@ -247,9 +293,11 @@ impl SharedState for PgSharedState {
                     .map_err(to_io)?,
                 };
                 match seen {
-                    Some((state, result)) if state == "done" => {
+                    Some((state, result, _)) if state == "done" => {
                         return Ok(IdemOutcome::Replay(result.unwrap_or_default()))
                     }
+                    // Too old for a live holder: the row is left, so the key is not granted again.
+                    Some((_, _, age)) if age > live => return Ok(IdemOutcome::Unknown),
                     Some(_) => return Ok(IdemOutcome::InProgress),
                     // A release or the prune removed the row between the two statements; claim again.
                     None => {}
@@ -549,7 +597,7 @@ impl SharedState for PgSharedState {
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let Some(token) = HolderToken::random() else {
             tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
-            return WebhookClaim::Full(FullScope::Host);
+            return WebhookClaim::Unavailable;
         };
         let caps = self.replay.cfg.caps;
         let counts = self.cached_count(None).and_then(|h| match caps.per_owner {
@@ -592,6 +640,8 @@ impl SharedState for PgSharedState {
                     (false, None) => ClaimRow::Absent,
                 })
             });
+            #[cfg(test)]
+            let row = if LOSE_CLAIM_REPLY.take() { Err(io::Error::other("test: claim reply lost")) } else { row };
             match row {
                 Ok(ClaimRow::Won) => {
                     self.bump_counts(owner, true);
@@ -614,6 +664,8 @@ impl SharedState for PgSharedState {
                 Ok(ClaimRow::Absent) => {}
                 Err(e) => {
                     self.replay_error("claim", &e);
+                    // The insert may have committed with its reply lost; our fresh token names no one else's row.
+                    self.drop_unanswered_claim(id, &token);
                     return WebhookClaim::Unavailable;
                 }
             }
@@ -1467,6 +1519,7 @@ mod tests {
             IdemOutcome::Replay(b) => format!("Replay({})", String::from_utf8_lossy(b)),
             IdemOutcome::InProgress => "InProgress".into(),
             IdemOutcome::Unavailable => "Unavailable".into(),
+            IdemOutcome::Unknown => "Unknown".into(),
             IdemOutcome::Saturated => "Saturated".into(),
             IdemOutcome::PrincipalSaturated => "PrincipalSaturated".into(),
         }

@@ -17,9 +17,19 @@ const COUNT_REFRESH_SECS: u64 = 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HolderToken([u8; 16]);
 
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next tokens fail, as a failed system random source does.
+    pub(crate) static RANDOM_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HolderToken {
     /// `None` when the system source of randomness fails; the caller refuses the claim.
     pub(crate) fn random() -> Option<Self> {
+        #[cfg(test)]
+        if RANDOM_DOWN.get() {
+            return None;
+        }
         let mut b = [0u8; 16];
         getrandom::fill(&mut b).ok()?;
         Some(Self(b))
@@ -55,8 +65,8 @@ pub(crate) enum WebhookClaim {
     Accepted,
     InFlight,
     Full(FullScope),
-    /// The guard could not be read or written: refused, with nothing known about another holder.
-    #[allow(dead_code)] // only a shared store can fail
+    /// The guard could not be read or written, or no holder token could be made: refused, with nothing known
+    /// about another holder.
     Unavailable,
 }
 
@@ -287,7 +297,7 @@ impl ReplayTable {
         let Some(token) = HolderToken::random() else {
             // No entropy, no claim: refuse rather than mint a guessable token.
             tracing::error!(target: crate::telemetry::facade::TARGET_STORE, "webhook replay guard: the system random source failed; refusing the claim");
-            return (WebhookClaim::Full(FullScope::Host), None);
+            return (WebhookClaim::Unavailable, None);
         };
         let (retain_until, retain_for) = match retention {
             Retention::Until(t) => (t, None),

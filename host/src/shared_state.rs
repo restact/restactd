@@ -57,6 +57,10 @@ pub(crate) enum IdemOutcome {
     /// The store could not say who holds the key — refuse with `503` `unavailable`; nothing runs.
     #[allow(dead_code)] // only a shared store can fail
     Unavailable,
+    /// The claim is taken and too old for any live request to hold it: its outcome is unknown, and the key is
+    /// never granted again (ADR-0050).
+    #[allow(dead_code)] // only a shared store can strand a claim
+    Unknown,
     /// The in-process table is full of in-flight claims (none can be evicted without
     /// losing single-flight) — refuse with `503`; the client retries.
     Saturated,
@@ -388,7 +392,7 @@ impl SharedState for InProcessSharedState {
             if writable {
                 g.table.claim(now, id, owner, retention)
             } else {
-                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Full(crate::webhook_replay::FullScope::Host));
+                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Unavailable);
                 (c, None)
             }
         };

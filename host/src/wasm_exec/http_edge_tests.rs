@@ -551,7 +551,7 @@ async fn a_disconnected_keyed_request_keeps_its_claim_and_the_commit_is_replayed
         let during =
             post(&e, &route, "alice", &[set("v2"), status(200), body("second")], &[("idempotency-key", "kd")]).await;
         assert_eq!(during.status, StatusCode::CONFLICT, "[{}] a resend during the run: {}", be.name, during.text);
-        assert_eq!(during.json["restact_code"], "conflict", "[{}] {}", be.name, during.text);
+        assert_eq!(during.json["restact_code"], "request-in-flight", "[{}] {}", be.name, during.text);
 
         g.release.send(()).ok();
         let t = Instant::now();

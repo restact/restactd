@@ -585,12 +585,8 @@ async fn pg_a_database_error_fails_closed() {
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
         let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
-        assert!(
-            !matches!(claim, WebhookClaim::Claimed(_) | WebhookClaim::Accepted | WebhookClaim::InFlight),
-            "a claim that cannot be recorded is refused, not in flight: {claim:?}"
-        );
-        let start = g.webhook_start(&id(1), &t);
-        assert!(!matches!(start, WebhookStart::Run | WebhookStart::InFlight | WebhookStart::Accepted), "{start:?}");
+        assert_eq!(claim, WebhookClaim::Unavailable, "a claim that cannot be recorded");
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the guard recovers with the table");
     })
@@ -620,13 +616,42 @@ async fn pg_a_failed_claim_statement_fails_closed() {
         let g = node(&b, 60, 1000);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim caches the counts");
         exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
-        let claim = g.webhook_claim(&id(2), &owner(0), ret(&b));
-        assert!(
-            !matches!(claim, WebhookClaim::Claimed(_) | WebhookClaim::Accepted | WebhookClaim::InFlight),
-            "{claim:?}"
-        );
+        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::Unavailable);
         exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
         assert!(row(&b, 2).is_none(), "the refused claim left no row");
+    })
+    .await;
+}
+
+/// A claim that committed but whose reply was lost takes its own row back, and never another holder's.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own() {
+    with_scratch("pg_a_claim_whose_reply_is_lost_leaves_no_row_of_its_own", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "the row this claim inserted");
+        let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "a resend runs at once");
+
+        crate::pg::shared::LOSE_CLAIM_REPLY.set(true);
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Unavailable);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run, "the other holder keeps its row");
+    })
+    .await;
+}
+
+/// With no random bytes there is no holder token: refused as unavailable, and nothing recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_failed_random_source_refuses_the_claim_as_unavailable() {
+    with_scratch("pg_a_failed_random_source_refuses_the_claim_as_unavailable", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        crate::webhook_replay::RANDOM_DOWN.set(true);
+        let claim = g.webhook_claim(&id(1), &owner(0), ret(&b));
+        crate::webhook_replay::RANDOM_DOWN.set(false);
+        assert_eq!(claim, WebhookClaim::Unavailable);
+        assert!(row(&b, 1).is_none(), "nothing was recorded");
     })
     .await;
 }

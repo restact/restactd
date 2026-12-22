@@ -456,10 +456,11 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 }
 
 /// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
-/// replayed result, an in-flight repeat, a full claim table, a store that cannot answer or a node that cannot
-/// take the claim now. The entry is scoped to the route so a key reused against another verb re-executes
-/// (ADR-0022). The claim is atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
-/// PostgreSQL), so two concurrent requests with one key cannot both execute the side effect.
+/// replayed result, an in-flight repeat, a key whose first outcome is unknown, a full claim table, a store
+/// that cannot answer or a node that cannot take the claim now. The entry is scoped to the route so a key
+/// reused against another verb re-executes (ADR-0022). The claim is atomic inside the `SharedState` impl (a
+/// lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two concurrent requests with one
+/// key cannot both execute the side effect.
 ///
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
 /// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
@@ -512,6 +513,7 @@ async fn idem_gate_in(
             request_in_flight_problem(format!("a request with Idempotency-Key '{key}' is already in progress"), route)
         }
         IdemOutcome::Unavailable => claim_unavailable_problem(route),
+        IdemOutcome::Unknown => unknown_outcome_problem(route),
         IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -530,6 +532,16 @@ async fn idem_gate_in(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route)
         }
     }))
+}
+
+/// A key whose first request may or may not have run: never run again, and no `Retry-After`.
+fn unknown_outcome_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the outcome of the first request with this Idempotency-Key is unknown: it may have run, and it is not run again under this key. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
 }
 
 /// The response for a stored idempotent result: the original synchronous output, the original `202` of
@@ -554,12 +566,7 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
 
 fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
     if stored == [ENVELOPE_UNKNOWN] {
-        return problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again. Send a new key to start over".to_string(),
-            route,
-        );
+        return unknown_outcome_problem(route);
     }
     if let Some((location, body)) = decode_async_replay(&stored) {
         let mut resp = Response::new(Body::from(body));

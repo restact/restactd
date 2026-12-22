@@ -405,6 +405,9 @@ pub(crate) fn single_bind_address(
     }
 }
 
+/// `RESTACT_REQUEST_TIMEOUT_MS` unset.
+pub(crate) const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
 /// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
 pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
     env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
