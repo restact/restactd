@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
+use crate::failure::Failure;
 use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
@@ -800,13 +801,14 @@ pub struct ProcessExecutor {
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
 /// encoded), the events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
-/// bounded error code and detail, and a fixed allowance for the rest of the envelope.
+/// bounded error code, detail and failed frame, and a fixed allowance for the rest of the envelope.
 fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -> usize {
     (max_verb_memory_bytes / 3)
         .saturating_add(1)
         .saturating_mul(4)
         .saturating_add(event_total_bytes.saturating_mul(6))
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
+        .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
         .saturating_add(1024 * 1024)
 }
 
@@ -1777,13 +1779,20 @@ impl ProcessExecutor {
                     .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
             );
             let code = resp.code.unwrap_or_else(|| "internal".to_string());
-            let detail = crate::failure::worker_detail(&code, resp.detail.unwrap_or_default());
-            (
-                Err(InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }),
-                consumed,
-                WorkerExit::Ok,
-                wire_outcome,
-            )
+            // ADR-0214: only the typed value rebuilds a failed verb, so later code sees what it sees
+            // in-process. A reply that refused or cut short the run has none.
+            let failure = resp
+                .failure
+                .filter(|_| !resp.superseded && resp.outcome != Some(WireOutcomeTag::Timeout))
+                .and_then(|wire| Failure::from_wire(wire, &code));
+            let err = match failure {
+                Some(failure) => InvokeError::VerbFailed(Box::new(failure)),
+                None => {
+                    let detail = crate::failure::worker_detail(&code, resp.detail.unwrap_or_default());
+                    InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                }
+            };
+            (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
 }
@@ -5493,8 +5502,7 @@ mod tests {
         let mut outer = opts();
         outer.grant_compose = true;
         outer.allowed_calls = HashSet::from(["wrk:inner".to_string()]);
-        pe.deploy_source("wrk:outer", b"function invoke(i){ return compose.invoke('wrk:inner', ''); }", outer)
-            .expect("outer");
+        pe.deploy_source("wrk:outer", b"function invoke(i){ return compose('wrk:inner', ''); }", outer).expect("outer");
 
         for route in ["wrk:inner", "wrk:outer"] {
             let err = pe

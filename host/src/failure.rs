@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use crate::process_exec::WireFailure;
+
 /// The `detail` of each way a verb can fail outside its own error. They name nothing about the verb.
 pub(crate) const TRAP_DETAIL: &str = "a verb stopped with a trap";
 pub(crate) const SCRIPT_ERROR_DETAIL: &str = "a script raised an error that it did not handle";
@@ -10,6 +12,11 @@ pub(crate) const HOST_FAULT_DETAIL: &str = "the host could not run the verb";
 
 /// The most of a runtime's text that is kept, in bytes.
 const TEXT_MAX_BYTES: usize = 4096;
+/// The most of a worker's route that is kept. A longer one is dropped, not cut, since a cut route
+/// could name another verb.
+const ROUTE_MAX_BYTES: usize = 16 * 1024;
+/// A SHA-256 in hex.
+const CODE_SHA_MAX_BYTES: usize = 64;
 
 /// How a verb's run failed, when it did not return an error of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +68,6 @@ impl Language {
 
 /// One stack frame; lines and columns count from 1.
 #[derive(Debug, Default)]
-// The names are read by the member a permitted caller gets.
-#[allow(dead_code)]
 pub(crate) struct Frame {
     pub(crate) name: Option<String>,
     pub(crate) line: u32,
@@ -209,6 +214,10 @@ pub(crate) fn log_host_fault(text: &str) {
     tracing::error!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "the host could not run a verb: {text}");
 }
 
+/// The most text one failure puts in a worker's reply, before JSON escapes.
+pub(crate) const WIRE_FAILURE_MAX_BYTES: usize =
+    2 * TEXT_MAX_BYTES + FRAMES_MAX * NAME_MAX_BYTES + ROUTE_MAX_BYTES + CODE_SHA_MAX_BYTES;
+
 /// The `detail` of a worker's error. For a verb that failed to run it is this process's own
 /// sentence, whatever the worker wrote (ADR-0214).
 pub(crate) fn worker_detail(code: &str, detail: String) -> String {
@@ -234,8 +243,6 @@ fn bounded(text: &str, max: usize) -> String {
 
 /// One failed frame. Everything the runtime said is text the verb's caller may not be allowed to
 /// see, so it is private and neither `Debug` nor `Display` prints it.
-// The position, frames and frame identity are read by the member a permitted caller gets.
-#[allow(dead_code)]
 pub struct Failure {
     kind: FailureKind,
     message: String,
@@ -284,6 +291,50 @@ impl Failure {
             self.code_sha = code_sha.to_string();
             self.lent = lent;
         }
+    }
+
+    /// The failure as a worker puts it in its reply.
+    pub(crate) fn to_wire(&self) -> WireFailure {
+        WireFailure {
+            kind: self.code().to_string(),
+            message: self.message.clone(),
+            position: self.position,
+            frames: self.frames.iter().map(|f| (f.name.clone(), f.line, f.column)).collect(),
+            route: self.route.clone(),
+            code_sha: self.code_sha.clone(),
+            lent: self.lent,
+            log_text: self.log_text.clone(),
+        }
+    }
+
+    /// A worker's failure with every bound applied again: the worker may be compromised. `None` when
+    /// its kind is not the reply's `code`.
+    pub(crate) fn from_wire(wire: WireFailure, code: &str) -> Option<Self> {
+        let kind = FailureKind::of_code(&wire.kind).filter(|kind| kind.code() == code)?;
+        let whole = |text: String, max: usize| {
+            if text.len() <= max && !text.contains('\0') {
+                text
+            } else {
+                String::new()
+            }
+        };
+        let column = |column: Option<u32>| column.filter(|c| *c > 0);
+        Some(Self {
+            kind,
+            message: bounded(&wire.message, TEXT_MAX_BYTES),
+            position: wire.position.filter(|(line, _)| *line > 0).map(|(line, c)| (line, column(c))),
+            frames: wire
+                .frames
+                .iter()
+                .filter(|(_, line, _)| *line > 0)
+                .take(FRAMES_MAX)
+                .map(|(name, line, c)| frame(name.as_deref(), *line, column(*c)))
+                .collect(),
+            route: whole(wire.route, ROUTE_MAX_BYTES),
+            code_sha: whole(wire.code_sha, CODE_SHA_MAX_BYTES),
+            lent: wire.lent,
+            log_text: bounded(&wire.log_text, TEXT_MAX_BYTES),
+        })
     }
 
     pub(crate) fn code(&self) -> &'static str {
