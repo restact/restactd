@@ -8872,6 +8872,9 @@ mod http_response_tests;
 pub(crate) mod http_commit_tests;
 
 #[cfg(test)]
+mod read_your_writes_tests;
+
+#[cfg(test)]
 mod http_probe;
 
 #[cfg(test)]

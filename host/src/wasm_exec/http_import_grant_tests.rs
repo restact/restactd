@@ -130,7 +130,7 @@ fn the_gated_probe_imports_the_ops_behind_their_own_tokens() {
         ("request", &["method", "header"]),
         ("response", &["set-status", "set-header", "set-content-type"]),
         ("event", &["publish"]),
-        ("object", &["set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
+        ("object", &["get", "get-at", "path", "set", "set-at", "set-at-if", "remove", "remove-at", "set-bytes-at"]),
         ("compose", &["invoke"]),
     ]);
     assert_eq!(got, all, "examples/http-probe-gated lost or gained an import");
