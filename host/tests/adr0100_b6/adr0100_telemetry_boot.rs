@@ -956,9 +956,8 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
 // B.6 step 0 — ADR-0100 D3 regression fix (orchestrator ruling, 2026-09-22):
 // since B.4 installed the process's one subscriber, a bare `RESTACT_LOG`
 // default of `"info"` admits EVERY target at INFO, so a THIRD-PARTY crate's
-// own `tracing` events reach stderr too — e.g. `rmcp` (3.1.4,
-// `service.rs:1342`) unconditionally logs
-// `tracing::info!(?peer_info, "Service initialized as server")` on target
+// own `tracing` events reach stderr too — e.g. `rmcp` unconditionally logs
+// `tracing::info!(?peer_info, ...)` with the message `RMCP_SESSION_START` on target
 // `rmcp::service` whenever a Streamable HTTP session is created. Before B.4
 // that line went nowhere (no subscriber existed at all) — D3's
 // byte-identical rule is broken by the bare `"info"` default. The fix
@@ -966,6 +965,10 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
 // verbatim — T5 above already pins that) to admit this crate's own targets
 // at `info` and every other target at `warn`.
 // ═════════════════════════════════════════════════════════════════════════
+
+/// rmcp's own INFO message at session start. The two cases below share it, so a reworded message fails the
+/// positive control instead of leaving the negative case passing on nothing.
+const RMCP_SESSION_START: &str = "Service started as server";
 
 /// One `POST /mcp` JSON-RPC `initialize` call over the real process's HTTP
 /// listener — the cheapest reliable trigger for a third-party info-level
@@ -1005,7 +1008,7 @@ fn adr0100_d3_default_filter_hides_third_party_info_events() {
     host.settle();
     let stderr = host.stderr_text();
     assert!(
-        !stderr.contains("Service initialized as server"),
+        !stderr.contains(RMCP_SESSION_START),
         "a third-party crate's own INFO event (rmcp's session-start log) must not reach stderr \
          under the DEFAULT RESTACT_LOG (unset) — ADR-0100 D3 is byte-identical to before B.4, \
          when this event went nowhere; full stderr:\n{stderr}"
@@ -1021,7 +1024,7 @@ fn adr0100_d3_explicit_restact_log_info_still_admits_third_party_events() {
     host.settle();
     let stderr = host.stderr_text();
     assert!(
-        stderr.contains("Service initialized as server"),
+        stderr.contains(RMCP_SESSION_START),
         "an EXPLICIT RESTACT_LOG=info must be taken verbatim, not narrowed by the default's own \
          allowlist — the third-party event must still reach stderr; full stderr:\n{stderr}"
     );

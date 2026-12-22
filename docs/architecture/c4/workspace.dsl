@@ -37,6 +37,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     response_budget = component "response_budget" "A per-node byte budget for response bodies the node holds while a client reads slowly." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                     unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
+                    ureq_tls = component "ureq_tls" "TLS for this host's ureq agents." "Rust module" "Component"
                     write_scope = component "write_scope" "The invocation write scope: the Restact-Write-Scope request field bounds what one request may write." "Rust module" "Component"
                 }
                 group "Execution engine" {
@@ -675,6 +676,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.sse
             include restactd.host.store
             include restactd.host.unread_body
+            include restactd.host.ureq_tls
             include restactd.host.wasm_exec
             include restactd.host.write_scope
             exclude r_compile_cache_wasm_exec

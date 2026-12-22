@@ -15,8 +15,10 @@ include = ["src/**", "Cargo.toml", "/README.md"]
 workspace = true
 
 [dependencies]
-# Minimal blocking HTTP client + JSON for the discovery document.
-ureq = { version = "~3.5", default-features = false }
+# Minimal blocking HTTP client; ureq's `rustls` feature would pull aws-lc-rs, so its parts are named (ADR-0133).
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# The `ring` provider `client.rs` hands to ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # float_roundtrip: the runner compares numbers as the exact binary64 their text names.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # RFC 3986 reference resolution for server-supplied URIs.
@@ -30,6 +32,8 @@ getrandom = "0.4"
 [dev-dependencies]
 # Scratch fixture files for the stub-server runner tests.
 tempfile = "3"
+# A self-signed loopback listener for the https cases.
+rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
 
 [[bin]]
 name = "restact-conformance"
