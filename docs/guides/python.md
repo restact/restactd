@@ -166,6 +166,8 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
+| `obj.delete()`, `obj.delete_at(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Raises `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path raises `conflict`. See [Authoring verbs](../authoring-verbs.md). |
+| `obj.remove_bytes()`, `obj.remove_bytes_at(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.remove_at(path, name)` | Remove a property of the bound object or of another object, checked against the caller like a write. Removing an unset property succeeds. `remove` raises `not-found` when the bound object holds no data, and `remove_at` raises `not-found` when no object is stored at `path`. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
 | `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
@@ -194,9 +196,9 @@ The host clamps `limit` to a per-call maximum. See [Store and query object data]
 
 ### What a read sees after a write
 
-`obj.get` and `obj.get_at` see what this call has already written. `obj.query`, `obj.shape` and `obj.shape_at` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.get_at` see what this call has already written. `obj.query`, `obj.shape` and `obj.shape_at` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
 
-On the bound object, `set` and `remove` are held until the call succeeds. `set_at` and `remove_at` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, `set`, `remove`, `delete` and `remove_bytes` are held until the call succeeds. `set_at`, `remove_at`, `delete_at` and `remove_bytes_at` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
 
 ```python
 def invoke(input):
@@ -247,7 +249,7 @@ def invoke(input):
     return {"text": r.text, "tokens": r.usage.output_tokens}
 ```
 
-`connector` and `messages` (a non-empty list of `role`/`content` dicts, where `role` is `"user"` or `"assistant"` and the host refuses any other) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. A `temperature` must be finite and is passed to the provider as given. The result has `.text`, `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
+`connector` and `messages` (a non-empty list of `role`/`content` dicts, where `role` is `"user"` or `"assistant"` and the host refuses any other) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. A `temperature` must be finite and is passed to the provider as given. The result has `.text`, `.dropped_content` (true when the host left a non-text block of the provider's response out of `.text`), `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
 
 ## Read the caller
 

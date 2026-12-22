@@ -150,7 +150,15 @@ impl Rig {
         let mut rx = self.exec.event_bus().subscribe_subtree(&self.root());
         let handed = self
             .exec
-            .object_delete_locked(child, &alice(), false, None, &mut |_| Ok(()), &mut |_| Ok(()))
+            .ctx
+            .object_delete_locked(
+                child,
+                &alice(),
+                crate::wasm_exec::CascadeMode::None,
+                None,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
             .expect("alice may delete");
         between();
         on_object_delete(self.exec.ctx(), child, Some("alice"), handed);
@@ -238,7 +246,15 @@ fn object_delete_locked_hands_back_the_read_set_and_not_the_object() {
         c.insert("k".to_string(), Value::from("secret-body"));
         exec.ctx().store.put_attrs("anch/c", &c).expect("child");
         let handed = exec
-            .object_delete_locked("anch/c", &alice(), false, None, &mut |_| Ok(()), &mut |_| Ok(()))
+            .ctx
+            .object_delete_locked(
+                "anch/c",
+                &alice(),
+                crate::wasm_exec::CascadeMode::None,
+                None,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
             .expect("alice may delete");
         let want = crate::policy::PreDeleteRead::from_atoms(vec![
             crate::policy::ReadAtom::Sub("alice".into()),
@@ -263,7 +279,9 @@ async fn an_over_cap_set_withholds_the_event_but_the_hook_still_fires_for_an_adm
         rig.set_anchor(&refs);
         let child = rig.seed_child("huge");
         let mut rx = rig.exec.event_bus().subscribe_subtree(&rig.root());
-        rig.exec.object_delete(&child, &alice(), false, None).expect("the delete succeeds");
+        rig.exec
+            .object_delete(&child, &alice(), crate::wasm_exec::CascadeMode::None, None)
+            .expect("the delete succeeds");
         let ev = rx.try_recv().expect("the onDelete is still published");
         let carried = ev.pre_delete_read.as_deref().expect("a set rides the event");
         assert!(

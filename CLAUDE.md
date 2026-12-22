@@ -15,7 +15,7 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /act/obj:fn` (function, safe/cac
 `POST /act/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
 extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, ADR-0071 with
-`query`, ADR-0080 with `path`, and ADR-0127 with `remove`/`remove-at`, feature `object-remove`) —
+`query`, ADR-0080 with `path`, ADR-0127 with `remove`/`remove-at`, feature `object-remove`, and ADR-0208 with `delete`/`delete-at`, feature `object-delete`, plus `remove-bytes`/`remove-bytes-at` under `object-binary-write`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
 (`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /act` uses,
@@ -28,7 +28,7 @@ runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`s
 reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
 subject; `claim()` withheld; `RESTACT_IDENTITY_DISCLOSE_REAL` restores the real one), and `set-subject`/`set-subject-at`
 under the `object` capability store the real subject for `prop:` matchers. A caller can bound every write of one call tree with the `Restact-Write-Scope` request field (deny-only, ADR-0187; `docs/http-api.md`). A verb deployed with `http=true` can also **shape its own HTTP
-response** (status, a few header fields, `Location`, content type) and read declared request header fields, through
+response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call refuses an undeclared query name `400`), through
 the gated `request`/`response` interfaces (feature `verb-http-handler`, ADR-0161; `docs/authoring-verbs.md`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
@@ -105,9 +105,10 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/checkpoint-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/checkpoint-test.sh  # durable store: restart persistence (ADR-0016), checkpoints (ADR-0048) and clean-reset (ADR-0047), both backends
+./scripts/object-delete-test.sh # verb-side object delete and binary-value removal (restactd#2234): delete/delete-at, remove-bytes, strict-binding refusal, governing anchor, trap-after-delete per consistency level, one onDelete event and hook, in-process and under isolation, both binding modes
 ./scripts/cas-test.sh         # object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub (restactd#1495)
 ./scripts/verb-contract-test.sh # verb boundary, both backends (needs both runners): attested host codes (ADR-0147), invocation write scope (`Restact-Write-Scope`, ADR-0187), the http switch off after a restart (ADR-0161), fenced records under isolation, the 1024-byte object path cap, queued JS promise work, the playground CORS preset (ADR-0194)
-./scripts/http-verbs-test.sh  # HTTP-shaped verbs (ADR-0161): request-header ceiling, composition/registrations/accessors, the SDK world, Idempotency-Key claim fate, both backends (needs the py runner)
+./scripts/http-verbs-test.sh  # HTTP-shaped verbs (ADR-0161): request-header ceiling, declared query parameters and the undeclared-name refusal (ADR-0207), composition/registrations/accessors, the SDK world, Idempotency-Key claim fate, both backends (needs the py runner)
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)

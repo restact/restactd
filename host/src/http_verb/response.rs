@@ -415,10 +415,80 @@ fn check_uri_text(v: &str, host: std::ops::Range<usize>) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// The `Location` grammar, both forms. The grant decides whether form 2 is open; whether a status
+/// What a `Location` is checked against: nothing (a relative reference is refused), or the target of the
+/// request it resolves against (feature `verb-relative-location`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocationBase<'a> {
+    /// No request to resolve against, so form 3 is refused.
+    None,
+    /// The path and query of the URL a relative reference resolves against.
+    Target(&'a str),
+}
+
+/// The `Location` grammar, forms 1 and 2. The grant decides whether form 2 is open; whether a status
 /// needs a grant at all is `check_status`. Returns the `url` crate's serialization, which is what is
 /// sent, so a `..` segment or an escape cannot reach a client that resolves it differently.
 pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: &[&str]) -> Result<String, Refusal> {
+    check_location_with(value, grant, listed_origins, LocationBase::None)
+}
+
+/// [`check_location`] with a relative reference (form 3) resolved against `request_target`, the path and
+/// query of the request URL.
+pub(crate) fn check_location_at(
+    value: &str,
+    grant: RedirectGrant,
+    listed_origins: &[&str],
+    request_target: &str,
+) -> Result<String, Refusal> {
+    check_location_with(value, grant, listed_origins, LocationBase::Target(request_target))
+}
+
+/// Form 3: the reference resolved with the WHATWG parser against the fixed origin plus the request's
+/// path and query; the result must stay on the origin and not read as a network-path reference.
+fn resolve_relative(value: &str, target: &str) -> Result<String, Refusal> {
+    let first = &value[..value.find(['/', '?', '#']).unwrap_or(value.len())];
+    if first.contains(':') {
+        return refuse(
+            "Location is a relative reference whose first segment holds ':', which a URL parser reads as a scheme; \
+             begin such a reference with ./ (for example ./name:verb)",
+        );
+    }
+    let unresolvable = || Refusal { detail: "Location cannot be resolved against the request".into() };
+    if !target.starts_with('/') {
+        return Err(unresolvable());
+    }
+    let base = url::Url::parse(&format!("{PLACEHOLDER_ORIGIN}{target}")).map_err(|_| unresolvable())?;
+    match base.join(value) {
+        Ok(u) if u.origin() == base.origin() => {
+            let out = path_query_fragment(&u);
+            if out.starts_with("//") {
+                return refuse("Location resolves to a network-path reference (its dot segments leave a leading //)");
+            }
+            Ok(out)
+        }
+        _ => refuse("Location does not resolve to the server's origin"),
+    }
+}
+
+fn path_query_fragment(u: &url::Url) -> String {
+    let mut out = u.path().to_string();
+    if let Some(q) = u.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+pub(crate) fn check_location_with(
+    value: &str,
+    grant: RedirectGrant,
+    listed_origins: &[&str],
+    base_for: LocationBase<'_>,
+) -> Result<String, Refusal> {
     if value.is_empty() || value.len() > MAX_LOCATION_BYTES {
         return refuse(format!("Location is empty or longer than {MAX_LOCATION_BYTES} bytes"));
     }
@@ -444,28 +514,23 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
         }
         return match base.join(value) {
             Ok(u) if u.origin() == base.origin() => {
-                let mut out = u.path().to_string();
-                if let Some(q) = u.query() {
-                    out.push('?');
-                    out.push_str(q);
-                }
-                if let Some(f) = u.fragment() {
-                    out.push('#');
-                    out.push_str(f);
-                }
+                let out = path_query_fragment(&u);
                 // A dot segment can leave a leading `//`, which a client reads as another host.
                 if out.starts_with("//") {
                     return refuse(
                         "Location resolves to a network-path reference (its dot segments leave a leading //)",
                     );
                 }
-                serialized_within_limit(out)
+                serialized_within_limit(out, MAX_LOCATION_BYTES)
             }
             _ => refuse("Location does not resolve to the server's origin"),
         };
     }
     if !absolute {
-        return refuse("Location is neither a path nor an https URL");
+        return match base_for {
+            LocationBase::Target(target) => resolve_relative(value, target),
+            _ => refuse("Location is neither a path nor an https URL"),
+        };
     }
     if grant != RedirectGrant::ListedOrigins {
         return refuse("an absolute Location needs the listed-origins grant");
@@ -478,12 +543,12 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
     if !listed_origins.iter().any(|o| *o == origin) {
         return refuse("Location names an origin the operator has not listed");
     }
-    serialized_within_limit(u.to_string())
+    serialized_within_limit(u.to_string(), MAX_LOCATION_BYTES)
 }
 
-fn serialized_within_limit(out: String) -> Result<String, Refusal> {
-    if out.len() > MAX_LOCATION_BYTES {
-        return refuse(format!("Location is longer than {MAX_LOCATION_BYTES} bytes once serialized"));
+fn serialized_within_limit(out: String, cap: usize) -> Result<String, Refusal> {
+    if out.len() > cap {
+        return refuse(format!("Location is longer than {cap} bytes once serialized"));
     }
     Ok(out)
 }
@@ -565,6 +630,16 @@ pub(crate) fn check_content_type(value: &str, declared: &[&str]) -> Result<(), R
 /// The one setter entry: every check on one header field, in order, returning the exact value to
 /// store. A `Content-Disposition` comes back as the host's own build, never the verb's text.
 pub(crate) fn validate_header(rules: &ResponseRules<'_>, name: &str, value: &str) -> Result<String, Refusal> {
+    validate_header_with(rules, name, value, LocationBase::None)
+}
+
+/// [`validate_header`] with the base a `Location` is checked against.
+pub(crate) fn validate_header_with(
+    rules: &ResponseRules<'_>,
+    name: &str,
+    value: &str,
+    base_for: LocationBase<'_>,
+) -> Result<String, Refusal> {
     if name.len().saturating_add(value.len()) > MAX_HEADER_BYTES {
         return refuse(format!("response header field {} alone exceeds {MAX_HEADER_BYTES} bytes", printable(name)));
     }
@@ -573,7 +648,7 @@ pub(crate) fn validate_header(rules: &ResponseRules<'_>, name: &str, value: &str
         "content-disposition" => rebuild_content_disposition(value),
         "cache-control" => check_cache_control(rules.kind, value).map(|()| value.trim_matches([' ', '\t']).to_string()),
         "content-language" => check_content_language(value).map(|()| value.to_string()),
-        "location" => check_location(value, rules.grant, rules.listed_origins),
+        "location" => check_location_with(value, rules.grant, rules.listed_origins, base_for),
         _ => refuse(format!("response header field {} is not one a verb may set", printable(name))),
     }
 }
@@ -584,6 +659,15 @@ pub(crate) fn check_response(
     rules: &ResponseRules<'_>,
     resp: &AssembledResponse<'_>,
 ) -> Result<Vec<(String, String)>, Refusal> {
+    check_response_with(rules, resp, LocationBase::None)
+}
+
+/// [`check_response`] with the base a `Location` is checked against.
+pub(crate) fn check_response_with(
+    rules: &ResponseRules<'_>,
+    resp: &AssembledResponse<'_>,
+    base_for: LocationBase<'_>,
+) -> Result<Vec<(String, String)>, Refusal> {
     let s = resp.status;
     check_status(rules.kind, rules.accessor, rules.grant, s)?;
     // Duplicates and the raw total first, so no field is parsed beyond the draft's limit; the stored
@@ -592,7 +676,7 @@ pub(crate) fn check_response(
     let mut stored = Vec::with_capacity(resp.headers.len());
     let mut location = false;
     for (n, v) in resp.headers {
-        let out = validate_header(rules, n, v)?;
+        let out = validate_header_with(rules, n, v, base_for)?;
         if n.eq_ignore_ascii_case("location") {
             if ![201, 302, 303].contains(&s) {
                 return refuse(format!("Location comes only with 201, 302 or 303, not {s}"));

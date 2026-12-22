@@ -217,8 +217,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
   stored object, except that under `atomic-invocation` and in an HTTP verb it reads back the writes this
   call still holds for it. An inherited value reflects the call's writes to the ancestor that holds it,
-  except that a child of the bound object does not see the bound object's own `set` while it is still
-  held. A property that is absent or not readable
+  and none is taken from an object the call deleted, but a child of the bound object does not see the bound
+  object's own `set` or `remove` while it is still held, and after a held `delete()` a `set-at-if` on a child still
+  compares the deleted holder's value, so swap before the delete. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
@@ -231,6 +232,26 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
+- `delete()` and `delete-at(path)` delete the bound object or another object (feature `object-delete`; JavaScript `obj.delete()` and
+  `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;
+  actions only, a `function` gets `forbidden-side-effect`). A delete is authorized and refused exactly as a data-plane `DELETE` of that
+  object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
+  without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
+  anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
+  definition is anchored to is refused `object-binding` (`422`), whatever the caller's authority over that verb, and nothing is deleted.
+  Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
+  the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
+  `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
+  `get-bytes` and `get-bytes-at` of that path answer as for a free path in the same invocation (`shape`, `shape-at` and `query` read
+  committed state), a write to it answers `conflict` (`409`) and a second delete or a removal answers `not-found`; the verb cannot
+  re-create the object in the same invocation. A committed delete fires `onDelete` and publishes its event as a data-plane delete does. When
+  an atomic write set that held a delete is discarded because the commit refused one of its writes, the call answers `409` `conflict` (a set of only
+  puts is discarded silently).
+- `remove-bytes()` and `remove-bytes-at(path)` remove an object's binary value and nothing else (feature `object-binary-write`; JavaScript
+  `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
+  They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
+  anything where it holds no binary value. An effective removal fires `onChange` and releases the blob and its storage quota.
+  `remove-bytes` commits with the verb's own writes, and `remove-bytes-at` commits as `set-at` does.
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()` and
   `shape-at` reflect committed state, so a write this call still holds is not visible yet.
@@ -248,7 +269,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
   or corrupt blob reference with `500`; neither reads as `None`.
 - `set-bytes(content-type, data)` and `set-bytes-at(path, content-type, data)` write an object's binary
-  value (feature `object-binary-write`; compiled verbs only, the script tiers can read but not write).
+  value (feature `object-binary-write`; compiled verbs only, the script tiers can read and remove but not write).
   Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
   The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
@@ -661,20 +682,21 @@ component that imports `request` or `response` is refused `403` `disallowed-impo
 
 ### Declare it at deploy
 
-`http=true` turns the feature on for one verb. Three more parameters need it:
+`http=true` turns the feature on for one verb. Four more parameters need it:
 
 | Parameter | Meaning |
 |---|---|
 | `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery; the operator widens it with [`RESTACT_VERB_HTTP_REQUEST_HEADERS`](configuration.md). A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
+| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
 | `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
 | `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). Accessor verbs take only `none`. |
 
 ```sh
 restact deploy make.js --verb 'demo:make' --kind action --exec public \
-  --http --request-header accept-language --http-produces text/plain
+  --http --request-header accept-language --request-query tag --request-query limit --http-produces text/plain
 ```
 
-The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+The same deploy over HTTP is `POST /act/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&request_query=tag,limit&http_produces=text/plain`.
 A code replacement and a rollback keep the declaration; a profile deployment states it again.
 
 ### Read the request
@@ -691,6 +713,25 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
   join; a value with a byte other than visible ASCII, space or tab is `400`. Values are trimmed.
+- `request.query(name)` (JavaScript `request.query(name)`, Python `request.query(name)`, Rust SDK `http::request::query`) is the first
+  value of a query parameter the verb declared in `request_query`, decoded, or none when the request lacks it.
+  `request.queryAll(name)` (Python `query_all`, Rust `query_all`) is every value in the order sent, or an empty list. A
+  repeated parameter is accepted, so a verb that wants exactly one reads `queryAll` and refuses for itself. A name that
+  was not declared is an error (`invalid-input`) that names `request_query`, and so is any `*`-dropped name: `*` lets
+  the call through, it does not let the verb read. A frame that no HTTP request started (a composed call, a hook, a
+  registration) sees no query, so `query` returns none and `queryAll` an empty list for a declared name there.
+  `input` is not a declared name: a function reads it as its input, an action's input is the body.
+- `request.apiRoot()` (Python `request.api_root()`, Rust `http::request::api_root()`) is the path of the API root as
+  a client reaches it: the base URL's path prefix, then `/act`. It is `/act` on restactd, whose base URL has no
+  prefix, and the same in every frame, the synthetic ones included. Use it to build a `Location` or a
+  link that does not hard-code the root. The host offers it when discovery lists `request-api-root`, which it does
+  with `verb-http-handler`.
+
+**What the host refuses before your verb runs.** A call whose query holds a name that is not `input`, not declared and
+not covered by `*` is `400` and the verb does not run, as is `access_token`, a name that starts with `_`, a declared
+parameter whose value is not UTF-8, and `?input=` on an action. A function that produces `text/html` is shared as a
+link, and a shared link often gains a tracking or cache-busting parameter (`?utm_source=…`, `?v=2`): declare `*`, or the
+link is `400`. The deploy answer warns when an HTML function has no `*`. See [HTTP API](http-api.md#query-parameters-on-a-verb-call).
 
 If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` until it is redeployed, naming the field unless the host now denies it.
 
@@ -710,11 +751,22 @@ Whole-response rules:
 - `204` has no body. `Location` comes only with `201`, `302` or `303`, `302` and `303` need one, and `202` never
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
-- A `Location` is a path (`/act/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
-  origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The host re-parses it, sends the normalized
-  form it checked, never your text. A path that resolves to another host, such as
-  `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
-  than 2048 bytes is too. `same-origin` admits only a path.
+- A `Location` is a path (`/act/notes/7`), a relative reference (`orders/17`) or, under `redirects=listed-origins`, an
+  absolute `https` URL whose origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The
+  host re-parses it, sends the normalized form it checked, never your text. A path that resolves to another host,
+  such as `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location`
+  longer than 2048 bytes is too. `same-origin` admits only a path or a relative reference.
+- A relative reference (feature `verb-relative-location`, offered with `verb-http-handler`) is not empty, does not
+  start with `/`, and holds no backslash, space, control character or `%2F`/`%5C` (any case). The host resolves it
+  against the URL of the request, as a browser would, and sends the resolved path, query and fragment: from
+  `POST /act/orders:place`, `orders/17` is sent as `/act/orders/17`, `17?x=1#y` as `/act/17?x=1#y` and `../../x` as
+  `/x`. It is refused when the result leaves the origin or begins `//` (`..//evil.example/` from
+  `/act/orders:place`). A reference whose first segment holds `:` reads as a scheme, so it is refused
+  (`invalid-verb-response`, the detail saying to begin it with `./`): write `./orders:view`, not `orders:view`. The
+  2048-byte bound applies to your value, not to what it resolves to.
+- A frame the request did not start (a composed call, a hook, an accessor, the `/mcp` facet) resolves a relative
+  reference against the URL a request to its own route would have: the route with its characters percent-encoded
+  and no query. A `Location` set there is checked and sent as it is in the root frame.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
   field, never the value you gave. The first refusal sticks, even when the script catches it.
 - A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
@@ -732,8 +784,8 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 
 Any other key (for example `statusCode`, or a JavaScript symbol key) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
-`request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header`, `request.query`, `request.queryAll`, `request.apiRoot()` or a setter ends the call `500` `trap`. The globals are `request.method()`,
+`request.header(name)`, `request.query(name)`, `request.queryAll(name)` (Python `query_all`), `request.apiRoot()` (Python `api_root()`), and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi` (in a release, under `share/restactd/types/`). In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
@@ -782,7 +834,8 @@ Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 ### Rust: the SDK `http` feature
 
 With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
-`request::header(name)` (`Result<Option<String>, Error>`), `response::set_status(u16)`,
+`request::header(name)` and `request::query(name)` (`Result<Option<String>, Error>`), `request::query_all(name)`
+(`Result<Vec<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
 `plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
@@ -817,7 +870,9 @@ component that imports the setters is refused without `http=true`.
 Without the SDK, build against the smallest of the four `*-http-handler` worlds in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
-`request::method()` (a `String`), `request::header(name)` and the three setters `response::set_status(status)`,
+`request::method()` (a `String`), `request::header(name)` and `request::query(name)`
+(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`),
+`request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
 `Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
 `plugin-object-compose-event`; any other world is reported as built.
@@ -863,10 +918,10 @@ same failure when it answers `400` or more. A native verb is never an HTTP verb.
   See [the bridge guide](../cli/docs/mcp/README.md).
 - `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
   name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
-  `Authorization`, which OpenAPI ignores), and a `Location` response header on `302` and `303`.
+  `Authorization`, which OpenAPI ignores), the declared query names as query parameters, and a `Location` response header on `302` and `303`.
 - A receiver for a signed webhook adds `verify=<scheme>` and `verify_secret=<reference>`; the host checks the
   signature and the replay guard before the verb runs. See [Receive signed webhooks](guides/webhooks.md).
-- Discovery gives the verb an `httpVerb` member (`requestHeaders`, `produces` with its own type first,
+- Discovery gives the verb an `httpVerb` member (`requestHeaders`, `requestQuery` with `*` last, `produces` with its own type first,
   `redirects`) and lists `request` and `response` in its `interfaces`.
 
 ## Language-agnostic uploads

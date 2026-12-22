@@ -123,6 +123,9 @@ pub struct DeployArgs {
     /// A request header the HTTP verb reads (repeatable; needs --http)
     #[arg(long, value_name = "NAME")]
     pub request_header: Vec<String>,
+    /// A query parameter the HTTP verb reads, or * to accept and drop the rest (repeatable; needs --http)
+    #[arg(long, value_name = "NAME")]
+    pub request_query: Vec<String>,
     /// A media type the HTTP verb answers in (repeatable, one per flag; needs --http)
     #[arg(long, value_name = "TYPE")]
     pub http_produces: Vec<String>,
@@ -210,7 +213,7 @@ pub struct CallArgs {
     /// Read the input from a file (a function takes it as the GET body)
     #[arg(long, value_name = "FILE")]
     pub input_file: Option<String>,
-    /// A query parameter, K=V (repeatable)
+    /// A query parameter, K=V (repeatable); checked against the verb's declared names when discovery lists it
     #[arg(long, value_name = "K=V")]
     pub query: Vec<String>,
     /// Call it with GET
@@ -405,7 +408,11 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             sanitize_line(&a.file)
         ))
     })?;
-    let has_http_flags = a.http || !a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some();
+    let has_http_flags = a.http
+        || !a.request_header.is_empty()
+        || !a.request_query.is_empty()
+        || !a.http_produces.is_empty()
+        || a.redirects.is_some();
     let has_options = a.kind.is_some()
         || !a.calls.is_empty()
         || a.requires.is_some()
@@ -441,6 +448,14 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             return Err(CliError::usage(format!(
                 "--request-header takes one header field name, got {}",
                 sanitize_line(h)
+            )));
+        }
+    }
+    for n in &a.request_query {
+        if n.is_empty() || n.contains(',') || n.chars().any(char::is_whitespace) {
+            return Err(CliError::usage(format!(
+                "--request-query takes one parameter name (or *) per flag, got {}",
+                sanitize_line(n)
             )));
         }
     }
@@ -508,7 +523,13 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         if has_http_flags && !doc.service.has_feature("verb-http-handler") {
             return Err(CliError::new(
                 exit::UNSUPPORTED,
-                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects are not available",
+                "this server does not advertise verb-http-handler, so --http, --request-header, --http-produces and --redirects (and --request-query) are not available",
+            ));
+        }
+        if !a.request_query.is_empty() && !doc.service.has_feature("verb-http-query") {
+            return Err(CliError::new(
+                exit::UNSUPPORTED,
+                "this server does not advertise verb-http-query, so --request-query is not available",
             ));
         }
         if a.create_only && !doc.service.has_feature("verb-conditional-requests") {
@@ -519,9 +540,14 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         deploy_doc = Some(doc);
     }
-    if !a.http && (!a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some()) {
+    if !a.http
+        && (!a.request_header.is_empty()
+            || !a.request_query.is_empty()
+            || !a.http_produces.is_empty()
+            || a.redirects.is_some())
+    {
         return Err(CliError::usage(
-            "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
+            "--request-header, --request-query, --http-produces and --redirects declare an HTTP verb; add --http",
         ));
     }
     let mut headers = vec![("Content-Type", lang.to_string())];
@@ -578,6 +604,9 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             q.push(("http".into(), "true".into()));
             if !a.request_header.is_empty() {
                 q.push(("request_headers".into(), a.request_header.join(",")));
+            }
+            if !a.request_query.is_empty() {
+                q.push(("request_query".into(), a.request_query.join(",")));
             }
             if !a.http_produces.is_empty() {
                 q.push(("http_produces".into(), a.http_produces.join(",")));
@@ -744,8 +773,22 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
             .ok_or_else(|| CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv))))?;
+        // The credential and the protocol's own names never travel as a verb's parameter.
+        if k == "access_token" {
+            return Err(CliError::usage(
+                "--query cannot carry access_token: it is the credential's name and is reserved by the protocol; \
+                 the token comes from RESTACT_TOKEN or the selected context, never a parameter; nothing was sent",
+            ));
+        }
+        if k.starts_with('_') {
+            return Err(CliError::usage(format!(
+                "--query cannot carry {}: names that start with '_' are reserved by the protocol; nothing was sent",
+                sanitize_line(k)
+            )));
+        }
         q.push((k.to_string(), v.to_string()));
     }
+    let user_query: Vec<String> = q.iter().map(|(k, _)| k.clone()).collect();
     let mut headers: Vec<(&'static str, String)> = Vec::new();
     if let Some(v) = &a.accept {
         header_ok("--accept", v)?;
@@ -828,6 +871,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 route: v.route.clone(),
                 kind: v.verb.kind,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             })
             .collect();
@@ -870,6 +914,23 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 let list = if declared.is_empty() { "none".to_string() } else { sanitize_line(&declared.join(", ")) };
                 return Err(CliError::usage(format!(
                     "the verb does not declare the request header {} (declared: {list}); nothing was sent",
+                    sanitize_line(bad)
+                )));
+            }
+        }
+    }
+    if method == "POST" && user_query.iter().any(|k| k == "input") {
+        return Err(CliError::usage(
+            "--query input=... is refused on an action: its input is the body (--input, --input-file or -); nothing was sent",
+        ));
+    }
+    if let Some(v) = doc.as_ref().and_then(|d| restact::http_verb::find_verb(d, &route_key)) {
+        let declared: &[String] = v.http_verb.as_ref().map(|h| h.request_query.as_slice()).unwrap_or(&[]);
+        if !declared.iter().any(|d| d == "*") {
+            if let Some(bad) = user_query.iter().find(|k| *k != "input" && !declared.iter().any(|d| d == *k)) {
+                let list = if declared.is_empty() { "none".to_string() } else { sanitize_line(&declared.join(", ")) };
+                return Err(CliError::usage(format!(
+                    "the verb does not declare the query parameter {} (declared: {list}); nothing was sent",
                     sanitize_line(bad)
                 )));
             }
@@ -1251,7 +1312,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
     // A webhook verify gate keeps the whole stored http declaration across a redeploy that gives no
     // --http; one that does replaces it and keeps only the gate.
     let gated = !a.http && http.is_some_and(|h| h.get("verify").is_some());
-    let checks: [(bool, bool, &'static str); 15] = [
+    let checks: [(bool, bool, &'static str); 16] = [
         (kind, a.kind.is_some(), "--kind"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
@@ -1265,6 +1326,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (differs(wall.0, wall.1), a.wall_ms.is_some(), "--wall-ms"),
         (!gated && http.is_some(), a.http, "--http"),
         (!gated && listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
+        (!gated && listed("requestQuery").is_some(), !a.request_query.is_empty(), "--request-query"),
         (!gated && extra_produces, !a.http_produces.is_empty(), "--http-produces"),
         (
             !gated && http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
