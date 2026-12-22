@@ -22,13 +22,14 @@
 //!    non-`Owner` `Subject::X.matches(` outside `policy.rs`, so there is one
 //!    evaluation path to wire, not several.
 //!
-//! The verified inventory (13 sites), by `git grep -n 'allows(' -- host/src`:
+//! The verified inventory (14 sites), by `git grep -n 'allows(' -- host/src`:
 //!   invoke.rs            x1  HTTP-verb route selection (webhook step 3): the real caller's `execute` check before the verb runs as anonymous
 //!   management.rs        x4  verb-replacement `write` gate (and its pre-validation 401 shortcut) x3; `deny()` (every management read/write gate) x1
 //!   process_exec.rs      x2  observability pre-check (real enforcement runs in the worker's wasm_exec.rs); the HTTP-verb header-selection gate (`HttpRun::new`)
 //!   registrations.rs     x1  `execute_refusal` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
 //!   wasm_exec/data.rs    x3  object-DELETE cascade `manage` precheck; `accessor_read_advisory` read-or-manage gate on the verb's policy (x2)
+//!   wasm_exec/manage.rs  x1  `query_refusal`: the caller's `execute` check before an undeclared query name is answered `400`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
