@@ -264,16 +264,19 @@ for ISO in "" "process"; do
              '{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}' \
              '{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}'; do
     i=$((i+1))
-    for kind in novalue value; do
-      p="ws/1/secrets/bp-$kind-$i"; body="{\"\$policy\":$pol}"
-      [ "$kind" = value ] && body="{\"value\":\"birth-probe\",\"\$policy\":$pol}"
-      resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
-      has "$LABEL: a broader \$policy on a creating write ($kind, $i) is 400" "$resp" "HTTP:400"
-      has "$LABEL: ... invalid-input ($kind, $i)" "$resp" "invalid-input"
-      code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$p" -H "Authorization: Bearer $ALICE")
-      chk "$LABEL: ... and creates nothing ($kind, $i)" "$code" "404"
-    done
+    p="ws/1/secrets/bp-$i"; body="{\"\$policy\":$pol}"
+    resp=$(curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$p" -H "$JA" -H "Authorization: Bearer $ALICE" -d "$body")
+    has "$LABEL: a broader \$policy on a creating write ($i) is 400" "$resp" "HTTP:400"
+    has "$LABEL: ... invalid-input ($i)" "$resp" "invalid-input"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$p" -H "Authorization: Bearer $ALICE")
+    chk "$LABEL: ... and creates nothing ($i)" "$code" "404"
   done
+  # `seal` takes no policy, so the reference it creates is owner-only too.
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/act/ws/1/secrets/bp-sealed:seal" -H "$JA" \
+    -H "Authorization: Bearer $ALICE" -d '{"value":"sk-test-birth-probe"}')
+  chk "$LABEL: a seal creates a reference" "$code" "200"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/bp-sealed" -H "Authorization: Bearer $BOB")
+  chk "$LABEL: ... born owner-only" "$code" "404"
   code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/1/secrets/bp-ctl-owner" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
   chk "$LABEL: control: an owner-only policy on a creating write stands" "$code" "201"
@@ -297,8 +300,9 @@ for ISO in "" "process"; do
   chk "$LABEL: control: the same broader policy outside the mount is ordinary" "$code" "201"
 
   # ---- the fixture: a governed connector + a bound, mount-resident secret ---
-  curl -s -o /dev/null -X PUT "http://$B/act/ws/1/secrets/key" -H "$JA" \
-    -H "Authorization: Bearer $ALICE" -d "{\"value\":\"$MARKER\"}"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/act/ws/1/secrets/key:seal" -H "$JA" \
+    -H "Authorization: Bearer $ALICE" -d "{\"value\":\"$MARKER\"}")
+  chk "$LABEL: the fixture secret is sealed" "$code" "200"
   curl -s -o /dev/null -X PUT "http://$B/act/ws/1/secrets/key" -H "$JA" \
     -H "Authorization: Bearer $ALICE" -d '{"connectors":"[\"ws/1/connectors/api\"]"}'
   conn=$(cat <<JSON

@@ -2431,8 +2431,23 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    // The verb must exist; its policy governs property access.
-    let policy = match state.exec.verb_policy(route) {
+    // The verb must exist; its policy governs property access. A stored `seal` the mount's pin shadows is removed
+    // under its own policy, not the pin's (ADR-0087).
+    let (object_path, verb) = crate::wasm_exec::split_route(route);
+    let removes_on_mount = matches!((prop, method), ("code", &Method::DELETE))
+        && verb == "seal"
+        && crate::secrets::is_mount_path(state, object_path);
+    // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
+    let mut shadowed_etag = None;
+    let found = if removes_on_mount {
+        state.exec.verb_registration_at(route).map(|r| {
+            shadowed_etag = Some(format!("\"{}\"", r.code_sha));
+            r.policy
+        })
+    } else {
+        state.exec.verb_policy(route)
+    };
+    let policy = match found {
         Some(p) => p,
         None => return problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route),
     };
@@ -2728,7 +2743,8 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
+                let current = shadowed_etag.or_else(|| current_code_etag(state, route));
+                if !current.is_some_and(|c| if_match_admits(im, &c)) {
                     return precondition_failed(route);
                 }
             }

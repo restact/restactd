@@ -569,6 +569,18 @@ run_withhold_round() {
   PBEFORE=$(policy_of demo:wh)
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
+  # This host has no authentication, so it lists seal to nobody: the bridge refuses the unlisted route.
+  mcp_req tools/list '{}'
+  printf '%s' "$BODY" | jq -e '(.result.tools | length) > 0 and [.result.tools[].name | select(contains("seal"))] == []' >/dev/null 2>&1 \
+    && ok "tools/list has no seal" || bad "a seal tool is listed: $BODY"
+  mcp_req tools/call '{"name":"call_action","arguments":{"route":"ws/1/secrets/gh:seal","input":{"value":"m9-canary-value-never-sent"}}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true or .error != null' >/dev/null 2>&1 \
+     && printf '%s' "$BODY" | grep -q 'restact call' && ! printf '%s' "$BODY" | grep -q 'm9-canary'; then
+    ok "call_action on an unlisted mount seal is refused, naming restact call and not the input"
+  else
+    bad "call_action on a mount seal: $BODY"
+  fi
+
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"wh","kind":"action","source":"function invoke(i){ return 2; }","wall_ms":1500}}'
   if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
      && meta_of demo:wh | jq -e '[.capabilities.interfaces[]] as $i
@@ -1379,5 +1391,5 @@ m9r_run_gating_round
 
 force_stop_host
 MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=165
+MCP_EXPECT_ROWS=167
 summary

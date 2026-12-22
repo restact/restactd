@@ -1728,7 +1728,7 @@ pub(crate) fn resolve_secret_refs<'a>(
     let mut values: std::collections::BTreeMap<&str, SecretValue> = std::collections::BTreeMap::new();
     for reference in secret_refs {
         // The backend key is the reference's own concrete path (ADR-0087 R7) —
-        // the same derivation `secret_mount_put` writes under.
+        // the same derivation `secret_seal` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
                 let value = SecretValue::new(bytes);

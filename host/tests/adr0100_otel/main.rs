@@ -23,6 +23,8 @@ pub(crate) mod openbao_stub;
 pub(crate) mod otlp_stub;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
+#[path = "../common/seal.rs"]
+pub(crate) mod seal;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 #[path = "../common/site_pin.rs"]
@@ -105,6 +107,8 @@ mod adr0100_llm_provider_label;
 mod adr0100_logbridge_credential_leak;
 #[cfg(feature = "otel")]
 mod adr0100_otlp_tls;
+#[cfg(feature = "otel")]
+mod adr0100_seal_export;
 #[cfg(feature = "otel")]
 mod adr0799_otel_http_no_global_tls_provider;
 #[cfg(feature = "otel")]

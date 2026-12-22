@@ -11,6 +11,7 @@ use crate::app_state::AppState;
 use crate::tests::ancestry_guard_tests::{exists, state, state_with_backend, tag, Cfg};
 use crate::tests::anchored_definitions_tests::raw;
 use crate::tests::grants_tests::{backends, token};
+use crate::tests::test_support::seal;
 
 async fn put(st: &Arc<AppState>, who: &str, uri_tail: &str, body: &str) -> (StatusCode, String) {
     let r = raw(st, "PUT", &format!("/act/{uri_tail}"), Some(&token(who)), Some("application/json"), body).await;
@@ -26,9 +27,14 @@ async fn an_unnameable_slot_path_is_refused_400_and_creates_nothing() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         for (enc, raw_name) in cases {
-            for body in [r#"{"value":"s3cret"}"#, r#"{"note":"x"}"#] {
-                let (status, text) = put(&st, "alice", &format!("ws/{t}/secrets/{enc}"), body).await;
-                assert_eq!(status, StatusCode::BAD_REQUEST, "[{n}] {enc} {body}: {text}");
+            for writes_value in [true, false] {
+                let tail = format!("ws/{t}/secrets/{enc}");
+                let (status, text) = if writes_value {
+                    seal(&st, Some(&token("alice")), &tail, "s3cret").await
+                } else {
+                    put(&st, "alice", &tail, r#"{"note":"x"}"#).await
+                };
+                assert_eq!(status, StatusCode::BAD_REQUEST, "[{n}] {enc} value={writes_value}: {text}");
                 assert!(!text.contains(enc) && !text.contains(raw_name), "[{n}] the message must not echo the path");
                 assert!(!exists(&st, &format!("ws/{t}/secrets/{raw_name}")), "[{n}] {enc}: nothing stored");
             }
@@ -37,8 +43,8 @@ async fn an_unnameable_slot_path_is_refused_400_and_creates_nothing() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "[{n}] ..: {text}");
         assert!(!exists(&st, &format!("ws/{t}/secrets/..")), "[{n}] ..: nothing stored");
         // Control: a nameable slot still works.
-        let (status, text) = put(&st, "alice", &format!("ws/{t}/secrets/ok"), r#"{"value":"s3cret"}"#).await;
-        assert_eq!(status, StatusCode::CREATED, "[{n}] control: {text}");
+        let (status, text) = seal(&st, Some(&token("alice")), &format!("ws/{t}/secrets/ok"), "s3cret").await;
+        assert!(status.is_success(), "[{n}] control: {text}");
     }
 }
 
@@ -87,7 +93,7 @@ async fn a_backend_invalid_input_on_put_is_400_not_503() {
         let n = b.name;
         let st = state_with_backend(b.store.clone(), Cfg::INHERIT, None, Arc::new(RefusingBackend));
         let t = tag();
-        let (status, text) = put(&st, "alice", &format!("ws/{t}/secrets/k"), r#"{"value":"s3cret"}"#).await;
+        let (status, text) = seal(&st, Some(&token("alice")), &format!("ws/{t}/secrets/k"), "s3cret").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "[{n}] {text}");
         assert!(!exists(&st, &format!("ws/{t}/secrets/k")), "[{n}] nothing stored");
     }

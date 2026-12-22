@@ -133,7 +133,7 @@ mod registry;
 mod request;
 // The `SecretsBackend` trait + file backend (ADR-0087 D1/D2/D4): `put`/`delete`/
 // `ping`/`label` are live production callers now (the mediated mount,
-// `wasm_exec::data`'s `secret_mount_put`/`secret_mount_delete`, tranche c).
+// `wasm_exec::data`'s `secret_seal`/`secret_mount_delete`).
 // `meta`/`resolve` stay genuinely uncalled in production — `resolve()` is
 // host-internal-only for the future egress ADR's point-of-use resolution (no
 // caller exists at this rev, by design), and `meta()` has no caller because the
