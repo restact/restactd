@@ -404,9 +404,9 @@ that caller may write any particular reference. A host without authentication
 set its members with a `PUT`, whether or not that caller may read it. This holds under a policy anchor that does not
 admit the caller too, so **a grant on a reference reaches past the anchor**. Such a caller can tell an existing
 reference from an absent one, and a refusal by the size or property-count limit, or by a `final` member, tells them
-that much about what is stored. Under a policy anchor, creating a reference and setting or removing its `$policy` stay
-the anchor owner's act. A `write` inherited from an anchor does not count for a reference that has no `$policy` of
-its own.
+that much about what is stored. Under a policy anchor, creating a reference and setting its `$policy` stay the anchor
+owner's act. For a caller who may not read a reference, only the reference's own `$policy` grants `write`: a `write`
+inherited from an anchor counts for a caller who may read the reference, not for one who may not.
 
 **`ifVersion`.** The value is compared as an exact string with the reference's `version`; `"0"` means there is no value
 yet, so it creates a reference or fills one that has none. A mismatch is `412`, and so is any `ifVersion` from a caller

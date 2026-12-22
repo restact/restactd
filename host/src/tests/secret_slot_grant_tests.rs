@@ -2,6 +2,8 @@
 //! `read`, under a marked anchor too (ADR-0087 D6). Every store backend; in-process executor.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use axum::http::{header, StatusCode};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -9,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::store::Attrs;
 use crate::tests::grants_tests::{backends, uniq, Backend};
 use crate::tests::secret_seal_tests::*;
-use crate::wasm_exec::InvokeError;
+use crate::wasm_exec::{InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
 /// Slot grantees: name, and whether the slot lets them read it. The anchor admits the first two only.
 const GRANTEES: [(&str, bool); 4] = [("bob", false), ("erin", true), ("dave", false), ("carol", true)];
@@ -457,6 +459,214 @@ async fn if_version_by_a_grantee_who_cannot_read_never_compares() {
                     &mut bad,
                     (right.status, &right.text) == (wrong.status, &wrong.text) && state_of(&r, &slot) == before,
                     format!("{} {who_} right: {} {}", b.name, right.status, right.text),
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Runs `set <name>`, `remove <name>`, `setat <path> <name>` and `rmat <path> <name>` lines, one answer each.
+/// `unread <anchor>` takes ed's `read` of the anchor away while the writes are held.
+fn writes(store: Arc<dyn crate::store::Store>) -> NativeHandler {
+    Arc::new(move |ctx: &mut NativeCtx| {
+        let input = String::from_utf8_lossy(ctx.input()).to_string();
+        let mut out = Vec::new();
+        for line in input.lines() {
+            let w: Vec<&str> = line.split(' ').collect();
+            let res = match w[0] {
+                "set" => ctx.set(w[1], "held"),
+                "remove" => ctx.remove(w[1]),
+                "setat" => ctx.set_at(w[1], w[2], "held"),
+                "rmat" => ctx.remove_at(w[1], w[2]),
+                _ => {
+                    let mut anchor = store.get_attrs(w[1]).expect("anchor");
+                    let mut policy: Value =
+                        serde_json::from_str(anchor["$policy"].as_str().expect("text")).expect("json");
+                    policy["read"].as_array_mut().expect("anchor read").retain(|s| s != "sub:ed");
+                    anchor.insert("$policy".into(), json!(policy.to_string()));
+                    store.put_attrs(w[1], &anchor).expect("anchor");
+                    Ok(())
+                }
+            };
+            out.push(match res {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("ERR:{}:{}", e.code, e.message),
+            });
+        }
+        Ok(out.join("\n").into_bytes())
+    })
+}
+
+/// A rig with `poke` deployed on `{tag}`'s references, on an ordinary object and on a runner beside them.
+fn held_rig(b: &Backend, tag: &str, atomic: bool) -> Rig {
+    let opts = Opts { governed: true, store: Some(b.store.clone()), atomic, ..Opts::default() };
+    let store = b.store.clone();
+    rig_with(opts, |e| {
+        for pattern in ["secrets", "plain", "runner"] {
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+            spec.granted_data = true;
+            e.register_native_verb(&format!("{tag}/{pattern}/{{id}}:poke"), spec, writes(store.clone()));
+        }
+    })
+}
+
+async fn poke(r: &Rig, on: &str, by: &str, script: &str) -> (StatusCode, String) {
+    let res = send(r, Req::new("POST", &format!("/act/{on}:poke")).by(by).json(script.to_string())).await;
+    (res.status, res.text)
+}
+
+/// The verb's bound writes and, from a runner beside it, its foreign writes of `name` on `path`.
+fn held_calls(tag: &str, path: &str, name: &str) -> [(String, String); 4] {
+    let runner = format!("{tag}/runner/r1");
+    [
+        (path.to_string(), format!("set {name}")),
+        (path.to_string(), format!("remove {name}")),
+        (runner.clone(), format!("setat {path} {name}")),
+        (runner, format!("rmat {path} {name}")),
+    ]
+}
+
+/// Bound writes are held until the verb returns, and under `atomic-invocation` so are foreign ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_gives_an_inherited_writer_who_cannot_read_no_grant() {
+    let mut bad = Vec::new();
+    for (b, atomic) in backends().iter().flat_map(|b| [(b, false), (b, true)]) {
+        let tag = uniq("slot-grant");
+        let _scratch = b.scratch(&tag);
+        let r = held_rig(b, &tag, atomic);
+        mark_anchor(&r, &tag).await;
+        let premount = seed_premount_object(&r, &tag);
+        let absent = format!("{tag}/secrets/s2");
+        for ((on, script), (free_on, free_script)) in
+            held_calls(&tag, &premount, "note").into_iter().zip(held_calls(&tag, &absent, "note"))
+        {
+            let what = format!("{} atomic={atomic} {script}", b.name);
+            let before = state_of(&r, &premount);
+            let got = poke(&r, &on, "wanda", &script).await;
+            let want = poke(&r, &free_on, "wanda", &free_script).await;
+            let want = (want.0, want.1.replace(&absent, &premount));
+            check(&mut bad, state_of(&r, &premount) == before, format!("{what}: it was written"));
+            check(
+                &mut bad,
+                got == want && got.1.starts_with("ERR:"),
+                format!("{what}: stored {got:?} / absent {want:?}"),
+            );
+            check(&mut bad, attrs(&r, &absent).is_empty(), format!("{what}: the absent reference was written"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The held writes of every slot grantee, of an inherited writer who may read, and off the mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_by_a_grantee_a_reader_or_off_the_mount_is_stored() {
+    let mut bad = Vec::new();
+    for (b, atomic) in backends().iter().flat_map(|b| [(b, false), (b, true)]) {
+        let tag = uniq("slot-grant");
+        let _scratch = b.scratch(&tag);
+        let r = held_rig(b, &tag, atomic);
+        mark_anchor(&r, &tag).await;
+        let slot = granted_slot(&r, &tag).await;
+        let premount = seed_premount_object(&r, &tag);
+        let plain = format!("{tag}/plain/x");
+        r.store.put_attrs(&plain, &attrs(&r, &premount)).expect("seed");
+        let callers = GRANTEES
+            .map(|g| (g.0, slot.as_str()))
+            .into_iter()
+            .chain([("ed", premount.as_str()), ("wanda", plain.as_str())]);
+        for (who_, path) in callers {
+            for (on, script) in held_calls(&tag, path, "tag") {
+                let removes = script.starts_with("r");
+                let mut seeded = attrs(&r, path);
+                seeded.insert("tag".into(), json!("seeded"));
+                r.store.put_attrs(path, &seeded).expect("seed");
+                let got = poke(&r, &on, who_, &script).await;
+                let now = attrs(&r, path).get("tag").cloned();
+                let want = if removes { None } else { Some(json!("held")) };
+                check(
+                    &mut bad,
+                    got == (StatusCode::OK, "ok".to_string()) && now == want,
+                    format!("{} atomic={atomic} {who_} {script}: {got:?}, tag {now:?}", b.name),
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The commit decides again: a writer who loses `read` while the write is held has it discarded there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_is_decided_again_at_commit() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        for n in 0..4 {
+            let tag = uniq("slot-grant");
+            let _scratch = b.scratch(&tag);
+            let r = held_rig(&b, &tag, true);
+            mark_anchor(&r, &tag).await;
+            let premount = seed_premount_object(&r, &tag);
+            let (on, script) = held_calls(&tag, &premount, "note")[n].clone();
+            let before = state_of(&r, &premount);
+            let got = poke(&r, &on, "ed", &format!("{script}\nunread {tag}")).await;
+            // A discarded set with no delete answers as a stored one (ADR-0046).
+            check(&mut bad, state_of(&r, &premount) == before, format!("{} {script}: it was written, {got:?}", b.name));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// An own `$policy` that omits `write` takes the default, and a malformed one decides nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_policy_that_grants_no_write_gives_a_non_reader_none() {
+    let mut bad = Vec::new();
+    for b in backends() {
+        let tag = uniq("slot-grant");
+        let _scratch = b.scratch(&tag);
+        let r = held_rig(&b, &tag, false);
+        mark_anchor(&r, &tag).await;
+        let absent = format!("{tag}/secrets/s2");
+        let calls =
+            |p: &str| [seal_req(p, json!({"value": CANARY})), put_req(p, json!({"note": "x"})), put_req(p, json!({}))];
+        let readonly = granted_slot(&r, &tag).await;
+        set_policy(&r, &readonly, json!({"read": ["owner"]})).await;
+        let broken_slot = format!("{tag}/secrets/broken");
+        let mut seeded = attrs(&r, &readonly);
+        seeded.insert("$policy".into(), json!("nonsense"));
+        r.store.put_attrs(&broken_slot, &seeded).expect("seed");
+        for (slot, broken) in [(readonly, false), (broken_slot, true)] {
+            let policy = attrs(&r, &slot)["$policy"].clone();
+            for who_ in ["wanda", "dave"] {
+                for (stored, free) in calls(&slot).into_iter().zip(calls(&absent)) {
+                    let what = format!("{} {policy} {who_} {} {:?}", b.name, stored.method, stored.body.len());
+                    let before = state_of(&r, &slot);
+                    let got = send(&r, stored.by(who_)).await;
+                    if broken {
+                        check(
+                            &mut bad,
+                            got.status == StatusCode::SERVICE_UNAVAILABLE && got.code() == "unavailable",
+                            format!("{what}: {} {}", got.status, got.text),
+                        );
+                    } else {
+                        let want = send(&r, free.by(who_)).await;
+                        check(
+                            &mut bad,
+                            got.status.is_client_error()
+                                && (got.status, &got.text) == (want.status, &want.text.replace(&absent, &slot)),
+                            format!(
+                                "{what}: stored {} {} / absent {} {}",
+                                got.status, got.text, want.status, want.text
+                            ),
+                        );
+                    }
+                    check(&mut bad, state_of(&r, &slot) == before, format!("{what}: it was written"));
+                }
+                let before = state_of(&r, &slot);
+                let got = poke(&r, &slot, who_, "set note").await;
+                check(
+                    &mut bad,
+                    state_of(&r, &slot) == before && got.1 != "ok",
+                    format!("{} {policy} {who_} bound set: {got:?}", b.name),
                 );
             }
         }

@@ -30,7 +30,8 @@
 #       refused born-governed and the secrets mount's `value` is refused, on both backends (the parent
 #       hands a worker the resolved prefix and mount pattern, never the settings);
 #   (4c) a reference's own `write` grant seals it and sets its members without `read`, under a marked anchor
-#       too, by HTTP and by a verb's `set-at`/`set-at-if`/`remove-at`; no grant answers as an absent one;
+#       too, by HTTP and by a verb's `set-at`/`set-at-if`/`remove-at`; no grant answers as an absent one, and
+#       so does an inherited grant alone, for a verb's held writes too;
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
 #       path outside `pathPrefixes`, an unreadable connector.
@@ -233,7 +234,58 @@ for ISO in "" "process"; do
     chk "$LABEL: ... as at an absent path ($call)" "$stored" "${free//ref-abs/ref-pre}"
   done
   chk "$LABEL: ... and the object is unchanged" "$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")" "$before"
-  stop_host
+
+  # A verb's held writes (bound set/remove, and set-at/remove-at under atomic-invocation) meet the same rule:
+  # nothing on the object dave only inherits `write` on, stored on the reference whose own \$policy names him.
+  if [ -f "$JS_RUNNER" ]; then
+    deploy() { r=$(curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/modules?verb=$1&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
+      -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ $2; return 'ok'; }")
+      case "$r" in *HTTP:201) ;; *) bad "$LABEL: deploy of $1: $r" ;; esac; }
+    run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/$1" -H "Authorization: Bearer $DAVE"; }
+    seen() { curl -s "http://$B/act/$1" -H "Authorization: Bearer $ALICE"; }
+    put ws/9 "$ALICE" '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+    seal ws/9/secrets/held "$ALICE" sk-test-v1 >/dev/null
+    put ws/9/secrets/held "$ALICE" '{"$policy":{"read":["owner"],"write":["owner","sub:dave"],"delete":["owner"]}}' >/dev/null
+    put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
+    for w in 7 9; do
+      put "ws/$w/secrets" "$ALICE" '{"k":"v"}' >/dev/null  # strict binding: the verbs' parent must exist
+      deploy "ws/$w/secrets/{id}:hset" 'obj.set("note","held")'
+      deploy "ws/$w/secrets/{id}:hremove" 'obj.remove("note")'
+    done
+    for t in pre:ws/7/secrets/ref-pre abs:ws/7/secrets/ref-abs own:ws/9/secrets/held; do
+      deploy "ws/8/vp:${t%%:*}Set" "obj.setAt('${t#*:}','note','held')"
+      deploy "ws/8/vp:${t%%:*}Remove" "obj.removeAt('${t#*:}','note')"
+    done
+    stop_host
+    for CONS in per-object atomic-invocation; do
+      extra=""; [ "$CONS" = atomic-invocation ] && extra="RESTACT_CONSISTENCY=$CONS"
+      start_host "RESTACT_DATA_DIR=$keep $extra" "$ISO" || { bad "$LABEL: $CONS host failed to start"; continue; }
+      for t in set:403:Set remove:404:Remove; do
+        IFS=: read -r op st cap <<<"$t"
+        stored=$(run "ws/7/secrets/ref-pre:h$op"); free=$(run "ws/7/secrets/ref-abs:h$op")
+        has "$LABEL: $CONS: inherited write alone: bound $op is refused" "$stored" "HTTP:$st"
+        chk "$LABEL: ... as at an absent path" "$stored" "${free//ref-abs/ref-pre}"
+        stored=$(run "ws/8/vp:pre$cap"); free=$(run "ws/8/vp:abs$cap"); free=${free//ref-abs/ref-pre}
+        has "$LABEL: $CONS: inherited write alone: $op-at is refused" "$stored" "HTTP:$st"
+        chk "$LABEL: ... as at an absent path" "$stored" "${free//:abs/:pre}"
+      done
+      chk "$LABEL: $CONS: ... and the object is unchanged" "$(seen ws/7/secrets/ref-pre)" "$before"
+      for at in ws/9/secrets/held:hset:hremove ws/8/vp:ownSet:ownRemove; do
+        IFS=: read -r obj setv removev <<<"$at"
+        has "$LABEL: $CONS: the slot's own grant: $setv writes" "$(run "$obj:$setv")" "HTTP:200"
+        has "$LABEL: ... and it is stored" "$(seen ws/9/secrets/held)" '"note":"held"'
+        has "$LABEL: ... $removev removes" "$(run "$obj:$removev")" "HTTP:200"
+        hasnt "$LABEL: ... and it is gone" "$(seen ws/9/secrets/held)" '"note"'
+      done
+      stop_host
+    done
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
+    stop_host
+  else
+    echo "  (skip) $LABEL: the JavaScript runner is not built"
+    stop_host
+  fi
 
   # ---- (1) the D8 asymmetry: the mount alone advertises nothing ------------
   start_host "" "$ISO" || { bad "$LABEL: host with the mount only failed to start"; continue; }
@@ -393,8 +445,10 @@ JSON
     case "$n" in carol) want=200 ;; *) want=404 ;; esac
     chk "$LABEL: ... and the grant does not widen read" \
       "$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$ref" -H "Authorization: Bearer $t")" "$want"
-    has "$LABEL: ... and may not set \$policy" \
-      "$(put "$ref" "$t" '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')" "\"restact_code\""
+    case "$n" in dave) st=404; code=not-found ;; *) st=403; code=forbidden ;; esac
+    resp=$(put "$ref" "$t" '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')
+    has "$LABEL: ... and may not set \$policy" "$resp" "HTTP:$st"
+    has "$LABEL: ... answering $code" "$resp" "\"restact_code\":\"$code\""
   done
   # A caller with no grant: the stored reference answers as an absent one does.
   stored=$(seal "$ref" "$MALLORY" sk-test-x); free=$(seal ws/9/secrets/s2 "$MALLORY" sk-test-x)

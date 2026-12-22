@@ -578,8 +578,9 @@ impl WasmtimeExecutor {
     /// decides on names, so `value` is not forwarded until the write is known to be authorized (R5). The comparison,
     /// the forward and the metadata write sit inside the lock that serializes every writer of this reference.
     ///
-    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may not read an
-    /// existing slot is answered `NotFound`, as for an absent one; a reader who may not write it gets `Forbidden`.
+    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may neither read an
+    /// existing slot nor write it by its own `$policy` is answered `NotFound`, as for an absent one; a reader who may not
+    /// write it gets `Forbidden`.
     /// `if_version` is compared after every authorization gate; see [`check_if_version`].
     pub(crate) fn secret_seal(
         &self,
@@ -665,8 +666,8 @@ impl WasmtimeExecutor {
             // Evaluated BEFORE any backend I/O so a refused create never
             // rotates the backend. Runs only when this write stamps `$policy` (a
             // birth, or a legacy policy-less slot, rule 2); a later rotation never
-            // does. A caller who may not read an existing slot is answered as at
-            // an absent one, by these gates too.
+            // does. A caller who may neither read an existing slot
+            // nor write it by its own `$policy` is answered as at an absent one, by these gates too.
             // The hidden presentation alone asks the absent-path question (empty attrs); the stored
             // slot's own owner counts only when this write stamps `$policy`.
             let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
@@ -3845,6 +3846,8 @@ impl ExecCtx {
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
+            self.mount_own_grant_gate(object_path, instance_attrs, principal)
+                .map_err(|e| Deny::Forbidden(e.to_string()))?;
             // A birth is an absent object, as on the data plane (restact#418).
             let creating = pending_create || instance_attrs.is_empty();
             // Creation admission was decided above, at the call, so a creator the anchor
@@ -3856,6 +3859,22 @@ impl ExecCtx {
             })?;
         }
         Ok(shared)
+    }
+
+    /// A held write stamps no `$policy`, so it cannot pass the creation rule: on the secrets mount a caller who
+    /// may not read a reference writes it only by its own `$policy` (ADR-0087 D6).
+    pub(crate) fn mount_own_grant_gate(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if self.is_secret_mount_path(object_path)
+            && self.effective_object_policy(object_path, current).judged_as_creation(current, principal)
+        {
+            return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
+        }
+        Ok(())
     }
 
     /// A stored object whose governing policy cannot be resolved is a store fault for every

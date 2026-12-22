@@ -2865,6 +2865,7 @@ fn persist_atomic(
                             data::WriteFlags::default(),
                         )
                     })
+                    .and_then(|()| ctx.mount_own_grant_gate(op, &merged, principal))
                     // ADR-0094 amendment item 6 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
@@ -4335,6 +4336,7 @@ impl HostState {
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
+                    .and_then(|()| ctx.mount_own_grant_gate(&path, &buf.stored, &self.principal))
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
                     .map_err(|e| {
@@ -4492,6 +4494,7 @@ impl HostState {
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
+                    .and_then(|()| ctx.mount_own_grant_gate(&path, &buf.stored, &self.principal))
                     .map_err(|e| {
                         if matches!(e, InvokeError::Forbidden(_))
                             && !buf.stored.is_empty()
