@@ -169,6 +169,8 @@ pub(crate) mod failure_detail_tests;
 pub(crate) mod failure_operation_tests;
 #[cfg(test)]
 pub(crate) mod failure_parse_tests;
+#[cfg(test)]
+pub(crate) mod failure_refresh_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
