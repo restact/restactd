@@ -1,0 +1,158 @@
+//! A `$policy` handed to the write core (`RouteExecutor::object_put`, an embedder's route) meets the data
+//! plane's rule: an invalid one is `invalid-input` and nothing is stored, a valid one is stored canonical.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use crate::ancestry_guard::CreateOrigin;
+use crate::auth::Principal;
+use crate::executors::Executor;
+use crate::store::{Attrs, Store};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::secret_seal_tests::who;
+use crate::wasm_exec::WasmtimeExecutor;
+
+/// The refused policy texts, each with the part of the data plane's detail that names the fault.
+const REFUSED: [(&str, &str, &str); 7] = [
+    ("unknown member", r#"{"read":["owner"],"deny":["sub:x"]}"#, "unknown member 'deny'"),
+    ("bad shape", r#"{"read":"public"}"#, "read/write/delete arrays"),
+    ("not an object", r#""public""#, "read/write/delete arrays"),
+    ("unknown matcher", r#"{"read":["everybody"]}"#, "unrecognized subject matcher"),
+    ("repeated member", r#"{"read":["owner"],"read":["public"]}"#, "read/write/delete arrays"),
+    ("not JSON", "{not json", "read/write/delete arrays"),
+    ("empty", "", "read/write/delete arrays"),
+];
+
+/// One store and one executor backend, as a custom route sees them.
+struct Rig {
+    name: String,
+    store: Arc<FaultStore>,
+    exec: Arc<dyn Executor>,
+    route: crate::RouteExecutor,
+    tag: String,
+}
+
+fn each_rig(run: impl Fn(&Rig)) {
+    for b in backends() {
+        for process in [false, true] {
+            let tag = uniq("pc");
+            let _scratch = b.scratch(&tag);
+            let store = FaultStore::new(b.store.clone());
+            let inner = WasmtimeExecutor::new(store.clone() as Arc<dyn Store>).expect("executor");
+            let exec: Arc<dyn Executor> = if process {
+                let mut pe = crate::process_exec::ProcessExecutor::new(inner, None).expect("process executor");
+                pe.set_confinement(None);
+                Arc::new(pe)
+            } else {
+                Arc::new(inner)
+            };
+            let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
+            let route = crate::RouteExecutor::new(&state, Principal::anonymous());
+            run(&Rig { name: format!("{} process={process}", b.name), store, exec, route, tag });
+        }
+    }
+}
+
+fn policy(text: &str) -> Attrs {
+    Attrs::from([("$policy".to_string(), text.into()), ("note".to_string(), "n".into())])
+}
+
+impl Rig {
+    fn stored(&self, path: &str) -> Attrs {
+        self.store.get_attrs(path).expect("read")
+    }
+
+    /// An object of alice's that only she can read or write.
+    fn private_object(&self) -> String {
+        let path = format!("{}/private", self.tag);
+        let own = policy(r#"{"read":["owner"],"write":["owner"]}"#);
+        self.route.object_put(&path, &who("alice"), own).expect("seed");
+        path
+    }
+}
+
+#[test]
+fn an_invalid_policy_is_invalid_input_and_stores_nothing() {
+    each_rig(|r| {
+        let existing = r.private_object();
+        let before = r.stored(&existing);
+        let fresh = format!("{}/new", r.tag);
+        for (case, text, fault) in REFUSED {
+            for path in [&fresh, &existing] {
+                let got = r.route.object_put(path, &who("alice"), policy(text));
+                let at = format!("[{}] {case} at {path}", r.name);
+                let err = got.expect_err(&at);
+                assert_eq!(err.code, "invalid-input", "{at}: {err:?}");
+                assert!(err.message.contains(fault), "{at}: {err:?}");
+            }
+            assert!(r.stored(&fresh).is_empty(), "[{}] {case}: nothing is created", r.name);
+            assert_eq!(r.stored(&existing), before, "[{}] {case}: the object is unchanged", r.name);
+        }
+    });
+}
+
+#[test]
+fn an_invalid_policy_is_refused_before_any_store_read() {
+    each_rig(|r| {
+        let existing = r.private_object();
+        let fresh = format!("{}/new", r.tag);
+        let reads = r.store.get_attrs_log().len();
+        for (case, text, _) in REFUSED {
+            let [a, b] = [&existing, &fresh].map(|p| {
+                let e = r.route.object_put(p, &who("mallory"), policy(text)).expect_err(case);
+                (e.code, e.message)
+            });
+            assert_eq!(a, b, "[{}] {case}: an unreadable object and an absent path answer alike", r.name);
+            assert_eq!(a.0, "invalid-input", "[{}] {case}", r.name);
+        }
+        assert_eq!(r.store.get_attrs_log().len(), reads, "[{}] no object is read", r.name);
+    });
+}
+
+#[test]
+fn a_valid_policy_is_stored_canonical() {
+    each_rig(|r| {
+        let path = format!("{}/canon", r.tag);
+        let loose = r#"{ "inherit": false, "write": ["owner"], "read": ["sub:alice"] }"#;
+        r.route.object_put(&path, &who("alice"), policy(loose)).expect("create");
+        let want = r#"{"read":["sub:alice"],"write":["owner"],"delete":[]}"#;
+        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
+        r.route.object_put(&path, &who("alice"), policy(r#"{"read":["public"],"inherit":true}"#)).expect("update");
+        let want = r#"{"read":["public"],"write":[],"delete":[],"inherit":true}"#;
+        assert_eq!(r.stored(&path).get("$policy").and_then(|v| v.as_str()), Some(want), "[{}]", r.name);
+    });
+}
+
+#[test]
+fn an_object_valued_policy_is_still_refused_as_not_a_string() {
+    each_rig(|r| {
+        let path = format!("{}/object-value", r.tag);
+        let incoming = Attrs::from([("$policy".to_string(), serde_json::json!({ "read": ["public"] }))]);
+        let err = r.route.object_put(&path, &who("alice"), incoming).expect_err("an object value");
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("invalid-input", "'$policy' must be a string"));
+        assert!(r.stored(&path).is_empty(), "[{}]", r.name);
+    });
+}
+
+/// The origin and conditional entries share the core: the rule answers before the precondition.
+#[test]
+fn an_invalid_policy_is_refused_on_the_origin_and_conditional_writes() {
+    each_rig(|r| {
+        let existing = r.private_object();
+        let before = r.stored(&existing);
+        let alice = who("alice");
+        let bad = || policy(r#"{"read":["everybody"]}"#);
+        let stale = crate::Preconditions::if_match_value("\"stale\"");
+        let conditional = r.exec.object_put(&existing, &alice, bad(), Some(stale));
+        let removals = BTreeSet::from(["note".to_string()]);
+        let mut set = bad();
+        set.remove("note");
+        let origin = r.exec.object_put_origin(&existing, &alice, set, removals, None, CreateOrigin::REQUEST);
+        for (what, got) in [("If-Match", conditional), ("origin", origin)] {
+            let e = got.expect_err(what);
+            assert!(e.to_string().starts_with("invalid-input: "), "[{}] {what}: {e}", r.name);
+        }
+        assert_eq!(r.stored(&existing), before, "[{}]", r.name);
+    });
+}

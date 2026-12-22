@@ -286,7 +286,9 @@ hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` 
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
 seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
-`invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
+`invalid-input`; an empty one is stored as `application/octet-stream`. A `$policy` given to `object_put` is
+the policy's JSON text and follows the data plane's rules: an unknown member, a bad shape or an unknown
+subject matcher is `invalid-input` and nothing is stored, and a valid one is stored in canonical form. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/act` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer

@@ -254,6 +254,32 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
     }
 }
 
+fn policy_shape_refusal(e: serde_json::Error) -> String {
+    format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
+}
+
+/// The `$policy` rule every writer meets (ADR-0031): known members, the record's shape and recognised subject
+/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail.
+fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
+    if let Some(m) = store::policy_unknown_member(v) {
+        return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
+    }
+    let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(policy_shape_refusal)?;
+    if !rec.all_tokens_valid() {
+        return Err("'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)"
+            .to_string());
+    }
+    Ok(serde_json::to_string(&rec).unwrap_or_default())
+}
+
+/// [`canonical_policy`] for the write core, which is handed JSON text.
+pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
+    let canonical = canonical_policy(&serde_json::from_str(text).map_err(policy_shape_refusal)?)?;
+    // A repeated member folds away in a `Value` but not on the read side, so parse the record from the text too.
+    serde_json::from_str::<store::ObjectPolicyRecord>(text).map_err(policy_shape_refusal)?;
+    Ok(canonical)
+}
+
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
 /// (ADR-0031), `$owner` a restatement (ADR-0111 D1, decided in `check_object_write`), every other `$`/`@` name refused
 /// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6). A removal needs the authority that
@@ -270,28 +296,8 @@ pub(crate) fn check_members(
             continue;
         }
         if k == "$policy" {
-            if let Some(m) = store::policy_unknown_member(v) {
-                return Err(Refusal::invalid(
-                    format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
-                    object_path,
-                ));
-            }
-            let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(Refusal::invalid(
-                        format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
-                        object_path,
-                    ))
-                }
-            };
-            if !rec.all_tokens_valid() {
-                return Err(Refusal::invalid(
-                    "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
-                    object_path,
-                ));
-            }
-            incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
+            let stored = canonical_policy(v).map_err(|detail| Refusal::invalid(detail, object_path))?;
+            incoming.insert(k.clone(), stored.into());
             continue;
         }
         if k == "$owner" {
