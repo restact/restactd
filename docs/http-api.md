@@ -994,6 +994,12 @@ A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RE
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
 
+With `RESTACT_CORS_ALLOW_ORIGIN` set, the host answers a preflight (an `OPTIONS` with `Origin` and
+`Access-Control-Request-Method`) `200` on every path without authentication; any other `OPTIONS` answers as it does
+without the variable. Every response to an admitted origin, a refusal included, exposes the same
+header fields, among them `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`; the two lists are
+in the `RESTACT_CORS_ALLOW_ORIGIN` row of [Configuration](configuration.md).
+
 A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every route and method, reads and
 deletes included, before authentication; the query string is not checked, because verb input travels there.
 The upload parameters of `POST /act/modules` (`verb`, `description`, `calls`, the schemas) may not contain `%00` either.
