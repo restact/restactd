@@ -90,7 +90,7 @@ boot_same() {
 boot() { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"; boot_same "$@"; }
 # Each HS256 group gets the environment its checks need and no other: the attested-codes cells set the tick variable (and
 # read the host's environment back) so the guest is shown not to see it; the write-scope cells need MCP on and the caller shares lifted.
-ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
+ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
 WS_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off)
 start_att() { boot "${ATT_ENV[@]}" "$@"; }
 start_ws() { boot "${WS_ENV[@]}" "$@"; }
@@ -660,6 +660,24 @@ fd_op_refused() { local label="$1" one="$2" two="$3" a b listed; shift 3
   b="${BODY//"$OP"/OP}"
   [ "$a" = "$b" ] && ok "$label: the same poll for a verb with other text" || bad "$label: polls differ: [$a] [$b]"
 }
+# fd_mcp <auth-header> <tool> <args-json>: one tools/call; an empty header is an anonymous caller.
+fd_mcp() { local extra=(); [ -n "$1" ] && extra=(-H "$1")
+  req "${extra[@]}" -H "$JA" -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' \
+    -X POST -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" "$B/mcp"; }
+# fd_mcp_member <label> <auth-header> <tool> <args-json> <failed-route>: the problem holds the member, and the text repeats it.
+fd_mcp_member() { local got
+  fd_mcp "$2" "$3" "$4"
+  got="$(printf '%s' "$BODY" | python3 -c 'import json,sys
+r = json.load(sys.stdin)["result"]
+s = r["structuredContent"]
+m = (s.get("error") or s).get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), json.loads(r["content"][0]["text"]) == s, m.get("message"))' 2>/dev/null)"
+  case "$got" in "$5 True "*"$FD_MARK"*) ok "$1: the member names $5, in both forms" ;; *) bad "$1: wanted the member of $5, got $ST $BODY" ;; esac
+}
+# fd_mcp_refused <label> <auth-header> <tool> <args-json>: the failure is reported and nothing of it shown.
+fd_mcp_refused() { fd_mcp "$2" "$3" "$4"
+  case "$BODY" in *"$FD_MARK"*|*restact_failure*) bad "$1: shows the failure: $BODY" ;; *'"restact_code":'*) ok "$1: shows nothing of the failure" ;; *) bad "$1: no failure answer: $ST $BODY" ;; esac
+}
 fd_throw() { printf 'function invoke(i){ throw new Error("%s"); }' "$1"; }
 fd_matrix() {
   local p="fd$1" x
@@ -694,6 +712,19 @@ fd_matrix() {
   fd_op_member  "[$p] async, bob who owns the callee" "$p-ra:run" "$p-ca:run" -H "$BH"
   fd_op_refused "[$p] async, bob on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
   fd_op_member  "[$p] async, alice who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+  # The /mcp endpoint answers the same callers the same way.
+  fd_mcp_member  "[$p] mcp, alice on her verb" "$AH" call_action "{\"route\":\"$p-a:run\"}" "$p-a:run"
+  fd_mcp_member  "[$p] mcp, bob who owns the callee" "$BH" call_action "{\"route\":\"$p-ra:run\"}" "$p-ca:run"
+  fd_mcp_refused "[$p] mcp, bob on alice's verb" "$BH" call_action "{\"route\":\"$p-a:run\"}"
+  fd_mcp_refused "[$p] mcp, anonymous on alice's verb" "" call_action "{\"route\":\"$p-a:run\"}"
+  fd_mcp_refused "[$p] mcp, alice whose verb composes bob's" "$AH" call_action "{\"route\":\"$p-ra:run\"}"
+  fd_mcp_refused "[$p] mcp, bob on lent authority" "$BH" call_action "{\"route\":\"$p-la:run\"}"
+  if fd_start "$p-a:run" -H "$AH"; then
+    fd_mcp_member "[$p] mcp get_operation, alice on her verb" "$AH" get_operation "{\"name\":\"$OP\"}" "$p-a:run"
+  fi
+  if fd_start "$p-ra:run" -H "$AH"; then
+    fd_mcp_refused "[$p] mcp get_operation, alice whose verb composes bob's" "$AH" get_operation "{\"name\":\"$OP\"}"
+  fi
   # Replaced code: the operation that was described no longer is.
   if fd_start "$p-a:run" -H "$AH"; then
     case "$BODY" in *restact_failure*) ok "[$p] async, described before the code is replaced" ;; *) bad "[$p] async, wanted the member before the replacement: $BODY" ;; esac

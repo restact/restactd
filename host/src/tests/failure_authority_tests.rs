@@ -657,38 +657,6 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
     }
 }
 
-/// The facet carries no member until it can make the test on its own surface.
-#[tokio::test]
-async fn the_mcp_facet_shows_no_member() {
-    if js_runner().is_none() {
-        return;
-    }
-    let st = state(Arc::new(MemStore::new()));
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.mcp_enabled = true;
-    let st = Arc::new(st);
-    let route = format!("{}:run", ns());
-    let alice = token(OWNER);
-    deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "call_action", "arguments": {"route": route}}});
-    let req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", "2025-11-25")
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("script-error"), "the call ran and failed: {text}");
-    assert!(!text.contains(MARK) && !text.contains("restact_failure"), "{text}");
-}
-
 // ---- permitted callers -------------------------------------------------------------------------
 
 /// The message, the failed verb's route, the position and the frames, as the runner reports them.
