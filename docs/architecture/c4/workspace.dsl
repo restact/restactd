@@ -294,6 +294,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_identity_boot = restactd.host.identity -> restactd.host.boot "uses" "" "Minor"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_claim_limiter = restactd.host.invoke -> restactd.host.claim_limiter "uses" "" "Minor"
+        r_invoke_http_util = restactd.host.invoke -> restactd.host.http_util "uses" "" "Minor"
         r_invoke_http_verb = restactd.host.invoke -> restactd.host.http_verb "uses"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
         r_invoke_shared_state = restactd.host.invoke -> restactd.host.shared_state "uses" "" "Minor"
@@ -365,7 +366,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_identity = restactd.host.pg -> restactd.host.identity "uses"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
-        r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
+        r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses"
         r_pg_store = restactd.host.pg -> restactd.host.store "uses"
         r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
         r_pg_telemetry = restactd.host.pg -> restactd.host.telemetry "uses"
@@ -777,6 +778,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.identity
             include restactd.host.management
             include restactd.host.pg
+            include restactd.host.shared_state
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
@@ -804,7 +806,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.webhook_replay
             include restactd.host.webhook_replay_fs
             include restactd.host.worker
-            exclude r_pg_shared_state
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             autoLayout tb
