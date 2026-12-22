@@ -5566,6 +5566,7 @@ mod tests {
     use crate::page_token::{QueryIdentity, TokenPlane};
     use crate::policy::{PropAcl, Subject};
     use crate::store::MemStore;
+    use crate::tests::test_support::seal_core;
     use crate::tests::BlobUnbounded;
 
     /// An `inherit`-declared property with a default, like an `aura` declared on a
@@ -10968,14 +10969,7 @@ mod tests {
                 let _ = e.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false);
             });
             arm(&probe);
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&*exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert_write_event_precedes_delete(&probe, "onCreate");
         }
         /// restact#983: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
@@ -11092,14 +11086,7 @@ mod tests {
         /// holds the value, the reference stays, and the refusal is audited as an event-log fault, not a backend one.
         fn secret_mount_delete_keeps_the_value_when_the_boundary_cannot_be_published() {
             let (exec, backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             exec.event_bus().set_transport(Arc::new(FailingTransport));
             let r = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false);
             let Err(e) = r else { panic!("the delete must be refused") };
@@ -11265,14 +11252,7 @@ mod tests {
         /// object's stored representation (byte-grep, not just key-absence).
         fn secret_mount_put_never_persists_the_value() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(SENTINEL.to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, SENTINEL).expect("create");
             let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
             assert!(!attrs.contains_key("value"), "no 'value' key ever lands in storage");
             for (k, v) in &attrs {
@@ -11289,15 +11269,7 @@ mod tests {
         /// shared write core).
         fn secret_mount_put_create_stamps_version_timestamps_and_birth_policy() {
             let (exec, _backend) = exec_secrets();
-            let created = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("create");
+            let created = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert!(created, "first put is a creation");
             let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
             assert_eq!(attrs.str_of("version"), Some("1"));
@@ -11327,24 +11299,9 @@ mod tests {
         /// path — the mediation never re-stamps on rotation).
         fn secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let before = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
-            let rotated = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v2".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("rotate");
+            let rotated = seal_core(&exec, &alice(), MOUNT_PATH, b"v2").expect("rotate");
             assert!(!rotated, "a second put on an existing reference is a rotation, not a creation");
             let after = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
             assert_eq!(after.str_of("version"), Some("2"));
@@ -11372,23 +11329,8 @@ mod tests {
         /// stranger may not rotate (write-gated) or read (owner-only from birth).
         fn secret_mount_put_is_owner_gated_after_birth() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
-            let err = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &bob(),
-                    Zeroizing::new(b"v2".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .unwrap_err();
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
+            let err = seal_core(&exec, &bob(), MOUNT_PATH, b"v2").unwrap_err();
             assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
             // Metadata (e.g. `version`) is not readable by bob either — born
             // owner-only, no grant issued.
@@ -11408,22 +11350,9 @@ mod tests {
         /// backend at all — authorization is checked BEFORE any backend I/O.
         fn secret_mount_put_refused_write_never_calls_the_backend() {
             let (exec, backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert_eq!(backend.put_calls(), 1);
-            let _ = exec.secret_mount_put(
-                MOUNT_PATH,
-                &bob(),
-                Zeroizing::new(b"v2".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            );
+            let _ = seal_core(&exec, &bob(), MOUNT_PATH, b"v2");
             assert_eq!(backend.put_calls(), 1, "the refused rotation must not have reached the backend");
         }
         /// R5: the backend unreachable at runtime → `Unavailable` (mapped to `503`
@@ -11432,15 +11361,7 @@ mod tests {
         fn secret_mount_put_backend_failure_is_unavailable_and_leaves_no_partial_write() {
             let (exec, backend) = exec_secrets();
             backend.set_fail(true);
-            let err = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .unwrap_err();
+            let err = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").unwrap_err();
             assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
             assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "no partial object was created");
         }
@@ -11455,14 +11376,7 @@ mod tests {
             exec.set_governed_creation(true);
             exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
             exec.set_secrets_backend(MockBackend::new());
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &bob(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("D6.1: a mediated creation self-anchors under the gate");
+            seal_core(&exec, &bob(), MOUNT_PATH, b"v1").expect("D6.1: a mediated creation self-anchors under the gate");
             assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("bob"));
         }
         crate::tests::test_support::run_cases!(
@@ -11489,29 +11403,14 @@ mod tests {
                 "alice",
                 &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
             );
-            let err = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &bob(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .unwrap_err();
+            let err = seal_core(&exec, &bob(), MOUNT_PATH, b"v1").unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
                 "D6.2: an editor admitted to write may not CREATE a secret under a governed workspace, got {err:?}"
             );
             assert!(exec.object_owner(MOUNT_PATH).unwrap().is_none(), "the refused create must not exist");
             // The anchor's OWNER may.
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("D6.2: the anchor owner may create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("D6.2: the anchor owner may create");
             assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("alice"));
         }
         /// Slots born earlier: a policy-less object with `$owner` (what a
@@ -11529,15 +11428,7 @@ mod tests {
                 &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
             );
             seed(&exec, MOUNT_PATH, "alice", &[]); // the legacy empty slot: owner, no $policy
-            let created = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("owner fills her own slot");
+            let created = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("owner fills her own slot");
             assert!(!created, "the object already existed: not a creation");
             let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
             let rec: crate::store::ObjectPolicyRecord = serde_json::from_str(
@@ -11549,25 +11440,9 @@ mod tests {
             assert_eq!(rec.read, vec!["owner".to_string()]);
             assert_eq!(rec.write, vec!["owner".to_string()]);
             assert!(!rec.inherit, "unmarked, like every birth policy");
-            let err = exec
-                .secret_mount_put(
-                    MOUNT_PATH,
-                    &bob(),
-                    Zeroizing::new(b"v2".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .unwrap_err();
+            let err = seal_core(&exec, &bob(), MOUNT_PATH, b"v2").unwrap_err();
             // The refusal is the one the same write gets at an ABSENT slot under the anchor.
-            let absent = exec
-                .secret_mount_put(
-                    "ws/w1/secrets/r4-absent-sibling",
-                    &bob(),
-                    Zeroizing::new(b"v2".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .unwrap_err();
+            let absent = seal_core(&exec, &bob(), "ws/w1/secrets/r4-absent-sibling", b"v2").unwrap_err();
             assert!(matches!(absent, InvokeError::Forbidden(_)), "absent-slot baseline, got {absent:?}");
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
@@ -11582,29 +11457,14 @@ mod tests {
             let lines = capture_audit_lines(|| {
                 let (exec, backend) = exec_secrets();
                 seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
-                let err = exec
-                    .secret_mount_put(
-                        MOUNT_PATH,
-                        &alice(),
-                        Zeroizing::new(b"v1".to_vec()),
-                        BTreeMap::new(),
-                        &crate::Preconditions::default(),
-                    )
-                    .unwrap_err();
+                let err = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
                 assert!(
                     !exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"),
                     "no stamp for a non-owner"
                 );
                 assert!(backend.versions.lock().unwrap().is_empty(), "backend untouched");
-                exec.secret_mount_put(
-                    MOUNT_PATH,
-                    &bob(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("the slot's own owner fills it");
+                seal_core(&exec, &bob(), MOUNT_PATH, b"v1").expect("the slot's own owner fills it");
                 assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"));
             });
             let ok: Vec<&String> = lines.iter().filter(|l| l.contains("outcome=ok")).collect();
@@ -11644,14 +11504,7 @@ mod tests {
             let (exec, _backend) = exec_secrets();
             let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
             seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("owner rotates");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("owner rotates");
             let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
             assert_eq!(attrs.str_of("$policy"), Some(explicit.as_str()), "an explicit policy is never replaced");
         }
@@ -11661,22 +11514,8 @@ mod tests {
         fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
             let lines = capture_audit_lines(|| {
                 let (exec, _backend) = exec_secrets();
-                exec.secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("create");
-                exec.secret_mount_put(
-                    MOUNT_PATH,
-                    &alice(),
-                    Zeroizing::new(b"v2".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                )
-                .expect("rotate");
+                seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
+                seal_core(&exec, &alice(), MOUNT_PATH, b"v2").expect("rotate");
             });
             let ops: Vec<String> =
                 lines.iter().map(|m| m.split_whitespace().nth(1).unwrap_or("").to_string()).collect();
@@ -11744,14 +11583,7 @@ mod tests {
     fn secret_mount_delete_cases() {
         fn secret_mount_delete_purges_backend_then_removes_the_reference() {
             let (exec, backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
             exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false)
                 .expect("owner may delete");
@@ -11763,14 +11595,7 @@ mod tests {
         /// can complete on retry.
         fn secret_mount_delete_is_idempotent_on_a_crashed_half_delete() {
             let (exec, backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             // Simulate the crash: the backend was already purged directly, but the
             // reference is still present (the half-delete this method must complete).
             backend.versions.lock().unwrap().remove(MOUNT_PATH);
@@ -11780,14 +11605,7 @@ mod tests {
         }
         fn secret_mount_delete_backend_failure_leaves_the_reference_untouched() {
             let (exec, backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             backend.set_fail(true);
             let err =
                 exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false).unwrap_err();
@@ -11819,14 +11637,7 @@ mod tests {
         /// that would confirm the reference exists.
         fn secret_mount_delete_denies_a_stranger_as_not_found() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let err =
                 exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default(), false).unwrap_err();
             assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
@@ -11844,14 +11655,7 @@ mod tests {
         /// records exactly one `restact.policy{decision=deny}`.
         fn secret_mount_delete_refusal_records_one_policy_deny_span() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let policies = capture_policy_spans(|| {
                 let err =
                     exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default(), false).unwrap_err();
@@ -11947,14 +11751,7 @@ mod tests {
         /// mints internally for the underlying reference removal.
         fn b6_step0_span_volume_secret_mount_delete_by_owner() {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(
-                MOUNT_PATH,
-                &alice(),
-                Zeroizing::new(b"v1".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create");
+            seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let policies = capture_policy_spans(|| {
                 exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false)
                     .expect("owner delete should succeed");
@@ -12219,14 +12016,7 @@ mod tests {
             exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
             let backend = Arc::new(Mem(Mutex::new(Default::default())));
             exec.set_secrets_backend(backend.clone());
-            exec.secret_mount_put(
-                PATH,
-                &thing_owner(),
-                Zeroizing::new(b"v".to_vec()),
-                BTreeMap::new(),
-                &crate::Preconditions::default(),
-            )
-            .expect("create the secret");
+            seal_core(&exec, &thing_owner(), PATH, b"v").expect("create the secret");
             // The mount carries a marked policy, as a stored record can.
             let mut stored = faulty.get_attrs(PATH).expect("read");
             stored.insert(
@@ -14329,13 +14119,7 @@ mod tests {
             let (exec, _backend) = exec_secrets();
             for bad_owner in [true, false] {
                 seed_unresolvable(&exec, MOUNT_PATH, bad_owner);
-                let r = exec.secret_mount_put(
-                    MOUNT_PATH,
-                    &bob(),
-                    Zeroizing::new(b"v1".to_vec()),
-                    BTreeMap::new(),
-                    &crate::Preconditions::default(),
-                );
+                let r = seal_core(&exec, &bob(), MOUNT_PATH, b"v1");
                 assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[bad_owner={bad_owner}] {r:?}");
             }
         }

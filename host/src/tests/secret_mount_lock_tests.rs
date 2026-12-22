@@ -19,6 +19,7 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{MemStore, Store as VerbStore};
+use crate::tests::test_support::seal_core;
 use crate::wasm_exec::WasmtimeExecutor;
 
 const PATH: &str = "ws/w1/secrets/stripe-key";
@@ -122,7 +123,7 @@ fn fixture() -> (Arc<WasmtimeExecutor>, Arc<GateBackend>) {
 }
 
 fn put_value(exec: &WasmtimeExecutor, p: &Principal, v: &[u8]) -> Result<bool, crate::wasm_exec::InvokeError> {
-    exec.secret_mount_put(PATH, p, Zeroizing::new(v.to_vec()), BTreeMap::new(), &crate::Preconditions::default())
+    seal_core(exec, p, PATH, v)
 }
 
 /// Park the delete (run by `a`) inside its backend purge, run `b` on a second thread, wait out a
@@ -285,14 +286,7 @@ fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
     assert!(exec.replay_floor(PATH).expect("floor") >= before, "a resume must not replay what predates the restamp");
     // A creation is marked too.
     let fresh_path = "ws/w1/secrets/other";
-    exec.secret_mount_put(
-        fresh_path,
-        &who("alice"),
-        Zeroizing::new(b"v".to_vec()),
-        BTreeMap::new(),
-        &crate::Preconditions::default(),
-    )
-    .expect("create");
+    seal_core(&*exec, &who("alice"), fresh_path, b"v").expect("create");
     assert!(exec.store().get_attrs(fresh_path).expect("attrs").contains_key("$replay-floor"));
     // A rotation of a slot with its own `$policy` changes no policy and adds no mark.
     let marked = exec.store().get_attrs(PATH).expect("attrs");

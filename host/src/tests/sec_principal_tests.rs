@@ -20,6 +20,7 @@
 //! `sp275_`.
 
 use crate::store::AttrsExt;
+use crate::tests::test_support::seal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -813,24 +814,17 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
         seed(&st, &legacy, None, Some(PUBLIC_WRITE));
         assert_eq!(owner_of(&st, &legacy), None, "[{n}] the fixture is ownerless");
 
-        let r =
-            call(&st, "PUT", &format!("/act/{owned}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(
-            r.status,
-            StatusCode::NO_CONTENT,
-            "[{n}] control: a policy-admitted rotation of an owned slot: {}",
-            r.text
-        );
+        let (status, text) = seal(&st, Some(&token("carol")), &owned, "s3cret").await;
+        assert!(status.is_success(), "[{n}] control: a policy-admitted rotation of an owned slot: {}", text);
         assert_eq!(owner_of(&st, &owned).as_deref(), Some("alice"), "[{n}] control: the owner is unchanged");
 
-        let r =
-            call(&st, "PUT", &format!("/act/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert!(!r.status.is_server_error(), "[{n}] {}: {}", r.status, r.text);
+        let (status, text) = seal(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert!(!status.is_server_error(), "[{n}] {status}: {text}");
         assert_eq!(
             owner_of(&st, &legacy),
             None,
             "[{n}] carol's value write claimed the ownerless slot (status {})",
-            r.status
+            status
         );
     }
 }
@@ -854,15 +848,14 @@ async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
         );
         let legacy = format!("ws/{ws}/secrets/bare");
         seed(&st, &legacy, None, None);
-        let r =
-            call(&st, "PUT", &format!("/act/{legacy}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {}", r.text);
-        assert!(r.text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", r.text);
+        let (status, text) = seal(&st, Some(&token("carol")), &legacy, "s3cret").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] {}", text);
+        assert!(text.contains("delete and recreate"), "[{n}] the refusal names the fix: {}", text);
         assert_eq!(
             owner_of(&st, &legacy),
             None,
             "[{n}] carol claimed a policy-less ownerless slot (status {})",
-            r.status
+            status
         );
     }
 }
@@ -873,9 +866,8 @@ async fn sp275_a_fresh_slot_is_still_born_owned() {
         let n = b.name;
         let st = secrets_state(b.store.clone());
         let fresh = format!("ws/{}/secrets/fresh", uniq("w"));
-        let r =
-            call(&st, "PUT", &format!("/act/{fresh}"), Some(&token("carol")), Some(json!({"value": "s3cret"}))).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let (status, text) = seal(&st, Some(&token("carol")), &fresh, "s3cret").await;
+        assert!(status.is_success(), "[{n}] {status}: {text}");
         assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
     }
 }

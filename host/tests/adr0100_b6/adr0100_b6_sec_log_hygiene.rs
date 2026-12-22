@@ -2142,12 +2142,7 @@ mod openbao {
     fn sec_p4_runtime_status_error_body_never_reaches_the_http_detail() {
         let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
-        let (status, body) = body_of(
-            http()
-                .put(&format!("{}/act/ws/w1/secrets/k1", host.base))
-                .header("Content-Type", "application/json")
-                .send(r#"{"value":"v"}"#),
-        );
+        let (status, body) = crate::seal::seal(&host.base, "ws/w1/secrets/k1", "v", &[]);
         assert!(status >= 400, "presence control: the write must fail ({status}): {body}");
         assert!(names_status(&body, "403"), "the detail still names the upstream status (403): {body}");
         assert!(!body.contains("SENTINEL-BODY"), "the upstream body must never reach the caller: {body}");

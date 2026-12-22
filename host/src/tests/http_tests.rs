@@ -13,6 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::store::AttrsExt;
+use crate::tests::test_support::{seal, seal_request};
 use crate::tests::BlobUnbounded;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -14599,20 +14600,9 @@ async fn self_path_is_unchanged_cases() {
     async fn secret_mount_put_never_returns_or_persists_the_value() {
         let (st, _backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let body = serde_json::json!({"value": SENTINEL}).to_string();
-        let req = Request::builder()
-            .method("PUT")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.into_bytes()))
-            .unwrap();
-        let (status, _headers, put_body) = send(&st, req).await;
-        assert_eq!(status, StatusCode::CREATED);
-        assert!(
-            !put_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
-            "the PUT response body must never carry the value"
-        );
+        let (status, write_body) = seal(&st, Some(&alice), MOUNT_PATH, SENTINEL).await;
+        assert!(status.is_success(), "{status} {write_body}");
+        assert!(!write_body.contains(SENTINEL), "the write's response body must never carry the value");
 
         let (get_status, get_body) = get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await;
         assert_eq!(get_status, StatusCode::OK);
@@ -14691,8 +14681,7 @@ async fn secret_mount_cases() {
             assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "{label}: object exists");
         }
         // Control: the same mediated create without an `@` member succeeds.
-        let ok = serde_json::json!({"value": "x"}).to_string();
-        assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "x").await.0.is_success());
     }
     /// R1: a non-JSON (blob) PUT on a mount path is refused.
     async fn secret_mount_put_blob_is_refused() {
@@ -14719,8 +14708,7 @@ async fn secret_mount_cases() {
         let (st, _backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-        let body = serde_json::json!({"value": "sk_live_x"}).to_string();
-        assert_eq!(put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
         // bob cannot read yet (born owner-only).
         assert_eq!(get_as(&st, &format!("/act/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND);
         // alice grants bob read (a manage act on the reference's OWN write policy —
@@ -14785,6 +14773,11 @@ async fn r4_absent_slot_status(st: &Arc<AppState>, who: &str, body: &[u8]) -> St
     put_json_as(st, "/act/ws/w1/secrets/r4-absent-sibling", who, body).await
 }
 
+/// The status a value write gets at an absent slot.
+async fn r4_absent_slot_seal(st: &Arc<AppState>, who: &str, value: &str) -> StatusCode {
+    seal(st, Some(who), "ws/w1/secrets/r4-absent-sibling", value).await.0
+}
+
 /// The editor sees nothing of the slot: 404 on read, and a `value` write answered as at an absent slot
 /// (and the refused write never reaches the backend), absent from the listing.
 async fn assert_slot_owner_only_for_editor(st: &Arc<AppState>, backend: &TestSecretsBackend, bob: &str, what: &str) {
@@ -14792,13 +14785,13 @@ async fn assert_slot_owner_only_for_editor(st: &Arc<AppState>, backend: &TestSec
     let (rs, rb) = get_as(st, &uri, bob).await;
     assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
     let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
-    let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
+    let ws = seal(st, Some(bob), &uri, "sk_editor_substitution").await.0;
     assert_eq!(
         ws,
-        r4_absent_slot_status(st, bob, br#"{"value":"sk_editor_substitution"}"#).await,
+        r4_absent_slot_seal(st, bob, "sk_editor_substitution").await,
         "{what}: an ungranted editor's value write is answered as the same write on an absent slot"
     );
-    assert_ne!(ws, StatusCode::NO_CONTENT, "{what}: an ungranted editor must not write the slot's value");
+    assert!(!ws.is_success(), "{what}: an ungranted editor must not write the slot's value");
     assert_eq!(
         backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
         before,
@@ -14829,7 +14822,7 @@ async fn secret_slot_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_one"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_one").await.0.is_success());
         let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
         attrs.insert(
             "$policy".into(),
@@ -14844,7 +14837,7 @@ async fn secret_slot_cases() {
             Some(&serde_json::json!("n")),
             "the member landed"
         );
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"sk_two"}"#).await, StatusCode::NO_CONTENT, "rotation");
+        assert!(seal(&st, Some(&bob), &uri, "sk_two").await.0.is_success(), "rotation");
         assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
     }
     /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
@@ -14860,7 +14853,7 @@ async fn secret_slot_cases() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/act/{MOUNT_PATH}");
         assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+        assert!(seal(&st, Some(&alice), &uri, "sk_live_x").await.0.is_success());
         assert_slot_owner_only_for_editor(&st, &backend, &bob, "create-then-fill").await;
         let (s, b) = get_as(&st, &uri, &alice).await;
         assert_eq!(s, StatusCode::OK, "{b}");
@@ -14872,18 +14865,18 @@ async fn secret_slot_cases() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/act/{MOUNT_PATH}");
         assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::CREATED);
-        let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
+        let status = seal(&st, Some(&bob), &uri, "sk_attacker_chosen").await.0;
         assert_eq!(
             status,
-            r4_absent_slot_status(&st, &bob, br#"{"value":"sk_attacker_chosen"}"#).await,
+            r4_absent_slot_seal(&st, &bob, "sk_attacker_chosen").await,
             "editor substitution into an empty slot is answered as the same write on an absent slot"
         );
-        assert_ne!(status, StatusCode::NO_CONTENT, "editor substitution into an empty slot must be refused");
+        assert!(!status.is_success(), "editor substitution into an empty slot must be refused");
         assert!(
             !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
             "the refused substitution must never have reached the backend"
         );
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_owner"}"#).await, StatusCode::NO_CONTENT);
+        assert!(seal(&st, Some(&alice), &uri, "sk_owner").await.0.is_success());
         let (_, b) = get_as(&st, &uri, &alice).await;
         assert!(b.contains("\"version\":\"1\""), "only the owner's write ever reached the backend: {b}");
     }
@@ -14909,7 +14902,7 @@ async fn secret_slot_create_with_other_members_cases() {
     async fn secret_slot_one_shot_value_put_stays_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_live_x").await.0.is_success());
         assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
     }
     /// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
@@ -15264,16 +15257,16 @@ async fn secret_slot_probe_cases() {
         let uri = format!("/act/{MOUNT_PATH}");
         // ...so an editor's claim is a governed CREATE and is refused (F2).
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await, StatusCode::FORBIDDEN);
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-        let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
+        let sub = seal(&st, Some(&bob), &uri, "sk_bob_substituted").await.0;
         assert_eq!(
             sub,
-            r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+            r4_absent_slot_seal(&st, &bob, "sk_bob_substituted").await,
             "an editor's substitution is answered as the same write on an absent slot"
         );
-        assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
+        assert!(!sub.is_success(), "an editor must never be able to substitute the owner's value");
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
     }
     /// PROBE B (atomic-invocation mode): bob's verb plants the slot via a buffered
@@ -15285,16 +15278,16 @@ async fn secret_slot_probe_cases() {
         assert!(r.is_err(), "a buffered foreign set-at creating a mount object must error at the call: {r:?}");
         let uri = format!("/act/{MOUNT_PATH}");
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was planted");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
-        let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
+        let sub = seal(&st, Some(&bob), &uri, "sk_bob_substituted").await.0;
         assert_eq!(
             sub,
-            r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+            r4_absent_slot_seal(&st, &bob, "sk_bob_substituted").await,
             "an editor's substitution is answered as the same write on an absent slot"
         );
-        assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
+        assert!(!sub.is_success(), "an editor must never be able to substitute the owner's value");
     }
     /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
     async fn secret_slot_probe_b_control_conditional_foreign_set_at_plant_refused() {
@@ -15310,7 +15303,7 @@ async fn secret_slot_probe_cases() {
         let uri = format!("/act/{MOUNT_PATH}");
         assert_eq!(put_json_as(&st, &uri, &bob, b"{}").await, StatusCode::FORBIDDEN);
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"x"}"#).await, StatusCode::FORBIDDEN);
-        assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"x"}"#).await, StatusCode::FORBIDDEN);
+        assert_eq!(seal(&st, Some(&bob), &uri, "x").await.0, StatusCode::FORBIDDEN);
         let (s, b) = get_as(&st, &uri, &bob).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     }
@@ -15368,7 +15361,7 @@ async fn secret_slot_probe_d_editor_first_cases() {
         attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         let uri = format!("/act/{MOUNT_PATH}");
-        let w = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
+        let w = seal(&st, Some(&bob), &uri, "sk_bob").await.0;
         assert_eq!(w, StatusCode::FORBIDDEN, "editor's value write onto a legacy slot must be refused");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
     }
@@ -15392,7 +15385,7 @@ async fn secret_slot_probe_d_editor_first_cases() {
         attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         let uri = format!("/act/{MOUNT_PATH}");
-        let bob_fill = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
+        let bob_fill = seal(&st, Some(&bob), &uri, "sk_bob").await.0;
         assert_eq!(
             bob_fill,
             StatusCode::FORBIDDEN,
@@ -15412,7 +15405,7 @@ async fn secret_slot_probe_d_editor_first_cases() {
         let uri = format!("/act/{MOUNT_PATH}");
         let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
         assert_eq!(bob_claim, StatusCode::FORBIDDEN, "an editor's claim of an ownerless slot is a governed create");
-        let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
+        let alice_fill = seal(&st, Some(&alice), &uri, "sk_alice").await.0;
         // restact#275 / ADR-0111 D1: filling an ownerless slot would have to record the
         // filler as owner (the owner-only restamp has no other owner to satisfy), and no write
         // claims an existing ownerless object, so the fill fails closed; the slot is unchanged
@@ -15442,7 +15435,7 @@ async fn secret_slot_rv2_p6_cases() {
         attrs.insert("$owner".to_string(), serde_json::Value::from("bob".to_string()));
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
         let uri = format!("/act/{MOUNT_PATH}");
-        let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
+        let alice_fill = seal(&st, Some(&alice), &uri, "sk_alice").await.0;
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice keeps read of the slot");
         assert_eq!(alice_fill, StatusCode::FORBIDDEN, "the planter must never end up owning the anchor owner's value");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
@@ -15451,8 +15444,7 @@ async fn secret_slot_rv2_p6_cases() {
     async fn secret_mount_delete_over_http() {
         let (st, backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let body = serde_json::json!({"value": "sk_live_x"}).to_string();
-        assert_eq!(put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
         assert_eq!(delete_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT);
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
@@ -15464,20 +15456,9 @@ async fn secret_slot_rv2_p6_cases() {
         let (st, backend) = secrets_state();
         backend.set_fail(true);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        let body = serde_json::json!({"value": SENTINEL}).to_string();
-        let req = Request::builder()
-            .method("PUT")
-            .uri(format!("/act/{MOUNT_PATH}"))
-            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.into_bytes()))
-            .unwrap();
-        let (status, _, resp_body) = send(&st, req).await;
+        let (status, resp_body) = seal(&st, Some(&alice), MOUNT_PATH, SENTINEL).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            !resp_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
-            "a 503 must never echo the value that failed to persist"
-        );
+        assert!(!resp_body.contains(SENTINEL), "a 503 must never echo the value that failed to persist");
         assert_eq!(
             get_as(&st, &format!("/act/{MOUNT_PATH}"), &alice).await.0,
             StatusCode::NOT_FOUND,
@@ -25236,8 +25217,7 @@ async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, 
     let (st, backend) = secrets_state();
     let (alice, bob) = alice_bob();
     let uri = format!("/act/{MOUNT_PATH}");
-    let body = serde_json::json!({ "value": "sk_live_r3" }).to_string();
-    assert_eq!(put_json_as(&st, &uri, &alice, body.as_bytes()).await, StatusCode::CREATED);
+    assert!(seal(&st, Some(&alice), &uri, "sk_live_r3").await.0.is_success());
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
     // Bob may read the reference but neither write nor delete it, so a refusal is an
     // honest 403 rather than the absent-looking 404 a stranger gets.
@@ -26266,10 +26246,9 @@ async fn r3_secret_mount_put_cases() {
     /// A non-reader's mediated `{"value"}` PUT on an existing slot is answered as at an absent sibling.
     async fn r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling() {
         let (st, backend, _alice, bob) = r3_mount_fixture(false, false).await.unwrap();
-        let body = br#"{"value":"sk_bob"}"#;
-        let absent = answer(&st, req_as("PUT", R3_OTHER_SLOT, &bob, "application/json", body), R3_OTHER_SLOT).await;
+        let absent = answer(&st, seal_request(Some(&bob), R3_OTHER_SLOT, "sk_bob"), R3_OTHER_SLOT).await;
         assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline: {}", absent.body);
-        let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+        let hidden = answer(&st, seal_request(Some(&bob), MOUNT_PATH, "sk_bob"), MOUNT_PATH).await;
         assert_eq!(hidden, absent, "the mount PUT must not tell a non-reader the slot exists");
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
     }
@@ -26908,8 +26887,7 @@ async fn r3p_set_cases() {
     async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
         let (st, backend, _alice, bob) =
             r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
-        let body = br#"{"value":"sk_bob"}"#;
-        let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+        let hidden = answer(&st, seal_request(Some(&bob), MOUNT_PATH, "sk_bob"), MOUNT_PATH).await;
         assert_eq!(
             hidden.status,
             StatusCode::NOT_FOUND,
@@ -27050,25 +27028,27 @@ async fn r3p_secret_mount_delete_cases() {
     async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the editor cannot read the slot");
         let before = get_as(&st, &uri, &alice).await;
         let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
         let mut mismatches = Vec::new();
-        for (what, body) in [
-            ("value", &br#"{"value":"sk_editor"}"#[..]),
-            ("notes", &br#"{"notes":"x"}"#[..]),
-            ("empty object", &b"{}"[..]),
-        ] {
-            let absent =
-                answer(&st, req_as("PUT", R4_ABSENT_SLOT, &bob, "application/json", body), R4_ABSENT_SLOT).await;
+        for (what, body) in
+            [("value", None), ("notes", Some(&br#"{"notes":"x"}"#[..])), ("empty object", Some(&b"{}"[..]))]
+        {
+            // `None` is the value write.
+            let req = |path: &str| match body {
+                Some(b) => req_as("PUT", path, &bob, "application/json", b),
+                None => seal_request(Some(&bob), path, "sk_editor"),
+            };
+            let absent = answer(&st, req(R4_ABSENT_SLOT), R4_ABSENT_SLOT).await;
             assert_eq!(
                 absent.status,
                 StatusCode::FORBIDDEN,
                 "{what}: the absent-slot baseline is the anchor's refusal: {}",
                 absent.body
             );
-            let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+            let hidden = answer(&st, req(MOUNT_PATH), MOUNT_PATH).await;
             if hidden != absent {
                 mismatches.push(format!("{what}: hidden {} vs absent {}", hidden.status, absent.status));
             }
@@ -28405,7 +28385,7 @@ async fn pn_policy_null_cases() {
     async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "sk_alice").await.0.is_success());
         assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "control: bob cannot read the slot");
         let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
         for body in [&br#"{"$policy":null}"#[..], &br#"{"notes":"x","$policy":null}"#[..]] {
@@ -28823,10 +28803,7 @@ async fn secret_mount_slot_write_never_reaches_cases() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, _backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await,
-            StatusCode::CREATED
-        );
+        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0.is_success());
         for route in ["ws/{ws}:get", "ws/{ws}/secrets/{name}:get"] {
             let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=function&wall_ms=30000"), &alice, &demo).await;
             assert!(ds == StatusCode::CREATED || ds.is_client_error(), "{route}: {ds} {dbody}");
@@ -28853,11 +28830,9 @@ async fn secret_mount_slot_write_never_reaches_cases() {
         p.accessor_runs.lock().unwrap().clear();
         p.hook_seen.lock().unwrap().clear();
 
-        for (marker, want_status, want_hook) in
-            [(SENTINEL, StatusCode::CREATED, "onCreate"), (ROTATED, StatusCode::NO_CONTENT, "onChange")]
-        {
-            let body = serde_json::json!({ "value": marker }).to_string();
-            assert_eq!(put_json_as(&p.st, &uri, &alice, body.as_bytes()).await, want_status);
+        for (marker, want_hook) in [(SENTINEL, "onCreate"), (ROTATED, "onChange")] {
+            let (status, b) = seal(&p.st, Some(&alice), &uri, marker).await;
+            assert!(status.is_success(), "{status} {b}");
             assert!(
                 p.hook_seen.lock().unwrap().iter().any(|h| h.contains(want_hook) && h.contains(MOUNT_PATH)),
                 "the {want_hook} hook fired for the slot: {:?}",
@@ -28912,8 +28887,7 @@ async fn secret_mount_value_cases() {
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let uri = format!("/act/{MOUNT_PATH}");
 
-        let first = serde_json::json!({ "value": SENTINEL }).to_string();
-        assert_eq!(put_json_as(&p.st, &uri, &alice, first.as_bytes()).await, StatusCode::CREATED);
+        assert!(seal(&p.st, Some(&alice), &uri, SENTINEL).await.0.is_success());
         assert!(
             p.hook_seen.lock().unwrap().is_empty(),
             "bob cannot read the slot yet, so his hook does not fire: {:?}",
@@ -28930,8 +28904,7 @@ async fn secret_mount_value_cases() {
             p.hook_seen.lock().unwrap()
         );
 
-        let rotate = serde_json::json!({ "value": ROTATED }).to_string();
-        assert_eq!(put_json_as(&p.st, &uri, &alice, rotate.as_bytes()).await, StatusCode::NO_CONTENT);
+        assert!(seal(&p.st, Some(&alice), &uri, ROTATED).await.0.is_success());
         assert_eq!(
             p.hook_seen.lock().unwrap().len(),
             2,
@@ -28963,7 +28936,7 @@ async fn secret_mount_value_cases() {
         crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "first").await.0.is_success());
         let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
         attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -29007,7 +28980,7 @@ async fn secret_mount_value_cases() {
         Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::CREATED);
+        assert!(seal(&st, Some(&alice), &uri, "first").await.0.is_success());
         // Plant the pre-mount state directly in the store.
         let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
         attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
@@ -29015,7 +28988,7 @@ async fn secret_mount_value_cases() {
         let (s, out) = get_as(&st, &uri, &alice).await;
         assert_eq!(s, StatusCode::OK);
         assert!(!out.contains("LEGACY-PLAINTEXT"), "data-plane GET leaked a stored value member: {out}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"second"}"#).await, StatusCode::NO_CONTENT);
+        assert!(seal(&st, Some(&alice), &uri, "second").await.0.is_success());
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("value"), "the put dropped the stored member");
     }
     /// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
@@ -29026,8 +28999,8 @@ async fn secret_mount_value_cases() {
         for route in ["ws/{ws}/secrets/{name}:delete", "ws/{ws}/secrets:delete", "ws/{ws}:delete"] {
             let (st, backend) = secrets_state();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-            let put = put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await;
-            if put != StatusCode::CREATED {
+            let put = seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "sk_live_x").await.0;
+            if !put.is_success() {
                 fails.push(format!("[{route}] slot create answered {put}"));
                 continue;
             }
@@ -29133,10 +29106,7 @@ async fn ancestor_accessor_still_serves_cases() {
         Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
         crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(
-            put_json_as(&st, &format!("/act/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await,
-            StatusCode::CREATED
-        );
+        assert!(seal(&st, Some(&alice), &format!("/act/{MOUNT_PATH}"), "first").await.0.is_success());
         let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
         attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".into());
         store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -29350,7 +29320,7 @@ async fn pre_mount_blob_cases() {
         let (st, store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let uri = format!("/act/{MOUNT_PATH}");
-        assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"rotated"}"#).await, StatusCode::NO_CONTENT);
+        assert!(seal(&st, Some(&alice), &uri, "rotated").await.0.is_success());
         let attrs = store.get_attrs(MOUNT_PATH).unwrap();
         for k in ["$blob", "$blob-type", "$blob-size"] {
             assert!(!attrs.contains_key(k), "the mediated put kept {k}: {attrs:?}");

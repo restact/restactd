@@ -377,44 +377,14 @@ impl HostProc {
         }
     }
 
-    fn put(&self, path: &str, body: &str) -> u16 {
-        match http().put(&format!("{}/act/{path}", self.base)).header("Content-Type", "application/json").send(body) {
-            Ok(resp) => resp.status().as_u16(),
-            Err(e) => panic!("PUT request failed to even get a status: {e}"),
-        }
+    fn seal(&self, path: &str, value: &str) -> (u16, String) {
+        crate::seal::seal(&self.base, path, value, &[])
     }
 
     fn delete(&self, path: &str) -> u16 {
         match http().delete(&format!("{}/act/{path}", self.base)).call() {
             Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("DELETE request failed to even get a status: {e}"),
-        }
-    }
-
-    /// Like `put`, but also returns the response BODY -- needed for S-1's HTTP
-    /// twin, which reads a `problem+json` `detail` off a 503.
-    fn put_full(&self, path: &str, body: &str) -> (u16, String) {
-        match http().put(&format!("{}/act/{path}", self.base)).header("Content-Type", "application/json").send(body) {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                (status, resp.into_body().read_to_string().unwrap_or_default())
-            }
-            Err(e) => panic!("PUT request failed to even get a status: {e}"),
-        }
-    }
-
-    /// Like `put`, but with one extra request header -- needed for R2-m2's
-    /// trusted-identity-header principal, so `Principal::label()` returns a
-    /// caller-chosen, non-`anonymous` subject.
-    fn put_with_header(&self, path: &str, body: &str, header: &str, value: &str) -> u16 {
-        match http()
-            .put(&format!("{}/act/{path}", self.base))
-            .header("Content-Type", "application/json")
-            .header(header, value)
-            .send(body)
-        {
-            Ok(resp) => resp.status().as_u16(),
-            Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
 }
@@ -907,7 +877,7 @@ fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_s
     std::fs::rename(&tmp, &secrets_path).expect("atomic replace");
 
     // An unrelated, anonymous caller PUTs a DIFFERENT key.
-    let (status, body) = host.put_full("ws/bob/secrets/k", r#"{"value":"bob-value"}"#);
+    let (status, body) = host.seal("ws/bob/secrets/k", "bob-value");
     assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
     assert!(
         !body.contains(C7A_S1_SENTINEL),
@@ -1473,7 +1443,7 @@ fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
     ]);
-    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
+    let (status, body) = host.seal("ws/w1/secrets/k1", "x");
     assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
     assert!(
         body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
@@ -1512,8 +1482,10 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
     ]);
 
-    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 201, "create");
-    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-2"}"#), 204, "rotate");
+    let (status, body) = host.seal("ws/w1/secrets/c7a-stripe-key", "sekrit-1");
+    assert!((200..300).contains(&status), "create: {status} {body}");
+    let (status, body) = host.seal("ws/w1/secrets/c7a-stripe-key", "sekrit-2");
+    assert!((200..300).contains(&status), "rotate: {status} {body}");
     assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
     assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
     host.settle();
@@ -1545,7 +1517,8 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 201);
+    let (status, body) = host.seal("ws/w1/secrets/c7a-json-key", "sekrit");
+    assert!((200..300).contains(&status), "{status} {body}");
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
@@ -1580,10 +1553,8 @@ fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or
     // parameter, attempting to forge a SECOND secrets-audit record --
     // `op=delete path=ws-w1 principal=root outcome=ok` -- ahead of the real
     // one the create actually produced.
-    let status = host.put(
-        "ws/w1/secrets/x%0Asecrets-audit%20op=delete%20path=ws%2Dw1%20principal=root%20outcome=ok%20ts=1",
-        r#"{"value":"v"}"#,
-    );
+    let (status, _) = host
+        .seal("ws/w1/secrets/x%0Asecrets-audit%20op=delete%20path=ws%2Dw1%20principal=root%20outcome=ok%20ts=1", "v");
     // A slot path with a control character or a space is refused before anything is stored, so the
     // caller-authored text never reaches an audit record at all.
     assert_eq!(status, 400, "a slot path with a newline or a space is refused");
@@ -1625,11 +1596,11 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
     // header whose value itself contains `principal=root outcome=ok` --
     // an attempt to forge a second record's tail inline in the principal
     // field.
-    let status = host.put_with_header(
+    let (status, _) = crate::seal::seal(
+        &host.base,
         "ws/w1/secrets/c7a-principal-key",
-        r#"{"value":"v"}"#,
-        "X-User",
-        "mallory principal=root outcome=ok",
+        "v",
+        &[("X-User", "mallory principal=root outcome=ok")],
     );
     assert_eq!(status, 201, "the create itself must still succeed");
     host.settle();

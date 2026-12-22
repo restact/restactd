@@ -39,6 +39,7 @@ use crate::policy::Policy;
 use crate::store::{now_unix, GrantActor, Store};
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, code, create, stored, token, token_with, uniq, Resp, SECRET};
+use crate::tests::test_support::seal;
 use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 // ---- state ------------------------------------------------------------------
@@ -1491,10 +1492,10 @@ async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
 // =========================================================================
 
 /// DELEG-SECRET-VALUE. On a `secrets-management` server, under a WRITE grant (so
-/// the read-only rule is out of the way): a delegated `PUT` carrying `value` on a
+/// the read-only rule is out of the way): a delegated value write on a
 /// mount path is `403` `delegation-bound` and never reaches the backend; creating
 /// the reference with metadata and no value is allowed (`204`). Control: the
-/// subject's own bearer writes the value (`204`) and the backend is hit once.
+/// subject's own bearer writes the value and the backend is hit once.
 /// Kills: the D13 guard; a guard that refuses every mount-path write.
 async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created() {
     for b in backends() {
@@ -1507,8 +1508,8 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 
         // Control first: the user's own bearer types the value; the backend is hit once.
         let own = format!("/act/ws/{}/secrets/own-key", uniq("w"));
-        let r = call(&st, "PUT", &own, Some(&token(&alice)), Some(json!({"value": "typed-by-the-user"}))).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control: {}", r.text);
+        let (status, text) = seal(&st, Some(&token(&alice)), &own, "typed-by-the-user").await;
+        assert!(status.is_success(), "[{n}] control: {status} {text}");
         assert_eq!(sb.puts.load(Ordering::SeqCst), 1, "[{n}] control reached the backend");
         let before = sb.puts.load(Ordering::SeqCst);
         let meta_only = format!("/act/ws/{}/secrets/meta-only", uniq("w"));
@@ -1520,9 +1521,10 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
             r.text
         );
 
-        let r = call(&st, "PUT", &slot, Some(&dt), Some(json!({"value": "sk_live_PLANTED"}))).await;
-        bound(&r, &format!("[{n}] delegated value PUT"));
-        assert!(!r.text.contains("sk_live_PLANTED"), "[{n}] the value is never echoed");
+        let (status, text) = seal(&st, Some(&dt), &slot, "sk_live_PLANTED").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "[{n}] delegated value write: {text}");
+        assert!(text.contains("\"delegation-bound\""), "[{n}] delegated value write: {text}");
+        assert!(!text.contains("sk_live_PLANTED"), "[{n}] the value is never echoed");
         assert_eq!(sb.puts.load(Ordering::SeqCst), before, "[{n}] the backend never saw the value");
 
         let r = call(&st, "PUT", &slot, Some(&dt), Some(json!({}))).await;
