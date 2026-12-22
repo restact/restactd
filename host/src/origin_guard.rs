@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::uri::Authority;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -26,8 +26,16 @@ use crate::sync::LockExt;
 /// Names always allowed (D1). IPv6 stays bracketed, the form a `Host` header carries.
 const BUILTIN_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
-/// The parsed `RESTACT_ALLOWED_HOSTS` (D1).
-#[derive(Clone, Debug)]
+/// Why the `Host` guard refuses a request.
+pub(crate) enum HostRefusal {
+    /// `400`, with the detail.
+    Malformed(&'static str),
+    /// `403`: this authority is not listed.
+    NotAllowed(String),
+}
+
+/// The parsed `RESTACT_ALLOWED_HOSTS` (D1). The default is the unset variable.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct HostAllowlist {
     /// The variable held at least one entry.
     configured: bool,
@@ -82,6 +90,34 @@ impl HostAllowlist {
         };
         let host = canonical_host(auth.host());
         BUILTIN_HOSTS.iter().any(|h| *h == host) || self.extra.contains(&host)
+    }
+
+    /// The `Host` guard's decision for a request, shared with the CORS layer (ADR-0213); `None` serves it.
+    pub(crate) fn refusal(&self, uri: &Uri, headers: &HeaderMap) -> Option<HostRefusal> {
+        if self.any || matches!(uri.path(), "/healthz" | "/readyz") {
+            return None;
+        }
+        let mut authorities: Vec<&str> = Vec::new();
+        let mut hosts = headers.get_all(HOST).iter();
+        if let Some(first) = hosts.next() {
+            if hosts.next().is_some() {
+                return Some(HostRefusal::Malformed("the request carries more than one Host header"));
+            }
+            match first.to_str() {
+                Ok(s) => authorities.push(s),
+                Err(_) => return Some(HostRefusal::Malformed("the Host header is not valid text")),
+            }
+        }
+        if let Some(a) = uri.authority() {
+            authorities.push(a.as_str());
+        }
+        for a in &authorities {
+            match Authority::from_str(a) {
+                Ok(parsed) if !parsed.as_str().contains('@') => {}
+                _ => return Some(HostRefusal::Malformed("the Host is not a valid host[:port]")),
+            }
+        }
+        authorities.iter().find(|a| !self.permits(a)).map(|a| HostRefusal::NotAllowed(a.to_string()))
     }
 
     /// The list for rmcp's own Host check; `None` means disable it (`*`).
@@ -276,47 +312,21 @@ fn warn_refused_once(what: &str, value: &str) {
 
 /// D1: refuse a request whose `Host` (or request-target authority) is not allowed.
 pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let list = &state.host_allowlist;
-    if list.is_any() {
-        return next.run(req).await;
-    }
-    let path = req.uri().path();
-    if path == "/healthz" || path == "/readyz" {
-        return next.run(req).await;
-    }
-    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/act");
-    let mut authorities: Vec<String> = Vec::new();
-    let mut hosts = req.headers().get_all(HOST).iter();
-    if let Some(first) = hosts.next() {
-        if hosts.next().is_some() {
-            return invalid("the request carries more than one Host header");
+    match state.host_allowlist.refusal(req.uri(), req.headers()) {
+        None => next.run(req).await,
+        Some(HostRefusal::Malformed(detail)) => {
+            problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/act")
         }
-        match first.to_str() {
-            Ok(s) => authorities.push(s.to_string()),
-            Err(_) => return invalid("the Host header is not valid text"),
-        }
-    }
-    if let Some(a) = req.uri().authority() {
-        authorities.push(a.as_str().to_string());
-    }
-    for a in &authorities {
-        match Authority::from_str(a) {
-            Ok(parsed) if !parsed.as_str().contains('@') => {}
-            _ => return invalid("the Host is not a valid host[:port]"),
-        }
-    }
-    for a in &authorities {
-        if !list.permits(a) {
-            warn_refused_once("Host", a);
-            return problem(
+        Some(HostRefusal::NotAllowed(authority)) => {
+            warn_refused_once("Host", &authority);
+            problem(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use".into(),
                 "/act",
-            );
+            )
         }
     }
-    next.run(req).await
 }
 
 /// `/mcp` and `/mcp/...` are in scope on every method only while the facet is mounted
