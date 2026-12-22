@@ -15,7 +15,7 @@ use crate::policy::{ObjectBinding, Policy};
 use crate::shared_state::{OpCreate, OpError};
 use crate::store::{MemStore, Store};
 use crate::tests::failure_authority_tests::{delegated, replaced, set_policy, sub_token, throwing};
-use crate::tests::failure_detail_tests::{deploy_js, isolated_state, js_runner, ns, run, state, MARK};
+use crate::tests::failure_detail_tests::{deploy_js, isolated_state, js_runner, ns, state, MARK};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, Resp, SECRET};
 use crate::tests::http_tests::with_reown_policy;
@@ -422,7 +422,8 @@ async fn an_old_owner_who_regains_write_does_not_regain_a_lent_failure() {
 
 // ---- where the test runs ----------------------------------------------------------------------
 
-/// Mutant: call `may_replace_code` inside the invocation's blocking task, under its wasm permit.
+/// Each synchronous path reads the store for the test only after it has returned the one wasm permit.
+/// Mutant, on any path: call `may_replace_code` inside the invocation's blocking task, under that permit.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_authority_test_runs_after_the_wasm_permit_is_released() {
     let Some(js) = js_runner() else { return };
@@ -430,22 +431,38 @@ async fn the_authority_test_runs_after_the_wasm_permit_is_released() {
     let count = FaultStore::new(base.clone());
     let st = node(count.clone(), &spanning(&base), &js, |_, st| {
         st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
     });
-    let (alice, route) = (token(OWNER), format!("{}:run", ns()));
-    deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
-    let park = count.park_next_deployment_routes();
-    let call = {
-        let (st, alice, route) = (st.clone(), alice.clone(), route.clone());
-        tokio::spawn(async move { run(&st, Some(&alice), &route).await })
-    };
-    let waiting = park.clone();
-    let reached = tokio::task::spawn_blocking(move || waiting.wait_reached(Duration::from_secs(30))).await.unwrap();
-    let free = st.wasm_limiter.available_permits();
-    park.release();
-    let r = call.await.expect("the call");
-    assert!(reached, "the authority test never scanned: {}", r.text);
-    assert!(r.json["restact_failure"].is_object(), "setup: the owner reads the member: {}", r.text);
-    assert_eq!(free, 1, "the test held the wasm permit");
+    crate::discovery::refresh_advertised_features(&st);
+    let alice = token(OWNER);
+    let http = format!("function handle(i){{ throw new Error({MARK:?}); }}");
+    type Headers = &'static [(&'static str, &'static str)];
+    let paths: [(&str, &str, String, Headers); 3] = [
+        ("unkeyed action", "", throwing(MARK), &[]),
+        ("keyed action", "", throwing(MARK), &[("idempotency-key", "fa-permit-action")]),
+        ("HTTP verb", "&http=true", http, &[("idempotency-key", "fa-permit-http")]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, extra, src, headers) in paths {
+        let route = format!("{}:run", ns());
+        deploy_js(&st, &alice, &route, extra, &src).await;
+        let park = count.park_next_deployment_routes();
+        let call = {
+            let (st, alice, uri) = (st.clone(), alice.clone(), format!("/act/{route}"));
+            tokio::spawn(async move { stock(&st, "POST", &uri, Some(&alice), headers, Some(json!({}))).await })
+        };
+        let waiting = park.clone();
+        let reached = tokio::task::spawn_blocking(move || waiting.wait_reached(Duration::from_secs(30))).await.unwrap();
+        let free = st.wasm_limiter.available_permits();
+        park.release();
+        let r = call.await.expect("the call");
+        assert!(reached, "{name}: the authority test never scanned: {}", r.text);
+        assert!(r.json["restact_failure"].is_object(), "{name}: setup: the owner reads the member: {}", r.text);
+        if free != 1 {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "the test held the wasm permit: {wrong:?}");
 }
 
 // ---- a task that died -------------------------------------------------------------------------
