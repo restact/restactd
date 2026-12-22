@@ -122,6 +122,10 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+- On a secrets mount, a caller whom a reference's own `$policy` admits in `write` can `seal` it and set its members
+  without being able to read it, including under a policy anchor that does not admit the caller. Before, such a call was
+  refused as if it created the reference. A grant on a reference therefore reaches past the anchor. Setting `$policy`
+  under an anchor stays the anchor owner's act.
 
 ### Compatibility
 

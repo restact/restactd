@@ -872,11 +872,11 @@ impl WasmtimeExecutor {
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
-            // A stored slot the caller may not read is judged by the creation rule a write at an
-            // absent slot meets (the manage gate below), so both paths reach the same refusal
-            // and no state of the stored slot shows through.
+            // A stored slot the caller may neither read nor write by its own `$policy` is judged by the
+            // creation rule a write at an absent slot meets (the manage gate below), so both paths
+            // reach the same refusal and no state of the stored slot shows through.
             let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-            let gate_stamp = stamp_policy || hidden;
+            let gate_stamp = stamp_policy || effective.judged_as_creation(&fresh, principal);
             // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
             // legacy policy-less slot. Otherwise the stamp would lock the real
             // owner out while a planter keeps the power to substitute the value.
@@ -2183,7 +2183,7 @@ impl ExecCtx {
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
         effective.require_resolved()?;
-        // A stored object the caller may not read meets the gates its absent-path write meets.
+        // A refusal to a caller who may not read a stored object is answered as at its free path.
         let hidden = !fresh.is_empty() && !effective.allows_read(principal);
         // Where a refusal for authority is answered as at a free path: a verb-tier removal's
         // free path is `not-found`, since a removal never creates.
@@ -2201,7 +2201,7 @@ impl ExecCtx {
         let removes_policy = removals.contains("$policy");
         let policy_write_authorized = if incoming.contains_key("$policy")
             || removes_policy
-            || (hidden && hide_incoming.contains_key("$policy"))
+            || (effective.judged_as_creation(&fresh, principal) && hide_incoming.contains_key("$policy"))
         {
             // The hidden presentation alone asks the absent-path question (empty attrs); the stored
             // object's own owner counts only when this write carries or removes `$policy`.
@@ -5057,6 +5057,11 @@ impl EffectivePolicy<'_> {
     }
     pub(crate) fn allows_delete(&self, p: &Principal) -> bool {
         self.policy.allows_delete_ctx(p, &self.owner, Some(&self.ctx_attrs))
+    }
+    /// Whether a write to the stored object `current` must pass the creation rule: its writer may not
+    /// read it, and no `$policy` of its own admits them in `write` (an inherited grant does not count).
+    fn judged_as_creation(&self, current: &crate::store::Attrs, p: &Principal) -> bool {
+        !current.is_empty() && !self.allows_read(p) && !(current.contains_key("$policy") && self.allows_write(p))
     }
 }
 

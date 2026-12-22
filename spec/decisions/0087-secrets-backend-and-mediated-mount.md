@@ -286,6 +286,13 @@ than beside it.
    ADR-0064). Intended and normative: **under a governed workspace, only the anchor's owner can
    create a secret** — value-bearing or value-less; an editor's create is refused. Even a
    secret's existence is granted, not inherited.
+
+   Writing to an existing reference is not a creation: a caller its own `$policy` admits in `write` may seal it or set
+   its members, whether or not that caller may read it. Such a caller can therefore tell an existing reference from an
+   absent one, which the grant implies. Setting `$policy` stays the anchor owner's act. As with any write grant, a
+   refusal by the size or property-count limit, or by a `final` member, tells the caller that much about the stored
+   reference. The reference's own `write` grant also works for a caller the anchor does not admit, so a grant on a
+   slot reaches past the anchor (approved by Chris Byrd, 2026-12-22).
 3. `seal` takes no `$`-member (R2), and a creating `PUT` may carry only an owner-only `$policy`
    (the 2026-11-29 amendment), so the birth posture is single-valued: the owner widens it post-birth
    through the ordinary manage act (a grant flow, unchanged), and the creator *is* the owner. Ownership is fixed after birth (ADR-0111).
@@ -296,8 +303,8 @@ than beside it.
    marked anchor the reference's own later `$policy` rewrite remains an anchor-owner manage act.
    One standing consequence: at an **ungoverned** mount path, rewriting the reference's own
    `$policy` rides ADR-0031's ordinary gate — so a `write` grant on an ungoverned reference
-   would confer policy-rewrite authority there. Grants confer `read` only; `write` stays
-   `["owner"]`.
+   would confer policy-rewrite authority there. The grant flow confers `read` only and leaves
+   `write` at `["owner"]`.
 5. The stamp does not depend on the gate: on a gate-off host it still removes the
    default-public birth. The gate and the stamp are independent protections that compose.
 6. **Legacy restamp.** A `seal` of an EXISTING mount object with NO own
@@ -395,7 +402,7 @@ a stated capability difference between backends (the one D2b exception).
 - Obligation on the test surface: grep-level, over real HTTP with auth, no response body, stored
   object, log line, event payload or audit record ever contains a planted value; every D3 fatal
   row; token present iff mount in service; unset-env byte-identity.
-- **Residuals:** (i) a grant confers metadata visibility only, plus the ADR-0094 splice through
+- **Residuals:** (i) a `read` grant confers metadata visibility only, plus the ADR-0094 splice through
   connectors the owner bound; (ii) the server does not stop a tenant from deploying its own
   `seal` off the mount, so a value sent to a mistyped path can reach that verb: a client copies the route from
   discovery (restact/restact#348); (iii) the file backend's plaintext-at-rest is an accepted posture, with

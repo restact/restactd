@@ -29,6 +29,8 @@
 #   (4b) a verb's own writes meet the same rules inside a worker: a create under the connector prefix is
 #       refused born-governed and the secrets mount's `value` is refused, on both backends (the parent
 #       hands a worker the resolved prefix and mount pattern, never the settings);
+#   (4c) a reference's own `write` grant seals it and sets its members without `read`, under a marked anchor
+#       too, by HTTP and by a verb's `set-at`/`set-at-if`/`remove-at`; no grant answers as an absent one;
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
 #       path outside `pathPrefixes`, an unreadable connector.
@@ -43,12 +45,12 @@ command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JW
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 for the origin stub"; exit 2; }
 
 SECRET="egress-secret-$$-padding-to-32-bytes"
-# A free port rather than the host's default 8080: this suite already needs a
+# `RESTACT_TEST_PORT` when set, else a free port rather than the host's default 8080: this suite already needs a
 # second listener (the origin stub), and a machine running anything on 8080
 # (a k3d load balancer, another suite) would otherwise fail at boot with
 # "Address already in use" rather than on an assertion. `RESTACT_BIND` is the
 # host's own knob for exactly this.
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+PORT=${RESTACT_TEST_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}
 B=localhost:$PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0
@@ -72,7 +74,7 @@ jwt() {
   s=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64)
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
-ALICE=$(jwt alice); BOB=$(jwt bob)
+ALICE=$(jwt alice); BOB=$(jwt bob); CAROL=$(jwt carol); DAVE=$(jwt dave); MALLORY=$(jwt mallory)
 
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
@@ -184,6 +186,7 @@ EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOO
 # the comment says so because it is easy to assume a `timeout` wrapper alone
 # is a fix without also confirming the existing assertion still catches it.
 IPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+[ -n "${RESTACT_TEST_PORT:-}" ] && IPORT=$((RESTACT_TEST_PORT + 1))
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
@@ -202,9 +205,35 @@ out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="127.0
 chk "interlock: a loopback entry without the acknowledgement refuses to boot" "$rc" "1"
 has "interlock: and names the acknowledgement" "$out" "RESTACT_EGRESS_ALLOW_LOOPBACK"
 
+put() { curl -s -w ' HTTP:%{http_code}' -X PUT "http://$B/act/$1" -H "$JA" -H "Authorization: Bearer $2" -d "$3"; }
+seal() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/act/$1:seal" -H "$JA" -H "Authorization: Bearer $2" -d "{\"value\":\"$3\"}"; }
+
 for ISO in "" "process"; do
   LABEL="in-process"; [ -n "$ISO" ] && LABEL="process-isolation"
   echo "--- $LABEL ---"
+
+  # ---- a path that held an object before the mount covered it --------------
+  # Such a reference has no `$policy` of its own, so an inherited `write` without `read` is answered as at an
+  # absent path. The object is written while the mount is elsewhere, then the mount is moved over it.
+  keep=$(mktemp -d "$RUN_DIR/keep.XXXXXX")
+  start_host "RESTACT_DATA_DIR=$keep RESTACT_SECRETS_MOUNT=elsewhere/{x}/secrets/{name}" "$ISO" \
+    || { bad "$LABEL: host with the mount elsewhere failed to start"; continue; }
+  put ws/7 "$ALICE" '{"$policy":{"inherit":true,"read":["owner"],"write":["owner","sub:dave"],"delete":["owner"]}}' >/dev/null
+  has "$LABEL: an object is written before the mount covers its path" "$(put ws/7/secrets/ref-pre "$ALICE" '{"note":"plain"}')" "HTTP:201"
+  stop_host
+  start_host "RESTACT_DATA_DIR=$keep" "$ISO" || { bad "$LABEL: host with the mount moved failed to start"; continue; }
+  before=$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")
+  for call in seal member empty; do
+    case "$call" in
+      seal)   stored=$(seal ws/7/secrets/ref-pre "$DAVE" sk-test-x); free=$(seal ws/7/secrets/ref-abs "$DAVE" sk-test-x) ;;
+      member) stored=$(put ws/7/secrets/ref-pre "$DAVE" '{"note":"x"}'); free=$(put ws/7/secrets/ref-abs "$DAVE" '{"note":"x"}') ;;
+      empty)  stored=$(put ws/7/secrets/ref-pre "$DAVE" '{}'); free=$(put ws/7/secrets/ref-abs "$DAVE" '{}') ;;
+    esac
+    has "$LABEL: an inherited write grant alone: $call is refused" "$stored" "\"restact_code\""
+    chk "$LABEL: ... as at an absent path ($call)" "$stored" "${free//ref-abs/ref-pre}"
+  done
+  chk "$LABEL: ... and the object is unchanged" "$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")" "$before"
+  stop_host
 
   # ---- (1) the D8 asymmetry: the mount alone advertises nothing ------------
   start_host "" "$ISO" || { bad "$LABEL: host with the mount only failed to start"; continue; }
@@ -342,6 +371,68 @@ JSON
     has "$LABEL: a verb's creating write of a \$policy on the mount is refused" "$resp" "HTTP:403"
     code=$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/ws/1/secrets/vp-born" -H "Authorization: Bearer $ALICE")
     chk "$LABEL: ... and the reference is never created" "$code" "404"
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
+  else
+    echo "  (skip) $LABEL: the JavaScript runner is not built"
+  fi
+
+  # ---- (4c) a reference's own `write` grant --------------------------------
+  # The anchor admits bob only; the slot lets bob and dave write and carol read and write.
+  ref=ws/9/secrets/s1
+  put ws/9 "$ALICE" '{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}' >/dev/null
+  seal "$ref" "$ALICE" sk-test-v1 >/dev/null
+  put "$ref" "$ALICE" '{"$policy":{"read":["owner","sub:carol"],"write":["owner","sub:bob","sub:carol","sub:dave"],"delete":["owner"]}}' >/dev/null
+  v=1
+  for who in bob:$BOB carol:$CAROL dave:$DAVE; do
+    n=${who%%:*}; t=${who#*:}; v=$((v+1))
+    chk "$LABEL: $n seals the reference" "$(seal "$ref" "$t" "sk-test-$n")" "{\"version\":\"$v\"} HTTP:200"
+    has "$LABEL: ... sets a member" "$(put "$ref" "$t" "{\"note\":\"$n\"}")" "HTTP:204"
+    has "$LABEL: ... sends an empty PUT" "$(put "$ref" "$t" '{}')" "HTTP:204"
+    has "$LABEL: ... and the member is stored" "$(curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE")" "\"note\":\"$n\""
+    case "$n" in carol) want=200 ;; *) want=404 ;; esac
+    chk "$LABEL: ... and the grant does not widen read" \
+      "$(curl -s -o /dev/null -w '%{http_code}' "http://$B/act/$ref" -H "Authorization: Bearer $t")" "$want"
+    has "$LABEL: ... and may not set \$policy" \
+      "$(put "$ref" "$t" '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}')" "\"restact_code\""
+  done
+  # A caller with no grant: the stored reference answers as an absent one does.
+  stored=$(seal "$ref" "$MALLORY" sk-test-x); free=$(seal ws/9/secrets/s2 "$MALLORY" sk-test-x)
+  has "$LABEL: no grant: seal is refused" "$stored" "\"restact_code\""
+  chk "$LABEL: ... as at an absent path" "$stored" "${free//s2/s1}"
+  stored=$(put "$ref" "$MALLORY" '{"note":"x"}'); free=$(put ws/9/secrets/s2 "$MALLORY" '{"note":"x"}')
+  has "$LABEL: no grant: a member PUT is refused" "$stored" "\"restact_code\""
+  chk "$LABEL: ... as at an absent path" "$stored" "${free//s2/s1}"
+
+  # The same grant through a verb bound outside the anchor, so the write runs in a worker under isolation.
+  if [ -f "$JS_RUNNER" ]; then
+    put ws/8/vp "$ALICE" '{"k":"v"}' >/dev/null
+    for v in set:'obj.setAt("ws/9/secrets/s1","tag","by-verb")' setgone:'obj.setAt("ws/9/secrets/s2","tag","by-verb")' \
+             cas:'obj.setAtIf("ws/9/secrets/s1","tag","new","by-verb")' drop:'obj.removeAt("ws/9/secrets/s1","tag")'; do
+      curl -gs -o /dev/null -X POST "http://$B/act/modules?verb=ws/8/vp:${v%%:*}&kind=action&exec=public&lang=text/javascript&wall_ms=30000" \
+        -H 'Content-Type: text/javascript' -H "Authorization: Bearer $ALICE" --data-binary "function invoke(i){ ${v#*:}; return 'ok'; }"
+    done
+    run() { curl -gs -w ' HTTP:%{http_code}' -X POST "http://$B/act/ws/8/vp:$1" -H "Authorization: Bearer $2"; }
+    member() { curl -s "http://$B/act/$ref" -H "Authorization: Bearer $ALICE"; }
+    for who in bob:$BOB dave:$DAVE; do
+      n=${who%%:*}; t=${who#*:}
+      has "$LABEL: $n's set-at writes the member" "$(run set "$t")" "HTTP:200"
+      has "$LABEL: ... and it is stored" "$(member)" '"tag":"by-verb"'
+      has "$LABEL: ... set-at-if with the right expectation is still 412 to a non-reader" "$(run cas "$t")" "HTTP:412"
+      has "$LABEL: ... and changes nothing" "$(member)" '"tag":"by-verb"'
+      has "$LABEL: ... remove-at removes it" "$(run drop "$t")" "HTTP:200"
+      hasnt "$LABEL: ... and it is gone" "$(member)" '"tag"'
+    done
+    has "$LABEL: a reader-writer's set-at writes" "$(run set "$CAROL")" "HTTP:200"
+    has "$LABEL: ... and its set-at-if compares" "$(run cas "$CAROL")" "HTTP:200"
+    has "$LABEL: ... storing the new value" "$(member)" '"tag":"new"'
+    stored=$(run set "$MALLORY"); free=$(run setgone "$MALLORY")
+    has "$LABEL: no grant: a verb's set-at is refused" "$stored" "\"restact_code\""
+    hasnt "$LABEL: ... and nothing is stored" "$(member)" '"tag":"by-verb"'
+    has "$LABEL: ... remove-at is refused" "$(run drop "$MALLORY")" "\"restact_code\""
+    has "$LABEL: ... and the member stays" "$(member)" '"tag":"new"'
+    a=${stored//set/X}; a=${a//s1/N}; b=${free//setgone/X}; b=${b//s2/N}
+    chk "$LABEL: ... set-at answers as at an absent path" "$a" "$b"
   elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
     bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
   else

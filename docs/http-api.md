@@ -371,6 +371,14 @@ token and a path-scoped sub-token are refused, and `Restact-Write-Scope` applies
 that caller may write any particular reference. A host without authentication
 [lists it to nobody](configuration.md#secrets-mount) although it answers.
 
+**A `write` grant on a reference.** A caller whom the reference's own `$policy` admits in `write` may `seal` it and
+set its members with a `PUT`, whether or not that caller may read it. This holds under a policy anchor that does not
+admit the caller too, so **a grant on a reference reaches past the anchor**. Such a caller can tell an existing
+reference from an absent one, and a refusal by the size or property-count limit, or by a `final` member, tells them
+that much about what is stored. Under a policy anchor, creating a reference and setting or removing its `$policy` stay
+the anchor owner's act. A `write` inherited from an anchor does not count for a reference that has no `$policy` of
+its own.
+
 **`ifVersion`.** The value is compared as an exact string with the reference's `version`; `"0"` means there is no value
 yet, so it creates a reference or fills one that has none. A mismatch is `412`, and so is any `ifVersion` from a caller
 who may write the reference but not read it. The comparison, the backend write and the new `version` happen under one
