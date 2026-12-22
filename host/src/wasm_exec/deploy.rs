@@ -1375,12 +1375,15 @@ impl WasmtimeExecutor {
 }
 
 /// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
-/// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
-/// an unknown one) or a host-side fault is the server's (500). A trap or limit
-/// hit while *parsing* still rejects the source, with the engine's detail.
+/// so only a `syntax-error`, or a `memory-limit` from a parse too deep for the runner's stack, describes
+/// the source (422); any other runner code (`internal`, an unknown one) or a host-side fault is the
+/// server's (500). A trap or limit hit while *parsing* still rejects the source, with the engine's detail.
 fn validation_failure(e: InvokeError) -> DeployError {
     match e {
         InvokeError::Guest { code, message } if code == "syntax-error" => DeployError::InvalidSource(message),
+        InvokeError::Guest { code, message } if code == "memory-limit" => {
+            DeployError::InvalidSource(format!("source rejected during validation: {message}"))
+        }
         InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
         InvokeError::Internal(m) => DeployError::Internal(m),
         // Validation runs none of the script, and the uploader wrote it, so the engine's text may go back.
@@ -1918,12 +1921,21 @@ mod tests {
         );
     }
 
-    /// restact#1150: only a `syntax-error` is the source's fault; any other runner code is a 500.
+    /// A `syntax-error` or a parse-time `memory-limit` is the source's fault; any other runner code is a 500.
     #[test]
-    fn validation_failure_blames_the_source_only_for_syntax_errors() {
+    fn validation_failure_blames_the_source_only_for_syntax_and_parse_overflow() {
         let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
         assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
-        for c in ["internal", "never-heard-of-it"] {
+        // A parse that overflows the stack is the source's fault, with the runner's detail after the fixed prefix.
+        let overflow =
+            InvokeError::Guest { code: "memory-limit".into(), message: "script stack limit exceeded".into() };
+        match validation_failure(overflow) {
+            DeployError::InvalidSource(m) => {
+                assert_eq!(m, "source rejected during validation: script stack limit exceeded");
+            }
+            other => panic!("expected InvalidSource, got {other}"),
+        }
+        for c in ["internal", "never-heard-of-it", "cpu-budget"] {
             assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
         }
         assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));
