@@ -315,8 +315,8 @@ fn rxs_defaults_refuse_colon_and_whitespace_but_reserve_no_prefix() {
     }
 }
 
-/// The remote MCP facet runs the same chain: a refused header subject is an error tool
-/// result with `restact_code` `unauthorized`; an ordinary subject succeeds.
+/// The remote MCP facet runs the same chain: a refused header subject is the HTTP `401`
+/// `unauthorized` problem; an ordinary subject succeeds.
 fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
     for iso in modes() {
         let m = label(iso);
@@ -332,17 +332,21 @@ fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
                 .header("mcp-protocol-version", "2025-11-25")
                 .header(HDR, who)
                 .send(body);
-            let (s, t) = match r {
-                Ok(x) => (x.status().as_u16(), x.into_body().read_to_string().unwrap_or_default()),
+            let (s, challenge, t) = match r {
+                Ok(x) => (
+                    x.status().as_u16(),
+                    x.headers().contains_key("www-authenticate"),
+                    x.into_body().read_to_string().unwrap_or_default(),
+                ),
                 Err(e) => panic!("[{m}] /mcp: {e}"),
             };
-            (s, serde_json::from_str::<serde_json::Value>(&t).unwrap_or_default(), t)
+            (s, challenge, serde_json::from_str::<serde_json::Value>(&t).unwrap_or_default(), t)
         };
-        let (s, v, t) = call("alice");
+        let (s, _, v, t) = call("alice");
         assert!(s == 200 && v["result"]["isError"] == serde_json::json!(false), "[{m}] control: {s} {t}");
-        let (_, v, t) = call("agent:ws:slug");
-        assert_eq!(v["result"]["isError"], serde_json::json!(true), "[{m}] {t}");
-        assert_eq!(v["result"]["structuredContent"]["restact_code"], serde_json::json!("unauthorized"), "[{m}] {t}");
+        let (s, challenge, v, t) = call("agent:ws:slug");
+        assert!(s == 401 && challenge, "[{m}] a 401 with WWW-Authenticate: {s} {t}");
+        assert_eq!(v["restact_code"], serde_json::json!("unauthorized"), "[{m}] {t}");
     }
 }
 

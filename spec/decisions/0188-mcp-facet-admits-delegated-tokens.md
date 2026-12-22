@@ -10,6 +10,8 @@ summary: >-
 
 Amended by [ADR-0211](0211-mcp-facet-six-tools.md): `invoke_verb` is replaced by `call_function` and `call_action`, so D3's read-only refusal is made by `call_action`, after the answer for a call of the wrong kind (amended 2026-12-21).
 
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): the mount no longer carries delegation recognition (D1); authentication is once per `POST`, not per tool call (D2); `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (D8); and `AUTHZ/DELEG-MCP-REVOKE` accepts only an HTTP `401` (D11 item 3) (amended 2026-12-22).
+
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), including the Standard text in D10, which changes the MCP draft, the Delegation draft, the feature-token registry and the x-restact schema's token list. **Amends:** ADR-0093 (D3: a delegated token is admitted at the facet where this
 token is advertised), ADR-0100 (D4: `restact.mcp.call_tool` gains a `restact.auth` child, so D4's "no dedicated
 `restact.auth` seam" at `0100:218-220` and the `restact.auth.mechanism` row's "MCP under `restact.mcp.call_tool`"
