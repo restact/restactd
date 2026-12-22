@@ -70,12 +70,14 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 - **`obj.get`/`obj.getAt` can't distinguish "absent" from "read-denied".** Both return
   `undefined`. Don't use a missing value as an authorization oracle.
 - **`obj.set` is buffered; `obj.setAt` commits at the call.** `obj.get` sees what you
-  `obj.set` on `this` in the same call; other requests see it once the call succeeds. A
-  property you `obj.setAt` on another object writes through right away, unless the host
-  runs `atomic-invocation` or the verb is an HTTP verb, which hold it until success.
+  `obj.set` on `this` in the same call; other requests see it once the call succeeds.
+  `obj.remove`, `obj.delete` and `obj.removeBytes` are held the same way. `obj.setAt`,
+  `obj.removeAt`, `obj.deleteAt` and `obj.removeBytesAt` on another object write through
+  right away, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which
+  hold them until success.
 - **`obj.shape`/`obj.shapeAt`/`obj.query` reflect committed state only.** They never see a
   write this call still holds: a `query` row matches, orders and reads as stored, and an
-  object the write would create has no row. Read your own write back with `obj.get`/`obj.getAt`.
+  object the write would create has no row, and one whose delete is still held keeps its row. Read your own write back with `obj.get`/`obj.getAt`.
 
 ### Examples
 

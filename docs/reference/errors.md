@@ -26,6 +26,7 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 | `restact_bound_by` | Only on the `403` `delegation-bound` that refuses the actor of a live grant it has exchanged: up to 16 `{id, expires_at}` entries for the grants that bind the caller. See [What the actor's refusal names](../http-api.md#what-the-actors-refusal-names). |
+| `errors` | Only on the `400` `invalid-input` that refuses a query parameter of a verb call: `errors[0].source.parameter` names it. See [Query parameters on a verb call](../http-api.md#query-parameters-on-a-verb-call). |
 
 Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 

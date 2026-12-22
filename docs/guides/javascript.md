@@ -173,9 +173,9 @@ function invoke(input) {
 
 ### What a read sees after a write
 
-`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
 
-On the bound object, `set` and `remove` are held until the call succeeds. `setAt` and `removeAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, `set`, `remove`, `delete` and `removeBytes` are held until the call succeeds. `setAt`, `removeAt`, `deleteAt` and `removeBytesAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
 
 ```js
 function invoke(input) {

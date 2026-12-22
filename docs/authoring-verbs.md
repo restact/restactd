@@ -244,6 +244,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `obj.removeBytes()` / `obj.removeBytesAt(path)`, Python `obj.remove_bytes()` / `obj.remove_bytes_at(path)`, the script tiers included).
   They are authorized as `set-bytes` is, answer `not-found` where no object is stored, and succeed without writing, firing or stamping
   anything where it holds no binary value. An effective removal fires `onChange` and releases the blob and its storage quota.
+  `remove-bytes` commits with the verb's own writes, and `remove-bytes-at` commits as `set-at` does.
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()` and
   `shape-at` reflect committed state, so a write this call still holds is not visible yet.
