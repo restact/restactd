@@ -80,7 +80,7 @@ resuming the script.
   stacks. Flipping it needs a limit under 80 KiB, which would break ordinary recursion.
   The source parser behaves the same way at deploy: a 100,000-level nesting reaches the host's trap during
   validation, which the host answers `422` `invalid-source`, the same as the engine's own `syntax-error`.
-  *(Amended 2026-12-22, restactd#2250.)* When the runner's own limit fires while parsing, its code is `memory-limit`
+  *(Amended 2026-12-22, restactd#2250, approved by Chris Byrd, 2026-12-22.)* When the runner's own limit fires while parsing, its code is `memory-limit`
   with D3's fixed detail, as in a run; the host's answer stays `422` `invalid-source`.
 - **D7 — Two upstream tests are restated, not skipped.** quickjs-ng's `api-test` (`async_call_stack_overflow`)
   and `tests/bug904.js` assert a catchable overflow. `examples/js-runner/quickjs/tests/upstream-overrides/` holds
