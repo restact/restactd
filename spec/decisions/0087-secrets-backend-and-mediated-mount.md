@@ -301,9 +301,9 @@ than beside it.
    tiers for `read`/`write`/`delete`) without making a leaf name a governing anchor over a
    subtree that must never exist, and ADR-0085's gate admits marked and unmarked alike. Under a
    marked anchor the reference's own later `$policy` rewrite remains an anchor-owner manage act.
-   One standing consequence: at an **ungoverned** mount path, rewriting the reference's own
-   `$policy` rides ADR-0031's ordinary gate — so a `write` grant on an ungoverned reference
-   would confer policy-rewrite authority there. The grant flow confers `read` only and leaves
+   At an **ungoverned** mount path the reference's own `$policy` is set by its own owner alone, so a
+   `write` grant there confers no policy-rewrite authority
+   ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md) D1). The grant flow confers `read` only and leaves
    `write` at `["owner"]`.
 5. The stamp does not depend on the gate: on a gate-off host it still removes the
    default-public birth. The gate and the stamp are independent protections that compose.
