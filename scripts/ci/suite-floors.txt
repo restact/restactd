@@ -27,7 +27,7 @@ postgres-test.sh 728 6
 py-parity-test.sh 317 2
 query-test.sh 284 5
 quota-deploy-test.sh 63 0
-quota-test.sh 332 13
+quota-test.sh 353 13
 read-limit-test.sh 71 0
 replay-floor-test.sh 314 6
 response-budget-test.sh 95 2

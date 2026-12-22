@@ -612,6 +612,146 @@ fn a_set_after_the_swap_that_filled_the_object_cap_is_admitted() {
     f.done();
 }
 
+/// A create-if-absent swap of `path`, or of the bound object when `None`.
+fn swap_absent(path: Option<&str>, name: &str) -> Value {
+    let mut op = json!({"op": "set-at-if", "name": name, "value": "s"});
+    if let Some(p) = path {
+        op["path"] = json!(p);
+    }
+    op
+}
+
+impl Rig {
+    fn objects(&self) -> u64 {
+        self.store.owner_object_count("alice").expect("object count")
+    }
+}
+
+/// The bound object's pending creation holds a slot, so a swap that would create one object too many is refused
+/// at the call. The verb catches it, and what it was admitted to write is stored.
+#[test]
+fn a_swap_counts_the_pending_creation_of_the_bound_object_toward_the_object_cap() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        // With one slot the first swap is over the cap; with two, the second.
+        for (cap, swaps, want) in [(1, vec!["t/x"], vec!["quota"]), (2, vec!["t/x", "t/y"], vec!["ok", "quota"])] {
+            let at = format!("{leg:?}/cap={cap}");
+            let r = Rig::capped(leg, level, Some(cap), None);
+            r.put("t/o:run", &[]);
+            let mut ops = vec![set("w")];
+            for p in &swaps {
+                ops.extend([swap_absent(Some(p), "value"), mark()]);
+            }
+            let out = r.run("t/o:run", &ops);
+            f.eq(&at, "swaps", refusals(&out), want.iter().map(|s| s.to_string()).collect());
+            f.eq(&at, "stored bound", r.stored("t/o", "value"), json!("w"));
+            let refused = swaps.last().expect("a swap");
+            f.eq(&at, "stored by the swap over the cap", r.stored(refused, "value"), Value::Null);
+            f.eq(&at, "objects held", r.objects(), cap);
+        }
+    }
+    f.done();
+}
+
+/// With room for both, the pending creation and the swap's are both admitted.
+#[test]
+fn a_swap_beside_a_pending_creation_is_admitted_when_both_fit_the_object_cap() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::capped(leg, level, Some(2), None);
+        r.put("t/o:run", &[]);
+        f.out(&at, r.run("t/o:run", &[set("w"), swap_absent(Some("t/x"), "value")]), "");
+        f.eq(&at, "stored bound", r.stored("t/o", "value"), json!("w"));
+        f.eq(&at, "stored swap", r.stored("t/x", "value"), json!("s"));
+        f.eq(&at, "objects held", r.objects(), 2);
+    }
+    f.done();
+}
+
+/// A swap on a stored object creates nothing, at the cap or beside a pending creation that fills it.
+#[test]
+fn a_swap_on_a_stored_object_is_unaffected_by_the_object_cap() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for pending in [false, true] {
+            let at = format!("{leg:?}/pending={pending}");
+            let cap = if pending { 2 } else { 1 };
+            let r = Rig::capped(leg, level, Some(cap), None);
+            r.put("t/o:run", &[]);
+            r.seed("t/e", json!({"value": "v1"}));
+            f.eq(&at, "the seed is counted", r.objects(), 1);
+            let mut ops = if pending { vec![set("w")] } else { Vec::new() };
+            ops.push(cas_at("t/e", "v2", "v1"));
+            f.out(&at, r.run("t/o:run", &ops), "");
+            f.eq(&at, "stored swap", r.stored("t/e", "value"), json!("v2"));
+            f.eq(&at, "objects held", r.objects(), cap);
+        }
+    }
+    f.done();
+}
+
+/// A swap of the bound object creates the very object that is pending, so it is counted once: the last slot is
+/// enough, with or without an earlier `set`, and however the path is named.
+#[test]
+fn a_swap_on_the_pending_bound_object_takes_the_last_slot_once() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for earlier in [true, false] {
+            for path in [None, Some("t/o")] {
+                let at = format!("{leg:?}/earlier_set={earlier}/path={path:?}");
+                let r = Rig::capped(leg, level, Some(1), None);
+                r.put("t/o:run", &[]);
+                let mut ops = if earlier { vec![set("w")] } else { Vec::new() };
+                ops.push(swap_absent(path, "q"));
+                f.out(&at, r.run("t/o:run", &ops), "");
+                f.eq(&at, "stored q", r.stored("t/o", "q"), json!("s"));
+                let value = if earlier { json!("w") } else { Value::Null };
+                f.eq(&at, "stored value", r.stored("t/o", "value"), value);
+                f.eq(&at, "objects held", r.objects(), 1);
+            }
+        }
+    }
+    f.done();
+}
+
+/// A bound object whose writes were all removed again will not be created, so it holds no slot.
+#[test]
+fn a_pending_bound_object_left_empty_holds_no_slot_against_a_swap() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::capped(leg, level, Some(1), None);
+        r.put("t/o:run", &[]);
+        let remove = json!({"op": "remove", "name": "value"});
+        f.out(&at, r.run("t/o:run", &[set("w"), remove, swap_absent(Some("t/x"), "value")]), "");
+        f.eq(&at, "stored bound", r.stored("t/o", "value"), Value::Null);
+        f.eq(&at, "stored swap", r.stored("t/x", "value"), json!("s"));
+        f.eq(&at, "objects held", r.objects(), 1);
+    }
+    f.done();
+}
+
+/// With a slot free beside the pending creation, a compare that does not match is still what fails the swap.
+#[test]
+fn a_failed_compare_beside_a_pending_creation_is_a_precondition_failure() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::capped(leg, level, Some(2), None);
+        r.put("t/o:run", &[]);
+        let out = r.run("t/o:run", &[set("w"), cas_at("t/x", "v", "nope"), mark()]).map_err(|e| format!("{e:?}"));
+        let ok = matches!(&out, Ok(s) if s.starts_with("ERR:precondition-failed:") && s.matches("ERR:").count() == 1);
+        if !ok {
+            f.0.push(format!("{at}: got {out:?}"));
+        }
+        f.eq(&at, "stored bound", r.stored("t/o", "value"), json!("w"));
+        f.eq(&at, "stored swap", r.stored("t/x", "value"), Value::Null);
+        f.eq(&at, "objects held", r.objects(), 1);
+    }
+    f.done();
+}
+
 /// An object the swap created inherits like any stored one once the member is removed.
 #[test]
 fn a_remove_after_the_swap_that_created_the_object_falls_through_to_the_holder() {
