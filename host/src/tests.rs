@@ -189,6 +189,8 @@ pub(crate) mod live_floor_tests;
 #[cfg(test)]
 pub(crate) mod live_lag_gap_tests;
 #[cfg(test)]
+pub(crate) mod mcp_six_tools_tests;
+#[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
 /// A native verb's descriptor advertises its wall and no memory or compute limit.
 #[cfg(test)]

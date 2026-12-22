@@ -16,7 +16,7 @@
 #   --client: the restact archive too, on one PATH with restactd as README "Download a release" sets it: its --version token,
 #   then the published commands against a fresh host: the README's hello function, the `pages/{id}:visit` action twice and
 #   `restact get`, `restact discover`, and the agent walkthrough's `restact mcp` bridge over stdio (tools/list, the bound verb's
-#   tool called twice, get_object, invoke_verb). The archives' checksums are checked at publish (the verify stage), not here.
+#   tool called twice, get_object, call_action). The archives' checksums are checked at publish (the verify stage), not here.
 # A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
 # reports X.Y.Z, the crate version it was stamped with.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
@@ -306,7 +306,7 @@ out("tools", tools())
 out("bump1", call("counters_-id-__bump", {"__path": "counters/a"}))
 out("bump2", call("counters_-id-__bump", {"__path": "counters/a"}))
 out("get_object", call("get_object", {"path": "counters/a"}))
-out("invoke_verb", call("invoke_verb", {"route": "counters/a:bump"}))
+out("call_action", call("call_action", {"route": "counters/a:bump"}))
 out("cli_get", subprocess.run([sys.argv[1], "get", "counters/a"], stdout=subprocess.PIPE, universal_newlines=True, timeout=60).stdout.strip())
 # Walkthrough step 5: the agent deploys a verb; the tool list changes and the verb answers at once.
 before = changed[0]
@@ -315,7 +315,7 @@ deployed = call("deploy_verb", {"object": "counters/{id}", "verb": "reset", "kin
 out("deploy_verb", "ok" if not deployed.startswith("isError") else deployed)
 out("tools_after", tools())
 out("list_changed", "yes" if changed[0] > before else "no")
-out("reset", call("invoke_verb", {"route": "counters/a:reset"}))
+out("reset", call("call_action", {"route": "counters/a:reset"}))
 p.stdin.close()
 try:
     p.wait(timeout=10)
@@ -329,12 +329,12 @@ PY
     is "$(bget bump1)" '{"n":1}'; chk $? "tools/call counters_-id-__bump on counters/a is {\"n\":1}"
     is "$(bget bump2)" '{"n":2}'; chk $? "the second tools/call is {\"n\":2}"
     is "$(bget get_object)" '{"n":2}'; chk $? "get_object counters/a is {\"n\":2}"
-    is "$(bget invoke_verb)" '{"n":3}'; chk $? "invoke_verb counters/a:bump is {\"n\":3}"
+    is "$(bget call_action)" '{"n":3}'; chk $? "call_action counters/a:bump is {\"n\":3}"
     is "$(bget cli_get)" '{"n":3}'; chk $? "restact get counters/a is {\"n\":3} after the bridge calls"
     is "$(bget deploy_verb)" ok; chk $? "deploy_verb counters/{id}:reset succeeds ($(bget deploy_verb))"
     is "$(bget tools_after)" "counters_-id-__bump counters_-id-__reset"; chk $? "tools/list gains counters_-id-__reset (got: $(bget tools_after))"
     is "$(bget list_changed)" yes; chk $? "the bridge sent notifications/tools/list_changed after deploy_verb"
-    is "$(bget reset)" '{"n":0}'; chk $? "invoke_verb counters/a:reset is {\"n\":0}"
+    is "$(bget reset)" '{"n":0}'; chk $? "call_action counters/a:reset is {\"n\":0}"
     is "$(client_run restact get counters/a 2>&1)" '{"n":0}'; chk $? "restact get counters/a sees the reset: {\"n\":0}"
     # README: a verb that never returns is cut off, and the objects listing.
     echo 'function invoke(input) { while (true) {} }' >"$work/cwd/spin.js"

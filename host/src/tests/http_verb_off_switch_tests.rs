@@ -431,13 +431,13 @@ async fn the_mcp_facet_reports_the_refusal_and_does_not_list_the_verb_when_the_s
     for be in backends() {
         let p = pair(be.store.clone()).await;
         let on = open(p.store.clone(), true);
-        let (err, text) = facet_call(&on, &p.tok, "invoke_verb", json!({"route": p.func})).await;
+        let (err, text) = facet_call(&on, &p.tok, "call_function", json!({"route": p.func})).await;
         assert!(!text.contains("unsupported-feature"), "[{}] control: {err} {text}", be.name);
         let (_, listed) = facet_call(&on, &p.tok, "list_verbs", json!({})).await;
         assert!(listed.contains(&p.func), "[{}] control: listed while the switch is on: {listed}", be.name);
 
         let off = open(p.store.clone(), false);
-        let (err, text) = facet_call(&off, &p.tok, "invoke_verb", json!({"route": p.func})).await;
+        let (err, text) = facet_call(&off, &p.tok, "call_function", json!({"route": p.func})).await;
         assert!(err, "[{}] a tool error: {text}", be.name);
         assert!(text.contains("unsupported-feature") && text.contains("501"), "[{}] carries the 501: {text}", be.name);
         assert!(text.contains(HTTP_TOKEN), "[{}] names the token: {text}", be.name);

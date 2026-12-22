@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Consolidated MCP Core Suite: M0 bridge, M1 resources, M2 forge, M3 demo, M5 affordances, M6 advertised OpenAPI, M8 invoke_verb.
+# Consolidated MCP Core Suite: M0 bridge, M1 resources, M2 forge, M3 demo, M5 affordances, M6 advertised OpenAPI, M8 call_function/call_action.
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -207,14 +207,14 @@ m0_run_auth_round() {
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   # ADR-0139: the host lists a verb only to a caller who may read or invoke it, so the anonymous
-  # caller has no demo__greet tool to call. invoke_verb with the route reaches the host's own
+  # caller has no demo__greet tool to call. call_function with the route reaches the host's own
   # execute gate, which answers 401 (a listing never says "not deployed" for a hidden verb).
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:greet","input":{"name":"forge"}}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:greet","input":{"name":"forge"}}}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "invoke_verb demo:greet anonymous: isError true, mentions 401/unauthorized"
+    ok "call_function demo:greet anonymous: isError true, mentions 401/unauthorized"
   else
-    bad "invoke_verb demo:greet anonymous should be denied ($BODY)"
+    bad "call_function demo:greet anonymous should be denied ($BODY)"
   fi
 
   mcp_req tools/call '{"name":"demo__peek","arguments":{"name":"forge"}}'
@@ -1733,7 +1733,7 @@ m6_run_suite() {
 m6_run_suite
 
 # === M8: Static Invoke ===
-# M8 — the static generic invoker. Built-in `invoke_verb` MCP tool: invoke ANY verb by its raw
+# M8 — the static generic invokers. Built-in `call_function`/`call_action` MCP tools: invoke ANY verb by its raw
 # REST:ACT route (function -> GET, action -> POST), kind resolved from the host's discovery
 # document with a one-shot re-discovery when the route isn't in the bridge's catalog yet. The
 # tool exists because the bridge cannot control CLIENT-side tool-list caching: an MCP client
@@ -1765,56 +1765,72 @@ SAVE_JS='function invoke(input) {
 }'
 
 # Deployed OUT-OF-BAND (raw curl, not through this MCP session) so the bridge's catalog has
-# never seen the route when invoke_verb names it — the refresh-on-unknown-route path.
+# never seen the route when call_function names it — the refresh-on-unknown-route path.
 TALLY_JS='function invoke(input) {
   return { tally: 42 };
 }'
 
 # Deploys fine (the host does no entry-point validation at deploy time — SPEC-GAPS (e)) but
-# fails at CALL time: the host's problem response must ride through invoke_verb verbatim as a
+# fails at CALL time: the host's problem response must ride through call_function verbatim as a
 # tool error, exactly as it would through the route's own dynamic tool.
 NO_ENTRY_JS='function notInvoke() { return {}; }'
 
 run_invoke_loop_round() {
   js_runner_or_fail || return 0
-  say "M8 — invoke_verb: static schema, deploy-then-invoke without a re-list, out-of-band routes, action POST, unknown route, problem passthrough"
+  say "M8 — call_function/call_action: static schema, deploy-then-invoke without a re-list, out-of-band routes, action POST, unknown route, problem passthrough"
 
   start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
-  # -- tools/list: invoke_verb present with a REAL schema, before anything is deployed -----------
+  # -- tools/list: both verb tools present with a REAL schema, before anything is deployed -------
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
-      (.result.tools[] | select(.name=="invoke_verb").inputSchema) as $s
+      (.result.tools[] | select(.name=="call_function")) as $t
+      | $t.inputSchema as $s
       | ($s.type == "object")
       and ($s.additionalProperties == false)
       and ($s.required == ["route"])
-      and ($s.properties | has("route") and has("input"))
+      and ($s.properties | keys == ["input","route"])
+      and ($t.annotations.readOnlyHint == true)
+      and ([.result.tools[].name] | index("invoke_verb")) == null
     ' >/dev/null 2>&1; then
-    ok "tools/list: invoke_verb has a real object schema (required [route], optional input, additionalProperties false)"
+    ok "tools/list: call_function is read-only with schema {route, input}, and invoke_verb is gone"
   else
-    bad "tools/list invoke_verb schema check failed: $BODY"
+    bad "tools/list call_function check failed: $BODY"
+  fi
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="call_action")) as $t
+      | $t.inputSchema as $s
+      | ($s.additionalProperties == false)
+      and ($s.required == ["route"])
+      and ($s.properties | keys == ["idempotency_key","input","route"])
+      and ($t.annotations.readOnlyHint != true)
+      and (($t.annotations // {}) | has("destructiveHint") | not)
+    ' >/dev/null 2>&1; then
+    ok "tools/list: call_action has schema {route, input, idempotency_key} and no read-only or destructive hint"
+  else
+    bad "tools/list call_action check failed: $BODY"
   fi
 
-  # -- deploy demo:shout via MCP; the success text must hand the agent the invoke_verb recipe ----
+  # -- deploy demo:shout via MCP; the success text must hand the agent the call_function recipe ----
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
-      && printf '%s' "$BODY" | grep -q "invoke_verb"; then
-    ok "deploy_verb success text names invoke_verb as the immediate-call path for cached-tool-list clients"
+      && printf '%s' "$BODY" | grep -q "call_function"; then
+    ok "deploy_verb success text names call_function as the immediate-call path for cached-tool-list clients"
   else
-    bad "deploy_verb success should name invoke_verb ($BODY)"
+    bad "deploy_verb success should name call_function ($BODY)"
   fi
 
   # -- the M4-field-failure scenario, fixed: call the fresh verb with NO tools/list re-list ------
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout","input":{"name":"forge"}}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:shout","input":{"name":"forge"}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and .result.structuredContent.shout == "FORGE!"
     ' >/dev/null 2>&1; then
-    ok "invoke_verb demo:shout right after deploy, no re-list: runs (structuredContent.shout FORGE!)"
+    ok "call_function demo:shout right after deploy, no re-list: runs (structuredContent.shout FORGE!)"
   else
-    bad "invoke_verb demo:shout after deploy ($MCP_ERR / $BODY)"
+    bad "call_function demo:shout after deploy ($MCP_ERR / $BODY)"
   fi
 
   # -- a route deployed OUT-OF-BAND (curl, not this session): refresh-on-unknown-route ------------
@@ -1824,46 +1840,63 @@ run_invoke_loop_round() {
   else
     bad "curl deploy of demo:tally failed (RC=$RC BODY=$BODY)"
   fi
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:tally"}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:tally"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and .result.structuredContent.tally == 42
     ' >/dev/null 2>&1; then
-    ok "invoke_verb demo:tally (unknown to the bridge until now): re-discovers and runs"
+    ok "call_function demo:tally (unknown to the bridge until now): re-discovers and runs"
   else
-    bad "invoke_verb demo:tally ($MCP_ERR / $BODY)"
+    bad "call_function demo:tally ($MCP_ERR / $BODY)"
   fi
 
   # -- an ACTION route goes out as POST (the host would refuse the wrong method) ------------------
   deploy_js "demo:save" action "" "" "$SAVE_JS"
   is_2xx || bad "curl deploy of demo:save failed (RC=$RC BODY=$BODY)"
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:save","input":{"note":"hi"}}}'
+  mcp_req tools/call '{"name":"call_action","arguments":{"route":"demo:save","input":{"note":"hi"}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and .result.structuredContent.saved == true
       and .result.structuredContent.note == "hi"
     ' >/dev/null 2>&1; then
-    ok "invoke_verb demo:save (action): POST method mapping, input passthrough"
+    ok "call_action demo:save (action): POST method mapping, input passthrough"
   else
-    bad "invoke_verb demo:save ($MCP_ERR / $BODY)"
+    bad "call_action demo:save ($MCP_ERR / $BODY)"
   fi
 
   # -- an unknown route is a clean JSON-RPC invalid-params naming the route ----------------------
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:missing"}}'
-  if printf '%s' "$MCP_ERR" | jq -e '.code == -32602 and (.message | contains("demo:missing"))' >/dev/null 2>&1; then
-    ok "invoke_verb demo:missing: -32602 invalid params naming the route (never a blind guessed-method call)"
+  local tool
+  for tool in call_function call_action; do
+    mcp_req tools/call "{\"name\":\"$tool\",\"arguments\":{\"route\":\"demo:missing\"}}"
+    if printf '%s' "$MCP_ERR" | jq -e '.code == -32602 and (.message | contains("demo:missing"))' >/dev/null 2>&1; then
+      ok "$tool demo:missing: -32602 invalid params naming the route (never a blind guessed-method call)"
+    else
+      bad "$tool demo:missing should be -32602 naming the route ($MCP_ERR / $BODY)"
+    fi
+  done
+
+  # -- the wrong kind is a tool error naming the other tool ---------------------------------------
+  mcp_req tools/call '{"name":"call_action","arguments":{"route":"demo:tally"}}'
+  if [ -z "$MCP_ERR" ] && refused_as tool 'call_function'; then
+    ok "call_action on a function is refused, naming call_function"
   else
-    bad "invoke_verb demo:missing should be -32602 naming the route ($MCP_ERR / $BODY)"
+    bad "call_action demo:tally should name call_function ($MCP_ERR / $BODY)"
+  fi
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:save","input":{"note":"no"}}}'
+  if [ -z "$MCP_ERR" ] && refused_as tool 'call_action'; then
+    ok "call_function on an action is refused, naming call_action"
+  else
+    bad "call_function demo:save should name call_action ($MCP_ERR / $BODY)"
   fi
 
   # -- a host problem rides through as a tool error with its status, same as a dynamic tool ------
   deploy_js "demo:noEntry" function "" "" "$NO_ENTRY_JS"
   is_2xx || bad "curl deploy of demo:noEntry failed (RC=$RC BODY=$BODY)"
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:noEntry"}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:noEntry"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError == true and (.result.structuredContent.status? == 422)
     ' >/dev/null 2>&1; then
-    ok "invoke_verb demo:noEntry: host 422 problem becomes a tool error carrying the status (bridge stays healthy)"
+    ok "call_function demo:noEntry: host 422 problem becomes a tool error carrying the status (bridge stays healthy)"
   else
-    bad "invoke_verb demo:noEntry should be a 422 tool error ($MCP_ERR / $BODY)"
+    bad "call_function demo:noEntry should be a 422 tool error ($MCP_ERR / $BODY)"
   fi
 
   mcp_stop
@@ -1873,7 +1906,7 @@ run_invoke_loop_round() {
 
 run_gated_bridge_round() {
   js_runner_or_fail || return 0
-  say "M8 — deploy/data-write gates must NOT touch invoke_verb: still listed, still callable"
+  say "M8 — deploy/data-write gates must NOT touch the verb tools: still listed, still callable"
 
   start_host || { bad "start_host failed to start"; return 0; }
 
@@ -1885,21 +1918,22 @@ run_gated_bridge_round() {
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
-      ([.result.tools[].name] | index("invoke_verb")) != null
+      ([.result.tools[].name] | index("call_function")) != null
+      and ([.result.tools[].name] | index("call_action")) != null
       and ([.result.tools[].name] | index("deploy_verb")) == null
     ' >/dev/null 2>&1; then
-    ok "tools/list: invoke_verb present while deploy_verb is gated out"
+    ok "tools/list: call_function and call_action present while deploy_verb is gated out"
   else
-    bad "invoke_verb should stay listed under both gates ($BODY)"
+    bad "call_function and call_action should stay listed under both gates ($BODY)"
   fi
 
-  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout","input":{"name":"gated"}}}'
+  mcp_req tools/call '{"name":"call_function","arguments":{"route":"demo:shout","input":{"name":"gated"}}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and .result.structuredContent.shout == "GATED!"
     ' >/dev/null 2>&1; then
-    ok "invoke_verb still invokes under RESTACT_MCP_ALLOW_DEPLOY=false + RESTACT_MCP_ALLOW_DATA_WRITES=false"
+    ok "call_function still invokes under RESTACT_MCP_ALLOW_DEPLOY=false + RESTACT_MCP_ALLOW_DATA_WRITES=false"
   else
-    bad "invoke_verb under both gates ($MCP_ERR / $BODY)"
+    bad "call_function under both gates ($MCP_ERR / $BODY)"
   fi
 
   mcp_stop
@@ -1912,5 +1946,5 @@ run_gated_bridge_round
 
 force_stop_host
 MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
-MCP_EXPECT_ROWS=120
+MCP_EXPECT_ROWS=124
 summary

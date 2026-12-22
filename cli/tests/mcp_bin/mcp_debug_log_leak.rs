@@ -77,7 +77,7 @@ fn session_output(rust_log: &str) -> (Vec<String>, String) {
     read_response(1);
     send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-        "name":"invoke_verb",
+        "name":"call_action",
         "arguments":{"route":"tasks:addTask","input":{"title":ARG_SENTINEL}}}}));
     // The host is unreachable, so this is a tool error — the arguments were still
     // parsed and passed through every layer that might log them.
