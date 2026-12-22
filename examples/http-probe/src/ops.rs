@@ -25,6 +25,7 @@
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
 //!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!   {"op":"set-subject-at","path":..,"name":..}        -> object.set-subject-at(path, name)
 //!
 //! Also gated, for the read-your-writes cells: `set`, `set-at` and `set-at-if` take an optional `name` (default
 //! "value"), `set-at-if` and `get-at` use `object.path()` when `path` is absent, and:
@@ -186,6 +187,12 @@ pub fn run(input: Payload) -> Result<Payload, InvocationError> {
             "set-bytes-at" => {
                 let data = text(op, "data")?.as_bytes().to_vec();
                 if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
+                    note(&mut out, &e.code, &e.message);
+                }
+            }
+            #[cfg(feature = "gated")]
+            "set-subject-at" => {
+                if let Err(e) = object::set_subject_at(text(op, "path")?, member(op)) {
                     note(&mut out, &e.code, &e.message);
                 }
             }

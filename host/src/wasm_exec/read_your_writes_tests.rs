@@ -40,10 +40,22 @@ struct Rig {
 
 impl Rig {
     fn new(leg: Leg, level: &str) -> Rig {
+        Rig::capped(leg, level, None, None)
+    }
+
+    /// `new` over a store holding these per-owner caps; a worker is handed them by its parent.
+    fn capped(leg: Leg, level: &str, objects: Option<u64>, bytes_held: Option<u64>) -> Rig {
+        Rig::build(leg, level, objects, bytes_held, false)
+    }
+
+    /// `capped`, with a marked ancestor `$policy` governing what is below it when `governed`.
+    fn build(leg: Leg, level: &str, objects: Option<u64>, bytes_held: Option<u64>, governed: bool) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn Store> = match leg {
-            Leg::Mem => Arc::new(MemStore::new()),
-            _ => Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store")),
+            Leg::Mem => Arc::new(MemStore::with_caps(objects, bytes_held)),
+            _ => Arc::new(
+                FsStore::open_with_caps(crate::store::fs_store_root(dir.path()), objects, bytes_held).expect("store"),
+            ),
         };
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let bytes = gated_probe_bytes();
@@ -51,22 +63,38 @@ impl Rig {
         store.put_blob(&sha, &bytes).expect("probe blob");
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         inner.set_atomic_invocation(level == ATOMIC);
+        inner.set_policy_inheritance(governed);
         let exec: Arc<dyn Executor> = if leg == Leg::Worker {
             let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().into()))
                 .expect("process executor");
             pe.set_confinement(None);
             pe.with_test_compile_child();
-            pe.set_exe(worker_script(dir.path(), level, None, None));
+            let script = worker_script(dir.path(), level, None, None);
+            if governed {
+                let body = std::fs::read_to_string(&script).expect("worker script");
+                let on = "RESTACT_POLICY_INHERITANCE=1\nexport RESTACT_POLICY_INHERITANCE\nexec '";
+                std::fs::write(&script, body.replacen("exec '", on, 1)).expect("worker script");
+            }
+            pe.set_exe(script);
             Arc::new(pe)
         } else {
             Arc::new(inner)
         };
+        // For the HTTP frame cell; a worker takes the set from the request.
+        exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([
+            crate::http_verb::TOKEN_HANDLERS.to_string()
+        ])));
         Rig { exec, store, sha, _dir: dir }
     }
 
     /// Deploy the probe as alice's action `route`, declaring `props` on its object.
     fn put(&self, route: &str, props: &[Value]) {
-        let rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        self.put_with(route, props, json!({}));
+    }
+
+    /// `put` with these record fields over the usual ones.
+    fn put_with(&self, route: &str, props: &[Value], over: Value) {
+        let mut rec = json!({
             "route": route, "kind": "action", "sha256": self.sha,
             "fuel": 200_000_000u64, "memory_bytes": 32 * 1024 * 1024, "wall_clock_ms": 30_000,
             "imports": [
@@ -78,8 +106,9 @@ impl Rig {
             ],
             "owner": "alice", "read": ["owner"], "write": ["owner"], "execute": ["owner"],
             "data_properties": props,
-        }))
-        .expect("a deployment record");
+        });
+        rec.as_object_mut().unwrap().extend(over.as_object().expect("fields").clone());
+        let rec: crate::store::DeploymentRecord = serde_json::from_value(rec).expect("a deployment record");
         self.store.put_deployment(&rec).expect("store the record");
         self.exec.reload_route(route);
     }
@@ -458,6 +487,255 @@ fn a_set_the_swapped_matcher_member_admits_succeeds_at_the_call() {
         }
         f.eq(&at, "stored editor", r.stored("t/o", "editor"), json!("alice"));
         f.eq(&at, "stored value", r.stored("t/o", "value"), json!("v2"));
+    }
+    f.done();
+}
+
+fn swap_new() -> Value {
+    json!({"op": "set-at-if", "value": "v2"})
+}
+fn bytes_own(fill: &str, n: usize) -> Value {
+    json!({"op": "set-bytes-at", "path": "t/o", "content_type": "application/octet-stream", "data": fill.repeat(n)})
+}
+fn mark() -> Value {
+    json!({"op": "body", "value": "|"})
+}
+
+/// Which of the writes, each followed by `mark`, the quota refused; any other answer is shown as it came.
+fn refusals(out: &Result<String, InvokeError>) -> Vec<String> {
+    match out {
+        Ok(s) => s
+            .split_terminator('|')
+            .map(|p| match p {
+                "" => "ok".into(),
+                p if p.starts_with("ERR:quota:") && p.matches("ERR:").count() == 1 => "quota".into(),
+                p => p.to_string(),
+            })
+            .collect(),
+        Err(e) => vec![format!("{e:?}")],
+    }
+}
+
+/// The storage cap is checked at the call on an object the call's own swap created, as on any other.
+#[test]
+fn the_storage_cap_holds_on_an_object_the_swap_created() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for swap in [true, false] {
+            for (sizes, want) in [(vec![1500], vec!["quota"]), (vec![600, 600, 600], vec!["ok", "quota", "quota"])] {
+                let at = format!("{leg:?}/swap={swap}/{sizes:?}");
+                let r = Rig::capped(leg, level, None, Some(1000));
+                r.put("t/o:run", &[]);
+                let mut ops = Vec::new();
+                if swap {
+                    ops.push(swap_new());
+                }
+                for (fill, n) in ["a", "b", "c"].iter().zip(&sizes) {
+                    ops.extend([bytes_own(fill, *n), mark()]);
+                }
+                f.eq(&at, "writes", refusals(&r.run("t/o:run", &ops)), want.iter().map(|s| s.to_string()).collect());
+                let held = r.store.owner_stored_bytes("alice").expect("held");
+                f.eq(&at, "held within the cap", held <= 1000, true);
+            }
+        }
+    }
+    f.done();
+}
+
+/// Bob creates the object, through his own owner-run verb, after the call loaded it as absent. The swap leaves it
+/// bob's: the owner the later checks judge is the stored one, not the caller.
+#[test]
+fn a_swap_on_an_object_another_principal_created_keeps_its_owner() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::build(leg, level, None, Some(1000), true);
+        // Bob's holdings leave little of his cap; alice holds nothing.
+        r.seed_as("t/held", "bob", json!({"pad": "x".repeat(800)}));
+        // Bob's anchor lets alice write below it; what he creates there is still his.
+        let policy = r#"{"read":["sub:alice","sub:bob"],"write":["sub:alice","sub:bob"],"inherit":true}"#;
+        let held = [("$policy".to_string(), json!(policy))].into_iter().collect();
+        r.exec.object_put("t", &who("bob"), held, None).expect("bob's anchor");
+        let decls = [
+            json!({"name": "value", "acl": {"read": ["public"], "write": ["public"]}}),
+            json!({"name": "q", "acl": {"write": ["owner"]}}),
+        ];
+        r.put_with("t/o:run", &decls, json!({"allowed_calls": ["t/o:kid"], "action_calls": ["t/o:kid"]}));
+        r.put_with("t/o:kid", &decls, json!({"owner": "bob", "execute": ["public"], "runs_as_owner": true}));
+        let create = serde_json::to_string(&json!([{"op": "set", "name": "made", "value": "b"}])).unwrap();
+        let ops = [
+            get(),
+            json!({"op": "compose", "route": "t/o:kid", "input": create}),
+            swap_new(),
+            json!({"op": "body", "value": "|"}),
+            json!({"op": "set", "name": "q", "value": "w"}),
+            mark(),
+            bytes_own("a", 500),
+            mark(),
+        ];
+        let out = r.run("t/o:run", &ops);
+        let parts: Vec<String> = match &out {
+            Ok(s) => s.split_terminator('|').map(str::to_string).collect(),
+            Err(e) => vec![format!("{e:?}")],
+        };
+        f.eq(&at, "load and swap", parts.first().cloned().unwrap_or_default(), "get=<none>;".to_string());
+        let q = parts.get(1).is_some_and(|p| p.starts_with("ERR:forbidden:"));
+        let bytes = parts.get(2).is_some_and(|p| p.starts_with("ERR:quota:"));
+        if !(q && bytes) {
+            f.0.push(format!("{at}: owner-only set and bob-charged write, got {out:?}"));
+        }
+        f.eq(&at, "stored owner", r.stored("t/o", "$owner"), json!("bob"));
+        f.eq(&at, "stored q", r.stored("t/o", "q"), Value::Null);
+    }
+    f.done();
+}
+
+/// The swap that takes the owner to the object cap made the object; a later `set` adds none.
+#[test]
+fn a_set_after_the_swap_that_filled_the_object_cap_is_admitted() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::capped(leg, level, Some(1), None);
+        r.put("t/o:run", &[]);
+        let ops = [swap_new(), json!({"op": "set", "name": "q", "value": "w"})];
+        f.out(&at, r.run("t/o:run", &ops), "");
+        f.eq(&at, "stored value", r.stored("t/o", "value"), json!("v2"));
+        f.eq(&at, "stored q", r.stored("t/o", "q"), json!("w"));
+    }
+    f.done();
+}
+
+/// An object the swap created inherits like any stored one once the member is removed.
+#[test]
+fn a_remove_after_the_swap_that_created_the_object_falls_through_to_the_holder() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        let at = format!("{leg:?}");
+        let r = Rig::new(leg, level);
+        r.seed("t/g", json!({"value": "v1"}));
+        r.put("t/g/m:run", &[inherited()]);
+        let ops = [swap_new(), get(), json!({"op": "remove", "name": "value"}), get(), get_own()];
+        f.out(&at, r.run("t/g/m:run", &ops), "get=v2;get=v1;at=v1;");
+        f.eq(&at, "stored", r.stored("t/g/m", "value"), Value::Null);
+    }
+    f.done();
+}
+
+/// The call changes who may read the holder's value by writing the member its `prop:` matcher names: `get` and
+/// both forms of `get-at` answer alike, in either direction.
+#[test]
+fn a_matcher_member_written_on_the_holder_decides_every_later_read() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&BOTH) {
+        for (from, to) in [("alice", "bob"), ("bob", "alice")] {
+            for (by_self, first_get) in [(true, true), (true, false), (false, true), (false, false)] {
+                let at = format!("{leg:?}/{level}/{from}->{to}/self={by_self}/first_get={first_get}");
+                let r = Rig::new(leg, level);
+                let decl = json!({"name": "value", "inherit": true,
+                    "acl": {"read": ["prop:reader"], "write": ["owner"]}});
+                holder_world(&r, by_self, decl.clone());
+                r.seed("t/h", json!({"value": "v1", "reader": from}));
+                r.put("t/h:declares", &[decl]);
+                let shown = |who: &str| if who == "alice" { "v1" } else { "<none>" };
+                let mut ops = Vec::new();
+                let mut want = String::new();
+                if first_get {
+                    ops.push(get());
+                    want.push_str(&format!("get={};", shown(from)));
+                }
+                let write = json!({"op": "set-at", "path": "t/h", "name": "reader", "value": to});
+                ops.extend([write, get(), get_own(), get_at("t/h")]);
+                let now = shown(to);
+                want.push_str(&format!("get={now};at={now};at={now};"));
+                f.out(&at, r.run("t/h/c:run", &ops), &want);
+                f.eq(&at, "stored reader", r.stored("t/h", "reader"), json!(to));
+            }
+        }
+    }
+    f.done();
+}
+
+/// A later commit of the bound object does not put back what this frame buffered before its swap: the composed
+/// child's newer swap stays.
+#[test]
+fn a_composed_childs_swap_after_the_roots_is_what_stays_stored() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        for (label, earlier) in [("set", set("x")), ("remove", json!({"op": "remove", "name": "value"}))] {
+            let at = format!("{leg:?}/after {label}");
+            let r = bound_world(leg, level);
+            r.put_with("t/o:run", &[], json!({"allowed_calls": ["t/o:kid"], "action_calls": ["t/o:kid"]}));
+            r.put("t/o:kid", &[]);
+            let kid = serde_json::to_string(&json!([cas_own("v3", "v2")])).unwrap();
+            let ops = [earlier, cas_own("v2", "v1"), json!({"op": "compose", "route": "t/o:kid", "input": kid})];
+            f.out(&at, r.run("t/o:run", &ops), "");
+            f.eq(&at, "stored", r.stored("t/o", "value"), json!("v3"));
+        }
+    }
+    f.done();
+}
+
+/// A holder the call creates is owned by the caller, so an `owner` matcher reads it before it is committed.
+#[test]
+fn a_holder_the_call_created_is_read_as_the_callers_own() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&BOTH) {
+        let at = format!("{leg:?}/{level}");
+        let r = Rig::new(leg, level);
+        nearer_world(&r);
+        let decl = json!({"name": "value", "inherit": true, "acl": {"read": ["owner"], "write": ["owner"]}});
+        for route in ["t/g/m/c:run", "t/g/m/d:declares", "t/g/m:declares"] {
+            r.put(route, std::slice::from_ref(&decl));
+        }
+        let ops = [set_at("t/g/m", "v2"), get(), get_own(), get_at("t/g/m/d"), get_at("t/g/m")];
+        f.out(&at, r.run("t/g/m/c:run", &ops), "get=v2;at=v2;at=v2;at=v2;");
+        f.eq(&at, "stored owner", r.stored("t/g/m", "$owner"), json!("alice"));
+    }
+    f.done();
+}
+
+/// An HTTP frame holds its writes until it answers, at either level; its reads see them all the same, a subject
+/// stored by `set-subject-at` included.
+#[test]
+fn a_holder_write_is_read_back_in_an_http_frame_and_after_set_subject_at() {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&BOTH) {
+        let subject = json!({"op": "set-subject-at", "path": "t/h", "name": "value"});
+        for (label, write, new) in [("set-at", set_at("t/h", "v2"), "v2"), ("set-subject-at", subject, "alice")] {
+            for (http, first_get) in [(true, true), (true, false), (false, true), (false, false)] {
+                let at = format!("{leg:?}/{level}/{label}/http={http}/first_get={first_get}");
+                let r = Rig::new(leg, level);
+                holder_world(&r, true, inherited());
+                if http {
+                    r.put_with("t/h/c:run", &[inherited()], json!({"http": {}}));
+                }
+                let mut ops = Vec::new();
+                let mut want = String::new();
+                if http {
+                    ops.push(json!({"op": "set-status", "value": 201}));
+                }
+                if first_get {
+                    ops.push(get());
+                    want.push_str("get=v1;");
+                }
+                ops.extend([write.clone(), get(), get_own(), get_at("t/h/d")]);
+                want.push_str(&format!("get={new};at={new};at={new};"));
+                let out = if http {
+                    let input = serde_json::to_vec(&ops).unwrap();
+                    let entry = crate::http_verb::frame_tests::entry("POST");
+                    r.exec.invoke_http("t/h/c:run", None, &who("alice"), input, entry).map(|o| {
+                        // Only an HTTP frame may set the status, so this shows which frame ran.
+                        f.eq(&at, "status", o.status, 201);
+                        String::from_utf8_lossy(&o.body).into_owned()
+                    })
+                } else {
+                    r.run("t/h/c:run", &ops)
+                };
+                f.out(&at, out, &want);
+                f.eq(&at, "stored holder", r.stored("t/h", "value"), json!(new));
+            }
+        }
     }
     f.done();
 }
