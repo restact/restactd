@@ -1359,6 +1359,20 @@ impl BridgeServer {
         if let Some(refused) = admin_tools::if_match_refusal(tool, arguments.as_ref()) {
             return Ok(refused);
         }
+        // A seal call is refused before the arguments are parsed, so a parse error cannot repeat a
+        // secret from a malformed input.
+        let route = arguments.as_ref().and_then(|args| args.get("route")).and_then(serde_json::Value::as_str);
+        let mut fetched = None;
+        if let Some(route) = route.filter(|r| r.contains(":seal")) {
+            let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+                Ok(catalog) => catalog,
+                Err(result) => return Ok(result),
+            };
+            if let Some(refused) = catalog.seal_refusal(host_idx, route) {
+                return Ok(refused);
+            }
+            fetched = Some(catalog);
+        }
         let raw_arguments = arguments.clone();
         let args = tools::parse_call_verb_args(arguments, tool)?;
         let expected = if tool == tools::CALL_ACTION_TOOL_NAME { VerbKind::Action } else { VerbKind::Function };
@@ -1366,9 +1380,12 @@ impl BridgeServer {
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
-            Ok(catalog) => catalog,
-            Err(result) => return Ok(result),
+        let catalog = match fetched {
+            Some(catalog) => catalog,
+            None => match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
+                Ok(catalog) => catalog,
+                Err(result) => return Ok(result),
+            },
         };
         let found = catalog.resolve_route_kind(host_idx, &args.route);
         let http = catalog.http_verb(host_idx, &args.route);
@@ -1598,6 +1615,9 @@ impl BridgeServer {
         } else {
             (entry.route.clone(), arguments)
         };
+        if let Some(refused) = catalog.seal_refusal(entry.host, &route) {
+            return Ok(refused);
+        }
 
         let input = if entry.wrapped_input {
             // ADR-0137 D8: the body is `arguments.input`; nothing else may ride along.

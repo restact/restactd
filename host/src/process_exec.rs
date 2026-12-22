@@ -2135,26 +2135,15 @@ impl Executor for ProcessExecutor {
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
     // registry + store above) — delegate to `inner` rather than a worker.
-    fn secret_mount_put(
+    fn secret_seal(
         &self,
         object_path: &str,
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
-    ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(object_path, principal, value, other, pre)
-    }
-    fn secret_mount_put_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        value: zeroize::Zeroizing<Vec<u8>>,
-        other: crate::store::Attrs,
-        pre: &crate::Preconditions,
+        if_version: Option<&str>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put_origin(object_path, principal, value, other, pre, origin)
+    ) -> Result<crate::wasm_exec::Sealed, InvokeError> {
+        self.inner.secret_seal(object_path, principal, value, if_version, origin)
     }
     fn secret_mount_delete(
         &self,

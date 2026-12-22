@@ -949,7 +949,7 @@ S((info[4][0], port), H).serve_forever()
     put_obj "$ah" "ws/$n/budget/state" '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]},"totals":"{\"periodStart\":\"0\",\"nextLedgerSeq\":\"1\"}"}'
     # Both connectors use alice's one secret: a secret another owner cannot read would refuse the call before the scope gate is reached.
     if [ "$n" = 1 ]; then
-      curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/act/ws/1/secrets/key"
+      curl -gs -o /dev/null -H "$ah" -X POST -H "$JA" -d '{"value":"sk-test-0123456789-abcdef"}' "$B/act/ws/1/secrets/key:seal"
       curl -gs -o /dev/null -H "$ah" -X PUT -H "$JA" -d '{"connectors":"[\"ws/1/connectors/llm\",\"ws/2/connectors/llm\"]"}' "$B/act/ws/1/secrets/key"
     fi
     req -H "$ah" -X PUT -H "$JA" -d "{\"\$policy\":{\"read\":[\"public\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]},\"kind\":\"llm\",\"provider\":\"anthropic-messages/v1\",\"destination\":\"{\\\"host\\\":\\\"localhost\\\",\\\"port\\\":\\\"$port\\\",\\\"tls\\\":\\\"required\\\"}\",\"secretRefs\":\"[\\\"ws/1/secrets/key\\\"]\",\"models\":\"{\\\"default\\\":\\\"m\\\",\\\"allowed\\\":[\\\"m\\\"]}\",\"budget\":\"ws/$n/budget\"}" "$B/act/ws/$n/connectors/llm"
@@ -1170,6 +1170,83 @@ PY
   nbody "[$p] ... and is hidden from discovery" "\"$run\"" "$B/.well-known/restact"
 }
 
+# ---- the server's seal verb under composition -------------------------------------------------------
+# No composed frame may execute it, whatever the declaration or the authority it runs with (ADR-0087).
+# seal_cell <label> <name> <declared call> <extra deploy query> <composer input>
+seal_cell() {
+  dep js "$AH" "seal$2$1:act" action "$COMPOSER" "&calls=$3$4"
+  act "$AH" "seal$2$1:act" "$5"; want_forbidden "[$1] a composed seal ($2)"
+}
+seal_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] composed seal cells need $JS_RUNNER"; return; fi
+  local sec="$RUN_DIR/seal-$p.json" leaf="sm/1/secrets/key:seal" input before
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' "$@" || return 1
+  dep js "$AH" "sealok$p:act" action 'function invoke(i){ return "leaf-ran"; }'
+  dep js "$AH" "sealctl$p:act" action "$COMPOSER" "&calls=sealok$p:act"
+  act "$AH" "sealctl$p:act" "sealok$p:act x"; want_status "[$p] control: a composed call runs" 200
+  seal_req "$AH" "sm/1/secrets/key" '{"value":"sk-test-0123456789-abcdef"}'; want_status "[$p] control: the reference is sealed" 200
+  before="$(cat "$sec")"
+  input="$leaf {\"value\":\"sk-composed-0123456789\"}"
+  seal_cell "$p" exact "$leaf" "" "$input"
+  seal_cell "$p" star '*:seal' "" "$input"
+  seal_cell "$p" owner "$leaf" '&runs_as=owner' "$input"
+  seal_cell "$p" starowner '*:seal' '&runs_as=owner' "$input"
+  [ "$(cat "$sec")" = "$before" ] && ok "[$p] no composed seal reached the secrets backend" || bad "[$p] a composed seal changed the secrets backend"
+}
+
+# ---- the server's seal verb over HTTP ----------------------------------------------------------------
+# seal_req <auth-header> <object path> <JSON body> [curl args...]
+seal_req() { local ah="$1" path="$2" input="$3"; shift 3; req -H "$ah" "$@" -X POST -H "$JA" -d "$input" "$B/act/$path:seal"; }
+sealed_version() { printf '%s' "$BODY" | sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p'; }
+want_412() {
+  case "$ST:$BODY" in 412:*'"restact_code":"precondition-failed"'*) ok "$1 -> 412 precondition-failed" ;; *) bad "$1: wanted 412 precondition-failed, got $ST $BODY" ;; esac
+}
+# in_files <needle> <file or dir...>: the fixed string occurs, raw or base64 (how a backend or store may hold bytes).
+in_files() { local needle="$1"; shift; grep -rqF -e "$needle" -e "$(printf '%s' "$needle" | openssl base64 -A)" "$@" 2>/dev/null; }
+secret_seal_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  local sec="$RUN_DIR/seal-http-$p.json" obj="sm/1/secrets/s" v1 v2 v3 before i k="sk-test-canary-$p"
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  start_ws RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' RESTACT_LOG=trace RESTACT_ACCESS_LOG=1 "$@" || return 1
+  seal_req "$AH" "$obj" "{\"value\":\"$k-1\"}"; want_status "[$p] seal creates" 200; v1="$(sealed_version)"
+  seal_req "$AH" "$obj" "{\"value\":\"$k-2\"}"; want_status "[$p] seal rotates" 200; v2="$(sealed_version)"
+  [ -n "$v1" ] && [ -n "$v2" ] && [ "$v1" != "$v2" ] && ok "[$p] each seal answers a new version ($v1, $v2)" || bad "[$p] versions: '$v1' then '$v2'"
+  before="$(cat "$sec")"
+  seal_req "$AH" "$obj" "{\"value\":\"$k-3\",\"ifVersion\":\"$v1\"}"; want_412 "[$p] a stale ifVersion"
+  seal_req "$AH" "$obj" "{\"value\":\"$k-3\",\"ifVersion\":\"0\"}"; want_412 "[$p] ifVersion 0 on a set value"
+  [ "$(cat "$sec")" = "$before" ] && ok "[$p] a mismatch forwards nothing" || bad "[$p] a mismatched seal changed the backend"
+  seal_req "$AH" "$obj" "{\"value\":\"$k-4\",\"ifVersion\":\"$v2\"}"; want_status "[$p] a matching ifVersion" 200; v3="$(sealed_version)"
+  seal_req "$AH" "sm/1/secrets/zero" "{\"value\":\"$k-5\",\"ifVersion\":\"0\"}"; want_status "[$p] ifVersion 0 on an absent path" 200
+
+  before="$(cat "$sec")"
+  i="{\"value\":\"$k-6\"}"
+  seal_req "$AH" "$obj" "$i" -H 'Idempotency-Key: seal-1'; want_400 "[$p] seal with Idempotency-Key"
+  seal_req "$AH" "$obj" "$i" -H 'Prefer: respond-async'; want_400 "[$p] seal asking for an asynchronous answer"
+  seal_req "$AH" "$obj" "$i" -H 'If-Match: *'; want_400 "[$p] seal with If-Match"
+  seal_req "$AH" "$obj" "$i" -H 'If-None-Match: *'; want_400 "[$p] seal with If-None-Match"
+  req -H "$AH" -X POST -H "$JA" -d "$i" "$B/act/$obj:seal?ifVersion=$v3"; want_400 "[$p] seal with a query parameter"
+  req -H "$AH" -X PUT -H "$JA" -d "{\"value\":\"$k-7\"}" "$B/act/$obj"; want_400 "[$p] PUT of value"
+  case "$BODY" in *':seal'*) ok "[$p] ...the refusal names the seal verb" ;; *) bad "[$p] the PUT refusal does not name :seal: $BODY" ;; esac
+  req -H "$AH" -X PUT -H "$JA" -d '{"value":null}' "$B/act/$obj"; want_400 "[$p] PUT of a null value"
+  [ "$(cat "$sec")" = "$before" ] && ok "[$p] no refused request reached the backend" || bad "[$p] a refused request changed the backend"
+  req -H "$AH" -X PUT -H "$JA" -d '{"label":"x"}' "$B/act/$obj"; want_2xx "[$p] control: a metadata PUT on the mount"
+  seal_req "$AH" "$obj" "{\"value\":\"$k-8\",\"ifVersion\":\"$v3\"}"; want_status "[$p] refused requests and a metadata PUT leave the version" 200
+  get_lacks "[$p] GET shows no value" "$AH" "$obj" "$k"
+
+  # The controls show the search can find a canary where the value would leak; an empty log or store fails them.
+  curl -gs -o /dev/null -H "$AH" "$B/act/sm/1/log-control-$p"
+  put_obj "$AH" "sm/1/plain/control" "{\"note\":\"data-control-$p\"}"
+  in_files "log-control-$p" "$LOG" && ok "[$p] control: the search finds a request in the log" || bad "[$p] control: the log does not show a request, so it proves nothing"
+  in_files "data-control-$p" "$DATA" && ok "[$p] control: the search finds a stored value in the data directory" || bad "[$p] control: the data directory search found nothing"
+  in_files "$k-8" "$sec" && ok "[$p] control: the search finds the sealed value in the backend file" || bad "[$p] control: the backend file does not hold the sealed value"
+  for i in 1 2 3 4 5 6 7 8; do
+    in_files "$k-$i" "$LOG" && bad "[$p] canary $i is in the host log" || ok "[$p] canary $i is not in the host log"
+    in_files "$k-$i" "$DATA" && bad "[$p] canary $i is in the data directory" || ok "[$p] canary $i is not in the data directory"
+  done
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
@@ -1223,6 +1300,14 @@ start_ws RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process && ws_f
 # The connector cells run in-process only: the llm capability is refused under process isolation (ADR-0095 D7).
 say "Write scope, typed connector refused before anything is sent"
 ws_connector_cells inproc
+
+say "The seal verb over HTTP"
+secret_seal_cells inproc
+secret_seal_cells isolation RESTACT_ISOLATION=process
+
+say "Composed seal is refused"
+seal_cells inproc
+seal_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process

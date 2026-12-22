@@ -151,21 +151,13 @@ async fn switching_between_json_and_blob_on_an_existing_object_is_a_replace() {
     }
 }
 
-/// A secrets-mount slot (`/act/ws/<t>/secrets/<name>`): a value-carrying and a
-/// metadata-only create are `201`, the rewrite is `204`.
+/// A secrets-mount slot (`/act/ws/<t>/secrets/<name>`): a metadata-only create is `201`, the rewrite is `204`.
 #[tokio::test]
 async fn a_secrets_mount_put_answers_201_on_create_and_204_on_replace() {
     for b in backends() {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
-        let with_value = format!("/act/ws/{t}/secrets/key");
-        let (s, body) = put(&st, "alice", &with_value, "application/json", r#"{"value":"s3cret"}"#, &[]).await;
-        assert_eq!(s, StatusCode::CREATED, "[{n}] first slot PUT creates: {body}");
-        assert!(!body.contains("s3cret"), "[{n}] the value is never echoed");
-        let (s, body) = put(&st, "alice", &with_value, "application/json", r#"{"value":"rotated"}"#, &[]).await;
-        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] rotating the slot replaces: {body}");
-
         let meta = format!("/act/ws/{t}/secrets/meta-only");
         let (s, body) = put(&st, "alice", &meta, "application/json", "{}", &[]).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] a metadata-only slot create: {body}");

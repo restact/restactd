@@ -11,12 +11,12 @@ use std::time::Duration;
 use restact::testing::{json_reply, mock_router, problem_reply, CapturedRequest, MockHost};
 use serde_json::{json, Value};
 
-struct Bridge {
+pub(crate) struct Bridge {
     child: Child,
     stdin: std::process::ChildStdin,
     rx: Receiver<Value>,
     next: u64,
-    instructions: String,
+    pub(crate) instructions: String,
 }
 
 impl Drop for Bridge {
@@ -27,12 +27,17 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    fn start(url: &str) -> Bridge {
+    pub(crate) fn start(url: &str) -> Bridge {
+        Bridge::start_env("RESTACT_MCP_HOST_URL", url)
+    }
+
+    /// A bridge whose target comes from one variable (`RESTACT_MCP_HOST_URL` or `_HOSTS`).
+    pub(crate) fn start_env(var: &str, value: &str) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
             .arg("mcp")
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("RESTACT_MCP_HOST_URL", url)
+            .env(var, value)
             .env("RESTACT_MCP_FOREIGN_ACTIONS", "allow")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -75,11 +80,11 @@ impl Bridge {
         }
     }
 
-    fn call(&mut self, tool: &str, args: Value) -> Value {
+    pub(crate) fn call(&mut self, tool: &str, args: Value) -> Value {
         self.rpc("tools/call", json!({"name": tool, "arguments": args}))
     }
 
-    fn tools(&mut self) -> Vec<Value> {
+    pub(crate) fn tools(&mut self) -> Vec<Value> {
         self.rpc("tools/list", json!({}))["result"]["tools"].as_array().cloned().unwrap_or_default()
     }
 }
@@ -132,7 +137,7 @@ fn invocations(h: &MockHost) -> Vec<CapturedRequest> {
         .collect()
 }
 
-fn said(r: &Value) -> String {
+pub(crate) fn said(r: &Value) -> String {
     let err = r["error"]["message"].as_str().unwrap_or("");
     let texts: Vec<&str> = r["result"]["content"]
         .as_array()
@@ -141,7 +146,7 @@ fn said(r: &Value) -> String {
     format!("{err} {}", texts.join(" "))
 }
 
-fn refused(r: &Value) -> bool {
+pub(crate) fn refused(r: &Value) -> bool {
     r.get("error").is_some() || r["result"]["isError"] == json!(true)
 }
 
@@ -268,4 +273,16 @@ async fn get_operation_takes_the_operation_name() {
         assert!(refused(&r), "{args} must be refused: {r}");
     }
     assert_eq!(invocations(&h).len(), before, "nothing was sent: {:?}", invocations(&h));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_call_arguments_may_be_omitted_but_not_null() {
+    let h = host(demo_verbs()).await;
+    let mut b = Bridge::start(&h.url);
+    let r = b.rpc("tools/call", json!({"name": "host_features", "arguments": null}));
+    assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+    assert!(r["error"]["data"]["detail"].as_str().is_some_and(|d| d.contains("`arguments`")), "{r}");
+
+    let r = b.rpc("tools/call", json!({"name": "host_features"}));
+    assert!(!refused(&r), "{r}");
 }

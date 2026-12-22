@@ -382,7 +382,7 @@ fn live(dir: &Path, args: &Args, out: Option<(PathBuf, PathBuf)>, timeout: Durat
     let addr = live_target(&bind)?;
     // A 3xx or 4xx/5xx is an answer to map, not an error; no redirect is followed and no proxy
     // variable is read (ureq 3 reads them unless told not to).
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::ureq_tls::agent_config()
         .timeout_global(Some(timeout))
         .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
         .max_redirects(0)

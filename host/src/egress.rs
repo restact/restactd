@@ -1728,7 +1728,7 @@ pub(crate) fn resolve_secret_refs<'a>(
     let mut values: std::collections::BTreeMap<&str, SecretValue> = std::collections::BTreeMap::new();
     for reference in secret_refs {
         // The backend key is the reference's own concrete path (ADR-0087 R7) —
-        // the same derivation `secret_mount_put` writes under.
+        // the same derivation `secret_seal` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
                 let value = SecretValue::new(bytes);
@@ -2776,7 +2776,7 @@ pub(crate) fn send(
     })?;
     let timeout = std::time::Duration::from_millis(prepared.limits.timeout_ms.max(1));
     let agent: ureq::Agent = ureq::Agent::with_parts(
-        ureq::Agent::config_builder()
+        crate::ureq_tls::agent_config()
             // D5.4: never follow a redirect. A `3xx` breaks out as the response and
             // is turned into a refusal below.
             .max_redirects(0)
@@ -3183,6 +3183,7 @@ mod tests {
     use super::*;
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
+    use crate::tests::test_support::TlsListener;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5347,19 +5348,40 @@ mod tests {
     /// run never appears as a single literal in this file's source, while
     /// the RUNTIME string is unchanged, so real detection elsewhere is
     /// unaffected.
-    fn forbidden_tls_needles() -> [String; 4] {
+    fn forbidden_tls_needles() -> [String; 6] {
         [
             format!("tls{}", "_config"),
             format!("danger{}", "ous()"),
             format!("Server{}", "CertVerifier"),
             format!("danger_acc{}", "ept_invalid"),
+            format!("disable{}", "_verification"),
+            format!("root{}", "_certs"),
         ]
+    }
+
+    /// The code of `ureq_tls.rs`, comment and blank lines aside: the one place TLS is configured, because ureq
+    /// takes the crypto provider no other way. Built by `format!` so this file does not match a needle.
+    fn provider_helper() -> String {
+        [
+            "use std::sync::Arc;",
+            "pub(crate) fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {",
+            "#[allow(deprecated)]",
+            "let provider = Arc::new(rustls::crypto::ring::default_provider());",
+            "let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();",
+            &format!("ureq::Agent::config_builder().tls{}(tls)", "_config"),
+            "}",
+        ]
+        .join("\n")
+    }
+
+    /// `text` without blank lines and `//` comment lines, each line trimmed.
+    fn code_lines(text: &str) -> String {
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")).collect::<Vec<_>>().join("\n")
     }
 
     /// Scan every `.rs` file under `root` for the TLS-verification-override
     /// needles this host must never contain (D5.3: "no option disables
-    /// verification"). Every line of every scanned file — NO per-line
-    /// exemption of any kind.
+    /// verification"). Every line of every scanned file; `ureq_tls.rs` instead passes only as [`provider_helper`].
     ///
     /// Round 1 had a `break` here that stopped scanning the whole file at
     /// the FIRST line naming the test — fixed to `continue` in round 2 (I1),
@@ -5377,11 +5399,18 @@ mod tests {
     /// changes nothing else — every test stays green.
     fn scan_source_for_disallowed_tls_overrides(root: &std::path::Path) -> Vec<String> {
         let needles = forbidden_tls_needles();
+        let provider_file = root.join("ureq_tls.rs");
         let mut offenders = Vec::new();
         for path in rs_files_under(root) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
+            if path == provider_file {
+                if code_lines(&text) != provider_helper() {
+                    offenders.push(format!("{}: differs from the pinned provider helper", path.display()));
+                }
+                continue;
+            }
             for (n, line) in text.lines().enumerate() {
                 for needle in &needles {
                     if line.contains(needle.as_str()) {
@@ -5449,6 +5478,32 @@ mod tests {
                 "a needle planted on a file's LAST line must still be reported: {offenders:?}"
             );
         }
+        fn the_provider_helper_passes_only_as_written_and_only_in_its_own_file() {
+            let real =
+                std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ureq_tls.rs"))
+                    .expect("read the helper");
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let helper = tmp.path().join("ureq_tls.rs");
+            std::fs::write(&helper, &real).expect("write helper");
+            assert_eq!(scan_source_for_disallowed_tls_overrides(tmp.path()), Vec::<String>::new());
+            let ring = "rustls::crypto::ring::default_provider()";
+            for (what, from, to) in [
+                ("use_sni", ".build();", ".use_sni(false).build();"),
+                ("provider", ".build();", ".provider(Default::default()).build();"),
+                ("client_cert", ".build();", ".client_cert(None).build();"),
+                ("an altered CryptoProvider", ring, "altered(rustls::crypto::ring::default_provider())"),
+            ] {
+                assert!(real.contains(from), "{what}: nothing to edit");
+                std::fs::write(&helper, real.replace(from, to)).expect("write helper");
+                let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+                assert!(offenders.iter().any(|o| o.contains("ureq_tls.rs")), "{what}: {offenders:?}");
+            }
+            std::fs::write(&helper, &real).expect("write helper");
+            std::fs::write(tmp.path().join("other.rs"), &real).expect("write other");
+            let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+            assert!(offenders.iter().any(|o| o.contains("other.rs")), "{offenders:?}");
+            assert!(!offenders.iter().any(|o| o.contains("ureq_tls.rs")), "{offenders:?}");
+        }
         fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
             // R1 (fix round 3): round 2 kept a one-line exemption — any line
             // containing the literal marker "nothing_in_this_host_touches_rustls"
@@ -5481,6 +5536,7 @@ mod tests {
             nothing_in_this_host_touches_rustls_certificate_verification,
             the_rustls_guard_keeps_scanning_past_its_own_self_reference_line,
             a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line,
+            the_provider_helper_passes_only_as_written_and_only_in_its_own_file,
         );
     }
 
@@ -6294,122 +6350,6 @@ mod tests {
     }
 
     // ---- D5.3: TLS, with a listener whose certificate we control -----------
-
-    /// A one-shot TLS origin on loopback, serving a self-signed certificate for
-    /// `cert_name`. The point is the NAME: the host verifies the certificate
-    /// against the connector's DECLARED host, so a certificate for anything else
-    /// must be rejected — the argument part 3 could only make in prose.
-    ///
-    /// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
-    /// (restact#1033, restact#1054).
-    struct TlsListener {
-        server: crate::tests::test_support::LoopbackServer,
-        /// The serving thread's report on the one connection (restact#1045).
-        saw: std::sync::mpsc::Receiver<TlsSaw>,
-    }
-
-    impl std::ops::Deref for TlsListener {
-        type Target = crate::tests::test_support::LoopbackServer;
-        fn deref(&self) -> &Self::Target {
-            &self.server
-        }
-    }
-
-    /// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
-    /// connection never yields a parsed ClientHello, so `sni.is_some()` proves a TLS client
-    /// really began a handshake with this listener.
-    #[derive(Debug, Default)]
-    struct TlsSaw {
-        /// A complete ClientHello was parsed.
-        client_hello: bool,
-        /// Its server_name (SNI), if it carried one.
-        sni: Option<String>,
-        /// The handshake finished and the request was read.
-        completed: bool,
-    }
-
-    impl TlsListener {
-        /// The serving thread's report. Bounded, so a dial that never reaches the listener fails
-        /// the test instead of hanging it: no report in time reads as "saw nothing".
-        fn server_saw(&self) -> TlsSaw {
-            self.saw.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default()
-        }
-
-        fn start(cert_name: &str) -> Self {
-            use std::io::{Read, Write};
-            let cert =
-                rcgen::generate_simple_self_signed(vec![cert_name.to_string()]).expect("self-signed certificate");
-            let der = cert.cert.der().to_vec();
-            let key = cert.signing_key.serialize_der();
-            let cfg = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls::pki_types::CertificateDer::from(der)],
-                    rustls::pki_types::PrivateKeyDer::try_from(key).expect("key"),
-                )
-                .expect("server config");
-            let cfg = Arc::new(cfg);
-            let (tx, saw) = std::sync::mpsc::channel();
-            // Bound where the call will go: `tls_call` dials `localhost` and the production
-            // resolver pins its FIRST address, which may be `::1`.
-            let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
-                let Some(mut sock) = incoming.next() else {
-                    return;
-                };
-                // Parse the ClientHello first, so the SNI is recorded even if the client then
-                // abandons the handshake over the certificate.
-                let mut acceptor = rustls::server::Acceptor::default();
-                sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
-                let accepted = loop {
-                    match acceptor.read_tls(&mut sock) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(TlsSaw::default());
-                            return;
-                        }
-                        Ok(_) => {}
-                    }
-                    match acceptor.accept() {
-                        Ok(Some(accepted)) => break accepted,
-                        Ok(None) => {}
-                        Err(_) => {
-                            let _ = tx.send(TlsSaw::default());
-                            return;
-                        }
-                    }
-                };
-                let mut saw = TlsSaw {
-                    client_hello: true,
-                    sni: accepted.client_hello().server_name().map(str::to_string),
-                    completed: false,
-                };
-                let Ok(mut conn) = accepted.into_connection(cfg) else {
-                    let _ = tx.send(saw);
-                    return;
-                };
-                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
-                let mut buf = [0u8; 8192];
-                // A handshake failure ends here, which is the point of the
-                // wrong-name case: nothing is ever served.
-                if tls.read(&mut buf).is_err() {
-                    let _ = tx.send(saw);
-                    return;
-                }
-                saw.completed = true;
-                let _ = tx.send(saw);
-                let body = r#"{"tls":"ok"}"#;
-                let _ = tls.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = tls.flush();
-            });
-            Self { server, saw }
-        }
-    }
 
     /// A host + connector pointed at a TLS origin on loopback. `allow_loopback`
     /// is FALSE here on purpose: the D5.5 downgrade is what makes a destination
