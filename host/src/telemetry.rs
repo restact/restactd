@@ -342,6 +342,9 @@ pub(crate) fn redact_secrets_url_in(text: &str, raw_url: &str) -> String {
 }
 
 use tracing::{Event, Subscriber};
+#[cfg(feature = "otel")]
+use tracing_subscriber::filter::FilterExt as _;
+use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::layer::SubscriberExt;
@@ -843,6 +846,14 @@ where
     tracing_subscriber::fmt::layer().event_format(StderrFormat { json }).with_writer(std::io::stderr)
 }
 
+/// The MCP SDK prints every message it carries, a tool answer included, at `trace`, and an answer may hold a
+/// failed verb's text. Those lines are dropped whatever `RESTACT_LOG` says (ADR-0214).
+pub(crate) fn no_mcp_payloads() -> FilterFn {
+    FilterFn::new(|meta: &tracing::Metadata<'_>| {
+        !(*meta.level() == tracing::Level::TRACE && meta.target().starts_with("rmcp"))
+    })
+}
+
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
 /// then `try_init()`. Split out of [`init`] so [`init_with`]'s claim-ordering
 /// and race-serialization logic can be unit-tested against a fake `install`
@@ -866,6 +877,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         let _ = otel_export_admitted;
         tracing_subscriber::registry()
             .with(filter)
+            .with(no_mcp_payloads())
             .with(layer)
             .try_init()
             .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))?;
@@ -905,8 +917,10 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         // widen it either. With every layer per-layer-filtered, `trace_layer`
         // and `log_layer` see spans/events on `export_filter()`'s OWN fixed
         // INFO ceiling, wholly independent of whatever `RESTACT_LOG` says.
+        let stderr_filter =
+            filter.and(no_mcp_payloads().with_max_level_hint(tracing_subscriber::filter::LevelFilter::TRACE));
         let dispatch = tracing::Dispatch::new(
-            tracing_subscriber::registry().with(layer.with_filter(filter)).with(trace_layer).with(log_layer),
+            tracing_subscriber::registry().with(layer.with_filter(stderr_filter)).with(trace_layer).with(log_layer),
         );
         if let Err(e) = tracing::dispatcher::set_global_default(dispatch.clone()) {
             if let Some(exporting) = exporting {
