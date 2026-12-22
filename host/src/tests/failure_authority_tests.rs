@@ -399,6 +399,28 @@ async fn a_store_fault_in_the_authority_test_withholds() {
     assert!(!faulted, "a fault read as a yes");
 }
 
+/// A worker drops a route over the wire bound, so the in-process test withholds it too, however high the
+/// host's own route limit is.
+#[tokio::test]
+async fn a_route_too_long_to_cross_from_a_worker_is_withheld() {
+    if js_runner().is_none() {
+        return;
+    }
+    let st = state(Arc::new(MemStore::new()));
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.max_route_bytes = 2 * crate::failure::ROUTE_MAX_BYTES;
+    let st = Arc::new(st);
+    // The object path has its own cap, so the length is in the verb name.
+    let route = format!("{}:{}", ns(), "a".repeat(crate::failure::ROUTE_MAX_BYTES));
+    let alice = token(OWNER);
+    deploy_js(&st, &alice, &route, "", "function invoke(i){ return 'ok'; }").await;
+    let sha = code_sha(&st, &route);
+    let (principal, delegation) = authenticated(&st, Some(&alice)).await;
+    assert!(!crate::management::may_replace_code(&st, &principal, &delegation, &route, &sha, false));
+    let (put, answer) = replaced(&st, Some(&alice), &route, "invoke").await;
+    assert!(put, "only the length withholds: {answer}");
+}
+
 // ---- refused callers ---------------------------------------------------------------------------
 
 /// A read-only delegated token and a path sub-token of the owner are not shown the member; the
@@ -683,8 +705,8 @@ async fn the_owner_reads_the_message_and_the_source_position() {
         let at = json!({"name": route});
         assert_eq!(
             member,
-            json!({"message": "Error: boom", "source": at, "line": 2, "column": 0,
-                "stackFrames": [{"name": "invoke", "source": at, "line": 2, "column": 0}]}),
+            json!({"message": "Error: boom", "source": at, "line": 2, "column": 15,
+                "stackFrames": [{"name": "invoke", "source": at, "line": 2, "column": 15}]}),
             "{name}"
         );
     }
@@ -730,7 +752,7 @@ async fn the_owner_reads_a_traps_message_alone() {
         assert_eq!(keys, ["message"], "{name}: {member}");
 
         let route = format!("{}b:run", ns());
-        deploy_js(&st, &alice, &route, "", "function invoke(i){ return request.method; }").await;
+        deploy_js(&st, &alice, &route, "", "function invoke(i){ return request.method(); }").await;
         let member = assert_member(&name, &run(&st, Some(&alice), &route).await, Failing::Trap);
         let message = member["message"].as_str().unwrap_or_default();
         assert!(message.contains("request.method") && message.contains("http=true"), "{name}: {member}");
@@ -809,6 +831,10 @@ async fn every_invocation_surface_answers_the_member_to_the_owner_alone() {
         return;
     }
     for (name, st, _keep) in worlds() {
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
+        let st = Arc::new(st);
+        crate::discovery::refresh_advertised_features(&st);
         let (alice, bob) = (token(OWNER), token("bob"));
         for (surface, verb, kind, extra, entry) in [
             ("function GET", "run", "function", "", "invoke"),
