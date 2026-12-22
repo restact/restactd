@@ -20,6 +20,7 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::{Policy, Subject};
 use crate::secrets::{SecretMeta, SecretsBackend};
+use crate::shared_state::IdemOutcome;
 use crate::store::{Attrs, MemStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
@@ -449,7 +450,11 @@ async fn if_version_race() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_requests_store_nothing() {
-    let r = rig();
+    let r = rig_with(Opts::default(), |e| {
+        let ran = Arc::new(|_: &mut crate::wasm_exec::NativeCtx| Ok(Vec::new()));
+        e.register_native_verb("k:poke", NativeVerbSpec::new(VerbKind::Action, public_policy("alice")), ran);
+    });
+    let claim = |route: &str, key: &str| r.st.shared.idem_claim(&format!("alice\0{route}\0{key}"));
     let ops = || Req::new("GET", "/operations").by("alice");
     let before = (send(&r, ops()).await.text, r.store.list_objects().expect("list"));
     let asynchronous = seal_value(SLOT).header("prefer", "respond-async");
@@ -462,9 +467,15 @@ async fn refused_requests_store_nothing() {
     let both = seal_value(SLOT).header("idempotency-key", "\"k2\"").header("prefer", "respond-async, wait=1");
     refused(&r, both, StatusCode::BAD_REQUEST, "invalid-input", "both").await;
     assert_eq!((send(&r, ops()).await.text, r.store.list_objects().expect("list")), before);
-    // A claimed key would now answer for itself: the same key on another slot with another body is not replayed.
-    let res = send(&r, put_req(OTHER, json!({"label": "x"})).header("idempotency-key", "\"k1\"")).await;
-    assert!(res.status.is_success(), "{}", res.text);
+    // Control: an ordinary keyed action leaves a record under this same key shape.
+    let res =
+        send(&r, Req::new("POST", "/act/k:poke").by("alice").header("idempotency-key", "\"k1\"").json("{}")).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert!(matches!(claim("k:poke", "\"k1\""), IdemOutcome::Replay(_)), "control: the keyed action left a record");
+    // A probe claim succeeds only where the refused seal left nothing.
+    for key in ["\"k1\"", "\"k2\""] {
+        assert!(matches!(claim(&format!("{SLOT}:seal"), key), IdemOutcome::Claimed), "a record for {key}");
+    }
     sealed(&r, seal_value(SLOT), "1", "control").await;
 }
 
@@ -599,6 +610,46 @@ async fn put_value_is_refused() {
 
 async fn send_refused_put(r: &Rig, q: Req, what: &str) -> R {
     refused(r, q, StatusCode::BAD_REQUEST, "invalid-input", what).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn put_of_a_null_version_alone_is_refused() {
+    let r = rig();
+    for existing in [false, true] {
+        if existing {
+            sealed(&r, seal_value(SLOT), "1", "create").await;
+        }
+        let q = put_req(SLOT, json!({"version": null}));
+        let res = refused(&r, q, StatusCode::BAD_REQUEST, "invalid-input", &format!("existing={existing}")).await;
+        assert!(res.detail().contains("'version'"), "{}", res.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_keeps_every_other_member_of_the_reference() {
+    let r = rig();
+    sealed(&r, seal_value(SLOT), "1", "create").await;
+    let members = json!({
+        "label": "billing",
+        "verifiers": {"kind": "hmac", "ids": [1, 2]},
+        "$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]},
+    });
+    let res = send(&r, put_req(SLOT, members)).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text);
+    let mut before = attrs(&r, SLOT);
+    for name in ["label", "verifiers", "$policy"] {
+        assert!(before.contains_key(name), "control: {name} is stored: {before:?}");
+    }
+    sealed(&r, seal_value(SLOT), "2", "rotate").await;
+    let mut after = attrs(&r, SLOT);
+    let versions = (before.remove("version"), after.remove("version"));
+    assert_eq!(versions, (Some("1".into()), Some("2".into())));
+    // The host restamps these on every write.
+    for name in ["$update_time", "$provenance"] {
+        before.remove(name);
+        after.remove(name);
+    }
+    assert_eq!(after, before);
 }
 
 // ---- 14: backend and store failures --------------------------------------------------------------
