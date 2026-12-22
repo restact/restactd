@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [93, 187, 188]
+amends: [93, 187, 188, 190]
 summary: >-
   The MCP facet's fixed list is six tools: call_function and call_action replace invoke_verb with no alias,
   get_operation reads an operation by name, and every tool but call_action is read-only. A wrong-kind call is 405
@@ -13,7 +13,7 @@ summary: >-
 `name` = `operations/<id>`, merged into the draft as restact/restact#347. · **Date:** 2026-12-21 ·
 **Amends:** ADR-0093 (D4: the fixed list is six tools, not four), ADR-0188 (D3: the read-only refusal is made by
 `call_action`, after the wrong-kind answer), ADR-0187 (the facet reads the write scope on `call_function` and
-`call_action`) · **Feature token:** none; `mcp-facet` and `mcp-delegated-tokens` are unchanged · **Driven by:**
+`call_action`), ADR-0190 (D8: the bridge's `invoke_verb` is `call_function` and `call_action`) · **Feature token:** none; `mcp-facet` and `mcp-delegated-tokens` are unchanged · **Driven by:**
 restactd#2232, restactd#2233 · No `wit/`, x-restact schema or registry change.
 
 ## Context
@@ -57,8 +57,7 @@ travels as a tool argument. The guard is keyed on the configured mount and the v
 entries, and either call tool refuses a resolved `<path>:seal` on the mount with a `403` `forbidden` tool error,
 before the wrong-kind answer and before the verb runs. It covers the mount's own depth only
 (`ws/{ws}/secrets/{name}:seal`). Without a mount, for a path below a mount object and for `seal` elsewhere, the call is
-an ordinary invocation.
-HTTP discovery is unchanged.
+an ordinary invocation. HTTP discovery is unchanged.
 
 **D7. Write scope and read-only grants.** `Restact-Write-Scope` is read on `call_function` and `call_action`; on any
 other tool, `get_operation` included, it is a `400` `invalid-input` tool error. Under a read-only grant,

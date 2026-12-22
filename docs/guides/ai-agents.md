@@ -56,7 +56,7 @@ curl -sS -X POST "$BASE/mcp" \
 
 | Tool | What it does |
 |---|---|
-| `list_verbs` | Lists the same verbs as the caller's discovery document, including each route and its descriptor. A `seal` verb on the [secrets mount](../configuration.md) is left out. |
+| `list_verbs` | Lists the same verbs as the caller's discovery document, including each route and its descriptor. A `seal` verb on the [secrets mount](../configuration.md#mediated-egress) is left out. |
 | `call_function` | Calls a function by its concrete route with an optional `input` object, as `GET` would. |
 | `call_action` | Calls an action the same way, as `POST` would. An action can change data. |
 | `get_operation` | Reads an [asynchronous operation](../http-api.md#async-operations) you started, by its `name`, exactly `operations/<id>` with no leading `/`. |
