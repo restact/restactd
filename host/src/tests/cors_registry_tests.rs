@@ -33,8 +33,9 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("content-disposition", Some("verb-http-handler")),
     ("restact-webhook-replay", Some("webhook-verification")),
 ];
-/// The reference host's own field, exposed beside the registry's.
-const EXTRA_RESPONSE: &[&str] = &["restact-warning"];
+/// Exposed on every host beyond the registry's binding: the host's own field, and `Content-Disposition`, which it
+/// sends on script-capable blobs and verb output whatever it advertises.
+const EXTRA_RESPONSE: &[&str] = &["restact-warning", "content-disposition"];
 const TOKENS: &[&str] = &[
     "invocation-write-scope",
     "event-subscriptions",
@@ -114,6 +115,13 @@ async fn a_token_row_is_listed_only_while_its_token_is_advertised() {
         let rest: Vec<&str> = TOKENS.iter().copied().filter(|t| t != absent).collect();
         assert_lists(&features(&rest)).await;
     }
+}
+
+#[tokio::test]
+async fn content_disposition_is_exposed_without_the_http_handlers_token() {
+    let (_, simple) = answers(ORIGIN, &features(&[])).await;
+    let exposed = list(&simple, header::ACCESS_CONTROL_EXPOSE_HEADERS);
+    assert!(exposed.contains("content-disposition"), "{exposed:?}");
 }
 
 #[tokio::test]

@@ -198,15 +198,16 @@ header() { printf '%s\n' "$1" | awk -F: -v h="$2" '$1==h {sub(/^[^:]*: */, ""); 
 status() { printf '%s\n' "$1" | head -1 | awk '{print $2}'; }
 
 # expose_lists_registry <desc> <head>: Expose-Headers names every registry response row bound by the features the host
-# advertises (registries/cors-header-fields.md), `Allow` included.
+# advertises (registries/cors-header-fields.md), `Allow` included, and `Content-Disposition`, listed on every host.
 expose_lists_registry() {
   local d="$1" head="$2" ex feats want f row
   ex="$(header "$head" access-control-expose-headers | tr 'A-Z' 'a-z' | tr -d ' ')"
-  feats="$(curl -gs -m 5 "$B/.well-known/restact")"
-  want="etag location retry-after link allow www-authenticate"
+  # Without the feature list the bound rows would be skipped and the cell would pass.
+  feats="$(curl -gsf -m 5 "$B/.well-known/restact")" && case "$feats" in *'"features"'*) ;; *) false ;; esac ||
+    { bad "$d — no discovery document, so the bound rows cannot be checked"; return; }
+  want="etag location retry-after link allow www-authenticate content-disposition"
   for row in restact-write-scope:invocation-write-scope restact-read-set:targeted-invalidation \
-    restact-read-set-coarse:targeted-invalidation content-disposition:verb-http-handler \
-    restact-webhook-replay:webhook-verification; do
+    restact-read-set-coarse:targeted-invalidation restact-webhook-replay:webhook-verification; do
     case "$feats" in *"\"${row#*:}\""*) want="$want ${row%:*}" ;; esac
   done
   for f in $want; do

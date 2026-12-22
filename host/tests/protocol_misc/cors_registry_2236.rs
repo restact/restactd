@@ -110,6 +110,7 @@ fn expected(h: &HostProc) -> BTreeSet<String> {
         .map(|(f, _)| (*f).to_string())
         .collect();
     want.insert("restact-warning".into());
+    want.insert("content-disposition".into());
     want
 }
 
@@ -322,4 +323,14 @@ fn a_refused_preflight_takes_a_slot_and_cannot_starve_a_permitted_one() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_guard_refused(&preflight_as(&h, &["evil.example"], "/act"), 403, "after the share frees");
+}
+
+#[test]
+fn a_downloaded_blob_exposes_content_disposition_with_http_handlers_off() {
+    let h = HostProc::start(&[("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN), ("RESTACT_VERB_HTTP_HANDLERS", "off")]);
+    let put = ask(&h, "PUT", "/act/cors2236/drawing", &[("Content-Type", "image/svg+xml")], "<svg/>");
+    assert_eq!(put.status, 201, "{:?}", put.headers);
+    let got = ask(&h, "GET", "/act/cors2236/drawing", &[("Origin", ORIGIN)], "");
+    assert_eq!(got.headers.get("content-disposition").map(String::as_str), Some("attachment"), "{:?}", got.headers);
+    assert!(got.list("access-control-expose-headers").contains("content-disposition"), "{:?}", got.headers);
 }

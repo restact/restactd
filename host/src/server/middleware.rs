@@ -157,7 +157,8 @@ enum CorsList {
 
 /// The REST:ACT CORS Header Fields registry (restact/restact, `registries/cors-header-fields.md`), the one source
 /// of both lists (ADR-0213): (field, list, the feature token the row binds under; `None` binds every host).
-/// `restact-warning` is this host's own field, which the registry lets a server add.
+/// `restact-warning` is this host's own field, which the registry lets a server add. `content-disposition` binds every
+/// host, not its registry token: script-capable blobs and verb output carry it without that feature.
 const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("authorization", CorsList::Allow, None),
     ("content-type", CorsList::Allow, None),
@@ -176,7 +177,7 @@ const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     (crate::write_scope::FIELD, CorsList::Expose, Some("invocation-write-scope")),
     ("restact-read-set", CorsList::Expose, Some("targeted-invalidation")),
     ("restact-read-set-coarse", CorsList::Expose, Some("targeted-invalidation")),
-    ("content-disposition", CorsList::Expose, Some(crate::http_verb::TOKEN_HANDLERS)),
+    ("content-disposition", CorsList::Expose, None),
     ("restact-webhook-replay", CorsList::Expose, Some(crate::http_verb::TOKEN_WEBHOOK)),
     ("restact-warning", CorsList::Expose, None),
 ];
