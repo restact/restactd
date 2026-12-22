@@ -982,7 +982,7 @@ switch as tokens `verb-relative-location` and `request-api-root`.
   query and fragment, as form 1 is. A first segment
   holding `:` is refused (begin it with `./`). The 2048-byte bound is on the verb's value, not its resolution.
 - **The isolation parent re-runs the check (D13):** the worker reports the verb's text (`WireHttp.location`)
-  and the entry carries the target (`WireHttpEntry.target`); the parent resolves it and serves its own result.
+  and the entry carries the target (`WireHttpEntry.target`) with its query masked (ADR-0207); the parent resolves it and serves its own result.
 - **Synthetic frames resolve against their route.** A route entry's root uses the request target; a composed
   call, hook, accessor root or facet call uses `/act/` plus the percent-encoded route, with no query.
 - **`api-root` is the server's value in every frame** (`/act` here, ADR-0163); a script verb without `http=true` traps on it (D6).
