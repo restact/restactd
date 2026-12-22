@@ -2182,7 +2182,9 @@ pub trait Store: Send + Sync {
     /// writes must become visible to the parent (review OPS-1). `ProcessExecutor`
     /// calls this the moment it reaps a worker — before it republishes the worker's
     /// events or returns the worker's response, so nothing a client can observe
-    /// ever precedes the invalidation.
+    /// ever precedes the invalidation. The anchor delete's walk also calls it, for
+    /// the writes of a worker still running: under the anchor's lock at commit, with
+    /// none at a verb's call-time check (ADR-0209).
     ///
     /// Default: a no-op. `MemStore` shares nothing across processes and the
     /// PostgreSQL backend re-reads the database on every call, so only `FsStore`

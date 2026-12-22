@@ -225,7 +225,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **A compromised worker** can forge a read set or an `onDelete`. It already holds full store access, so this grants
   nothing new. The parent decodes fail-closed.
 - **Commit-time refusal of a buffered `delete()`** reports an error for an invocation whose code returned success. Its foreign `set-at` writes at the `conditional` level stay committed, as today.
-- **Creation race below a deleted anchor** (restactd#2262) applies to the verb delete as to the data plane.
+- **Creation race below a deleted anchor** (restactd#2262) is closed for the verb delete as for the data plane: it
+  takes the anchor's exclusive lock, which a newly governing write holds (ADR-0209).
 
 ## References
 

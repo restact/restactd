@@ -128,6 +128,22 @@ pub trait Coordinator: Send + Sync {
     /// held → cluster-wide mutual exclusion), released after `body` returns.
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError>;
 
+    /// [`with_locks`](Self::with_locks) on `exclusive`, also holding each key of `shared` against
+    /// exclusive holders only. A key in both lists is exclusive. Both lists are one acquisition in
+    /// `with_locks`' order, so a caller never takes a lock while holding one (ADR-0209).
+    ///
+    /// The default holds every key exclusively, which is always correct. The single-process
+    /// coordinators keep it: a stream of shared `flock`s can starve a waiting exclusive one.
+    fn with_locks_shared(
+        &self,
+        exclusive: &[&str],
+        shared: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        let all: Vec<&str> = exclusive.iter().chain(shared).copied().collect();
+        self.with_locks(&all, body)
+    }
+
     /// Atomically claim the right to fire schedule `rec` (whose `last_fired_unix` the
     /// caller has already advanced to "now"), given its previously-seen
     /// `prev_fired`. `Some(previous)` means THIS node won, `previous` being the stored
@@ -823,6 +839,74 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         f()
+    }
+
+    /// Whether `second`, asking for one key shared or exclusive, waits while `first` holds it shared
+    /// or exclusive.
+    fn waits(
+        first: &Arc<dyn Coordinator>,
+        first_shared: bool,
+        second: &Arc<dyn Coordinator>,
+        second_shared: bool,
+    ) -> bool {
+        fn take(c: &dyn Coordinator, shared: bool, body: &mut dyn FnMut()) {
+            let (mine, theirs): (&[&str], &[&str]) = if shared { (&[], &["objs/s"]) } else { (&["objs/s"], &[]) };
+            c.with_locks_shared(mine, theirs, &mut || {
+                body();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let (c, h, r) = (first.clone(), held.clone(), release.clone());
+        let a = std::thread::spawn(move || {
+            take(c.as_ref(), first_shared, &mut || {
+                h.store(true, Ordering::SeqCst);
+                assert!(within(10_000, || r.load(Ordering::SeqCst)), "never released");
+            });
+        });
+        assert!(within(10_000, || held.load(Ordering::SeqCst)), "the first never got the lock");
+        let (c, e) = (second.clone(), entered.clone());
+        let b = std::thread::spawn(move || take(c.as_ref(), second_shared, &mut || e.store(true, Ordering::SeqCst)));
+        let waited = !within(400, || entered.load(Ordering::SeqCst));
+        release.store(true, Ordering::SeqCst);
+        assert!(within(10_000, || entered.load(Ordering::SeqCst)), "the second never got the lock");
+        a.join().unwrap();
+        b.join().unwrap();
+        waited
+    }
+
+    #[test]
+    fn a_shared_lock_and_an_exclusive_one_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let flock = || -> Arc<dyn Coordinator> {
+            Arc::new(FileLockCoordinator::open_server(dir.path(), store.clone()).unwrap())
+        };
+        let one: Arc<dyn Coordinator> = Arc::new(coord());
+        for (name, a, b) in [("in-process", one.clone(), one), ("flock", flock(), flock())] {
+            assert!(waits(&a, true, &b, false), "{name}: an exclusive holder waits for a shared one");
+            assert!(waits(&a, false, &b, true), "{name}: a shared holder waits for an exclusive one");
+        }
+    }
+
+    #[test]
+    fn a_key_asked_both_ways_is_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let all: [Arc<dyn Coordinator>; 2] =
+            [Arc::new(coord()), Arc::new(FileLockCoordinator::open_server(dir.path(), store).unwrap())];
+        for c in all {
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            std::thread::spawn(move || {
+                c.with_locks_shared(&["objs/s"], &["objs/s"], &mut || Ok(())).unwrap();
+                d.store(true, Ordering::SeqCst);
+            });
+            assert!(within(10_000, || done.load(Ordering::SeqCst)), "a key in both lists self-deadlocked");
+        }
     }
 
     #[test]

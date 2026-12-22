@@ -181,9 +181,9 @@ impl Fx {
         );
     }
 
-    /// Delete marked anchor `path` although it still governs a stored object, as a creation that raced the
-    /// delete's walk leaves it (ADR-0199): the walk's query sees nothing below. Otherwise the delete is
-    /// refused `409`, so this is the only way a stored descendant keeps its history past its anchor.
+    /// Delete marked anchor `path` although it still governs a stored object, a state no write through this
+    /// host leaves (ADR-0209): the walk's query sees nothing below. Otherwise the delete is refused `409`,
+    /// so this is the only way a stored descendant keeps its history past its anchor.
     async fn delete_past_the_walk(&self, raced: &FaultStore, who: &str, path: &str) {
         raced.empty_queries(true);
         let r = self.call("DELETE", &format!("/act/{path}"), who, None, b"").await;

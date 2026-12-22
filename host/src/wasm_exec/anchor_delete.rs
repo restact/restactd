@@ -86,8 +86,9 @@ impl ExecCtx {
     }
 
     /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk
-    /// reaches its bound. Called under the anchor's write lock, after every other refusal a caller
-    /// can cause and before anything is published or removed.
+    /// reaches its bound. The commit calls it under the anchor's write lock, after every other refusal
+    /// a caller can cause and before anything is published or removed; a verb's call-time check calls
+    /// it with no lock.
     ///
     /// `departing` holds the paths the same commit deletes with the anchor (an atomic invocation's write set, or
     /// the frame's earlier deletes judged at a call): they are gone when the anchor goes, so they govern nothing.
@@ -187,6 +188,10 @@ impl ExecCtx {
         let mut nearer: HashSet<String> = HashSet::new();
         let mut cursor = None;
         let mut visited = 0usize;
+        // A live isolation worker may have stored objects this process's cached index lacks. At commit
+        // the anchor's lock means each of those writes has finished; a call-time check holds no lock
+        // and the commit repeats it (ADR-0209).
+        self.store.note_foreign_write();
         loop {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err(InvokeError::Timeout);

@@ -325,6 +325,14 @@ For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`)
 
 A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
 
+### A `409 conflict` below a governing anchor
+
+With `RESTACT_POLICY_INHERITANCE` on, a write that creates an object with no `$policy` of its own below a governing anchor, removes an object's `$policy` there, or un-marks a nested anchor, waits its turn against a `DELETE` of that anchor. If the anchor was deleted, un-marked or replaced by a nearer one during the write, the answer is `409` `conflict` with the detail "the policy that governs this object changed while the write was in progress", and nothing is stored by the refused write. A verb can handle the code when the write is made at the call (`set-at` or `set-bytes-at` on another object under the `conditional` level, or `set-at-if`); a refusal at commit fails the invocation, and foreign writes that already landed under the `conditional` level stay. With `RESTACT_GOVERNED_CREATION` on and no anchor left above the object, a creation or a `$policy` removal gets governed creation's refusal instead: `403` on the data plane and from a write made at the call, while a write committed after the verb returns is dropped and the call succeeds (an atomic write set that held a verb's delete answers `409` `conflict` instead).
+
+Two causes of `409` `conflict` involve no anchor: a verb's write to a path it already deleted in the same invocation, and an atomic write set that held a verb's delete and was discarded because the invocation failed, in which case nothing in the set was stored and the object remains.
+
+Before sending the write again, check that the anchor is still there and still marked. A plain `GET` does not show the mark: `GET /act/<anchor>?meta=policy&raw=1` shows `inherit: true` to whoever may set the anchor's `$policy`, and anyone else gets `404` there and should ask that owner. With no marked anchor above the object, the same write stores it with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor changed: refused write of …`).
+
 ### Recovering from `ancestor-claim`
 
 ```json
