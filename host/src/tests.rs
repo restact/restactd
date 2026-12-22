@@ -189,6 +189,8 @@ pub(crate) mod live_floor_tests;
 #[cfg(test)]
 pub(crate) mod live_lag_gap_tests;
 #[cfg(test)]
+pub(crate) mod mcp_failed_credential_tests;
+#[cfg(test)]
 pub(crate) mod mcp_six_tools_tests;
 #[cfg(test)]
 pub(crate) mod multi_node_mem_tests;
@@ -264,6 +266,9 @@ pub(crate) mod transport_guard_tests;
 pub(crate) mod ancestry_guard_tests;
 #[cfg(test)]
 pub(crate) mod anchor_delete_tests;
+// restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
+#[cfg(test)]
+pub(crate) mod anchor_create_race_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]

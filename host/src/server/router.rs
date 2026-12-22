@@ -315,7 +315,7 @@ pub(crate) fn build_router_assembled(
     // is false (the default) — added at the same point as the custom routes
     // above, for the same reason (before DefaultBodyLimit + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
-    router = mcp_facet::mount(router, &state, grants_live);
+    router = mcp_facet::mount(router, &state);
     router
         // ADR-0165 D8: innermost, so the guards below refuse first without touching the budget.
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::body_budget::layer))

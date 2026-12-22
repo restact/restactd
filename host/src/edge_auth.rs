@@ -68,8 +68,8 @@ pub(crate) async fn authenticate_request(
 /// ADR-0100 D4: the ONE facade helper for a call site
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
-/// `/act/schedules*`/`/act/subscriptions*` handlers, the MCP facet's tool calls
-/// (ADR-0188 D8) and every embedder-registered custom route route through this
+/// `/act/schedules*`/`/act/subscriptions*` handlers, the MCP facet's `POST /mcp`
+/// (ADR-0212) and every embedder-registered custom route route through this
 /// instead of calling `authenticate_request` directly. A call site may still
 /// mint its own span by hand and call `authenticate_request` directly
 /// (`handle_act`, `list_objects_handler`, `upload_module`, and the
