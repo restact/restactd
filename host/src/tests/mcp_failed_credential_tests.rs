@@ -401,13 +401,13 @@ async fn each_post_is_authenticated_once_and_on_its_own() {
     let mut answers = Vec::new();
     for (seen, tok) in [Some(good.as_str()), Some("not.a.jwt"), None].into_iter().enumerate() {
         answers.push(send(app.clone(), "POST", tok, &[], act()).await);
-        let auths = layer.spans_named("restact.auth");
-        assert_eq!(auths.len(), seen + 1, "one restact.auth span per POST: {:?}", layer.spans());
+        let auths = layer.spans_named(crate::telemetry::facade::SPAN_AUTH);
+        assert_eq!(auths.len(), seen + 1, "one auth span per POST: {:?}", layer.spans());
         let servers = layer.spans_named("http.server");
         assert_eq!(
             auths[seen].parent,
             servers.last().map(|s| s.id),
-            "restact.auth is a child of its request's http.server: {:?}",
+            "the auth span is a child of its request's http.server: {:?}",
             layer.spans()
         );
     }
