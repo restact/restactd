@@ -114,6 +114,10 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "monty-macros"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # The JS runner pins idna_adapter to 1.0.0 so that it refuses a non-ASCII host; a later version accepts one.
+      # All three update types are listed, so a security update still opens a PR.
+      - dependency-name: "idna_adapter"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
 
   # --- Rust: the example verbs and their SDK-authored siblings --------------
   # Each has its own Cargo.lock outside the workspace; they ride the weekly-tooling PR.
