@@ -274,3 +274,15 @@ async fn get_operation_takes_the_operation_name() {
     }
     assert_eq!(invocations(&h).len(), before, "nothing was sent: {:?}", invocations(&h));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_call_arguments_may_be_omitted_but_not_null() {
+    let h = host(demo_verbs()).await;
+    let mut b = Bridge::start(&h.url);
+    let r = b.rpc("tools/call", json!({"name": "host_features", "arguments": null}));
+    assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+    assert!(r["error"]["data"]["detail"].as_str().is_some_and(|d| d.contains("`arguments`")), "{r}");
+
+    let r = b.rpc("tools/call", json!({"name": "host_features"}));
+    assert!(!refused(&r), "{r}");
+}

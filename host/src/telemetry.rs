@@ -453,7 +453,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 ///
 /// A bare `"info"` default would admit EVERY target at INFO, including third-party
 /// crates' own instrumentation — e.g. `rmcp`
-/// logs `tracing::info!(?peer_info, "Service initialized as server")` on target
+/// logs `tracing::info!(?peer_info, "Service started as server")` on target
 /// `rmcp::service` whenever a Streamable HTTP session is created, which would
 /// break D3's byte-identical output. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
