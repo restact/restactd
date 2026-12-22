@@ -149,7 +149,7 @@ One code belongs to restactd alone. A client should act on its status and not re
 |---|---|---|
 | `route-error` | the status the embedder's route chose | A route an embedding application mounted failed. See [Building applications](../building-applications.md). |
 
-`script-error` is not a host code. It is the code a script runner gives an uncaught exception in a verb, so it is the verb's own and answers `422`.
+`script-error` is the code the server gives an uncaught exception in a script verb, and it answers `422`. A script that raises it by hand is answered `422` `invalid-input`.
 
 ## Related
 
