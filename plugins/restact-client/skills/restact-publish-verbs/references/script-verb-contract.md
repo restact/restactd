@@ -51,7 +51,7 @@ function handle(input) {
 
 Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
-Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
+Any other key (e.g. `statusCode`, or a JS symbol key), a refused status or header, or an undeclared content type is
 `500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
@@ -93,7 +93,8 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
-  `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
+  `invalid-input` answers `invalid-input` naming it, and so does `script-error`, the code of an
+  uncaught exception. Only an error the host raised in this request
   (rethrown as caught) keeps its code and status.
 
 ## Capability globals

@@ -619,6 +619,17 @@ cell!(a_calling_verb_catches_a_callees_trap, |st, tok, be| {
     assert_trap(&post(&st, &tok, &bare, &[]).await, &format!("[{be}] an uncaught callee trap"));
 });
 
+// A `script-error` the callee really ended with is not mistaken for one the caller typed.
+cell!(an_uncaught_callee_script_error_stays_script_error, |st, tok, be| {
+    let kid = deploy(&st, &tok, "function", "", "function invoke(i){ throw new Error('callee-boom'); }", "sek").await;
+    let src = format!("function invoke(i){{ return compose('{kid}', ''); }}");
+    let caller = deploy(&st, &tok, "action", &format!("&calls={kid}"), &src, "sea").await;
+    let o = post(&st, &tok, &caller, &[]).await;
+    assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+    assert!(o.text.contains("script-error") && o.text.contains("callee-boom"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("only the host may raise"), "[{be}] {}", o.text);
+});
+
 cell!(an_http_verb_catches_a_callees_trap, |st, tok, be| {
     let kid = deploy(&st, &tok, "function", "", "function invoke(i){ return request.method(); }", "t17k").await;
     let src = format!("function handle(i){{ try {{ compose('{kid}', ''); }} catch (e) {{ return {{body: 'caught:' + String(e.message)}}; }} return {{body: 'returned'}}; }}");
