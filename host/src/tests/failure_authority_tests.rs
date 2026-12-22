@@ -21,6 +21,7 @@ use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{call, create, token, Resp, SECRET};
 use crate::tests::sec_principal_tests::stock;
+use crate::tests::webhook_verify_tests::{self as webhook, Be, Counting, Opts, Rig, KEY};
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
 
 /// This module's owner. Grant and sub-token mints are rate-limited per subject across the whole test
@@ -143,7 +144,7 @@ fn code_sha(st: &Arc<AppState>, route: &str) -> String {
     r.source_sha256.unwrap_or(r.sha256)
 }
 
-async fn replaced(st: &Arc<AppState>, bearer: Option<&str>, route: &str) -> (bool, String) {
+async fn replaced(st: &Arc<AppState>, bearer: Option<&str>, route: &str, entry: &str) -> (bool, String) {
     let mut b = Request::builder()
         .method("PUT")
         .uri(format!("/act/{}/code", enc(route)))
@@ -152,7 +153,7 @@ async fn replaced(st: &Arc<AppState>, bearer: Option<&str>, route: &str) -> (boo
     if let Some(t) = bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    let req = b.body(Body::from("function invoke(i){ return 'replaced'; }")).unwrap();
+    let req = b.body(Body::from(format!("function {entry}(i){{ return 'replaced'; }}"))).unwrap();
     let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -174,6 +175,8 @@ enum Shape {
     AnchorShut,
     /// A root-scope verb, on a host whose named operator is the verb's owner.
     RootScope,
+    /// A webhook receiver that checks its sender's signature; carol holds `write`.
+    VerifyGated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +213,7 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
             WriteNarrowed,
             AnchorShut,
             RootScope,
+            VerifyGated,
         ] {
             for who in [
                 Who::Owner,
@@ -234,7 +238,7 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                 let native = (shape == Native).then(|| route.clone());
                 let owner = format!("own-{n}");
                 let operator = (shape == RootScope).then(|| owner.clone());
-                let st = bound_state(binding, operator, |exec| {
+                let st = bound_state(binding, operator, shape == VerifyGated, |exec| {
                     if let Some(route) = &native {
                         let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(&owner));
                         spec.policy.write = vec![crate::policy::Subject::Public];
@@ -252,11 +256,15 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     Hook => "&object=allow",
                     _ => "",
                 };
-                if shape != Native {
+                if shape == VerifyGated {
+                    deploy_verify_gated(&st, &owner, &route).await;
+                } else if shape != Native {
                     deploy_js(&st, &alice, &route, extra, "function invoke(i){ return 'first'; }").await;
                 }
                 match shape {
-                    WriteCarol | RunsAsOwner | InvokerGrant | Hook => admit_carol(&st, &owner, &route).await,
+                    WriteCarol | RunsAsOwner | InvokerGrant | Hook | VerifyGated => {
+                        admit_carol(&st, &owner, &route).await
+                    }
                     WritePublic => {
                         set_policy(&st, &alice, &route, json!({"write": ["public"], "execute": ["public"]})).await
                     }
@@ -284,7 +292,8 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
                     crate::management::may_replace_code(&st, &principal, &delegation, &route, sha, lent)
                 };
                 let (now, on_lent, stale) = (test(&sha, false), test(&sha, true), test(&"0".repeat(64), false));
-                let (put, answer) = replaced(&st, bearer.as_deref(), &route).await;
+                let entry = if shape == VerifyGated { "handle" } else { "invoke" };
+                let (put, answer) = replaced(&st, bearer.as_deref(), &route, entry).await;
                 accepted += usize::from(put);
                 refused += usize::from(!put);
                 if now != put {
@@ -303,18 +312,61 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
     assert!(wrong.is_empty(), "{} cells disagree:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// A verify-gated receiver, with a secret bound to the route and its owner.
+async fn deploy_verify_gated(st: &Arc<AppState>, owner: &str, route: &str) {
+    let path = format!("ws/1/secrets/{}", ns());
+    let verifiers = format!(r#"[{{"route":"{route}","owner":"{owner}"}}]"#);
+    put_object(st, &token(owner), &path, json!({"value": KEY, "verifiers": verifiers})).await;
+    let extra = format!("&http=true&request_headers=x-github-event&verify=github&verify_secret={path}&llm=deny");
+    deploy_js(st, &token(owner), route, &extra, "function handle(i){ return {status: 200}; }").await;
+    let info = st.exec.verb_info(route).expect("deployed");
+    assert!(info.http.is_some_and(|h| h.verify.is_some()), "setup: {route} is verify-gated");
+}
+
+/// `verifies` also turns on webhook verification, with the secrets mount and egress it needs.
 fn bound_state(
     binding: ObjectBinding,
     operator: Option<String>,
+    verifies: bool,
     natives: impl FnOnce(&WasmtimeExecutor),
 ) -> Arc<AppState> {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     natives(&exec);
+    let webhooks = verifies.then(|| {
+        let backend = Arc::new(Counting::default());
+        let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(backend);
+        let crate::egress::EgressBoot::On { config: egress, .. } = crate::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) else {
+            panic!("egress did not configure");
+        };
+        exec.set_egress_config(egress.clone());
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        exec.set_secrets_backend(wrapped.clone());
+        (egress, wrapped, cache)
+    });
     let st =
         crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(SECRET.to_vec()), Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
+    if let Some((egress, backend, cache)) = webhooks {
+        st.egress = Some(egress);
+        st.secrets_mount = Some("ws/{ws}/secrets/{name}".to_string());
+        st.secrets_backend = Some(backend);
+        st.webhook_keys = Some(cache);
+        st.http_verbs = crate::http_verb::config_from_values(&crate::http_verb::EnvValues {
+            handlers: Some("1"),
+            webhook: Some("1"),
+            secrets_mount: true,
+            ..Default::default()
+        })
+        .expect("the switches parse");
+    }
     if let Some(sub) = operator {
         st.reset_policy = Some(vec![crate::policy::Subject::Sub(sub)]);
     }
@@ -426,6 +478,41 @@ async fn a_write_grantee_of_an_owner_only_verb_is_refused() {
             assert_refused(&what, &ra, Failing::Js, &rb);
             let owner = run(&st, Some(&alice), &routes[0].1).await;
             assert_script_member(&what, &owner, Failing::Js, &routes[0].0, MARK);
+        }
+    }
+}
+
+/// A verify-gated verb is reached by a signed delivery alone, which runs as anonymous. A credential
+/// sent with it, its owner's included, shows nothing.
+#[tokio::test]
+async fn a_failed_signed_delivery_shows_no_member() {
+    for be in [Be::InProc, Be::Proc] {
+        if be == Be::Proc && crate::tests::delegation_stamp_tests::host_binary().is_none() {
+            continue;
+        }
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let mut routes = Vec::new();
+        for text in [format!("{MARK}-a"), format!("{MARK}-other-text")] {
+            let src = format!("function handle(i){{\n throw new Error(\"{text}\");\n}}");
+            let g = webhook::gated(&rig.st, OWNER, "github", &src, "").await;
+            admit_carol(&rig.st, OWNER, &g.route).await;
+            routes.push(g.route);
+        }
+        for (n, (who, bearer)) in
+            [("no credential", None), ("carol", Some(token("carol"))), ("the owner", Some(token(OWNER)))]
+                .into_iter()
+                .enumerate()
+        {
+            let body = json!({ "n": n });
+            let signed = webhook::github(KEY, body.to_string().as_bytes());
+            let headers: Vec<(&str, &str)> = signed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let mut answers = Vec::new();
+            for route in &routes {
+                let path = format!("/act/{route}");
+                answers.push(stock(&rig.st, "POST", &path, bearer.as_deref(), &headers, Some(body.clone())).await);
+            }
+            let what = format!("{be:?} delivery with {who}");
+            assert_refused(&what, &answers[0], Failing::Js, &answers[1]);
         }
     }
 }
@@ -855,4 +942,162 @@ async fn an_isolating_host_answers_what_the_in_process_host_answers() {
             }
         }
     }
+}
+
+// ---- code replaced since the failure -----------------------------------------------------------
+
+/// Waits for the running verb to raise its flag, so the code it runs is already loaded.
+async fn until_up(st: &Arc<AppState>, who: &str, flag: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while get(st, Some(who), flag).await.json["up"] != "1" {
+        assert!(std::time::Instant::now() < deadline, "the verb never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The owner's call of a verb that waits to be released and then fails, with its code replaced or not
+/// while it waits.
+async fn fail_after_release(st: &Arc<AppState>, replace: bool) -> (String, Resp) {
+    let alice = token(OWNER);
+    let n = ns();
+    let (route, latch, flag) = (format!("{n}:run"), format!("{n}l"), format!("{n}f"));
+    put_object(st, &alice, &n, json!({"k": 1})).await;
+    put_object(st, &alice, &latch, json!({"release": "0"})).await;
+    put_object(st, &alice, &flag, json!({"up": "0"})).await;
+    let src = format!(
+        "function invoke(i){{ obj.setAt(\"{flag}\", \"up\", \"1\"); \
+         for (;;) {{ if (String(obj.getAt(\"{latch}\", \"release\")) === \"1\") break; }} \
+         throw new Error(\"{MARK}\"); }}"
+    );
+    deploy_js(st, &alice, &route, "&object=allow&fuel=100000000000", &src).await;
+    let call = {
+        let (st, alice, route) = (st.clone(), alice.clone(), route.clone());
+        tokio::spawn(async move { run(&st, Some(&alice), &route).await })
+    };
+    until_up(st, &alice, &flag).await;
+    if replace {
+        let (put, answer) = replaced(st, Some(&alice), &route, "invoke").await;
+        assert!(put, "the code was not replaced: {answer}");
+    }
+    put_object(st, &alice, &latch, json!({"release": "1"})).await;
+    (route, call.await.expect("the call"))
+}
+
+/// The text is about code the server no longer holds, and whoever wrote that code may not be the one
+/// who may replace the code held now.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_replaced_while_it_ran_is_not_described() {
+    if js_runner().is_none() {
+        return;
+    }
+    let worlds = worlds();
+    for (name, st, _keep) in &worlds {
+        let (_, r) = fail_after_release(st, true).await;
+        assert_fixed(&format!("{name} replaced during the call"), &r, Failing::Js);
+        assert!(!no_store(&r), "{name}: {:?}", r.headers);
+    }
+    // Control: the same call left alone is described.
+    for (name, st, _keep) in &worlds {
+        let (route, r) = fail_after_release(st, false).await;
+        assert_script_member(&format!("{name} not replaced"), &r, Failing::Js, &route, MARK);
+    }
+}
+
+// ---- what a worker's reply claims --------------------------------------------------------------
+
+/// An isolating host whose worker is the real one until `reply` exists, and then answers that file.
+#[cfg(unix)]
+fn forging_state() -> Option<(Arc<AppState>, tempfile::TempDir)> {
+    use std::os::unix::fs::PermissionsExt;
+    let host = crate::tests::delegation_stamp_tests::host_binary()?;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("worker.sh");
+    let body = format!(
+        "#!/bin/sh\nif [ -f '{reply}' ]; then echo x >> '{hits}'; exec cat '{reply}'; fi\nexec '{host}' \"$@\"\n",
+        reply = dir.path().join("reply.bin").display(),
+        hits = dir.path().join("hits").display(),
+        host = host.display(),
+    );
+    std::fs::write(&script, body).expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let data = dir.path().join("data");
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(&data)).expect("FsStore"));
+    let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(data.to_str().expect("utf8").to_string()))
+        .expect("process executor");
+    pe.set_confinement(None);
+    pe.with_test_compile_child();
+    pe.set_exe(script);
+    let st = crate::tests::http_tests::mk_state(Arc::new(pe), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    let st = Arc::new(st);
+    crate::bootstrap::bootstrap_js_runner(&st, &js_runner()?);
+    Some((st, dir))
+}
+
+/// The answer to `who` calling `called` when the worker says `route` failed, running code `sha`.
+#[cfg(unix)]
+async fn forged(st: &Arc<AppState>, dir: &std::path::Path, who: &str, called: &str, route: &str, sha: &str) -> Resp {
+    let failure = crate::process_exec::WireFailure {
+        kind: "script-error".into(),
+        message: format!("Error: {MARK}"),
+        position: Some((1, Some(1))),
+        frames: vec![(Some("invoke".into()), 1, Some(1))],
+        route: route.into(),
+        code_sha: sha.into(),
+        lent: false,
+        log_text: format!("Error: {MARK}"),
+    };
+    let reply = json!({"ok": false, "status": 422, "code": "script-error", "detail": MARK,
+        "consumed_fuel": 1, "failure": failure});
+    let frame = crate::frames::reply_frame(&serde_json::to_vec(&reply).expect("json"));
+    std::fs::write(dir.join("reply.bin"), frame).expect("reply");
+    let before = std::fs::read(dir.join("hits")).map(|h| h.len()).unwrap_or(0);
+    let r = run(st, Some(who), called).await;
+    let after = std::fs::read(dir.join("hits")).map(|h| h.len()).unwrap_or(0);
+    assert!(after > before, "the forged reply was not the answer's source: {}", r.text);
+    r
+}
+
+/// The worker names the failed verb and its code; the parent believes neither until its own registry
+/// agrees.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workers_claim_of_what_failed_is_checked_by_the_parent() {
+    if js_runner().is_none() {
+        return;
+    }
+    let Some((st, dir)) = forging_state() else { return };
+    let (alice, carol) = (token(OWNER), token("carol"));
+    let n = ns();
+    let (called, other) = (format!("{n}a:run"), format!("{n}z:run"));
+    deploy_js(&st, &alice, &called, "", "function invoke(i){ return 'called'; }").await;
+    deploy_js(&st, &alice, &other, "", "function invoke(i){ return 'other'; }").await;
+    admit_carol(&st, OWNER, &other).await;
+    let (sha, other_sha) = (code_sha(&st, &called), code_sha(&st, &other));
+    assert_ne!(sha, other_sha, "setup: the two verbs hold different code");
+
+    let mut cases = vec![("another verb the caller may replace", &carol, other.clone(), sha.clone())];
+    for (what, route, claimed) in [
+        ("an unknown route", format!("{n}nowhere:run"), sha.clone()),
+        ("no route", String::new(), sha.clone()),
+        ("an upper-case hash", called.clone(), sha.to_uppercase()),
+        ("a short hash", called.clone(), sha[..63].to_string()),
+        ("a long hash", called.clone(), format!("{sha}0")),
+        ("a hash that is not hex", called.clone(), "g".repeat(64)),
+        ("no hash", called.clone(), String::new()),
+        ("another verb's hash", called.clone(), other_sha.clone()),
+    ] {
+        cases.push((what, &alice, route, claimed));
+    }
+    for (what, who, route, claimed) in cases {
+        let r = forged(&st, dir.path(), who, &called, &route, &claimed).await;
+        assert_fixed(what, &r, Failing::Js);
+        assert!(!no_store(&r), "{what}: {:?}", r.headers);
+    }
+    // Control: the same reply with a claim the registry agrees with is shown.
+    let r = forged(&st, dir.path(), &alice, &called, &called, &sha).await;
+    assert_script_member("a true claim", &r, Failing::Js, &called, MARK);
 }
