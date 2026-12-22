@@ -2209,7 +2209,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     // Object collection query (ADR-0029): `filter=key=value` keeps only objects
-    // whose readable property matches, and `read_mask=a,b` projects those values.
+    // whose readable property matches, and `readMask=a,b` projects those values.
     // Gated on the object-query feature. Draft §Object collection listing.
     r.run("OPT/OBJQUERY-01", Optional("object-query"), |c| {
         let h = [("content-type", "application/json")];
@@ -2218,7 +2218,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         stored(&c.send("PUT", "/act/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?)?;
         stored(&c.send("PUT", "/act/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?)?;
-        let got = c.send("GET", "/act?filter=group=g&read_mask=name", &[], None)?;
+        let got = c.send("GET", "/act?filter=group=g&readMask=name", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
         let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
@@ -2232,10 +2232,43 @@ fn checks(r: &mut Runner, disc: &Resp) {
             .find(|o| o["path"] == "confq/1")
             .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
         if one["values"]["name"] != "one" {
-            return Err(format!("read_mask must project confq/1 name=one: {}", got.body));
+            return Err(format!("readMask must project confq/1 name=one: {}", got.body));
         }
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/act?filter=oops", &[], None)?, 400)
+    });
+    // `read_mask` is an alias of `readMask`. Both with one value count once; differing values are refused.
+    r.run("OPT/OBJQUERY-MASK-01", Optional("object-query"), |c| {
+        let h = [("content-type", "application/json")];
+        stored(&c.send("PUT", "/act/confm/1", &h, Some(br#"{"group":"confm","name":"one"}"#))?)?;
+        for query in [
+            "readMask=name",
+            "read_mask=name",
+            "readMask=name&read_mask=name",
+            "readMask=name%2Cgroup&read_mask=name,group",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            let one = v["objects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|o| o["path"] == "confm/1"))
+                .ok_or_else(|| format!("{query}: confm/1 missing from the listing: {}", got.body))?;
+            if one["values"]["name"] != "one" {
+                return Err(format!("{query} must project name=one: {}", got.body));
+            }
+        }
+        for query in [
+            "readMask=name&read_mask=group",
+            "read_mask=name&readMask=group",
+            "readMask=&read_mask=name",
+            "readMask=name&read_mask=",
+        ] {
+            let got = c.send("GET", &format!("/act?filter=group=confm&{query}"), &[], None)?;
+            status(&got, 400).map_err(|e| format!("{query}: {e}"))?;
+            contains(&got.body, "invalid-input")?;
+        }
+        Ok(())
     });
     // An order-by property the caller may not read orders every row as absent, with the order-value
     // text("") (Objects, verb query). The control orders on a readable property, so a probe that never

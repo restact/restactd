@@ -1650,6 +1650,17 @@ mod tests {
         );
     }
 
+    /// `readMask` is the preferred spelling on the listing; `read_mask` is only the server's alias.
+    #[tokio::test]
+    async fn list_objects_sends_the_field_mask_as_read_mask_camel_case() {
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({"objects": []}))).await;
+        let client = HostClient::new(&mock.url, None).unwrap();
+        client.with_bearer(None).list_objects_query(None, None, None, Some("title,kind"), None).await.unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/act?readMask=title%2Ckind");
+    }
+
     #[tokio::test]
     async fn object_writes_deletes_and_whitespace_path_refusal() {
         let mock = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
