@@ -3596,7 +3596,7 @@ impl std::fmt::Display for ObjectIndexFault {
 
 impl std::error::Error for ObjectIndexFault {}
 
-fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
+pub(crate) fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
     io::Error::new(kind, ObjectIndexFault(message))
 }
 

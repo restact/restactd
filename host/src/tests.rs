@@ -541,6 +541,9 @@ impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
         })
     }
 }
+/// The object index log's format (#2357).
+#[cfg(test)]
+pub(crate) mod object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;

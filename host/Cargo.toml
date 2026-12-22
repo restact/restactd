@@ -136,6 +136,8 @@ hmac = "0.13"
 base64 = "0.23"
 # CSPRNG so async-operation ids are unguessable; already in the tree, adds no crate.
 getrandom = "0.4"
+# Line checksums of the object index log; already in the tree, adds no crate.
+crc32fast = "1.5"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # ureq's `rustls` feature would pull aws-lc-rs, so its parts are named and `ureq_tls.rs` passes `ring` (ADR-0133).
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
