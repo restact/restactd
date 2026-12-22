@@ -25,11 +25,10 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # here only with a written justification when a fix is genuinely unavailable.
 ignore = [
     # Informational, not a vulnerability: `chrono` is unmaintained and has no
-    # patched release. Nothing here names it. `rmcp` (host and client; 3.9.0 and
-    # 3.10.0) and `monty` with `monty-types` (the Python runner; 1.4.0 to 1.6.0)
-    # require it unconditionally, so no version or feature choice of ours
-    # removes it. DROP THIS ENTRY once neither `rmcp` nor `monty` depends on
-    # `chrono`; re-check at every `rmcp` and `monty` bump.
+    # patched release. Nothing here names it. `monty` with `monty-types` (the
+    # Python runner; 1.4.0 to 1.6.0) requires it unconditionally, so no version
+    # or feature choice of ours removes it. DROP THIS ENTRY once `monty` no
+    # longer depends on `chrono`; re-check at every `monty` bump.
     "RUSTSEC-2026-0543",
 ]
 

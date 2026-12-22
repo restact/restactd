@@ -2776,7 +2776,7 @@ pub(crate) fn send(
     })?;
     let timeout = std::time::Duration::from_millis(prepared.limits.timeout_ms.max(1));
     let agent: ureq::Agent = ureq::Agent::with_parts(
-        ureq::Agent::config_builder()
+        crate::ureq_tls::agent_config()
             // D5.4: never follow a redirect. A `3xx` breaks out as the response and
             // is turned into a refusal below.
             .max_redirects(0)
@@ -3183,6 +3183,7 @@ mod tests {
     use super::*;
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
+    use crate::tests::test_support::TlsListener;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5347,19 +5348,26 @@ mod tests {
     /// run never appears as a single literal in this file's source, while
     /// the RUNTIME string is unchanged, so real detection elsewhere is
     /// unaffected.
-    fn forbidden_tls_needles() -> [String; 4] {
+    fn forbidden_tls_needles() -> [String; 6] {
         [
             format!("tls{}", "_config"),
             format!("danger{}", "ous()"),
             format!("Server{}", "CertVerifier"),
             format!("danger_acc{}", "ept_invalid"),
+            format!("disable{}", "_verification"),
+            format!("root{}", "_certs"),
         ]
+    }
+
+    /// The one line the scan lets through: `ureq_tls.rs` hands ureq the crypto provider, which it
+    /// takes no other way. Matched on the file and the whole line.
+    fn provider_line(root: &std::path::Path) -> (std::path::PathBuf, String) {
+        (root.join("ureq_tls.rs"), format!("ureq::Agent::config_builder().tls{}(tls)", "_config"))
     }
 
     /// Scan every `.rs` file under `root` for the TLS-verification-override
     /// needles this host must never contain (D5.3: "no option disables
-    /// verification"). Every line of every scanned file — NO per-line
-    /// exemption of any kind.
+    /// verification"). Every line of every scanned file, except [`provider_line`].
     ///
     /// Round 1 had a `break` here that stopped scanning the whole file at
     /// the FIRST line naming the test — fixed to `continue` in round 2 (I1),
@@ -5377,12 +5385,16 @@ mod tests {
     /// changes nothing else — every test stays green.
     fn scan_source_for_disallowed_tls_overrides(root: &std::path::Path) -> Vec<String> {
         let needles = forbidden_tls_needles();
+        let (provider_file, provider_code) = provider_line(root);
         let mut offenders = Vec::new();
         for path in rs_files_under(root) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
             for (n, line) in text.lines().enumerate() {
+                if path == provider_file && line.trim() == provider_code {
+                    continue;
+                }
                 for needle in &needles {
                     if line.contains(needle.as_str()) {
                         offenders.push(format!("{}:{}: {needle}", path.display(), n + 1));
@@ -5449,6 +5461,17 @@ mod tests {
                 "a needle planted on a file's LAST line must still be reported: {offenders:?}"
             );
         }
+        fn the_provider_line_passes_only_in_its_own_file_and_only_whole() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (helper, line) = provider_line(tmp.path());
+            let off = forbidden_tls_needles()[4].clone();
+            std::fs::write(&helper, format!("    {line}\n    {line} // {off}\n")).expect("write helper");
+            std::fs::write(tmp.path().join("other.rs"), format!("{line}\n")).expect("write other");
+            let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+            assert!(offenders.iter().any(|o| o.contains("ureq_tls.rs:2:")), "{offenders:?}");
+            assert!(offenders.iter().any(|o| o.contains("other.rs:1:")), "{offenders:?}");
+            assert!(!offenders.iter().any(|o| o.contains("ureq_tls.rs:1:")), "{offenders:?}");
+        }
         fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
             // R1 (fix round 3): round 2 kept a one-line exemption — any line
             // containing the literal marker "nothing_in_this_host_touches_rustls"
@@ -5481,6 +5504,7 @@ mod tests {
             nothing_in_this_host_touches_rustls_certificate_verification,
             the_rustls_guard_keeps_scanning_past_its_own_self_reference_line,
             a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line,
+            the_provider_line_passes_only_in_its_own_file_and_only_whole,
         );
     }
 
@@ -6294,122 +6318,6 @@ mod tests {
     }
 
     // ---- D5.3: TLS, with a listener whose certificate we control -----------
-
-    /// A one-shot TLS origin on loopback, serving a self-signed certificate for
-    /// `cert_name`. The point is the NAME: the host verifies the certificate
-    /// against the connector's DECLARED host, so a certificate for anything else
-    /// must be rejected — the argument part 3 could only make in prose.
-    ///
-    /// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
-    /// (restact#1033, restact#1054).
-    struct TlsListener {
-        server: crate::tests::test_support::LoopbackServer,
-        /// The serving thread's report on the one connection (restact#1045).
-        saw: std::sync::mpsc::Receiver<TlsSaw>,
-    }
-
-    impl std::ops::Deref for TlsListener {
-        type Target = crate::tests::test_support::LoopbackServer;
-        fn deref(&self) -> &Self::Target {
-            &self.server
-        }
-    }
-
-    /// What the TLS server saw of its one connection. A refused, misrouted, reset or plaintext
-    /// connection never yields a parsed ClientHello, so `sni.is_some()` proves a TLS client
-    /// really began a handshake with this listener.
-    #[derive(Debug, Default)]
-    struct TlsSaw {
-        /// A complete ClientHello was parsed.
-        client_hello: bool,
-        /// Its server_name (SNI), if it carried one.
-        sni: Option<String>,
-        /// The handshake finished and the request was read.
-        completed: bool,
-    }
-
-    impl TlsListener {
-        /// The serving thread's report. Bounded, so a dial that never reaches the listener fails
-        /// the test instead of hanging it: no report in time reads as "saw nothing".
-        fn server_saw(&self) -> TlsSaw {
-            self.saw.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default()
-        }
-
-        fn start(cert_name: &str) -> Self {
-            use std::io::{Read, Write};
-            let cert =
-                rcgen::generate_simple_self_signed(vec![cert_name.to_string()]).expect("self-signed certificate");
-            let der = cert.cert.der().to_vec();
-            let key = cert.signing_key.serialize_der();
-            let cfg = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls::pki_types::CertificateDer::from(der)],
-                    rustls::pki_types::PrivateKeyDer::try_from(key).expect("key"),
-                )
-                .expect("server config");
-            let cfg = Arc::new(cfg);
-            let (tx, saw) = std::sync::mpsc::channel();
-            // Bound where the call will go: `tls_call` dials `localhost` and the production
-            // resolver pins its FIRST address, which may be `::1`.
-            let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
-                let Some(mut sock) = incoming.next() else {
-                    return;
-                };
-                // Parse the ClientHello first, so the SNI is recorded even if the client then
-                // abandons the handshake over the certificate.
-                let mut acceptor = rustls::server::Acceptor::default();
-                sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
-                let accepted = loop {
-                    match acceptor.read_tls(&mut sock) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(TlsSaw::default());
-                            return;
-                        }
-                        Ok(_) => {}
-                    }
-                    match acceptor.accept() {
-                        Ok(Some(accepted)) => break accepted,
-                        Ok(None) => {}
-                        Err(_) => {
-                            let _ = tx.send(TlsSaw::default());
-                            return;
-                        }
-                    }
-                };
-                let mut saw = TlsSaw {
-                    client_hello: true,
-                    sni: accepted.client_hello().server_name().map(str::to_string),
-                    completed: false,
-                };
-                let Ok(mut conn) = accepted.into_connection(cfg) else {
-                    let _ = tx.send(saw);
-                    return;
-                };
-                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
-                let mut buf = [0u8; 8192];
-                // A handshake failure ends here, which is the point of the
-                // wrong-name case: nothing is ever served.
-                if tls.read(&mut buf).is_err() {
-                    let _ = tx.send(saw);
-                    return;
-                }
-                saw.completed = true;
-                let _ = tx.send(saw);
-                let body = r#"{"tls":"ok"}"#;
-                let _ = tls.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-                let _ = tls.flush();
-            });
-            Self { server, saw }
-        }
-    }
 
     /// A host + connector pointed at a TLS origin on loopback. `allow_loopback`
     /// is FALSE here on purpose: the D5.5 downgrade is what makes a destination
