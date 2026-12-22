@@ -309,7 +309,7 @@ predicate-filtered, cursor-paginated query. A native verb reaches it via `ctx.qu
 the foundation of any collection: a timeline, an outbox, a search result, a leaderboard. Uploaded
 verbs reach the same primitive through the `object` capability's `query` (feature
 `verb-object-query`), which returns an ACL-filtered, cursor-paginated page under a host-clamped
-per-call cap. The separate `object-query` token gates only the `GET /act?filter=/read_mask=` listing
+per-call cap. The separate `object-query` token gates only the `GET /act?filter=/readMask=` listing
 refinement.
 
 ```rust
