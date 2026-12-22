@@ -310,7 +310,7 @@ mod no_guest_code {
     /// throws its preallocated uncatchable error, not a `null` a catch clause would take. Each frame holds an array, so the
     /// cap is reached at some depth: swept over caps either side of the one the overflow needs, every call ends as the memory
     /// limit with a fixed text, whichever stop came first, and no catch clause runs. The caps that hit both stops span about
-    /// 3 KiB and move with the preamble's size, so the sweep steps by less than that.
+    /// 3 KiB and move with the globals the runner installs, so the sweep steps by less than that.
     #[test]
     fn an_overflow_with_the_heap_nearly_full_runs_no_catch() {
         let _probe = crate::EngineProbe::enter();
