@@ -463,8 +463,15 @@ pub async fn deploy_impl(
                     None => host_gated,
                 },
             };
-            let result =
-                deploy_success_result(&route, tool_name.as_deref(), body, created, &warnings, &host_warnings, gated);
+            let result = deploy_success_result(
+                (&route, args.kind),
+                tool_name.as_deref(),
+                body,
+                created,
+                &warnings,
+                &host_warnings,
+                gated,
+            );
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -959,7 +966,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 }
 
 fn deploy_success_result(
-    route: &str,
+    (route, kind): (&str, VerbKind),
     tool_name: Option<&str>,
     mut host_body: Value,
     created: bool,
@@ -969,16 +976,19 @@ fn deploy_success_result(
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
-    // invoke_verb recipe (for clients whose tool list was cached at connect time and
-    // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
-    // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
-    // into a one-call self-verification for a caching client.
+    // call_function / call_action recipe (for clients whose tool list was cached at connect
+    // time and will never show the new tool; see DESIGN.md's M8 section). The pointer is
+    // what turns "deployed but uncallable" into a one-call self-verification.
     // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
+    let call_tool = match kind {
+        VerbKind::Function => tools::CALL_FUNCTION_TOOL_NAME,
+        VerbKind::Action => tools::CALL_ACTION_TOOL_NAME,
+    };
     let text = if let (false, None) = (gated, tool_name) {
         // The name tied with another route's, so no tool is listed for this one.
         format!(
             "Deployed '{route}' to the REST:ACT host. No MCP tool is listed for it (its name \
-             is claimed by another route); call it with the invoke_verb tool and route '{route}'."
+             is claimed by another route); call it with the {call_tool} tool and route '{route}'."
         )
     } else if gated {
         format!(
@@ -991,7 +1001,7 @@ fn deploy_success_result(
         format!(
             "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
              '{tool_name}' once tools/list_changed has been picked up — or immediately \
-             via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+             via the {call_tool} tool with route '{route}' (no tools/list round-trip \
              needed; use that if '{tool_name}' does not appear in your tool list)."
         )
     };

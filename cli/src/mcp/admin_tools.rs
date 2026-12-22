@@ -277,9 +277,9 @@ pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool,
         out.push(
             read_tool(
                 GET_OPERATION,
-                "Reads an async operation's status (GET /operations/<id>), e.g. the last segment of the `name` (`operations/<id>`) in a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
-                props(&[("id", string("The operation id."))]),
-                &["id"],
+                "Reads an async operation's status (GET /operations/<id>), named by the `name` (`operations/<id>`) in a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                props(&[("name", string("The operation name, exactly `operations/<id>`."))]),
+                &["name"],
                 multi_host,
                 host_names,
             ),

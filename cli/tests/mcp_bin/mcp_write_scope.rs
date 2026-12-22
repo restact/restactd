@@ -350,7 +350,7 @@ fn family_calls() -> Vec<(&'static str, &'static str, Value)> {
         ("a subscription create", "create_subscription", json!({"topic": "t", "target": "demo:act"})),
         ("a registration list", "list_registrations", json!({})),
         ("a registration delete", "delete_registration", json!({"id": "r1", "kind": "schedule"})),
-        ("an operation poll", "get_operation", json!({"id": "op1"})),
+        ("an operation poll", "get_operation", json!({"name": "operations/op1"})),
     ]
 }
 
@@ -580,7 +580,7 @@ fn an_operation_poll_carries_no_header_and_succeeds_under_the_scope() {
     let _g = serial();
     let stub = Stub::start(FEATURES, plain_verbs());
     let mut s = Session::start(&env_with(&stub, &[("RESTACT_MCP_FOREIGN_ACTIONS", "allow"), (VAR, ONE)]));
-    let r = s.call("get_operation", json!({"id": "op1"}));
+    let r = s.call("get_operation", json!({"name": "operations/op1"}));
     let calls = stub.calls();
     assert!(!refused(&r), "{}", said(&r));
     assert_eq!(calls.len(), 1, "{calls:?}");

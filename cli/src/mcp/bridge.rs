@@ -494,13 +494,13 @@ impl BridgeServer {
             return self.call_builtin_data_tool_impl(name, params.arguments, bearer).await.map(Into::into);
         }
 
-        // M8: the static generic invoker — reserved name, dispatched before the
+        // M8: the static generic invokers — reserved names, dispatched before the
         // catalog like every other built-in. No refresh/notify afterward: invoking a
-        // verb never changes the route set (the refresh `call_invoke_verb_impl` may do
+        // verb never changes the route set (the refresh `call_verb_tool_impl` may do
         // INTERNALLY is kind resolution for its own call, not a catalog change to
         // announce).
-        if name == tools::INVOKE_VERB_TOOL_NAME {
-            return self.call_invoke_verb_impl(params.arguments, bearer).await.map(Into::into);
+        if name == tools::CALL_FUNCTION_TOOL_NAME || name == tools::CALL_ACTION_TOOL_NAME {
+            return self.call_verb_tool_impl(name, params.arguments, bearer).await.map(Into::into);
         }
 
         match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
@@ -578,7 +578,7 @@ impl BridgeServer {
     ///
     /// `docs` says which OpenAPI documents the catalog needs: `ListAll` (`tools/list`) retries
     /// an unresolved shared document and fetches the caller's own; `Callee` (a dynamic call)
-    /// fetches only the caller's own; `None` (`invoke_verb`, which shapes its result without
+    /// fetches only the caller's own; `None` (`call_function`/`call_action`, which shape a result without
     /// any schema) fetches neither.
     async fn refresh_catalog_for(
         &self,
@@ -1326,13 +1326,13 @@ impl BridgeServer {
         crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options, report).await
     }
 
-    /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
+    /// Dispatch for the M8 static generic invokers (`call_function`, `call_action`), called by
     /// `call_tool` BEFORE it ever consults the discovered-verb catalog — same reserved-
     /// name posture as every other built-in (see `tools::RESERVED_NAMES`). Ungated by
-    /// BOTH `allow_deploy` and `allow_data_writes`: this tool grants nothing the
+    /// BOTH `allow_deploy` and `allow_data_writes`: these grant nothing the
     /// dynamic verb tools don't already grant (invocation under the caller's own
     /// forwarded authority; the host's execute policy still decides every call), so
-    /// gating it on either write knob would break the one client this tool exists for
+    /// gating them on either write knob would break the one client they exist for
     /// — an MCP client whose cached `tools/list` predates a `deploy_verb` and will
     /// never show the new dynamic tool (see DESIGN.md's M8 section).
     ///
@@ -1345,18 +1345,23 @@ impl BridgeServer {
     /// an `OPTIONS` 404 is reported as not deployed; any other answer (a host that does not
     /// offer `OPTIONS`, or no usable `Allow`) is a neutral refusal. Never a blind HTTP call
     /// with a guessed method.
-    async fn call_invoke_verb_impl(
+    ///
+    /// `tool` fixes the kind the call may reach: a route of the other kind is refused, naming
+    /// the other tool, before the foreign-action decision and before anything reaches the verb.
+    async fn call_verb_tool_impl(
         &self,
+        tool: &str,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
         let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
-        if let Some(refused) = admin_tools::if_match_refusal(tools::INVOKE_VERB_TOOL_NAME, arguments.as_ref()) {
+        if let Some(refused) = admin_tools::if_match_refusal(tool, arguments.as_ref()) {
             return Ok(refused);
         }
         let raw_arguments = arguments.clone();
-        let args = tools::parse_invoke_verb_args(arguments)?;
+        let args = tools::parse_call_verb_args(arguments, tool)?;
+        let expected = if tool == tools::CALL_ACTION_TOOL_NAME { VerbKind::Action } else { VerbKind::Function };
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
         use restact::route::RouteKind;
@@ -1421,6 +1426,18 @@ impl BridgeServer {
                 Err(err) => return tools::host_failure(err),
             },
         };
+
+        if kind != expected {
+            let (noun, other) = match kind {
+                VerbKind::Function => ("a function", tools::CALL_FUNCTION_TOOL_NAME),
+                VerbKind::Action => ("an action", tools::CALL_ACTION_TOOL_NAME),
+            };
+            let why = format!("route '{}' is {noun}: call it with {other}. Nothing was sent to the verb.", args.route);
+            let mut result =
+                CallToolResult::structured_error(serde_json::json!({"title": "wrong verb kind", "detail": why}));
+            result.content = vec![rmcp::model::ContentBlock::text(why)];
+            return Ok(result);
+        }
 
         let input = args.input.map(serde_json::Value::Object);
         // `idempotency_key` rides an action only: a function is a GET and has nothing to
@@ -1520,7 +1537,7 @@ impl BridgeServer {
                     format!(
                         "unknown tool: {name} (not in this caller's tool list; the host lists \
                          only verbs you may read or invoke - check the bearer, re-read the tool list \
-                         in case it changed, or call invoke_verb with the route)"
+                         in case it changed, or call call_function or call_action with the route)"
                     ),
                     None,
                 ),
@@ -1548,7 +1565,7 @@ impl BridgeServer {
     /// has been ruled out) has resolved `entry` from the caller's catalog. Split out from
     /// `call_tool` itself so it's unit-testable without a full `RequestContext`/`Peer`
     /// (unlike the reserved-name dispatch above — see `call_builtin_tool_impl`'s and
-    /// `call_invoke_verb_impl`'s doc comments for the same reasoning): invoking a verb
+    /// `call_verb_tool_impl`'s doc comments for the same reasoning): invoking a verb
     /// never changes the route set, so there's nothing here that needs the `Peer` to
     /// refresh or notify on success, same as those two.
     ///
@@ -1617,7 +1634,7 @@ impl BridgeServer {
         }
         let sent_scope = call.write_scope().map(str::to_owned);
         match call.invoke(&route, entry.kind, input.as_ref()).await {
-            // Shared with `invoke_verb` (M8) and the data-plane reads — the one
+            // Shared with the generic invokers (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
             Ok(invocation) => {
@@ -1686,10 +1703,10 @@ impl ServerHandler for BridgeServer {
              3) invoke domain logic through the discovered verb tools, each a REST:ACT \
              function (GET, side-effect-free) or action (POST) — and whenever a verb \
              is MISSING from your tool list (tool lists are often cached at connect \
-             time), call it anyway with the always-present invoke_verb tool, passing \
-             its route (e.g. \"tasks:addTask\") and optional input: invoke_verb \
-             reaches verbs your cached list has never heard of, and a verb you may \
-             not read or invoke answers with the host's own 401 or 403; \
+             time), call it anyway with the always-present call_function (a function) or \
+             call_action (an action) tool, passing its route (e.g. \"tasks:addTask\") \
+             and optional input: they reach verbs your cached list has never heard of, \
+             and a verb you may not read or invoke answers with the host's own 401 or 403; \
              4) read {} before writing or deploying a verb, for the input/output \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -1701,7 +1718,7 @@ impl ServerHandler for BridgeServer {
                  notifications/tools/list_changed notification arrives, call \
                  tools/list again to see it as a callable tool, then call it; if \
                  your client never surfaces the new tool, skip the re-list and call \
-                 the verb through invoke_verb with its route directly. delete_verb \
+                 the verb through call_function or call_action with its route directly. delete_verb \
                  removes a verb's code and rollback_verb restores an earlier \
                  version, each again followed by tools/list_changed.",
             );
@@ -2956,6 +2973,21 @@ mod tests {
         };
         let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
         assert_png_image(&result);
+    }
+
+    /// The host is unreachable, so an `invalid_params` answer proves nothing was sent.
+    async fn call_function_refuses_an_idempotency_key() {
+        let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
+        let err = server
+            .call_verb_tool_impl(
+                "call_function",
+                invoke_args("demo:shout", Some(("idempotency_key", serde_json::json!("k-1")))),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("idempotency_key"), "{}", err.message);
     }
 
     async fn call_verb_action_route_uses_post() {
@@ -4316,6 +4348,7 @@ mod tests {
         call_verb_returns_a_binary_body_byte_exact().await;
         dynamic_verb_returns_a_binary_body_byte_exact().await;
         call_verb_action_route_uses_post().await;
+        call_function_refuses_an_idempotency_key().await;
         call_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path().await;
         call_verb_refuses_a_route_whose_entries_disagree_on_kind().await;
     }
