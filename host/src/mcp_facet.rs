@@ -122,7 +122,7 @@ fn call_tool_of(kind: VerbKind) -> &'static str {
     }
 }
 
-/// Is this the `seal` the server provides at the secrets mount? The facet neither lists nor calls it,
+/// Is this a `seal` at the secrets mount? The facet neither lists nor calls any verb of that name there,
 /// so a secret never travels as a tool argument. `object_path` may be a route pattern.
 fn is_mount_seal(state: &AppState, object_path: &str, verb: &str) -> bool {
     verb == "seal" && crate::secrets::is_mount_path(state, object_path)

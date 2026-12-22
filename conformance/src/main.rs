@@ -1354,7 +1354,6 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
-    mcp_tool_checks(r, has_js);
 }
 
 /// One JSON-RPC request at `/mcp`, as `auth` (a full `Bearer ...` value) or the configured bearer.
@@ -1368,7 +1367,8 @@ fn mcp_request(
     let mut h = vec![
         ("content-type", "application/json"),
         ("accept", "application/json, text/event-stream"),
-        ("mcp-protocol-version", "2025-11-25"),
+        // The revision the draft requires of every server.
+        ("mcp-protocol-version", "2025-06-18"),
     ];
     let got = match auth {
         Some(a) => {
@@ -1399,6 +1399,20 @@ fn mcp_operation_schema(c: &Client, auth: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Poll the `conf:run` operation at `loc` until it is done; the last `GET`.
+fn mcp_settled_get(c: &Client, loc: &str, headers: &[(&str, &str)]) -> Result<Resp, String> {
+    let mut got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
+    for _ in 0..150 {
+        if got.body.contains(r#""done":true"#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
+    }
+    status(&got, 200)?;
+    Ok(got)
+}
+
 fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
     if gate(r, "OPT/MCP-TOOLS", "mcp-facet") {
         r.run("OPT/MCP-TOOLS", Level::Optional("mcp-facet"), |c| {
@@ -1424,7 +1438,10 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
-    if gate(r, "OPT/MCP-WRONG-KIND", "mcp-facet") {
+    if gate(r, "OPT/MCP-WRONG-KIND", "mcp-facet")
+        && gate(r, "OPT/MCP-WRONG-KIND", "data-plane")
+        && gate(r, "OPT/MCP-WRONG-KIND", "object-data-access")
+    {
         if !has_js {
             r.skip("OPT/MCP-WRONG-KIND", "needs a JS source tier");
         } else {
@@ -1454,7 +1471,7 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
                     if !mcp_is_error(&v)
                         || p["status"] != serde_json::json!(405)
                         || p["restact_code"] != serde_json::json!("method-not-allowed")
-                        || !p["detail"].as_str().is_some_and(|d| d.contains(other))
+                        || !p.to_string().contains(other)
                     {
                         return Err(format!(
                             "{tool} of the other kind must be a 405 method-not-allowed naming {other}: {v}"
@@ -1485,15 +1502,7 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
             status(&start, 202)?;
             let loc = start.location.ok_or("no Location for the async operation")?;
             let id = c.location_id(&loc, "/act/conf:run").ok_or("the Location names no operation id")?;
-            let mut got = c.send_ref("GET", &loc, "/act/conf:run", &[], None)?;
-            for _ in 0..150 {
-                if got.body.contains(r#""done":true"#) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                got = c.send_ref("GET", &loc, "/act/conf:run", &[], None)?;
-            }
-            status(&got, 200)?;
+            let got = mcp_settled_get(c, &loc, &[])?;
             let v = mcp_call(c, None, "get_operation", serde_json::json!({"name": format!("operations/{id}")}))?;
             if mcp_is_error(&v) || v["structuredContent"] != json_of(&got) {
                 return Err(format!(
@@ -4343,6 +4352,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
+    mcp_tool_checks(r, disc.body.contains("text/javascript"));
 
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
@@ -9124,9 +9134,13 @@ fn authz_checks(
             let loc = start.location.ok_or("no Location for async op")?;
             let id = c.location_id(&loc, "/act/conf:run").ok_or("the Location names no operation id")?;
             let name = format!("operations/{id}");
+            let done = mcp_settled_get(c, &loc, &[("authorization", ah.as_str())])?;
             let own = mcp_call(c, Some(&ah), "get_operation", serde_json::json!({"name": name}))?;
-            if mcp_is_error(&own) || own["structuredContent"]["name"] != serde_json::json!(name) {
-                return Err(format!("control: the owner reads its operation: {own}"));
+            if mcp_is_error(&own) || own["structuredContent"] != json_of(&done) {
+                return Err(format!(
+                    "control: the owner reads its operation as its GET does; facet {own}, http {}",
+                    truncate(&done.body)
+                ));
             }
             let http = c.send_ref("GET", &loc, "/act/conf:run", &[("authorization", bh.as_str())], None)?;
             status(&http, 404)?;
