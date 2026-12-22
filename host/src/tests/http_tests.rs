@@ -6259,6 +6259,45 @@ async fn adr64_manage_gates_cases() {
         // A malformed filter (no `=`) is a client error, not an empty result.
         assert_eq!(get(&st, "/act?filter=oops").await.0, StatusCode::BAD_REQUEST);
     }
+    async fn object_listing_read_mask_spellings_agree() {
+        // `readMask` is preferred and `read_mask` its alias; the same decoded value twice counts once.
+        let st = fresh_state();
+        assert_eq!(send(&st, put_json("/act/q/1", br#"{"a":"1","b":"2","c":"3"}"#)).await.0, StatusCode::CREATED);
+        for query in [
+            "readMask=a,b",
+            "read_mask=a,b",
+            "readMask=a,b&read_mask=a,b",
+            "readMask=a%2Cb&read_mask=a,b",
+            "read_mask=a%2Cb&readMask=a,b",
+        ] {
+            let (s, b) = get(&st, &format!("/act?{query}")).await;
+            assert_eq!(s, StatusCode::OK, "{query}: {b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            assert_eq!(v["objects"][0]["values"], serde_json::json!({"a": "1", "b": "2"}), "{query}: {b}");
+        }
+    }
+    async fn object_listing_read_mask_conflict_is_refused() {
+        let st = fresh_state();
+        assert_eq!(send(&st, put_json("/act/q/1", br#"{"zqleft":"1","zqright":"2"}"#)).await.0, StatusCode::CREATED);
+        // Neither spelling wins, the comparison is on the exact decoded string, and empty is a value.
+        for (one, other) in [
+            ("zqleft", "zqright"),
+            ("zqleft,zqright", "zqright,zqleft"),
+            ("zqleft,zqright", "zqleft,%20zqright"),
+            ("", "zqleft"),
+        ] {
+            for query in [
+                format!("readMask={one}&read_mask={other}"),
+                format!("read_mask={one}&readMask={other}"),
+                format!("readMask={other}&read_mask={one}"),
+                format!("read_mask={other}&readMask={one}"),
+            ] {
+                let (s, b) = get(&st, &format!("/act?{query}")).await;
+                assert_invalid_input(s, &b, &query);
+                assert!(!b.contains("zqleft") && !b.contains("zqright"), "{query} echoes a value: {b}");
+            }
+        }
+    }
     async fn object_listing_paginates() {
         // pageSize caps per-request work; a full page carries a continuation token and
         // resuming after it returns the rest with no further token (review PERF-1).
@@ -6302,6 +6341,8 @@ async fn adr64_manage_gates_cases() {
         adr64_manage_gates_the_anchors_own_policy_rewrite,
         adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone,
         object_query_filter_and_read_mask,
+        object_listing_read_mask_spellings_agree,
+        object_listing_read_mask_conflict_is_refused,
         object_listing_paginates,
     );
 }

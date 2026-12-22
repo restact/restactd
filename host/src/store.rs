@@ -899,7 +899,7 @@ pub struct QueryRow {
 }
 
 /// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
-/// the path, the caller-**readable** property map (`read_mask` already applied), and
+/// the path, the caller-**readable** property map (`readMask` already applied), and
 /// the raw `order_by` value used for ordering/cursoring. (`pub` so a caller of `RouteExecutor::query_objects` can name it.) `#[non_exhaustive]`: it is a
 /// read-only query *result* a downstream embedder consumes by field; new fields can be
 /// added without breaking them (ADR-0052's 0.x embedding surface).
@@ -2782,7 +2782,7 @@ impl GrantRecord {
 
     /// Does this grant bind its actor under D7? Only a LIVE grant the actor has
     /// EXCHANGED does (E1): being named binds no one. The single
-    /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
+    /// definition; [`crate::grants::binding_grants`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
     }

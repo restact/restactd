@@ -212,23 +212,26 @@ pub(crate) const GET_OBJECT_TOOL_NAME: &str = "get_object";
 pub(crate) const PUT_OBJECT_TOOL_NAME: &str = "put_object";
 pub(crate) const DELETE_OBJECT_TOOL_NAME: &str = "delete_object";
 
-/// The static generic invoker (M8) — invoke ANY verb by its raw REST:ACT route
-/// (function → GET, action → POST), independent of whether the route currently has a
-/// dynamic tool in the caller's `tools/list`. Exists because the bridge cannot control
+/// The static generic invokers (M8) — call ANY verb by its raw REST:ACT route
+/// (`call_function` → GET, `call_action` → POST), independent of whether the route currently has
+/// a dynamic tool in the caller's `tools/list`. They exist because the bridge cannot control
 /// CLIENT-side tool-list caching: an MCP client that snapshots `tools/list` at connect
 /// time never surfaces a dynamic tool registered after `deploy_verb`, no matter how
 /// promptly the bridge refreshes its catalog and emits
 /// `notifications/tools/list_changed` — see DESIGN.md's M8 section.
-pub(crate) const INVOKE_VERB_TOOL_NAME: &str = "invoke_verb";
+/// Two tools, not one, so each can carry honest annotations.
+pub(crate) const CALL_FUNCTION_TOOL_NAME: &str = "call_function";
+pub(crate) const CALL_ACTION_TOOL_NAME: &str = "call_action";
 
-const RESERVED_NAMES: [&str; 7] = [
+const RESERVED_NAMES: [&str; 8] = [
     DEPLOY_VERB_TOOL_NAME,
     DELETE_VERB_TOOL_NAME,
     LIST_OBJECTS_TOOL_NAME,
     GET_OBJECT_TOOL_NAME,
     PUT_OBJECT_TOOL_NAME,
     DELETE_OBJECT_TOOL_NAME,
-    INVOKE_VERB_TOOL_NAME,
+    CALL_FUNCTION_TOOL_NAME,
+    CALL_ACTION_TOOL_NAME,
 ];
 
 /// The `if_match` property, offered ONLY where the host enforces If-Match (`put_object`,
@@ -265,7 +268,7 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// carry the concrete object path a call binds to (restact#78). A single full-path
 /// string, not one property per `{param}` segment: a template can repeat a param name
 /// across segments (`ws/{id}/tables/{id}`), which per-name properties can't represent
-/// unambiguously, and it mirrors `invoke_verb`'s own `route`/`input` split — the caller
+/// unambiguously, and it mirrors `call_function`'s own `route`/`input` split — the caller
 /// supplies the concrete address and the verb's own JSON body separately. Bridge-only:
 /// stripped from `arguments` in `bridge::BridgeServer::call_dynamic_verb_impl`
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
@@ -309,7 +312,7 @@ impl Catalog {
         .filter(|v| v.http_verb.is_some())
     }
 
-    /// Resolve a route to its verb kind on the given host, `invoke_verb`'s kind lookup (M8). The
+    /// Resolve a route to its verb kind on the given host, the generic invokers' kind lookup (M8). The
     /// rules (exact match first, then the wildcard template the host's leftmost-literal
     /// precedence picks) live in [`restact::route::resolve_route_kind`], which tells "no such
     /// route" from "entries that disagree on kind" (restact#630).
@@ -364,7 +367,7 @@ pub(crate) fn route_is_templated(route: &str) -> bool {
     segments.iter().any(|s| is_param_segment(s))
 }
 
-/// The dynamic-tool half of restact#78 (the `invoke_verb` half — `Catalog::
+/// The dynamic-tool half of restact#78 (the generic-invoker half — `Catalog::
 /// resolve_route_kind` becoming template-aware — landed in the sibling fix, PR #79):
 /// substitute a caller-supplied [`PATH_PARAM_ARG_NAME`] into `template_route`'s
 /// wildcard object segments to produce the concrete route to forward to the host.
@@ -676,7 +679,8 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // clients the bridge cannot fix from this side: an MCP client that caches
     // `tools/list` at connect time never sees a post-connect dynamic tool, however
     // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
-    tools.push(invoke_verb_tool(multi_host, &host_names));
+    tools.push(call_verb_tool(VerbKind::Function, multi_host, &host_names));
+    tools.push(call_verb_tool(VerbKind::Action, multi_host, &host_names));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
     // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
@@ -1094,7 +1098,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "verify".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no invoke_verb recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no call_function or call_action recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
         }),
     );
     properties.insert(
@@ -1174,7 +1178,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
              `http: false` drops it.\n\n\
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
-             no invoke_verb recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
+             no call_function or call_action recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
              that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
              it otherwise, and its detail comes back as the tool error.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
@@ -1226,18 +1230,10 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
     .annotate(forge_tool_annotations())
 }
 
-/// `invoke_verb`'s input schema and description (M8) — see `exact_schema`'s doc
-/// comment for why this is a real (not permissive) schema, and `deploy_verb_tool`'s
-/// for `multi_host`/`host_names`.
-///
-/// No `.annotations` at all, deliberately — the discovered-ACTION posture (M5 D5): the
-/// bridge can't know until call time whether the named route resolves to a function or
-/// an action, and a tool spanning both may only honestly advertise its most dangerous
-/// branch's hints — an action's, which is none (this is also M7 D13's argument, read
-/// in the other direction: there the per-kind annotation loss was a reason to SPLIT
-/// tools; here the split already exists as the dynamic per-verb tools, and this one
-/// tool is the deliberate catch-all for clients whose cached list can't see them).
-fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+/// The `call_function` / `call_action` definitions (M8): a real (not permissive) schema, see
+/// `exact_schema`; `multi_host`/`host_names` as in `deploy_verb_tool`. Only an action takes an
+/// `idempotency_key`, and only the function tool may claim to be read-only.
+fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str]) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "route".to_string(),
@@ -1259,32 +1255,42 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
                 send. Omit for no input."
         }),
     );
-    properties.insert(
-        "idempotency_key".to_string(),
-        serde_json::json!({
-            "type": "string",
-            "description": "Sent as Idempotency-Key on an action (POST) invocation, so a \
-                retried call is applied once on a host that honors it. Ignored for a function."
-        }),
-    );
+    let (name, what, method, other) = match kind {
+        VerbKind::Function => (CALL_FUNCTION_TOOL_NAME, "function (side-effect-free)", "GET", CALL_ACTION_TOOL_NAME),
+        VerbKind::Action => (CALL_ACTION_TOOL_NAME, "action (may change data)", "POST", CALL_FUNCTION_TOOL_NAME),
+    };
+    if kind == VerbKind::Action {
+        properties.insert(
+            "idempotency_key".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Sent as Idempotency-Key, so a retried call is applied once on a \
+                    host that honors it."
+            }),
+        );
+    }
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
 
-    Tool::new(
-        INVOKE_VERB_TOOL_NAME,
+    let tool = Tool::new(
+        name,
         format!(
-            "Invokes any REST:ACT verb on the host by its route, with the correct \
-             method for its kind (function \u{2192} GET, action \u{2192} POST), resolved from the \
-             host's current discovery document — re-discovering first when the route \
-             isn't in the bridge's catalog yet, so a verb deployed moments ago with \
-             {DEPLOY_VERB_TOOL_NAME} is callable IMMEDIATELY, with no tools/list \
-             round-trip. Reach for this whenever a verb has no tool in your tool list \
-             (tool lists are often cached at connect time and never refreshed) — \
-             results and errors are identical to calling the verb's own tool."
+            "Calls a REST:ACT {what} by its route ({method}); a route of the other kind is \
+             refused, naming {other}. The kind is read from the host's current discovery \
+             document, so a verb deployed moments ago with {DEPLOY_VERB_TOOL_NAME} is \
+             callable IMMEDIATELY, with no tools/list round-trip. Reach for this whenever a \
+             verb has no tool in your tool list (tool lists are often cached at connect time \
+             and never refreshed) — results and errors are identical to calling the verb's \
+             own tool."
         ),
         exact_schema(properties, &["route"]),
-    )
+    );
+    match kind {
+        VerbKind::Function => tool.annotate(ToolAnnotations::new().read_only(true)),
+        // No annotations: an action may be destructive, and the bridge cannot know.
+        VerbKind::Action => tool,
+    }
 }
 
 // --- M7: data-plane built-in tools (list_objects/get_object/put_object/delete_object) --
@@ -1482,7 +1488,7 @@ pub struct ListObjectsArgs {
     pub page_size: Option<u32>,
     #[serde(rename = "pageToken")]
     pub page_token: Option<String>,
-    // M9: the host's `filter=` / `read_mask=` (`object-query` feature).
+    // M9: the host's `filter=` / `readMask=` (`object-query` feature).
     pub filter: Option<String>,
     pub read_mask: Option<String>,
 }
@@ -1500,13 +1506,14 @@ pub struct PutObjectArgs {
     pub value: Value,
 }
 
-/// `invoke_verb`'s arguments (M8). `input` is a `JsonObject` (not a bare `Value`) so
+/// `call_function`'s and `call_action`'s arguments (M8). `input` is a `JsonObject` (not a bare `Value`) so
 /// the schema's `"type": "object"` promise and what the code accepts can't drift —
 /// the invocation body is then exactly what the route's own dynamic tool would send
 /// for the same object. `host` (multi-host only) is read directly off the raw
-/// arguments by `bridge::call_invoke_verb_impl`, same as every other built-in.
+/// arguments by `bridge::call_verb_tool_impl`, same as every other built-in, as is
+/// `idempotency_key`.
 #[derive(Debug, Deserialize)]
-pub struct InvokeVerbArgs {
+pub struct CallVerbArgs {
     pub route: String,
     #[serde(default)]
     pub input: Option<JsonObject>,
@@ -1540,12 +1547,24 @@ pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectA
     Ok(args)
 }
 
-/// Parse an `invoke_verb` `tools/call` argument object (M8). Only `route` is
+/// Parse a `call_function` / `call_action` `tools/call` argument object (M8). Only `route` is
 /// validated bridge-side (non-empty) — whether the route actually EXISTS is decided
-/// against the host's discovery document in `bridge::call_invoke_verb_impl`, the
+/// against the host's discovery document in `bridge::call_verb_tool_impl`, the
 /// authoritative source, not by any bridge-side route-grammar shadow check.
-pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVerbArgs, McpError> {
-    let mut args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
+pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> Result<CallVerbArgs, McpError> {
+    // An action-only member on the function tool is refused rather than silently dropped.
+    if tool_name == CALL_FUNCTION_TOOL_NAME
+        && arguments.as_ref().is_some_and(|args| args.contains_key("idempotency_key"))
+    {
+        return Err(McpError::invalid_params(
+            format!(
+                "invalid {tool_name} arguments: unexpected argument 'idempotency_key' (only \
+                 {CALL_ACTION_TOOL_NAME} takes it); nothing was sent"
+            ),
+            None,
+        ));
+    }
+    let mut args: CallVerbArgs = deserialize_args(arguments, tool_name)?;
     require_non_empty("route", &args.route)?;
     // The one safe route builder (D24): a facet suffix is refused naming the dedicated
     // tools, an unaddressable route is refused, and empty object segments are dropped.
@@ -2611,7 +2630,8 @@ mod tests {
             GET_OBJECT_TOOL_NAME,
             PUT_OBJECT_TOOL_NAME,
             DELETE_OBJECT_TOOL_NAME,
-            INVOKE_VERB_TOOL_NAME,
+            CALL_FUNCTION_TOOL_NAME,
+            CALL_ACTION_TOOL_NAME,
         ];
         for name in builtins {
             assert_eq!(multi.tools.iter().filter(|t| t.name == name).count(), 1, "{name} once in multi");
@@ -2745,7 +2765,7 @@ mod tests {
     }
 
     #[test]
-    fn data_plane_and_invoke_verb_argument_parsing() {
+    fn data_plane_and_call_verb_argument_parsing() {
         let empty = parse_list_objects_args(None).unwrap();
         assert_eq!((empty.prefix, empty.page_size, empty.page_token), (None, None, None));
         let full =
@@ -2777,15 +2797,17 @@ mod tests {
             parse_put_object_args(args_map(json!({"path": "library/book/1", "value": {"title": "Dune"}}))).unwrap();
         assert_eq!((put.path.as_str(), &put.value), ("library/book/1", &json!({"title": "Dune"})));
 
-        assert_eq!(
-            parse_invoke_verb_args(Some(serde_json::Map::new())).unwrap_err().code,
-            rmcp::model::ErrorCode::INVALID_PARAMS
-        );
-        let blank_route = parse_invoke_verb_args(args_map(json!({"route": "  "}))).unwrap_err();
-        assert_eq!(blank_route.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(blank_route.message.contains("route"));
-        let inv = parse_invoke_verb_args(args_map(json!({"route": "demo:shout"}))).unwrap();
-        assert_eq!((inv.route.as_str(), inv.input.is_none()), ("demo:shout", true));
+        for tool in ["call_function", "call_action"] {
+            assert_eq!(
+                parse_call_verb_args(Some(serde_json::Map::new()), tool).unwrap_err().code,
+                rmcp::model::ErrorCode::INVALID_PARAMS
+            );
+            let blank_route = parse_call_verb_args(args_map(json!({"route": "  "})), tool).unwrap_err();
+            assert_eq!(blank_route.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(blank_route.message.contains("route"));
+            let inv = parse_call_verb_args(args_map(json!({"route": "demo:shout"})), tool).unwrap();
+            assert_eq!((inv.route.as_str(), inv.input.is_none()), ("demo:shout", true));
+        }
     }
 
     #[tokio::test]
@@ -2939,23 +2961,46 @@ mod tests {
     }
 
     #[test]
-    fn invoke_verb_catalog_schema_annotations_and_description() {
+    fn the_verb_tools_are_reserved_names_and_invoke_verb_is_not() {
+        let reserved = reserved_names();
+        assert!(reserved.contains("call_function") && reserved.contains("call_action"), "{reserved:?}");
+        assert!(!reserved.contains("invoke_verb"), "{reserved:?}");
+    }
+
+    #[test]
+    fn call_verb_catalog_schema_annotations_and_description() {
         let doc = doc_with_routes(&[]);
         let closed = build_catalog(&[hd(0, "default", &doc)], false, false, false);
-        assert!(closed.tools.iter().any(|t| t.name == INVOKE_VERB_TOOL_NAME));
-        assert!(!closed.by_name.contains_key(INVOKE_VERB_TOOL_NAME));
-
         let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
-        let t = find_tool(&open, INVOKE_VERB_TOOL_NAME);
-        assert_eq!(t.input_schema.get("type"), Some(&Value::String("object".into())));
-        assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)));
-        assert_eq!(t.input_schema.get("required"), Some(&json!(["route"])));
-        assert_eq!(tool_input(t)["properties"]["input"]["type"], "object");
-        assert!(t.annotations.is_none());
-        let d = t.description.as_deref().unwrap();
-        assert!(
-            d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("GET") && d.contains("POST") && d.contains("tool list")
-        );
+        for catalog in [&closed, &open] {
+            for name in ["call_function", "call_action"] {
+                assert!(catalog.tools.iter().any(|t| t.name == name), "{name}");
+                assert!(!catalog.by_name.contains_key(name), "{name}");
+            }
+            assert!(!catalog.tools.iter().any(|t| t.name == "invoke_verb"));
+        }
+
+        for (name, members, method) in [
+            ("call_function", &["input", "route"][..], "GET"),
+            ("call_action", &["idempotency_key", "input", "route"][..], "POST"),
+        ] {
+            let t = find_tool(&open, name);
+            assert_eq!(t.input_schema.get("type"), Some(&Value::String("object".into())), "{name}");
+            assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)), "{name}");
+            assert_eq!(t.input_schema.get("required"), Some(&json!(["route"])), "{name}");
+            let mut got: Vec<&String> = t.input_schema["properties"].as_object().unwrap().keys().collect();
+            got.sort();
+            assert_eq!(got, members, "{name}");
+            assert_eq!(tool_input(t)["properties"]["input"]["type"], "object", "{name}");
+            let d = t.description.as_deref().unwrap();
+            assert!(d.contains(method) && d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("tool list"), "{name}: {d}");
+        }
+        let f = find_tool(&open, "call_function").annotations.as_ref().expect("call_function is annotated");
+        assert_eq!(f.read_only_hint, Some(true));
+        if let Some(a) = find_tool(&open, "call_action").annotations.as_ref() {
+            assert_ne!(a.read_only_hint, Some(true));
+            assert_eq!(a.destructive_hint, None);
+        }
     }
 
     #[test]
@@ -3220,7 +3265,8 @@ mod tests {
         );
         assert_eq!(del_t.input_schema["required"], json!(["id", "kind"]));
         let op_t = find_tool(&cat, "get_operation");
-        assert_eq!(op_t.input_schema["required"], json!(["id"]));
+        assert_eq!(op_t.input_schema["required"], json!(["name"]));
+        assert!(op_t.input_schema["properties"].get("id").is_none());
         let op_d = op_t.description.as_deref().unwrap_or_default();
         assert!(!op_d.contains("callId") && !op_d.contains("statusUrl") && op_d.contains("name"), "{op_d}");
     }
@@ -3347,7 +3393,8 @@ mod tests {
             "set_verb_props",
             "get_object",
             "list_objects",
-            "invoke_verb",
+            "call_function",
+            "call_action",
             "get_verb",
             "verb_history",
             "get_policy",

@@ -1625,7 +1625,7 @@ async fn the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim(
         let Some(rig) = Rig::open(Opts { mcp: true, ..Opts::new(be) }) else { return };
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let before = rig.resolves();
-        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": g.route, "input": {"d": 1}}}});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "call_action", "arguments": {"route": g.route, "input": {"d": 1}}}});
         let extra = vec![
             ("accept".to_string(), "application/json, text/event-stream".to_string()),
             ("mcp-protocol-version".to_string(), "2025-11-25".to_string()),

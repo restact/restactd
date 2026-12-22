@@ -129,7 +129,7 @@ shows how to write one. What a client sees:
 - **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `produces`, `redirects`),
   and `/openapi.json` lists the statuses its kind and grant admit, its declared request header fields as header
   parameters (not `Accept`, `Content-Type` or `Authorization`) and a `Location` response header on `302` and `303`.
-- **MCP facet.** `invoke_verb` answers with `structuredContent` `{status, location?, body?}` at every status; `400`
+- **MCP facet.** `call_function` and `call_action` answer with `structuredContent` `{status, location?, body?}` at every status; `400`
   and above is a tool error that opens "the verb answered NNN". A body that is not UTF-8 has no `body` member and
   follows as one base64 content item.
 
@@ -347,7 +347,7 @@ GET /act                                  # -> {"objects":[{"path":"docs/archite
 GET /act?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
 GET /act?prefix=library/book/             # only objects whose path begins with "library/book/"
 GET /act?filter=kind=note                 # only objects whose readable `kind` property == "note" (a stored string matches byte-for-byte; a non-string matches when its canonical JSON equals the literal, so `filter=n=5` matches both "5" and 5)
-GET /act?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
+GET /act?readMask=title,kind              # add a "values" map of just these readable properties to each entry
 ```
 
 `nextPageToken` is an opaque, sealed token the server issued for this listing and caller. It is
@@ -367,7 +367,9 @@ page; a different prefix, or none, is the same `400`. Send `prefix` only when di
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
 index, and path order is byte order, the same as on the in-memory and file stores.
 
-The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
+`read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+
+The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filter` that is not
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature
@@ -830,7 +832,7 @@ entry, not inside `verb`, so `:verb/meta` (whose `route` and `verb` equal the en
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
 for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
 dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
-the same entries.
+the same entries, except that it leaves out a `seal` verb on the secrets mount.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,
 the request is not on an object's data, and the path holds no percent-encoded octet. `true` says nothing about the verbs
@@ -909,7 +911,7 @@ nothing runs. The limit of 16 is fixed.
 
 **Where it applies.** A verb invocation (a function accepts and echoes it and changes nothing, since it writes nothing) and
 an object-data request, including its own `PUT`, `PATCH` and `DELETE`. On a `/mcp` request it is read on the `POST` that carries a
-`tools/call` of `invoke_verb`; any other tool answers a `400` tool error, and any other `/mcp` message that carries the field
+`tools/call` of `call_function` or `call_action`; any other tool answers a `400` tool error, and any other `/mcp` message that carries the field
 is HTTP `400`. On every other route, including a `:verb/<property>` route, the field is `400 invalid-input`.
 
 **The rule.** Every write made with the scoping caller's authority anywhere in the call tree, including the composed calls
@@ -1186,7 +1188,25 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
-| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token, and an action under a read-only grant is refused `403` `delegation-bound` once its route resolves. A path-scoped sub-token is refused. |
+| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of a deployed `seal` there is `403` `forbidden`, answered before the wrong-kind check (with none deployed, the call is `404` `verb-not-deployed`). A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
+
+### What the actor's refusal names
+
+A principal that is the actor of a live grant it has exchanged is refused `403` `delegation-bound` on
+`POST` and `PATCH` of the grants API and on `POST /act/tokens/sub`, even with its own bearer token.
+`GET` and `DELETE` still work. The grants API lists only the grants a caller made, so the refusal
+names the grants that bind the caller in `restact_bound_by`:
+
+```json
+{"type":"about:blank","title":"Forbidden","status":403,"restact_code":"delegation-bound","restact_verb":"","detail":"a principal that is the actor of a live grant it has exchanged may not create or renew grants","restact_bound_by":[{"id":"…","expires_at":1797552000}]}
+```
+
+Each entry holds a grant's `id` and its `expires_at` in unix seconds, and nothing else from the grant.
+The array has at most 16 entries, the latest `expires_at` first and then by `id`. An array of 16 may be
+incomplete, but its first entry still shows when the last of the binding grants expires. To stop being
+bound, ask each grant's subject to revoke it, or wait until it expires. The subject can revoke a grant
+sooner or renew it, so the time is not a promise. No other `delegation-bound` refusal has this member,
+and the response is `Cache-Control: no-store`.
 
 ### Registration bodies and the schedule firing input
 

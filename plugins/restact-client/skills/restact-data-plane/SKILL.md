@@ -18,7 +18,7 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > `get_policy` for an object's policy, `get_provenance` for who last changed it
 > and when (needs `object-provenance`), `get_access` for the caller's own
 > `read`/`write`/`delete`/`manage` on an object (needs `object-access-read`), and
-> `get_verb`/`invoke_verb` for verbs.
+> `get_verb`, `call_function` and `call_action` for verbs.
 > `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) also scopes them, with a token (under `read-only` or `refuse`): on a host
 > with `invocation-write-scope` each write is limited to its own path and the
 > paths under it, so an accessor verb dispatched by it writes only there; on
@@ -91,7 +91,7 @@ Server-capped size (`413`); HTML/SVG downloads instead of rendering
 ## Listing & queries
 
 `GET /act` lists the caller's readable objects (path-ordered, keyset-paginated);
-`?filter=kind=note&read_mask=title` refines (feature `object-query`);
+`?filter=kind=note&readMask=title` refines (feature `object-query`);
 `?prefix=library/book/` narrows to a path prefix ending in `/` (feature
 `object-listing-prefix`; repeat it on every page). An empty
 list may just mean *your token* can't read anything. Details + SSE:

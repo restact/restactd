@@ -271,7 +271,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // write, so it advertises this beside `object-data-access`, never alone.
         "object-data-read",
         "object-listing",
-        // Object-collection query: `filter=`/`read_mask=` on `GET /act` (ADR-0038).
+        // Object-collection query: `filter=`/`readMask=` on `GET /act` (ADR-0038).
         "object-query",
         // `prefix=` on `GET /act` (ADR-0028 amendment, restact#456). Its own token because
         // `object-query` hosts ignore `prefix`.
@@ -281,7 +281,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // CURSOR-PAGINATED read of a whole page of objects' readable property maps in
         // ONE host crossing, with optional ordering + equality pushdown. Deliberately
         // NOT folded into the `object-query` token directly above: that one names the
-        // HTTP plane's `filter=`/`read_mask=` grammar and has been advertised
+        // HTTP plane's `filter=`/`readMask=` grammar and has been advertised
         // unconditionally since ADR-0038, so a verb-tier gate keyed on it would fire on
         // hosts that have no binding at all and a client's non-binding fallback would
         // never engage. Its own token for the same reason `object-cas` is separate from

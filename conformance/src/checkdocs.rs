@@ -203,6 +203,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
@@ -449,6 +450,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
     "OPT/LEADSLASH-VERB" Core "Composition";
+    "OPT/MCP-GET-OPERATION" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
@@ -487,10 +491,13 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJPOL-READ-02" Core "Native representation";
     "OPT/OBJPOL-READ-03" Core "Native representation";
     "OPT/OBJQUERY-01" Objects "Object collection listing";
+    "OPT/OBJQUERY-COMMITTED-01" Objects "Object Data Access";
+    "OPT/OBJQUERY-MASK-01" Objects "Object collection listing";
     "OPT/OBJQUERY-ORDER-01" Objects "Object Data Access";
     "OPT/OBJQUERY-ORDER-02" Objects "Object Data Access";
     "OPT/OBJQUERY-PREFIX-01" Objects "Object Data Access";
     "OPT/OBJREMOVE-01" Objects "Object Data Access";
+    "OPT/OBJSHAPE-COMMITTED-01" Objects "Object Data Access";
     "OPT/OBJWRITE-RESERVED-NAME" Objects "Object Data Access";
     "OPT/OPENAPI-01" Core "Discovery";
     "OPT/OPS-LIST-01" Restactd "operations-listing";

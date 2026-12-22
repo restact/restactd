@@ -4,7 +4,7 @@ use crate::*;
 
 /// `GET /act`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
-/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038 — and
+/// `?filter=key=value` (AIP-160) and `?readMask=a,b` (AIP-161) — ADR-0038 — and
 /// `?prefix=<P/>` (empty or ending in `/`; feature `object-listing-prefix`, ADR-0028).
 /// Mirrors the data-plane arm of `handle_act` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
@@ -43,10 +43,19 @@ async fn list_objects_handler_inner(
     let page_token = params.get("pageToken").cloned();
     // One leading '/' is not part of the prefix, so the page token is bound to the value without it.
     let prefix = params.get("prefix").map(|p| crate::wasm_exec::without_leading_slash(p).to_string());
-    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
+    // AIP-160 `filter=` and AIP-161 `readMask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
-    let read_mask = params.get("read_mask").or_else(|| params.get("readMask")).cloned();
     let who = principal.label().to_string();
+    // `read_mask` is an accepted alias. Two different values have no safe winner, so the request is refused.
+    let read_mask = match (params.get("readMask"), params.get("read_mask")) {
+        (Some(mask), Some(alias)) if mask != alias => {
+            let detail = "readMask and read_mask differ; send one of them";
+            let resp = problem(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), "");
+            access_log("GET", "/act", &who, resp.status());
+            return resp;
+        }
+        (mask, alias) => mask.or(alias).cloned(),
+    };
     // ADR-0175: the read permit is taken before the hop and moves into the blocking task, so a dropped
     // request leaves it with the running read. `run_blocking_read` carries the span and the dispatch.
     let permit = match state.acquire_read(&principal, "").await {
