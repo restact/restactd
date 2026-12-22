@@ -347,7 +347,7 @@ GET /act                                  # -> {"objects":[{"path":"docs/archite
 GET /act?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
 GET /act?prefix=library/book/             # only objects whose path begins with "library/book/"
 GET /act?filter=kind=note                 # only objects whose readable `kind` property == "note" (a stored string matches byte-for-byte; a non-string matches when its canonical JSON equals the literal, so `filter=n=5` matches both "5" and 5)
-GET /act?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
+GET /act?readMask=title,kind              # add a "values" map of just these readable properties to each entry
 ```
 
 `nextPageToken` is an opaque, sealed token the server issued for this listing and caller. It is
@@ -367,7 +367,9 @@ page; a different prefix, or none, is the same `400`. Send `prefix` only when di
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
 index, and path order is byte order, the same as on the in-memory and file stores.
 
-The `filter=`/`read_mask=` refinement is the **`object-query`** feature (a `filter` that is not
+`read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+
+The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filter` that is not
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature

@@ -417,7 +417,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest fmt-check check-fmt-skips-pair check-fmt-skips-pair-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-pull-image-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest fmt-check check-fmt-skips-pair check-fmt-skips-pair-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
@@ -444,7 +444,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-image-pins-resolve check-pull-image-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test package-check-verify crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -456,6 +456,9 @@ check-image-pins-test: ## Self-test of the image-pin guard, then the guard on th
 
 check-image-pins-resolve-test: ## Offline self-test of the image-pin resolve check and `check-image-pins.sh --list` (recorded registry answers, no network)
 	bash scripts/ci/test-image-pins-resolve.sh
+
+check-pull-image-test: ## Offline self-test of scripts/ci/pull-image.sh (mirror first, Docker Hub as fallback) and the c4 recipe that runs what it prints
+	bash scripts/ci/test-pull-image.sh
 
 check-image-pins-resolve: ## Ask each registry whether every digest-pinned image is still served (network; the nightly workflow runs it, it is not a static gate)
 	bash scripts/ci/check-image-pins-resolve.sh
@@ -884,7 +887,8 @@ help: ## Show this help
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
-# Pinned by digest, the same image a downstream embedder's docs gate uses.
+# Pinned by digest, the same image a downstream embedder's docs gate uses. The c4 recipes run the ref that
+# scripts/ci/pull-image.sh prints: Docker Hub's anonymous limit fails pulls on shared CI runners.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
@@ -934,21 +938,21 @@ check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against th
 
 .PHONY: c4-validate
 c4-validate: ## Validate the committed DSL with Structurizr (Docker)
-	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) validate -workspace /repo/$(C4_DSL)
+	img="$$(bash scripts/ci/pull-image.sh $(STRUCTURIZR_IMAGE))" && docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" "$$img" validate -workspace /repo/$(C4_DSL)
 
 .PHONY: c4-export
 c4-export: ## Export the committed DSL's views to Mermaid files under docs-site/build/c4 (Docker)
 	@# A view that no longer exists must not survive from an earlier export.
 	rm -f $(C4_DIR)/structurizr-*.mmd $(C4_DIR)/structurizr-*.svg
 	mkdir -p $(C4_DIR)
-	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) export -workspace /repo/$(C4_DSL) -format mermaid -output /repo/$(C4_DIR)
+	img="$$(bash scripts/ci/pull-image.sh $(STRUCTURIZR_IMAGE))" && docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" "$$img" export -workspace /repo/$(C4_DSL) -format mermaid -output /repo/$(C4_DIR)
 
 .PHONY: c4-local
 c4-local: ## Browse the C4 model in Structurizr local on C4_LOCAL_PORT (default 9190; Docker; dev convenience)
 	mkdir -p $(C4_DIR) && cp $(C4_DSL) $(C4_DIR)/workspace.dsl
 	@# 8080 is the image's own listener. --user is required: the image runs as a non-root uid, and
 	@# local writes a .structurizr/ state directory into the mount.
-	docker run --rm -i --user "$$(id -u):$$(id -g)" -p 127.0.0.1:$(strip $(C4_LOCAL_PORT)):8080 -v "$(CURDIR)/$(C4_DIR):/usr/local/structurizr" $(STRUCTURIZR_IMAGE) local
+	img="$$(bash scripts/ci/pull-image.sh $(STRUCTURIZR_IMAGE))" && docker run --rm -i --user "$$(id -u):$$(id -g)" -p 127.0.0.1:$(strip $(C4_LOCAL_PORT)):8080 -v "$(CURDIR)/$(C4_DIR):/usr/local/structurizr" "$$img" local
 
 .PHONY: docs-site-sync
 docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C4_EXPORT))),c4-export) ## Copy docs/ into docs-site/src/content/docs via the manifest (C4_EXPORT=skip renders diagram placeholders)
