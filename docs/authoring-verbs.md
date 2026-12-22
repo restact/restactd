@@ -820,7 +820,8 @@ Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 ### Rust: the SDK `http` feature
 
 With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
-`request::header(name)` (`Result<Option<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
+`request::header(name)` and `request::query(name)` (`Result<Option<String>, Error>`), `request::query_all(name)`
+(`Result<Vec<String>, Error>`), `request::api_root()` (`String`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
 `plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
@@ -855,7 +856,9 @@ component that imports the setters is refused without `http=true`.
 Without the SDK, build against the smallest of the four `*-http-handler` worlds in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
-`request::method()` (a `String`), `request::header(name)`, `request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
+`request::method()` (a `String`), `request::header(name)` and `request::query(name)`
+(`Result<Option<String>, InvocationError>`), `request::query_all(name)` (`Result<Vec<String>, InvocationError>`),
+`request::api_root()` (a `String`) and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
 `Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
 `plugin-object-compose-event`; any other world is reported as built.
