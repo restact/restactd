@@ -203,6 +203,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/MCP-ANON-TOOL-ERROR" Mcp "Model Context Protocol Facet";
+    "AUTHZ/MCP-BADTOKEN-401" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
@@ -451,6 +453,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
     "OPT/LEADSLASH-VERB" Core "Composition";
     "OPT/MCP-GET-OPERATION" Mcp "Model Context Protocol Facet";
+    "OPT/MCP-RESULT-TEXT" Mcp "Model Context Protocol Facet";
     "OPT/MCP-TOOLS" Mcp "Model Context Protocol Facet";
     "OPT/MCP-WRONG-KIND" Mcp "Model Context Protocol Facet";
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";

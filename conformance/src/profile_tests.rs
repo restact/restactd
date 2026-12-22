@@ -288,6 +288,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-ANON-TOOL-ERROR",
+    "AUTHZ/MCP-BADTOKEN-401",
     "AUTHZ/MCP-OPERATION-OWNER",
     "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
@@ -544,6 +546,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/LEADSLASH-TOPIC",
     "OPT/LEADSLASH-VERB",
     "OPT/MCP-GET-OPERATION",
+    "OPT/MCP-RESULT-TEXT",
     "OPT/MCP-TOOLS",
     "OPT/MCP-WRONG-KIND",
     "OPT/JS-OBJECT-DENY",
@@ -830,14 +833,17 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 9] = [
+const MCP_ROWS: [(&str, &str); 12] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Model Context Protocol Facet"),
     ("OPT/LEADSLASH-MCP", "Model Context Protocol Facet"),
     ("OPT/MCP-GET-OPERATION", "Model Context Protocol Facet"),
+    ("OPT/MCP-RESULT-TEXT", "Model Context Protocol Facet"),
     ("OPT/MCP-TOOLS", "Model Context Protocol Facet"),
     ("OPT/MCP-WRONG-KIND", "Model Context Protocol Facet"),
 ];

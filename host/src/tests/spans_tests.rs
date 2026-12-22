@@ -3153,7 +3153,8 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
 }
 
 /// `restact.mcp.call_tool` is a child of `http.server`, and the facet's one
-/// `restact.auth` span (ADR-0188 D8) is a child of `restact.mcp.call_tool`.
+/// `restact.auth` span is a child of `http.server` too: the credential is checked before the
+/// message is read.
 async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     require_js_runner!();
     let st = crate::tests::http_tests::with_mcp_enabled(js_state());
@@ -3196,8 +3197,8 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     assert_eq!(auths.len(), 1, "one restact.auth span on the MCP path; captured: {:?}", layer.spans());
     assert_eq!(
         auths[0].parent,
-        Some(calls[0].id),
-        "restact.auth must be a child of restact.mcp.call_tool; captured: {:?}",
+        Some(servers[0].id),
+        "restact.auth must be a child of http.server; captured: {:?}",
         layer.spans()
     );
 }
