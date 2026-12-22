@@ -45,31 +45,31 @@ async fn run_keyed(st: &Arc<AppState>, who: &str, route: &str, key: &str) -> Res
     stock(st, "POST", &format!("/act/{route}"), Some(who), &[("idempotency-key", key)], Some(json!({}))).await
 }
 
-async fn put_object(st: &Arc<AppState>, who: &str, path: &str, body: Value) {
+pub(super) async fn put_object(st: &Arc<AppState>, who: &str, path: &str, body: Value) {
     let body_text = body.to_string();
     let r = stock(st, "PUT", &format!("/act/{path}"), Some(who), &[], Some(body)).await;
     assert!(r.status.is_success(), "setup PUT {path} {body_text}: {} {}", r.status, r.text);
 }
 
-async fn set_policy(st: &Arc<AppState>, who: &str, route: &str, policy: Value) {
+pub(super) async fn set_policy(st: &Arc<AppState>, who: &str, route: &str, policy: Value) {
     let r = stock(st, "PUT", &format!("/act/{}/policy", enc(route)), Some(who), &[], Some(policy)).await;
     assert!(r.status.is_success(), "setup policy of {route}: {} {}", r.status, r.text);
 }
 
 /// Lets `carol` replace the code of `route`, which alice owns.
-async fn admit_carol(st: &Arc<AppState>, owner: &str, route: &str) {
+pub(super) async fn admit_carol(st: &Arc<AppState>, owner: &str, route: &str) {
     set_policy(st, &token(owner), route, json!({"write": ["owner", "sub:carol"], "execute": ["public"]})).await;
 }
 
 /// A delegated access token by which `bob` acts for alice.
-async fn delegated(st: &Arc<AppState>, owner: &str, read_only: bool) -> String {
+pub(super) async fn delegated(st: &Arc<AppState>, owner: &str, read_only: bool) -> String {
     let g = create(st, &token(owner), "bob", json!({ "read_only": read_only })).await;
     let id = g["id"].as_str().expect("grant id").to_string();
     let r = ok(xchg(st, &id, &token("bob"), ACCESS_TYPE).await);
     r.json["access_token"].as_str().expect("access_token").to_string()
 }
 
-async fn sub_token(st: &Arc<AppState>, owner: &str, prefix: &str) -> String {
+pub(super) async fn sub_token(st: &Arc<AppState>, owner: &str, prefix: &str) -> String {
     // The prefix must be an object the owner can read; one that another owns already is.
     let at = format!("/act/{prefix}");
     stock(st, "PUT", &at, Some(&token(owner)), &[], Some(json!({"k": 1}))).await;
@@ -144,7 +144,7 @@ fn code_sha(st: &Arc<AppState>, route: &str) -> String {
     r.source_sha256.unwrap_or(r.sha256)
 }
 
-async fn replaced(st: &Arc<AppState>, bearer: Option<&str>, route: &str, entry: &str) -> (bool, String) {
+pub(super) async fn replaced(st: &Arc<AppState>, bearer: Option<&str>, route: &str, entry: &str) -> (bool, String) {
     let mut b = Request::builder()
         .method("PUT")
         .uri(format!("/act/{}/code", enc(route)))
@@ -467,7 +467,7 @@ async fn deploy_kind(st: &Arc<AppState>, who: &str, route: &str, kind: &str, ext
     assert_eq!(status, StatusCode::CREATED, "deploy {route}: {}", String::from_utf8_lossy(&text));
 }
 
-fn throwing(text: &str) -> String {
+pub(super) fn throwing(text: &str) -> String {
     format!("function invoke(i){{\n throw new Error(\"{text}\");\n}}")
 }
 
