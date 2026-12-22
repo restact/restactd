@@ -426,9 +426,10 @@ async fn a_reowned_verb_does_not_open_an_earlier_failure_to_the_new_owner() {
     if js_runner().is_none() {
         return;
     }
-    for (name, st, _keep) in reown_worlds() {
-        let (alice, carol) = (token(OWNER), token("carol"));
-        for lent in [true, false] {
+    // Each case has its own states, so carol's listing holds no failure she may read from the case before.
+    for lent in [true, false] {
+        for (name, st, _keep) in reown_worlds() {
+            let (alice, carol) = (token(OWNER), token("carol"));
             let what = format!("{name} {}", if lent { "lent" } else { "owner-only" });
             let n = ns();
             let (callee, outer) = (format!("{n}c:run"), format!("{n}r:run"));
@@ -535,6 +536,19 @@ async fn a_read_that_needs_the_test_and_gets_no_permit_is_unavailable() {
         assert_eq!(r.headers.get(header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]), "{what}");
         assert_no_runtime_text(what, &r);
     }
+    // A cancel reads a failure that is already there under the same rule, and none where the run has not ended.
+    let cancel = |id: String| {
+        let (st, alice) = (st.clone(), alice.clone());
+        async move { stock(&st, "DELETE", &format!("/operations/{id}"), Some(&alice), &[], None).await }
+    };
+    let r = cancel(id.clone()).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "cancel of a failed operation: {}", r.text);
+    assert_eq!(r.headers.get(header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]), "cancel");
+    assert_no_runtime_text("cancel", &r);
+    let crate::shared_state::OpCreate::Created(running) = st.shared.op_create(OWNER) else { panic!("setup: no room") };
+    let r = cancel(running).await;
+    assert_eq!(r.status, StatusCode::OK, "cancel of a running operation: {}", r.text);
+    assert_eq!(r.json["error"]["restact_code"], "cancelled", "{}", r.text);
     drop(held);
     let (one, all) = (poll(&st, Some(&alice), &id).await, list(&st, Some(&alice)).await);
     assert_read_member("after the permit is free", &one, &all, &id, Failing::Js, &failing, MARK);
