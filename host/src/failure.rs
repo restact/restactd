@@ -17,6 +17,8 @@ pub(crate) const TEXT_MAX_BYTES: usize = 4096;
 pub(crate) const ROUTE_MAX_BYTES: usize = 16 * 1024;
 /// A SHA-256 in hex.
 pub(crate) const CODE_SHA_MAX_BYTES: usize = 64;
+/// The longest owner a failure carries. A longer one is dropped, so lent text then has no reader.
+pub(crate) const OWNER_MAX_BYTES: usize = 4096;
 
 /// How a verb's run failed, when it did not return an error of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +69,7 @@ impl Language {
 }
 
 /// One stack frame; lines and columns count from 1.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Frame {
     pub(crate) name: Option<String>,
     pub(crate) line: u32,
@@ -216,7 +218,7 @@ pub(crate) fn log_host_fault(text: &str) {
 
 /// The most text one failure puts in a worker's reply, before JSON escapes.
 pub(crate) const WIRE_FAILURE_MAX_BYTES: usize =
-    2 * TEXT_MAX_BYTES + FRAMES_MAX * NAME_MAX_BYTES + ROUTE_MAX_BYTES + CODE_SHA_MAX_BYTES;
+    2 * TEXT_MAX_BYTES + FRAMES_MAX * NAME_MAX_BYTES + ROUTE_MAX_BYTES + CODE_SHA_MAX_BYTES + OWNER_MAX_BYTES;
 
 /// The `detail` of a worker's error. For a verb that failed to run it is this process's own
 /// sentence, whatever the worker wrote (ADR-0214).
@@ -256,12 +258,16 @@ pub struct WireFailure {
     pub route: String,
     pub code_sha: String,
     pub lent: bool,
+    /// The failed verb's owner when it failed.
+    #[serde(default)]
+    pub owner: String,
     /// The raw text, for the parent's log only.
     pub log_text: String,
 }
 
 /// One failed frame. Everything the runtime said is text the verb's caller may not be allowed to
 /// see, so it is private and neither `Debug` nor `Display` prints it.
+#[derive(Clone)]
 pub struct Failure {
     kind: FailureKind,
     message: String,
@@ -271,6 +277,8 @@ pub struct Failure {
     route: String,
     code_sha: String,
     lent: bool,
+    /// The verb's owner when it failed: lent text stays with them after a reown.
+    owner: String,
     /// The raw text, for the operator's log only.
     log_text: String,
 }
@@ -299,15 +307,18 @@ impl Failure {
             route: String::new(),
             code_sha: String::new(),
             lent: false,
+            owner: String::new(),
             log_text: bounded(text, TEXT_MAX_BYTES),
         }
     }
 
-    /// Records the frame that failed: its route, the hash of its code and whether it ran on lent authority.
-    pub(crate) fn place(&mut self, route: &str, code_sha: &str, lent: bool) {
+    /// Records the frame that failed: its route, the hash of its code, its owner and whether it ran on lent
+    /// authority.
+    pub(crate) fn place(&mut self, route: &str, code_sha: &str, owner: &str, lent: bool) {
         if self.route.is_empty() {
             self.route = route.trim_start_matches('/').to_string();
             self.code_sha = code_sha.to_string();
+            self.owner = owner.to_string();
             self.lent = lent;
         }
     }
@@ -322,6 +333,7 @@ impl Failure {
             route: self.route.clone(),
             code_sha: self.code_sha.clone(),
             lent: self.lent,
+            owner: self.owner.clone(),
             log_text: self.log_text.clone(),
         }
     }
@@ -352,8 +364,26 @@ impl Failure {
             route: whole(wire.route, ROUTE_MAX_BYTES),
             code_sha: whole(wire.code_sha, CODE_SHA_MAX_BYTES),
             lent: wire.lent,
+            owner: whole(wire.owner, OWNER_MAX_BYTES),
             log_text: bounded(&wire.log_text, TEXT_MAX_BYTES),
         })
+    }
+
+    /// The failure as an operation keeps it: bounded again, and without the log text.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn to_record(&self) -> Option<serde_json::Value> {
+        let mut wire = self.to_wire();
+        wire.log_text = String::new();
+        let kept = Self::from_wire(wire, self.code())?.to_wire();
+        serde_json::to_value(kept).ok()
+    }
+
+    /// A stored failure; `None` for anything [`Self::to_record`] did not write.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn from_record(record: serde_json::Value) -> Option<Self> {
+        let wire: WireFailure = serde_json::from_value(record).ok()?;
+        let code = FailureKind::of_code(&wire.kind)?.code();
+        Self::from_wire(wire, code)
     }
 
     pub(crate) fn code(&self) -> &'static str {
@@ -373,6 +403,17 @@ impl Failure {
     /// [`Self::member`].
     pub(crate) fn placed(&self) -> (&str, &str, bool) {
         (&self.route, &self.code_sha, self.lent)
+    }
+
+    /// The failed verb's owner at the time of the failure.
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The failure without the log text, which no stored record holds.
+    pub(crate) fn without_log_text(mut self) -> Self {
+        self.log_text = String::new();
+        self
     }
 
     /// The problem's `restact_failure` member (the draft's "Failure detail"), or `None` when the runtime gave

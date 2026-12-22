@@ -211,7 +211,7 @@ impl SharedState for RecShared {
     fn op_get(&self, id: &str, owner: &str) -> Option<OperationView> {
         self.0.inner.op_get(id, owner)
     }
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: crate::shared_state::OpOutcome) {
         self.0.note("op_settle");
         self.0.inner.op_settle(id, outcome);
         self.0.ops_settled.fetch_add(1, Ordering::SeqCst);

@@ -6401,7 +6401,7 @@ fn invoke_core_resolved(
                 let state = store.data_mut();
                 let mut r = frame_outcome(r, &mut state.failed_children, script);
                 if let Err(InvokeError::VerbFailed(failure)) = &mut r {
-                    failure.place(&state.route_pattern, &code_sha, lent);
+                    failure.place(&state.route_pattern, &code_sha, &state.owner, lent);
                 }
                 // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
                 if r.is_ok() {

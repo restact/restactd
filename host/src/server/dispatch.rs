@@ -916,7 +916,7 @@ async fn handle_act_inner(
                         &route,
                         principal,
                         body,
-                        deleg.as_ref().map(|d| d.actor.clone()),
+                        invoke::Credential::Tested(deleg.clone()),
                         write_scope.clone(),
                         idem,
                     )

@@ -1076,6 +1076,7 @@ async fn forged(st: &Arc<AppState>, dir: &std::path::Path, who: &str, called: &s
         route: route.into(),
         code_sha: sha.into(),
         lent: false,
+        owner: String::new(),
         log_text: format!("Error: {MARK}"),
     };
     let reply = json!({"ok": false, "status": 422, "code": "script-error", "detail": MARK,

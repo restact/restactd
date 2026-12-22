@@ -12,9 +12,10 @@ use axum::http::HeaderName;
 
 use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
+use crate::failure::Failure;
 use crate::http_util::failed_verb_problem;
 use crate::management::may_replace_code;
-use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
+use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
@@ -230,17 +231,35 @@ struct Failed {
     member: Option<serde_json::Value>,
 }
 
+/// Text made on lent authority stays with the owner who lent it, after a reown too (ADR-0214).
+fn lender_admits(principal: &Principal, failure: &Failure) -> bool {
+    !failure.placed().2 || crate::policy::Subject::Owner.matches(principal, failure.owner())
+}
+
 impl Failed {
-    /// The authority test reads the store, so this runs in the run's own blocking closure.
-    fn tested(state: &AppState, principal: &Principal, credential: &Credential, error: InvokeError) -> Self {
-        let member = match (&error, credential) {
-            (InvokeError::VerbFailed(failure), Credential::Tested(delegation)) => failure.member().filter(|_| {
-                let (route, code_sha, lent) = failure.placed();
-                may_replace_code(state, principal, delegation, route, code_sha, lent)
-            }),
-            _ => None,
+    /// The authority test reads the store, so it has a blocking hop of its own, after the run has given its wasm
+    /// permit back. The caller's in-flight slot is held until the test ends.
+    async fn tested(
+        state: &Arc<AppState>,
+        principal: &Principal,
+        credential: Credential,
+        slot: Option<crate::principal_inflight::Slot>,
+        error: InvokeError,
+    ) -> Self {
+        let (InvokeError::VerbFailed(failure), Credential::Tested(delegation)) = (&error, credential) else {
+            return Self { error, member: None };
         };
-        Self { error, member }
+        let Some(member) = failure.member().filter(|_| lender_admits(principal, failure)) else {
+            return Self { error, member: None };
+        };
+        let (st, principal, failure) = (state.clone(), principal.clone(), failure.clone());
+        let admitted = hop_holding(slot, move || {
+            let (route, code_sha, lent) = failure.placed();
+            may_replace_code(&st, &principal, &delegation, route, code_sha, lent)
+        })
+        .await;
+        // A test that did not finish admits nobody.
+        Self { error, member: matches!(admitted, Ok(true)).then_some(member) }
     }
 
     fn into_problem(self, route: &str) -> Response {
@@ -290,9 +309,8 @@ pub(crate) async fn invoke_op(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let actor = credential.actor();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
-        let actor = credential.actor();
         let res = crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -304,9 +322,14 @@ pub(crate) async fn invoke_op(
                 })
             })
         });
-        res.map_err(|error| Failed::tested(&st, &principal, &credential, error))
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
@@ -722,9 +745,8 @@ pub(crate) async fn invoke_action(
         Ok(s) => s,
         Err(r) => return refuse_after_claim(Some(claim), r).await,
     };
+    let actor = credential.actor();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
-        let actor = credential.actor();
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -755,9 +777,14 @@ pub(crate) async fn invoke_action(
             }
             Err(_) => claim.release_inline(),
         }
-        res.map_err(|error| Failed::tested(&claim.state, &principal, &credential, error))
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(bytes), _)) => Ok(Ok(bytes)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
@@ -1007,8 +1034,8 @@ async fn run_http_verb(
     let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> =
         Arc::new(std::sync::Mutex::new(None));
     let lost2 = lost.clone();
+    let actor = credential.actor();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        let _slot = slot;
         // The guard lives in this closure, so a dropped request leaves the claim to the run's outcome.
         let mut webhook = webhook;
         if let Some(w) = webhook.as_mut() {
@@ -1018,11 +1045,10 @@ async fn run_http_verb(
                     w.guard.settled = true;
                     *lost2.lock_safe() = Some(other);
                     let error = InvokeError::Unavailable("the delivery is no longer ours to run".to_string());
-                    return Err(Failed { error, member: None });
+                    return (Err(error), slot);
                 }
             }
         }
-        let actor = credential.actor();
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -1084,9 +1110,14 @@ async fn run_http_verb(
                 _ => claim.release_inline(),
             }
         }
-        res.map_err(|error| Failed::tested(&st, &principal, &credential, error))
+        (res, slot)
     })
     .await;
+    let result = match result {
+        Ok((Ok(outcome), _)) => Ok(Ok(outcome)),
+        Ok((Err(error), slot)) => Ok(Err(Failed::tested(state, &requesting_principal, credential, slot, error).await)),
+        Err(join) => Err(join),
+    };
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let lost = lost.lock_safe().take();
@@ -1573,10 +1604,16 @@ async fn continue_operation(
         let outcome = match res {
             Ok(bytes) => Ok(bytes),
             Err(e) => {
+                // Kept beside the problem, never in it: each read tests who may see it (ADR-0214).
+                let failure = match &e {
+                    InvokeError::VerbFailed(f) => Some(Box::new((**f).clone().without_log_text())),
+                    _ => None,
+                };
                 let (s, c, d) = invoke_error_parts(e);
                 // The recorded error is persisted (jsonb on PostgreSQL, which cannot hold U+0000) and
                 // the caller already has its 202, so it cannot be refused: replace.
-                Err(problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r))
+                let problem = problem_value(s, &c.replace('\0', "\u{FFFD}"), d.replace('\0', "\u{FFFD}"), &r);
+                Err(OpError { problem, failure })
             }
         };
         // A no-op if the op was cancelled while running (the result is discarded) or already evicted: the
@@ -1587,12 +1624,13 @@ async fn continue_operation(
     if let Err(join) = result {
         // The panic text can carry store detail, and the operation record is readable by the caller.
         tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "asynchronous operation task failed: {join}");
-        let outcome = Err(problem_value(
+        let problem = problem_value(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "the execution task failed".to_string(),
             &route,
-        ));
+        );
+        let outcome = Err(OpError { problem, failure: None });
         let permit = st.claim_limiter.finish().await;
         let _ = hop_holding(permit, move || st.shared.op_settle(&id, outcome)).await;
     }
@@ -1605,8 +1643,8 @@ pub(crate) async fn start_async(
     route: &str,
     principal: Principal,
     body: Bytes,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    // ADR-0109: the request's delegation; its actor stamps the operation's writes (D6 a).
+    credential: Credential,
     // ADR-0187: the request's write scope; the operation keeps it for its whole run.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     idem: Option<String>,
@@ -1639,7 +1677,7 @@ pub(crate) async fn start_async(
         state: state.clone(),
         route: route.to_string(),
         principal,
-        actor,
+        actor: credential.actor(),
         write_scope,
         input: body.to_vec(),
         claim,
@@ -1688,7 +1726,7 @@ pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: Header
 }
 
 async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let (principal, _) = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -1713,8 +1751,89 @@ async fn list_operations_inner(State(state): State<Arc<AppState>>, headers: Head
             )
         }
     };
-    let mine: Vec<serde_json::Value> = listed.iter().map(|(id, op)| operation_json(id, op)).collect();
-    json_response(StatusCode::OK, serde_json::json!({ "operations": mine }))
+    match operations_as_read(&state, &principal, Credential::Tested(deleg), listed, "/operations").await {
+        Ok((mine, member)) => operations_response(serde_json::json!({ "operations": mine }), member),
+        Err(refusal) => refusal,
+    }
+}
+
+/// Each operation as this reader sees it, and whether any of them carries a `restact_failure` member. A stored
+/// failure is tested now, on the verb that failed, with the reading credential; `Err` is the answer when that needs
+/// a read permit and none is free (ADR-0214).
+async fn operations_as_read(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    credential: Credential,
+    operations: Vec<(String, OperationView)>,
+    instance: &str,
+) -> Result<(Vec<serde_json::Value>, bool), Response> {
+    let mut read: Vec<serde_json::Value> = operations.iter().map(|(id, op)| operation_json(id, op)).collect();
+    // A reader the test refuses before it reads the store takes no permit.
+    let Credential::Tested(delegation) = credential else { return Ok((read, false)) };
+    if crate::delegation::deny_change(&delegation, &axum::http::Method::PUT, instance).is_some() {
+        return Ok((read, false));
+    }
+    let untested: Vec<(usize, Box<Failure>, serde_json::Value)> = operations
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, (_, op))| {
+            let failure = op.failure.filter(|f| lender_admits(principal, f))?;
+            let member = failure.member()?;
+            Some((at, failure, member))
+        })
+        .collect();
+    if untested.is_empty() {
+        return Ok((read, false));
+    }
+    let permit = state.acquire_read(principal, instance).await?;
+    let (st, principal) = (state.clone(), principal.clone());
+    let admitted = run_blocking_read(permit, move || {
+        // Operations that failed in the same code on the same authority are tested once.
+        let mut answers: std::collections::HashMap<(String, String, bool), bool> = Default::default();
+        let mut admitted = untested;
+        admitted.retain(|(_, failure, _)| {
+            let (route, code_sha, lent) = failure.placed();
+            *answers
+                .entry((route.to_string(), code_sha.to_string(), lent))
+                .or_insert_with(|| may_replace_code(&st, &principal, &delegation, route, code_sha, lent))
+        });
+        admitted
+    })
+    .await;
+    let admitted = admitted.map_err(|join| {
+        tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, "operation read task failed: {join}");
+        problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the operation read failed".to_string(), instance)
+    })?;
+    let any = !admitted.is_empty();
+    for (at, _, member) in admitted {
+        if let Some(operation) = read.get_mut(at) {
+            operation["error"]["restact_failure"] = member;
+        }
+    }
+    Ok((read, any))
+}
+
+/// A read of operations. One that carries a member is for this caller alone, so no cache keeps it.
+fn operations_response(body: serde_json::Value, member: bool) -> Response {
+    let mut resp = json_response(StatusCode::OK, body);
+    if member {
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+/// One operation as this reader sees it.
+async fn operation_response(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    credential: Credential,
+    id: &str,
+    op: OperationView,
+) -> Response {
+    match operations_as_read(state, principal, credential, vec![(id.to_string(), op)], id).await {
+        Ok((mut read, member)) => operations_response(read.pop().unwrap_or_default(), member),
+        Err(refusal) => refusal,
+    }
 }
 
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
@@ -1731,16 +1850,21 @@ async fn get_operation_inner(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (principal, _) = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    read_operation(&state, &principal, &id)
+    read_operation(&state, &principal, Credential::Tested(deleg), &id).await
 }
 
 /// The answer of `GET /operations/{id}` to an authenticated principal; the `/mcp` facet's
 /// `get_operation` reads through it too.
-pub(crate) fn read_operation(state: &AppState, principal: &crate::auth::Principal, id: &str) -> Response {
+pub(crate) async fn read_operation(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    credential: Credential,
+    id: &str,
+) -> Response {
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(principal, id) {
@@ -1751,7 +1875,7 @@ pub(crate) fn read_operation(state: &AppState, principal: &crate::auth::Principa
         return not_found();
     }
     match state.shared.op_get(id, principal.label()) {
-        Some(op) => json_response(StatusCode::OK, operation_json(id, &op)),
+        Some(op) => operation_response(state, principal, credential, id, op).await,
         None => not_found(),
     }
 }
@@ -1789,8 +1913,10 @@ async fn cancel_operation_inner(
     if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::DELETE, &id) {
         return resp;
     }
+    // Only an operation that had already failed holds a failure, and this call changed nothing about it, so a
+    // refusal for want of a read permit leaves nothing half done.
     match state.shared.op_cancel(&id, principal.label()) {
-        Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
+        Some(op) => operation_response(&state, &principal, Credential::Tested(deleg), &id, op).await,
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
         None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }

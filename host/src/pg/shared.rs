@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::failure::Failure;
 use crate::invoke::random_op_suffix;
 use crate::quota::QuotaStore;
-use crate::shared_state::{IdemOutcome, OpCreate, OperationView, SharedState, MAX_OPERATIONS};
+use crate::shared_state::{IdemOutcome, OpCreate, OpError, OpOutcome, OperationView, SharedState, MAX_OPERATIONS};
 use crate::store::sha256_hex;
 use crate::sync::LockExt;
 use crate::webhook_replay::{
@@ -31,10 +32,20 @@ use crate::webhook_replay::{
 
 use super::{to_io, PgBackend};
 
-/// An `operations` row as selected for the observable view (done, result, error).
-type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>);
-/// The same, prefixed with the id (the listing query).
-type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
+/// `(done, result, error, failure)`.
+type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>, Option<serde_json::Value>);
+/// [`OpRow`] behind the operation's id.
+type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>, Option<serde_json::Value>);
+
+/// A row written before the column, or holding something else, reads as an operation with no failure.
+fn op_view(
+    done: bool,
+    result: Option<Vec<u8>>,
+    error: Option<serde_json::Value>,
+    failure: Option<serde_json::Value>,
+) -> OperationView {
+    OperationView { done, result, error, failure: failure.and_then(Failure::from_record).map(Box::new) }
+}
 
 /// The class key of `op_create`'s per-owner advisory lock (`pg_advisory_xact_lock(class,
 /// hashtext(owner))`). The two-key space never overlaps the single-key locks the coordinator,
@@ -399,13 +410,13 @@ impl SharedState for PgSharedState {
         let owner_s = owner.to_string();
         let r: io::Result<Option<OperationView>> = self.backend.block(async move {
             let row: Option<OpRow> =
-                sqlx::query_as("SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2")
+                sqlx::query_as("SELECT done, result, error, failure FROM operations WHERE id = $1 AND owner = $2")
                     .bind(&id_s)
                     .bind(&owner_s)
                     .fetch_optional(&pool)
                     .await
                     .map_err(to_io)?;
-            Ok(row.map(|(done, result, error)| OperationView { done, result, error }))
+            Ok(row.map(|(done, result, error, failure)| op_view(done, result, error, failure)))
         });
         r.unwrap_or_else(|e| {
             // ADR-0100 D10: `id` is a caller-chosen
@@ -419,23 +430,24 @@ impl SharedState for PgSharedState {
         })
     }
 
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: OpOutcome) {
         let pool = self.backend.pool();
         let id_s = id.to_string();
-        let (result, error) = match outcome {
-            Ok(bytes) => (Some(bytes), None),
-            Err(problem) => (None, Some(problem)),
+        let (result, error, failure) = match outcome {
+            Ok(bytes) => (Some(bytes), None, None),
+            Err(OpError { problem, failure }) => (None, Some(problem), failure.and_then(|f| f.to_record())),
         };
         let r = self.backend.block(async move {
             // `AND NOT cancelled`: a cross-node cancel that arrived while the op ran
             // wins — the late result is discarded (matches the in-process contract).
             sqlx::query(
-                "UPDATE operations SET done = true, result = $2, error = $3 \
+                "UPDATE operations SET done = true, result = $2, error = $3, failure = $4 \
                  WHERE id = $1 AND NOT cancelled",
             )
             .bind(&id_s)
             .bind(&result)
             .bind(&error)
+            .bind(&failure)
             .execute(&pool)
             .await
             .map_err(to_io)?;
@@ -464,7 +476,7 @@ impl SharedState for PgSharedState {
             let updated: Option<OpRow> = sqlx::query_as(
                 "UPDATE operations SET cancelled = true, done = true, error = $3 \
                  WHERE id = $1 AND owner = $2 AND NOT done \
-                 RETURNING done, result, error",
+                 RETURNING done, result, error, failure",
             )
             .bind(&id_s)
             .bind(&owner_s)
@@ -472,18 +484,18 @@ impl SharedState for PgSharedState {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            if let Some((done, result, error)) = updated {
-                return Ok(Some(OperationView { done, result, error }));
+            if let Some((done, result, error, failure)) = updated {
+                return Ok(Some(op_view(done, result, error, failure)));
             }
             // No row updated: either already done (return it as-is) or not owned/absent.
             let existing: Option<OpRow> =
-                sqlx::query_as("SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2")
+                sqlx::query_as("SELECT done, result, error, failure FROM operations WHERE id = $1 AND owner = $2")
                     .bind(&id_s)
                     .bind(&owner_s)
                     .fetch_optional(&pool)
                     .await
                     .map_err(to_io)?;
-            Ok(existing.map(|(done, result, error)| OperationView { done, result, error }))
+            Ok(existing.map(|(done, result, error, failure)| op_view(done, result, error, failure)))
         });
         r.unwrap_or_else(|e| {
             // ADR-0100 D10: `id` is a caller-chosen
@@ -510,7 +522,7 @@ impl SharedState for PgSharedState {
             // until the next create after a rolled-back prune. The list then errors until then.
             let cap = 2 * MAX_OPERATIONS;
             let rows: Vec<OpListRow> = sqlx::query_as(
-                "SELECT id, done, result, error FROM operations \
+                "SELECT id, done, result, error, failure FROM operations \
                  WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
             )
             .bind(&owner_s)
@@ -521,7 +533,10 @@ impl SharedState for PgSharedState {
             if rows.len() > cap {
                 return Err(io::Error::other(format!("owner holds more than {cap} operations")));
             }
-            Ok(rows.into_iter().map(|(id, done, result, error)| (id, OperationView { done, result, error })).collect())
+            Ok(rows
+                .into_iter()
+                .map(|(id, done, result, error, failure)| (id, op_view(done, result, error, failure)))
+                .collect())
         });
         if let Err(e) = &r {
             tracing::warn!(

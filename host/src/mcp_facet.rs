@@ -1163,7 +1163,9 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let resp = crate::invoke::read_operation(&self.state, principal, id);
+        // The facet shows no failure text.
+        let withheld = crate::invoke::Credential::Withheld(None);
+        let resp = crate::invoke::read_operation(&self.state, principal, withheld, id).await;
         response_to_tool_result(resp, version, &format!("{origin}/operations/{}", encode_path(id))).await
     }
 

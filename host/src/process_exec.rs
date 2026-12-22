@@ -5287,6 +5287,7 @@ mod tests {
             route: "pantry/{id}:recount".into(),
             code_sha: "ab".repeat(32),
             lent: true,
+            owner: "alice".into(),
             log_text: format!("Error: {R14_MARK}\n    at invoke (eval_script:8:10)\n"),
         }
     }
@@ -6791,6 +6792,7 @@ mod tests {
                     route: "r".repeat(1024),
                     code_sha: "0".repeat(64),
                     lent: true,
+                    owner: "\u{1}".repeat(4096),
                     log_text: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
                 }),
             };
@@ -6809,6 +6811,7 @@ mod tests {
                 route: worst(ROUTE_MAX_BYTES),
                 code_sha: worst(CODE_SHA_MAX_BYTES),
                 lent: true,
+                owner: worst(crate::failure::OWNER_MAX_BYTES),
                 log_text: worst(TEXT_MAX_BYTES),
             };
             let reply = serde_json::json!({
