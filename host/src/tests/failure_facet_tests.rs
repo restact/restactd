@@ -43,7 +43,11 @@ fn facets() -> Vec<(String, Arc<AppState>, Box<dyn std::any::Any>)> {
 }
 
 async fn tool(st: &Arc<AppState>, who: Option<&str>, name: &str, args: Value) -> Resp {
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    rpc(st, who, "tools/call", json!({"name": name, "arguments": args})).await
+}
+
+async fn rpc(st: &Arc<AppState>, who: Option<&str>, method: &str, params: Value) -> Resp {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -79,8 +83,8 @@ async fn http_get(st: &Arc<AppState>, who: Option<&str>, path: &str) -> Resp {
     stock(st, "GET", path, who, &[], None).await
 }
 
-async fn deploy_function(st: &Arc<AppState>, who: &str, route: &str, src: &str) {
-    let uri = format!("/act/modules?verb={route}&kind=function&exec=public&wall_ms=30000&lang=text/javascript");
+async fn deploy_function(st: &Arc<AppState>, who: &str, route: &str, extra: &str, src: &str) {
+    let uri = format!("/act/modules?verb={route}&kind=function&exec=public&wall_ms=30000&lang=text/javascript{extra}");
     let req = Request::builder()
         .method("POST")
         .uri(uri)
@@ -122,14 +126,12 @@ fn structured(what: &str, r: &Resp, is_error: bool) -> Value {
     repeated
 }
 
-/// Nothing lets a cache keep the answer: a `POST` response is stored only with explicit freshness.
+/// Mutant: drop the header `authenticate_post` adds, or add it to tool calls alone.
 #[track_caller]
-fn assert_not_cacheable(what: &str, r: &Resp) {
+fn assert_no_store(what: &str, r: &Resp) {
+    let sent: Vec<_> = r.headers.get_all(header::CACHE_CONTROL).iter().collect();
+    assert_eq!(sent, ["no-store"], "{what}: {:?}", r.headers);
     assert!(!r.headers.contains_key(header::EXPIRES), "{what}: {:?}", r.headers);
-    for v in r.headers.get_all(header::CACHE_CONTROL) {
-        let v = v.to_str().unwrap_or_default();
-        assert!(!v.contains("max-age") && !v.contains("public"), "{what}: {v}");
-    }
 }
 
 /// A permitted caller: the tool error is the HTTP problem, member and all.
@@ -142,7 +144,7 @@ fn assert_member(what: &str, mcp: &Resp, http: &Resp, route: &str) {
         assert_eq!(member["source"]["name"], route, "{what}: {}", http.text);
     }
     assert_eq!(structured(what, mcp, true), http.json, "{what}: not what HTTP gives");
-    assert_not_cacheable(what, mcp);
+    assert_no_store(what, mcp);
 }
 
 /// A refused caller: the HTTP problem without the member, and nothing of the failure in the whole answer.
@@ -152,9 +154,9 @@ fn assert_refused(what: &str, mcp: &Resp, http: &Resp) {
     assert!(http.json["restact_code"].is_string(), "{what}: setup, the call failed: {}", http.text);
     assert_eq!(structured(what, mcp, true), http.json, "{what}: not what HTTP gives");
     assert_no_runtime_text(what, mcp);
+    assert_no_store(what, mcp);
 }
 
-/// Mutant for each cell that is red today: keep the facet on `Credential::Withheld`.
 #[tokio::test]
 async fn the_owner_reads_the_member_from_every_tool_that_runs_a_verb() {
     if js_runner().is_none() {
@@ -176,7 +178,7 @@ async fn the_owner_reads_the_member_from_every_tool_that_runs_a_verb() {
         }
 
         let route = format!("{}:read", ns());
-        deploy_function(&st, &alice, &route, &src).await;
+        deploy_function(&st, &alice, &route, "", &src).await;
         let http = http_get(&st, who, &format!("/act/{route}?input=%7B%7D")).await;
         assert_member(&format!("{name} call_function"), &function(&st, who, &route).await, &http, &route);
 
@@ -184,7 +186,7 @@ async fn the_owner_reads_the_member_from_every_tool_that_runs_a_verb() {
         let obj = ns();
         let accessor = format!("{obj}:get");
         put_object(&st, &alice, &obj, json!({"k": 1})).await;
-        deploy_function(&st, &alice, &accessor, &src).await;
+        deploy_function(&st, &alice, &accessor, "", &src).await;
         let http = http_get(&st, who, &format!("/act/{obj}")).await;
         assert_member(&format!("{name} accessor"), &function(&st, who, &accessor).await, &http, &accessor);
 
@@ -286,8 +288,8 @@ async fn a_failure_on_lent_authority_reaches_the_failed_verbs_owner_alone() {
     }
 }
 
-/// Green today, when no one is shown the member. Mutants: show it without the test; give
-/// `call_function` no delegation, which admits the read-only delegate.
+/// Mutants: show the member without the test; give `call_function` no delegation, which admits the
+/// read-only delegate.
 #[tokio::test]
 async fn a_caller_who_may_not_replace_the_code_reads_nothing_of_the_failure() {
     if js_runner().is_none() {
@@ -300,7 +302,7 @@ async fn a_caller_who_may_not_replace_the_code_reads_nothing_of_the_failure() {
         let exec = format!("{n}x:run");
         deploy_js(&st, &alice, &exec, "", &throwing(MARK)).await;
         set_policy(&st, &alice, &exec, json!({"write": ["owner"], "execute": ["public"]})).await;
-        deploy_function(&st, &alice, &read, &throwing(MARK)).await;
+        deploy_function(&st, &alice, &read, "", &throwing(MARK)).await;
         deploy_js(&st, &alice, &open, "", &throwing(MARK)).await;
         set_policy(&st, &alice, &open, json!({"write": ["public"], "execute": ["public"]})).await;
         deploy_js(&st, &alice, &owned, "&runs_as=owner", &throwing(MARK)).await;
@@ -337,6 +339,70 @@ async fn a_caller_who_may_not_replace_the_code_reads_nothing_of_the_failure() {
         let logged = logs.all_text();
         assert!(!logged.is_empty(), "{name}: setup, the calls were captured");
         assert!(!logged.contains(MARK), "{name}: runtime text in the logs or traces: {logged}");
+    }
+}
+
+/// The same HTTP verb through the facet's tool and over HTTP, as one caller.
+async fn both(st: &Arc<AppState>, who: &str, kind: &str, route: &str) -> (Resp, Resp) {
+    if kind == "function" {
+        let http = http_get(st, Some(who), &format!("/act/{route}")).await;
+        (function(st, Some(who), route).await, http)
+    } else {
+        let http = run(st, Some(who), route).await;
+        (action(st, Some(who), route).await, http)
+    }
+}
+
+/// Mutants: give `invoke_http_function` or `invoke_http_action` no delegation, which admits the delegate on
+/// lent authority and, for a function, the read-only one. A read-only delegate's action is refused before
+/// that call, by the facet's own `deny_change`.
+#[tokio::test]
+async fn an_http_verbs_failure_is_tested_against_the_caller_and_the_delegation() {
+    if js_runner().is_none() {
+        return;
+    }
+    let handler = format!("function handle(i){{ throw new Error(\"{MARK}\"); }}");
+    for (name, st, _keep) in facets() {
+        let (alice, bob) = (token(OWNER), token("bob"));
+        let read_only = delegated(&st, OWNER, true).await;
+        let writing = delegated(&st, OWNER, false).await;
+        let n = ns();
+        for kind in ["function", "action"] {
+            let (plain, lent) = (format!("{n}p:{kind}"), format!("{n}l:{kind}"));
+            for (route, lend) in [(&plain, ""), (&lent, "&runs_as=owner")] {
+                let extra = format!("&http=true&llm=deny{lend}");
+                if kind == "function" {
+                    deploy_function(&st, &alice, route, &extra, &handler).await;
+                } else {
+                    deploy_js(&st, &alice, route, &extra, &handler).await;
+                }
+                let what = format!("{name} {kind} {route} owner");
+                let (mcp, http) = both(&st, &alice, kind, route).await;
+                assert_member(&what, &mcp, &http, route);
+            }
+            for (who, tok, route) in [
+                ("read-only delegate", &read_only, &plain),
+                ("bob", &bob, &plain),
+                ("delegate on lent authority", &writing, &lent),
+            ] {
+                let (mcp, http) = both(&st, tok, kind, route).await;
+                assert_refused(&format!("{name} {kind} {who}"), &mcp, &http);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_runs_no_tool_is_no_store() {
+    let st = mcp_on(state(Arc::new(MemStore::new())));
+    let alice = token(OWNER);
+    for who in [Some(alice.as_str()), None] {
+        let r = rpc(&st, who, "tools/list", json!({})).await;
+        assert!(r.json["result"]["tools"].is_array(), "setup: {}", r.text);
+        assert_no_store("tools/list", &r);
+        let r = rpc(&st, who, "no/such-method", json!({})).await;
+        assert!(r.json["error"]["code"].is_i64(), "setup: {}", r.text);
+        assert_no_store("an unknown method", &r);
     }
 }
 
@@ -389,6 +455,7 @@ async fn get_operation_answers_as_the_poll_does() {
 
         let same = |r: &Resp, http: &Resp, error: bool| {
             assert_eq!(structured(&name, r, error), http.json, "{name}: not what HTTP gives");
+            assert_no_store(&name, r);
         };
         // A finished operation is a successful read, its failure inside `error`.
         for (what, tok, id) in [("read-only delegate", &ro, &id), ("outer verb's writer", &alice, &composed)] {
@@ -406,10 +473,13 @@ async fn get_operation_answers_as_the_poll_does() {
 
         for (what, tok, id, failed) in [("owner", &alice, &id, &route), ("callee's writer", &carol, &theirs, &callee)] {
             let http = http_get(&st, Some(tok), &format!("/operations/{id}")).await;
-            assert_eq!(http.json["error"]["restact_failure"]["source"]["name"], failed.as_str(), "{}", http.text);
-            let r = operation(&st, Some(tok), id).await;
-            same(&r, &http, false);
-            assert_not_cacheable(&format!("{name} {what}"), &r);
+            assert_eq!(
+                http.json["error"]["restact_failure"]["source"]["name"],
+                failed.as_str(),
+                "{what}: {}",
+                http.text
+            );
+            same(&operation(&st, Some(tok), id).await, &http, false);
         }
 
         let (put, answer) = replaced(&st, Some(&alice), &route, "invoke").await;

@@ -117,11 +117,13 @@ cheat-sheets updated.
 
 MCP facet (`/mcp`): yes. A tool error is the HTTP problem object, in the structured content and repeated in the text
 item (the MCP draft, "Parity"), so D6 to D9 apply unchanged to the credential that authenticated the `POST`,
-delegation included. Every answer to a `POST` that authentication admits is `no-store`, member or not. A tool error has no place
-for `Retry-After`, so the `503` of D9 arrives without it. The MCP library (`rmcp`) prints each message at `trace`,
-answers included, so the host's stderr layer drops its `trace` lines whatever `RESTACT_LOG` says: a narrower rule
-than ADR-0100 D3's verbatim filter, for this one dependency. An embedder that installs its own subscriber filters
-those lines itself.
+delegation included. Every answer the endpoint writes to a `POST` that authentication admits is `no-store`, member or
+not. The request-deadline `504` and the request-slot and body-budget refusals (`429`, `503`) are written outside the
+endpoint: they lack `no-store` and never carry the member. The response budget does not refuse a `POST`; a wait for it
+that outlasts the request ends in that `504`. A tool error has no place for `Retry-After`, so the `503` of D9 arrives
+without it. The MCP library (`rmcp`) prints each message at `trace`, answers included, so the host's stderr layer
+drops its `trace` lines whatever `RESTACT_LOG` says: a narrower rule than ADR-0100 D3's verbatim filter, for this one
+dependency. An embedder that installs its own subscriber filters those lines itself.
 
 ## Residual risk
 

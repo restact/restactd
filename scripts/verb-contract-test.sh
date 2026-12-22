@@ -679,6 +679,10 @@ print((m.get("source") or {}).get("name"), json.loads(r["content"][0]["text"]) =
 fd_mcp_refused() { fd_mcp "$2" "$3" "$4"
   case "$BODY" in *"$FD_MARK"*|*restact_failure*) bad "$1: shows the failure: $BODY" ;; *'"restact_code":'*) ok "$1: shows nothing of the failure" ;; *) bad "$1: no failure answer: $ST $BODY" ;; esac
 }
+# fd_no_store <label>: the answer in $HDR carries exactly one Cache-Control, `no-store`.
+fd_no_store() { local got; got="$(tr -d '\r' <"$HDR" | grep -i '^cache-control:' | cut -d' ' -f2-)"
+  [ "$got" = no-store ] && ok "$1: Cache-Control is no-store" || bad "$1: wanted Cache-Control no-store, got '$got'"
+}
 fd_throw() { printf 'function invoke(i){ throw new Error("%s"); }' "$1"; }
 fd_matrix() {
   local p="fd$1" x
@@ -715,6 +719,7 @@ fd_matrix() {
   fd_op_member  "[$p] async, alice who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
   # The /mcp endpoint answers the same callers the same way.
   fd_mcp_member  "[$p] mcp, alice on her verb" "$AH" call_action "{\"route\":\"$p-a:run\"}" "$p-a:run"
+  fd_no_store    "[$p] mcp, alice on her verb"
   fd_mcp_member  "[$p] mcp, bob who owns the callee" "$BH" call_action "{\"route\":\"$p-ra:run\"}" "$p-ca:run"
   fd_mcp_refused "[$p] mcp, bob on alice's verb" "$BH" call_action "{\"route\":\"$p-a:run\"}"
   fd_mcp_refused "[$p] mcp, anonymous on alice's verb" "" call_action "{\"route\":\"$p-a:run\"}"

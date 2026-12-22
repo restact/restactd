@@ -1079,7 +1079,6 @@ impl RestactMcpServer {
                 .await
             }
         } else if tool_kind == VerbKind::Function {
-            let request_headers = crate::collect_request_headers(&headers, &deleg);
             invoke_op(
                 &self.state,
                 &route,
@@ -1087,16 +1086,25 @@ impl RestactMcpServer {
                 principal,
                 body,
                 crate::Preconditions::default(),
-                request_headers,
-                deleg,
+                crate::collect_request_headers(&headers, &deleg),
+                deleg.clone(),
                 write_scope,
                 deadline,
             )
             .await
         } else {
-            let request_headers = crate::collect_request_headers(&headers, &deleg);
-            invoke_action(&self.state, &route, principal, None, body, request_headers, deleg, write_scope, deadline)
-                .await
+            invoke_action(
+                &self.state,
+                &route,
+                principal,
+                None,
+                body,
+                crate::collect_request_headers(&headers, &deleg),
+                deleg.clone(),
+                write_scope,
+                deadline,
+            )
+            .await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/act/{}", encode_path(&route))).await)
     }
