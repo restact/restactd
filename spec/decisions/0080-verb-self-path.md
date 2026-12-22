@@ -226,5 +226,5 @@ The bound `get` and `get-at` answer from the object as the call's own earlier wr
   call treats the object as existing. The owner may be another principal, who created the object in the meantime.
 - Unchanged: a buffered `set` of the bound object is not seen by a `get-at` of one of its children that
   inherits the name. The walk takes it from the stored record.
-- A composed call's writes are its own, not its caller's. A `get` of an inherited value the caller already read keeps
-  that value after the composed call writes the holder; `get-at` and a first `get` see the stored one.
+- A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
+  read: one the running verb declares is loaded before it runs. `get-at` sees the stored one.
