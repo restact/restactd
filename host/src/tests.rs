@@ -160,6 +160,7 @@ pub(crate) mod delegation_stamp_tests;
 pub(crate) mod egress_codes_tests;
 #[cfg(test)]
 pub(crate) mod failure_authority_tests;
+#[cfg(test)]
 pub(crate) mod failure_detail_tests;
 #[cfg(test)]
 pub(crate) mod failure_parse_tests;
