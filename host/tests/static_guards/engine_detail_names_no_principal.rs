@@ -40,8 +40,8 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "wasm_exec/anchor_delete.rs",
         "",
         "let who = crate::egress::escape_field(principal.label());",
-        1,
-        "operator warn line (tracing) only, never returned",
+        2,
+        "operator warn lines (tracing) only, never returned: a stored descendant and a same-frame create",
     ),
     (
         "wasm_exec/governor_hold.rs",
@@ -75,7 +75,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "wasm_exec/data.rs",
-        "(bool, bool), InvokeError> {",
+        "(bool, Option<crate::store::Attrs>), InvokeError> {",
         "let caller = principal.label();",
         1,
         "$owner stamp only in this body (the restamp path)",
@@ -101,6 +101,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "wasm_exec/data.rs",
         "",
         "acl_owner_of(attrs, pending_create.then(|| principal.label()))",
+        1,
+        "ACL owner resolution input",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()))",
         1,
         "ACL owner resolution input",
     ),

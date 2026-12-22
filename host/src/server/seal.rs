@@ -87,6 +87,8 @@ fn refuse_request(state: &Arc<AppState>, request: &SealRequest<'_>) -> Option<Re
 }
 
 fn refuse_parameter(name: &str, route: &str) -> Response {
+    // Cut as a verb call's refusal is (ADR-0207 D5), so a long name is not echoed whole.
+    let name: String = name.chars().take(crate::query_params::NAME_ECHO_CHARS).collect();
     let detail = format!("seal takes no query parameter '{name}'");
     let mut body = problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.clone(), route);
     body["errors"] = serde_json::json!([{ "detail": detail, "source": { "parameter": name } }]);

@@ -67,7 +67,7 @@ additions rather than a version bump or a sibling package.
   worlds.
 
 The `request` and `response` interfaces and the four `*-http-handler` worlds are defined additively
-in [`http.wit`](http.wit): `request` reads the method and the declared request headers, `response`
+in [`http.wit`](http.wit): `request` reads the method, the declared request headers and the API root's path, `response`
 sets the status, a header and the content type. Both are **gated** by feature `verb-http-handler`;
 the last world is the one the reference host binds.
 

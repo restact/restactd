@@ -87,6 +87,13 @@ applies only to the table.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
+- **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
+  of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
+  `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
+  server that holds it for more than 10 seconds fails. Both hold a run open with a JavaScript verb and skip
+  without that tier. With no `RESTACT_CONFORMANCE_TOKEN`, `OPT/IDEM-IN-FLIGHT` skips when the server ignores
+  the anonymous caller's key. The webhook check also needs `RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH` and
+  `RESTACT_CONFORMANCE_WEBHOOK_OWNER`.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
@@ -148,7 +155,7 @@ A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`, `R
 variable, and the run continues. `RESTACT_FIX_OBJPROBE` (the write-scope probe, `obj_probe_wscope_sdk.wasm`) serves every
 `OPT/WSCOPE-*` check that drives a Wasm verb except `OPT/WSCOPE-PUBLISH`, which reads `RESTACT_FIX_OBJPROBE_EVENT`
 (`obj_probe_sdk.wasm`, the probe that imports `event`), and `OPT/WSCOPE-SETBYTES` and `-SETBYTESAT`, which read
-`RESTACT_FIX_BYTES` (`bytes_sdk.wasm`); `RESTACT_FIX_HTTP` is `http_probe.wasm`. An empty `verbs[]` in discovery is compliant.
+`RESTACT_FIX_BYTES` (`bytes_sdk.wasm`); `RESTACT_FIX_HTTP` is `http_probe.wasm`. `RESTACT_FIX_HTTP_QUERY` (`http_probe_query.wasm`: the probe plus `request.query` and `query-all`, and no other gated import) serves the `OPT/HTTPV-QUERY-*` checks that read a parameter (`READ`, `STAR`, `FRAMES`), which SKIP, naming the variable, when it is unset; it is separate so that `http_probe.wasm` stays deployable on a server without `verb-http-query`. The refusal, deploy and discovery checks use `http_probe.wasm`. An empty `verbs[]` in discovery is compliant.
 `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.

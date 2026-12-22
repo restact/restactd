@@ -148,7 +148,7 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
         StatusCode::CONFLICT,
         "a retry while the dropped request's verb still runs must be refused 409, not start a second execution: {body}"
     );
-    assert!(body.contains("conflict"), "problem type conflict: {body}");
+    assert!(body.contains("request-in-flight"), "restact_code request-in-flight: {body}");
     assert!(
         started.elapsed() < Duration::from_millis(RUN_MS),
         "the refusal came after the first run ended, so it proves nothing: {:?}",

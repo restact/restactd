@@ -620,6 +620,14 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
+        // `object.delete` and `object.delete-at` belong to feature `object-delete`: a component importing either is
+        // refused on a host without it, by the same capability flag discovery's token reads. The interface is
+        // always linked, so only the function names tell. Wasm components only, as for `llm` above.
+        if !self.ctx.object_delete_supported {
+            if let Some(bad) = self.object_delete_import(&component) {
+                return Err(DeployError::DisallowedImport(bad));
+            }
+        }
         // ADR-0161 D2/D6: `request` and `response` are granted only while this host advertises
         // `verb-http-handler`. Wasm components only: a script verb's declared imports are the
         // shared runner's superset world.
@@ -641,6 +649,20 @@ impl WasmtimeExecutor {
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports, charge }))
+    }
+
+    /// The first of `object.delete` and `object.delete-at` that `component` imports, named as a link failure names it.
+    fn object_delete_import(&self, component: &Component) -> Option<String> {
+        use wasmtime::component::types::ComponentItem;
+        let engine = &self.ctx.engine;
+        component.component_type().imports(engine).find_map(|(name, item)| {
+            if name.split('@').next() != Some("rest-act:plugin/object") {
+                return None;
+            }
+            let ComponentItem::ComponentInstance(inst) = item.ty else { return None };
+            let found = inst.exports(engine).map(|(n, _)| n.to_string()).find(|n| n == "delete" || n == "delete-at");
+            found.map(|f| format!("{name} (function '{f}')"))
+        })
     }
 
     /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a
@@ -1374,12 +1396,15 @@ impl WasmtimeExecutor {
 }
 
 /// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
-/// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
-/// an unknown one) or a host-side fault is the server's (500). A trap or limit
-/// hit while *parsing* still rejects the source, with the engine's detail.
+/// so only a `syntax-error`, or a `memory-limit` from a parse too deep for the runner's stack, describes
+/// the source (422); any other runner code (`internal`, an unknown one) or a host-side fault is the
+/// server's (500). A trap or limit hit while *parsing* still rejects the source, with the engine's detail.
 fn validation_failure(e: InvokeError) -> DeployError {
     match e {
         InvokeError::Guest { code, message } if code == "syntax-error" => DeployError::InvalidSource(message),
+        InvokeError::Guest { code, message } if code == "memory-limit" => {
+            DeployError::InvalidSource(format!("source rejected during validation: {message}"))
+        }
         InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
         InvokeError::Internal(m) => DeployError::Internal(m),
         e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
@@ -1913,12 +1938,21 @@ mod tests {
         );
     }
 
-    /// restact#1150: only a `syntax-error` is the source's fault; any other runner code is a 500.
+    /// A `syntax-error` or a parse-time `memory-limit` is the source's fault; any other runner code is a 500.
     #[test]
-    fn validation_failure_blames_the_source_only_for_syntax_errors() {
+    fn validation_failure_blames_the_source_only_for_syntax_and_parse_overflow() {
         let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
         assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
-        for c in ["internal", "never-heard-of-it"] {
+        // A parse that overflows the stack is the source's fault, with the runner's detail after the fixed prefix.
+        let overflow =
+            InvokeError::Guest { code: "memory-limit".into(), message: "script stack limit exceeded".into() };
+        match validation_failure(overflow) {
+            DeployError::InvalidSource(m) => {
+                assert_eq!(m, "source rejected during validation: script stack limit exceeded");
+            }
+            other => panic!("expected InvalidSource, got {other}"),
+        }
+        for c in ["internal", "never-heard-of-it", "cpu-budget"] {
             assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
         }
         assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));

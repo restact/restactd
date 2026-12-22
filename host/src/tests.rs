@@ -144,6 +144,8 @@ pub(crate) mod admin_reown_tests;
 #[cfg(test)]
 pub(crate) mod anchored_definitions_tests;
 #[cfg(test)]
+pub(crate) mod batch_delete_tests;
+#[cfg(test)]
 pub(crate) mod blocking_offload_tests;
 /// restact#1820: a failed blocking task's text never reaches a problem detail.
 #[cfg(test)]
@@ -249,6 +251,9 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
+#[cfg(test)]
+pub(crate) mod object_delete_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -382,6 +387,7 @@ pub(crate) mod declared_grants_1947_tests;
 // An omitted grant flag: what it grants, what a replacement keeps, what the deploy answer says (ADR-0205).
 #[cfg(test)]
 mod explicit_allow_2252_tests;
+mod request_in_flight_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
@@ -397,6 +403,9 @@ pub(crate) mod http_verb_entries_tests;
 // Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
 #[cfg(test)]
 pub(crate) mod http_verb_discovery_tests;
+pub(crate) mod http_verb_query_tests;
+// Compiles only once host/src/query_params.rs exists.
+pub(crate) mod query_params_tests;
 
 // Webhook verification at deployment.
 #[cfg(test)]

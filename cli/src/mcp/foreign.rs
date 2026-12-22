@@ -154,6 +154,7 @@ impl ForeignIndex {
                         route: e.route.clone(),
                         kind: e.verb.kind,
                         wrapped_input: false,
+                        own_query: false,
                         declared_output_schema: false,
                     },
                     owned: marker && e.extra.get(OWNED_MEMBER).and_then(Value::as_bool) == Some(true),

@@ -14,9 +14,9 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_HTTP_QUERY` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
 //! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
-//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
+//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_query.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -56,6 +56,11 @@ impl Passed for () {
 /// A pass with a note. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
 /// be passed to `run` and turn into a pass.
 struct Note(String);
+impl Passed for Option<Note> {
+    fn note(self) -> Option<String> {
+        self.map(|n| n.0)
+    }
+}
 impl Passed for Note {
     fn note(self) -> Option<String> {
         Some(self.0)
@@ -340,6 +345,7 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("verb-object-query", "object-data-read"),
     ("object-cas", "object-data-access"),
     ("object-remove", "object-data-access"),
+    ("object-delete", "object-data-access"),
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
 ];
@@ -464,6 +470,7 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
         "RESTACT_FIX_HTTP" => "http_probe.wasm",
+        "RESTACT_FIX_HTTP_QUERY" => "http_probe_query.wasm",
         "RESTACT_FIX_OBJPROBE" => "obj_probe_wscope_sdk.wasm",
         "RESTACT_FIX_OBJPROBE_EVENT" => "obj_probe_sdk.wasm",
         "RESTACT_FIX_BYTES" => "bytes_sdk.wasm",
@@ -2115,6 +2122,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/METH-02", Must, |c| status(&c.send("POST", "/act/conf:wc", &[], Some(b"a b"))?, 405));
     r.run("CORE/METH-03", Must, |c| status(&c.send("GET", "/act/conf:run", &[], None)?, 405));
+    // Query parameters: a verb takes only the names the draft admits, and a refused request does not run it. A name
+    // that depends on the verb is not refused for a route that does not exist.
+    r.run("CORE/QUERY-01", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        status(&c.send("GET", &base, &[], None)?, 200)
+            .map_err(|e| format!("control, a function with only input: {e}"))?;
+        let f = c.send("GET", &format!("{base}&zz=1"), &[], None)?;
+        vnd_problem(&f, 400, "invalid-input").map_err(|e| format!("a function with an undeclared name: {e}"))?;
+        detail_names(&f, "zz")?;
+        if f.body.contains("\"2\"") && !f.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        status(&c.send("POST", "/act/conf:run", &[], Some(b"echo hi"))?, 200)
+            .map_err(|e| format!("control, an action with no query: {e}"))?;
+        let a = c.send("POST", "/act/conf:run?zz=1", &[], Some(b"echo hi"))?;
+        vnd_problem(&a, 400, "invalid-input").map_err(|e| format!("an action with an undeclared name: {e}"))?;
+        detail_names(&a, "zz")?;
+        if a.body.contains("hi") && !a.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        // A declared-looking name beside input is no excuse, and the first offender is named.
+        let both = c.send("GET", &format!("{base}&yy=1&zz=2"), &[], None)?;
+        vnd_problem(&both, 400, "invalid-input")?;
+        detail_names(&both, "yy")
+    });
+    r.run("CORE/QUERY-02", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        for (q, name) in [
+            ("access_token=conf-secret-value", "access_token"),
+            ("_x=1", "_x"),
+            ("%5Fx=1", "_x"),
+            ("access%5Ftoken=conf-secret-value", "access_token"),
+        ] {
+            for (method, path, body) in
+                [("GET", format!("{base}&{q}"), None), ("POST", format!("/act/conf:run?{q}"), Some(&b"echo hi"[..]))]
+            {
+                let r = c.send(method, &path, &[], body)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{method} ?{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{method} ?{q}: {e}"))?;
+                if r.body.contains("conf-secret-value") {
+                    return Err(format!("{method} ?{q}: the refusal echoes the credential: {}", truncate(&r.body)));
+                }
+            }
+        }
+        Ok(())
+    });
+    r.run("CORE/QUERY-03", Must, |c| {
+        let r = c.send("POST", "/act/conf:run?input=hi", &[], Some(b"echo hi"))?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("input on an action: {e}"))?;
+        detail_names(&r, "input")
+    });
+    r.run("CORE/QUERY-04", Must, |c| {
+        // The refusal that depends on the verb comes after resolution: an unrouted path answers as it would without the name.
+        status(&c.send("GET", "/act/no:such?zz=1", &[], None)?, 404).map_err(|e| format!("GET: {e}"))?;
+        status(&c.send("POST", "/act/no:such?zz=1", &[], Some(b"x"))?, 404).map_err(|e| format!("POST: {e}"))?;
+        // The kind check comes before it too: a POST to a function is 405 whatever the query holds.
+        status(&c.send("POST", "/act/conf:wc?zz=1", &[], Some(b"a b"))?, 405)
+    });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
     r.run("CORE/METH-08", Should, |c| {
@@ -2351,6 +2416,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&replay, 200)?;
         contains(&replay.body, "one")
     });
+
+    if gate(r, "OPT/IDEM-IN-FLIGHT", "object-data-access") {
+        r.run("OPT/IDEM-IN-FLIGHT", Level::Optional("idempotency-key"), |c| idempotency_in_flight_check(c, idem_anon));
+    }
 
     // A deploy's `calls` entry is a verb route on this server, never a URL: a scheme-qualified entry is refused
     // whole and nothing is deployed. A path that is not UTF-8 once decoded is a client error with a problem body
@@ -4513,6 +4582,209 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // Verb-side delete (feature object-delete): a bound obj.delete and a cross-object obj.deleteAt, authored in the JS
+    // tier. A bound delete is held until the verb returns, so a verb that deletes and then throws leaves the object.
+    // The catching source reports a host refusal as "caught:<code>"; the plain one lets it surface as the HTTP answer.
+    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]==="delget") { obj.delete(); return obj.get("a") === undefined ? "absent" : "present"; } if (w[0]==="atget") { obj.deleteAt(w[1]); return obj.getAt(w[1],"a") === undefined ? "absent" : "present"; } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
+    let del_plain: &'static [u8] = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="del") { obj.delete(); return "ok"; } obj.deleteAt(w[1]); return "ok"; }"#;
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJDELETE-01", "object-delete") {
+        r.run("OPT/OBJDELETE-01", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdel/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdel/1", j, Some(br#"{"a":"1"}"#))?)?;
+            // A verb that deletes and then fails leaves the object.
+            let failed = c.send("POST", "/act/confdel/1:del", &[], Some(b"delfail"))?;
+            if failed.status < 400 {
+                return Err(format!(
+                    "a verb that threw after delete must fail: {} {}",
+                    failed.status,
+                    truncate(&failed.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 200)
+                .map_err(|e| format!("a delete the verb did not survive must not apply: {e}"))?;
+            // The bound delete lands when the verb returns.
+            status(&c.send("POST", "/act/confdel/1:del", &[], Some(b"del"))?, 200)?;
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 404)
+                .map_err(|e| format!("obj.delete() must remove the bound object: {e}"))?;
+            // deleteAt on another object leaves the bound one.
+            stored(&c.send("PUT", "/act/confdel/1", j, Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdel/other", j, Some(br#"{"x":"1"}"#))?)?;
+            status(&c.send("POST", "/act/confdel/1:del", &[], Some(b"at confdel/other"))?, 200)?;
+            status(&c.send("GET", "/act/confdel/other", &[], None)?, 404)
+                .map_err(|e| format!("obj.deleteAt(path) must remove that object: {e}"))?;
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 200)
+                .map_err(|e| format!("obj.deleteAt of another object must leave the bound one: {e}"))?;
+            // The deleting invocation reads the deleted object back as absent.
+            stored(&c.send("PUT", "/act/confdel/readback", j, Some(br#"{"a":"1"}"#))?)?;
+            let back = c.send("POST", "/act/confdel/1:del", &[], Some(b"atget confdel/readback"))?;
+            status(&back, 200)?;
+            if back.body.trim().trim_matches('"') != "absent" {
+                return Err(format!(
+                    "obj.getAt after obj.deleteAt must read absent in the same invocation, got {}",
+                    truncate(&back.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdel/readback", &[], None)?, 404)
+                .map_err(|e| format!("the deleted object must be gone for the data plane too: {e}"))
+        });
+        // A bound delete reads back as absent in the same invocation, and the data plane agrees once it returns.
+        r.run("OPT/OBJDELETE-READ", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelread/%7Bid%7D:del", del_catch)?;
+            stored(&c.send(
+                "PUT",
+                "/act/confdelread/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"a":"1"}"#),
+            )?)?;
+            let got = c.send("POST", "/act/confdelread/1:del", &[], Some(b"delget"))?;
+            status(&got, 200)?;
+            if got.body.trim().trim_matches('"') != "absent" {
+                return Err(format!(
+                    "obj.get after obj.delete() must read absent in the same invocation, got {}",
+                    truncate(&got.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdelread/1", &[], None)?, 404)
+                .map_err(|e| format!("the bound delete must remove the object: {e}"))
+        });
+        // A caller that may read an object but not delete it is refused as the data plane refuses it, and nothing goes.
+        r.run("OPT/OBJDELETE-AUTHORITY", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelauth/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            let pol = br#"{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["role:conf-nobody"]}}"#;
+            stored(&c.send("PUT", "/act/confdelauth/locked", j, Some(pol))?)?;
+            stored(&c.send("PUT", "/act/confdelauth/host", j, Some(br#"{"h":"1"}"#))?)?;
+            let direct = c.send("DELETE", "/act/confdelauth/locked", &[], None)?;
+            status(&direct, 403).map_err(|e| format!("control, the data plane must refuse this delete: {e}"))?;
+            let got = c.send("POST", "/act/confdelauth/host:del", &[], Some(b"at confdelauth/locked"))?;
+            status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+            status(&c.send("GET", "/act/confdelauth/locked", &[], None)?, 200)
+                .map_err(|e| format!("a refused obj.deleteAt must leave the object: {e}"))
+        });
+        // An absent object is not-found, and so is a second delete of one that went.
+        r.run("OPT/OBJDELETE-NOTFOUND", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelnf/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdelnf/host", j, Some(br#"{"h":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdelnf/gone", j, Some(br#"{"g":"1"}"#))?)?;
+            let miss = format!("at confdelnf/absent-{}", run_uid());
+            let a = c.send("POST", "/act/confdelnf/host:del", &[], Some(miss.as_bytes()))?;
+            status(&a, 200).and_then(|_| contains(&a.body, "caught:not-found"))?;
+            status(&c.send("POST", "/act/confdelnf/host:del", &[], Some(b"at confdelnf/gone"))?, 200)?;
+            let again = c.send("POST", "/act/confdelnf/host:del", &[], Some(b"at confdelnf/gone"))?;
+            status(&again, 200).and_then(|_| contains(&again.body, "caught:not-found"))
+        });
+        // A function verb cannot delete, bound or not, and nothing goes.
+        r.run("OPT/OBJDELETE-FUNCTION", Optional("object-delete"), |c| {
+            let fpath = "/act/modules?verb=confdelfn/%7Bid%7D:del&kind=function&lang=text/javascript&wall_ms=30000";
+            status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(del_plain))?, 201)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdelfn/1", j, Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdelfn/2", j, Some(br#"{"a":"1"}"#))?)?;
+            for body in ["del", "at confdelfn/2"] {
+                let f = c.send_get_content("/act/confdelfn/1:del", &[], body.as_bytes())?;
+                status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+            }
+            for o in ["1", "2"] {
+                status(&c.send("GET", &format!("/act/confdelfn/{o}"), &[], None)?, 200)
+                    .map_err(|e| format!("a function's refused delete must leave confdelfn/{o}: {e}"))?;
+            }
+            Ok(())
+        });
+        // Under a coupled binding mode an object that anchors a verb is not deleted by a verb (the data plane's DELETE
+        // would cascade to the verb, which a verb must not do), and a record under a pattern is.
+        if advertised_binding(&disc.body) == "strict" {
+            r.run("OPT/OBJDELETE-STRICT", Optional("object-delete"), |c| {
+                dp_deploy(c, "confdelstrict:del", del_catch)?;
+                for body in ["del", "at confdelstrict"] {
+                    let got = c.send("POST", "/act/confdelstrict:del", &[], Some(body.as_bytes()))?;
+                    status(&got, 200).and_then(|_| contains(&got.body, "caught:object-binding"))?;
+                    status(&c.send("GET", "/act/confdelstrict", &[], None)?, 200)
+                        .map_err(|e| format!("a refused delete must leave the object ({body}): {e}"))?;
+                    status(&c.send("GET", "/act/confdelstrict:del/meta", &[], None)?, 200)
+                        .map_err(|e| format!("a refused delete must leave the verb ({body}): {e}"))?;
+                }
+                Ok(())
+            });
+            r.run("OPT/OBJDELETE-PATTERN", Optional("object-delete"), |c| {
+                dp_deploy(c, "confdelpat/%7Bid%7D:del", del_catch)?;
+                stored(&c.send(
+                    "PUT",
+                    "/act/confdelpat/42",
+                    &[("content-type", "application/json")],
+                    Some(br#"{"a":"1"}"#),
+                )?)?;
+                status(&c.send("POST", "/act/confdelpat/42:del", &[], Some(b"del"))?, 200)?;
+                status(&c.send("GET", "/act/confdelpat/42", &[], None)?, 404)
+                    .map_err(|e| format!("a record under a pattern anchor must be deleted: {e}"))?;
+                status(&c.send("GET", "/act/confdelpat/%7Bid%7D:del/meta", &[], None)?, 200)
+                    .map_err(|e| format!("deleting a record must leave the pattern verb: {e}"))
+            });
+        } else {
+            for id in ["OPT/OBJDELETE-STRICT", "OPT/OBJDELETE-PATTERN"] {
+                r.skip(id, "objectBinding is not strict");
+            }
+        }
+    } else {
+        // js_gate recorded OPT/OBJDELETE-01 only; the rest of the group is absent or skipped for the same reason.
+        let off = skips_for_token(r.profile, "object-delete", &r.features);
+        for id in [
+            "OPT/OBJDELETE-READ",
+            "OPT/OBJDELETE-AUTHORITY",
+            "OPT/OBJDELETE-NOTFOUND",
+            "OPT/OBJDELETE-FUNCTION",
+            "OPT/OBJDELETE-STRICT",
+            "OPT/OBJDELETE-PATTERN",
+        ] {
+            if off {
+                r.absent(id, "object-delete");
+            } else {
+                r.skip(id, "needs a JavaScript source tier to author the probe verb");
+            }
+        }
+    }
+
+    // Verb-side removal of an object's bytes (feature object-binary-write): the properties and owner stay and the
+    // object reads as JSON again; with no bytes it changes nothing.
+    if gate(r, "OPT/OBJREMOVEBYTES-01", "binary-values")
+        && js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVEBYTES-01", "object-binary-write")
+    {
+        r.run("OPT/OBJREMOVEBYTES-01", Optional("object-binary-write"), |c| {
+            let src = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="set") { obj.set("keep","1"); return "ok"; } if (w[0]==="rmb") { obj.removeBytes(); return "ok"; } obj.removeBytesAt(w[1]); return "ok"; }"#;
+            dp_deploy(c, "confrmb/%7Bid%7D:run", src)?;
+            let put = c.send("PUT", "/act/confrmb/1", &[("content-type", "image/png")], Some(&[0x89, b'P', b'N', b'G', 0x00, 0xff]))?;
+            stored(&put)?;
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"set"))?, 200)?;
+            let before = c.send("GET", "/act/confrmb/1", &[], None)?;
+            status(&before, 200)?;
+            if !before.ctype.as_deref().is_some_and(|t| t.starts_with("image/png")) {
+                return Err(format!("control: the object must serve its bytes first, got {:?}", before.ctype));
+            }
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"rmb"))?, 200)?;
+            let after = c.send("GET", "/act/confrmb/1", &[], None)?;
+            status(&after, 200)?;
+            if !after.ctype.as_deref().is_some_and(|t| t.starts_with("application/json")) {
+                return Err(format!("with its bytes removed the object must read as JSON, got {:?}", after.ctype));
+            }
+            let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+            if v["keep"] != "1" {
+                return Err(format!("removing the bytes must keep the properties: {}", after.body));
+            }
+            // With no bytes left the removal changes nothing: the ETag stays, for the bound and the path form alike.
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"rmb"))?, 200)?;
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"at confrmb/1"))?, 200)?;
+            let again = c.send("GET", "/act/confrmb/1", &[], None)?;
+            if again.etag != after.etag {
+                return Err(format!("a removal with no bytes must not move the ETag: {:?} then {:?}", after.etag, again.etag));
+            }
+            // An absent object is not-found, since a removal never creates one.
+            let miss = format!("at confrmb/absent-{}", run_uid());
+            let nf = c.send("POST", "/act/confrmb/1:run", &[], Some(miss.as_bytes()))?;
+            status(&nf, 404).and_then(|_| contains(&nf.body, "not-found"))
+        });
+    }
+
     // Lifecycle hooks + event subscriptions (ADR-0039). The hook fixtures are JS
     // source, so they need a JS runtime; gate the hook block on that, and each
     // check on the `lifecycle-hooks` feature so it skips cleanly on a host without
@@ -6251,6 +6523,21 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 // refusals the draft leaves open) are not asserted.
 
 const HTTPV_TOKEN: &str = "verb-http-handler";
+const HTTPV_REL_TOKEN: &str = "verb-relative-location";
+
+/// A relative `Location` the value alone admits (HTTP Verbs, The Location field): non-empty, not beginning with a
+/// slash, no backslash, space or control character, no encoded slash or backslash, at most 2048 bytes, and no
+/// colon in the first segment.
+fn httpv_relative_value_ok(v: &str) -> bool {
+    let lower = v.to_ascii_lowercase();
+    !v.is_empty()
+        && v.len() <= 2048
+        && !v.starts_with('/')
+        && !v.bytes().any(|b| b == b'\\' || b == b' ' || b < 0x20 || b == 0x7f)
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+        && !v.split(['/', '?', '#']).next().is_some_and(|s| s.contains(':'))
+}
 
 /// `POST /act/modules` of the probe fixture with `params` (each starting with `&`) and no `http` declaration added.
 fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
@@ -6261,6 +6548,23 @@ fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Res
         &[("content-type", "application/wasm")],
         Some(&wasm),
     )
+}
+
+/// `httpv_upload` of the fixture that also imports `request.query` and `query-all` (`RESTACT_FIX_HTTP_QUERY`); only a check that reads a parameter needs it.
+fn httpq_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
+    let wasm = fixture("RESTACT_FIX_HTTP_QUERY")?;
+    c.send(
+        "POST",
+        &format!("/act/modules?verb={route}&kind={kind}{params}"),
+        &[("content-type", "application/wasm")],
+        Some(&wasm),
+    )
+}
+
+/// `httpv_deploy` of the query fixture.
+fn httpq_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
+    let r = httpq_upload(c, route, kind, &format!("&http=true{params}"))?;
+    status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
 }
 
 /// Deploys the probe as an HTTP verb; `params` adds to `http=true`.
@@ -6579,6 +6883,8 @@ struct WebhookReceiver<'a> {
     value: &'a str,
     verifiers: &'a str,
     deploy_params: &'a str,
+    /// A JavaScript source deployed in place of the probe fixture.
+    script: Option<&'a str>,
 }
 
 /// Writes the key, deploys the receiver, runs `check`, then always removes the verb and the secret. A failed check
@@ -6589,7 +6895,7 @@ fn webhook_receiver(
     rx: &WebhookReceiver,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params } = rx;
+    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params, script } = rx;
     let json = [("content-type", "application/json")];
     let meta = serde_json::json!({"verifiers": verifiers}).to_string();
     let put = c.send("PUT", &format!("/act/{mount}/{name}"), &json, Some(meta.as_bytes()))?;
@@ -6606,8 +6912,11 @@ fn webhook_receiver(
         return Err(refused(&sealed));
     }
     // The receiver needs only its own body output, so object data and composition are withheld.
-    let outcome =
-        httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")).and_then(|()| check());
+    let deployed = match script {
+        Some(source) => held_deploy(c, route, &format!("&http=true&compose=deny{deploy_params}"), source),
+        None => httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")),
+    };
+    let outcome = deployed.and_then(|()| check());
     match (outcome, webhook_teardown(c, mount, name, route)) {
         (Ok(()), td) => td,
         (Err(e), Ok(())) => Err(e),
@@ -6631,6 +6940,7 @@ fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
         value: &key,
         verifiers: &verifiers,
         deploy_params: &params,
+        script: None,
     };
     webhook_receiver(c, &rx, || {
         let anon = c.anonymous();
@@ -6681,6 +6991,7 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
         value: &value,
         verifiers: &verifiers,
         deploy_params: &params,
+        script: None,
     };
     webhook_receiver(c, &rx, || {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -6738,12 +7049,282 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
     })
 }
 
+/// Runs a function probe with more query after `?input=`; `extra` starts with `&` and is sent as written.
+fn httpv_fn_q(c: &Client, route: &str, ops: &serde_json::Value, extra: &str) -> Result<Resp, String> {
+    c.send("GET", &format!("/act/{route}?input={}{extra}", form_enc(&ops.to_string())), &[], None)
+}
+
+// ---- A repeat of a request that is still running ---------------------------------------------------
+//
+// Both checks hold the first run open on a latch: the verb loops until an object property says go, and the check
+// sets it only after the repeat is answered. A first run that then answers 200 was therefore still running when the
+// repeat was answered; one that ended any other way (a wall or compute limit, a stale read) proves nothing: SKIP.
+
+/// Logs the run in the latch object, so a second execution shows as `n` = 2.
+const HELD_VERB: &str = r#"function invoke(i){
+  var p = String(i);
+  for (;;) { if (String(obj.getAt(p, "release")) === "1") break; }
+  if (WRITES) obj.setAt(p, "n", String(Number(obj.getAt(p, "n") || 0) + 1));
+  return "released " + p;
+}"#;
+
+/// The head start of the first request. Either order of arrival is judged, so it only has to be usual.
+const HELD_HEAD_START: Duration = Duration::from_millis(500);
+/// How long a repeat may take to be answered before the server is taken to be holding it.
+const HELD_REPEAT_BOUND: Duration = Duration::from_secs(10);
+/// Past the client's own request timeout, so a stuck request reports rather than hangs.
+const HELD_DRAIN_BOUND: Duration = Duration::from_secs(35);
+
+/// The source of the held verb, and the deploy parameter that lets it loop where the server takes one.
+fn held_source(writes: bool) -> String {
+    HELD_VERB.replace("WRITES", if writes { "true" } else { "false" })
+}
+
+/// Deploys the held verb. The loop needs a large compute budget; a server that does not take `fuel` gets the plain deploy.
+fn held_deploy(c: &Client, route: &str, params: &str, source: &str) -> Result<(), String> {
+    let h = [("content-type", "text/javascript")];
+    let mut last = String::new();
+    for fuel in ["&fuel=100000000000", ""] {
+        let path = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000{fuel}{params}");
+        let r = c.send("POST", &path, &h, Some(source.as_bytes()))?;
+        if deploy_replaced(&r).is_ok() {
+            return Ok(());
+        }
+        last = format!("status {}: {}", r.status, truncate(&r.body));
+    }
+    Err(format!("{UNAVAILABLE}no way to hold a run open: the server refused the JavaScript verb ({last})"))
+}
+
+fn held_latch_set(c: &Client, latch: &str, release: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "release": release }).to_string();
+    let r = c.send("PUT", &format!("/act/{latch}"), &[("content-type", "application/json")], Some(body.as_bytes()))?;
+    stored(&r).map_err(|e| format!("{UNAVAILABLE}no way to hold a run open: the latch object was not stored ({e})"))
+}
+
+/// How many runs wrote to the latch object.
+fn held_runs(c: &Client, latch: &str) -> Result<i64, String> {
+    let r = c.send("GET", &format!("/act/{latch}"), &[], None)?;
+    status(&r, 200)?;
+    let v: serde_json::Value = serde_json::from_str(&r.body).map_err(|e| format!("latch object JSON: {e}"))?;
+    v["n"].as_str().and_then(|n| n.parse().ok()).ok_or_else(|| format!("no run count on the latch: {}", r.body))
+}
+
+/// One request, sent from as many threads as a check needs.
+#[derive(Clone)]
+struct HeldRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HeldRequest {
+    fn send(&self, c: &Client) -> Result<Resp, String> {
+        let h: Vec<(&str, &str)> = self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        c.send("POST", &self.path, &h, Some(&self.body))
+    }
+}
+
+enum Held {
+    /// The repeat was answered while the first run was held; `first` then finished with a 200.
+    Answered { repeat: Resp, first: Resp },
+    /// Neither was answered until the latch opened.
+    Waited(Resp, Resp),
+}
+
+/// A refusal for want of capacity, or a limit ending a run: neither says anything about a repeat.
+fn held_inconclusive(r: &Resp) -> bool {
+    matches!(r.status, 429 | 503 | 504)
+}
+
+/// Sends `req`, repeats it while the latch holds the run, then opens the latch and collects both answers.
+fn held_repeat(c: &Client, latch: &str, req: &HeldRequest) -> Result<Held, String> {
+    held_repeat_as(c, c, latch, req)
+}
+
+/// `held_repeat` with `sender` making the requests and `c`, who owns the latch object, opening it.
+fn held_repeat_as(c: &Client, sender: &Client, latch: &str, req: &HeldRequest) -> Result<Held, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn = || {
+        let (tx, c, req) = (tx.clone(), sender.fresh(), req.clone());
+        std::thread::spawn(move || {
+            // The receiver is gone once the check has its verdict.
+            let _ = tx.send(req.send(&c));
+        });
+    };
+    let early = |r: Result<Resp, String>| match r {
+        Ok(r) => format!(
+            "{UNAVAILABLE}the first run ended before a repeat was sent: status {} {}",
+            r.status,
+            truncate(&r.body)
+        ),
+        Err(e) => format!("{UNAVAILABLE}the first request failed before a repeat was sent: {e}"),
+    };
+    spawn();
+    if let Ok(r) = rx.recv_timeout(HELD_HEAD_START) {
+        let _ = held_latch_set(c, latch, "1");
+        return Err(early(r));
+    }
+    spawn();
+    let prompt = rx.recv_timeout(HELD_REPEAT_BOUND);
+    held_latch_set(c, latch, "1")?;
+    let drain = || -> Result<Resp, String> {
+        rx.recv_timeout(HELD_DRAIN_BOUND)
+            .map_err(|_| format!("{UNAVAILABLE}a held request was never answered"))?
+            .map_err(|e| format!("{UNAVAILABLE}a held request failed: {e}"))
+    };
+    let ran_out = |r: &Resp| {
+        format!("{UNAVAILABLE}the server ended a held request on its own: status {} {}", r.status, truncate(&r.body))
+    };
+    match prompt {
+        Ok(repeat) => {
+            let repeat = repeat.map_err(|e| format!("{UNAVAILABLE}the repeat failed: {e}"))?;
+            let first = drain()?;
+            match (held_inconclusive(&repeat), first.status) {
+                (true, _) => Err(ran_out(&repeat)),
+                (false, 200) => Ok(Held::Answered { repeat, first }),
+                (false, _) => Err(ran_out(&first)),
+            }
+        }
+        Err(_) => {
+            let (a, b) = (drain()?, drain()?);
+            if let Some(r) = [&a, &b].into_iter().find(|r| held_inconclusive(r)) {
+                return Err(ran_out(r));
+            }
+            Ok(Held::Waited(a, b))
+        }
+    }
+}
+
+/// The answer a server that rejects a repeat of a running request gives (core draft, "Errors").
+fn request_in_flight(r: &Resp) -> Result<(), String> {
+    vnd_problem(r, 409, "request-in-flight")?;
+    if r.header_values("retry-after").iter().all(|v| v.trim().is_empty()) {
+        return Err("409 request-in-flight with no Retry-After header field".to_string());
+    }
+    Ok(())
+}
+
+/// Core draft "Retries": a repeat under the key of a running request does not execute; it waits, or is refused
+/// `request-in-flight`. Once the first has finished, the repeat replays its result.
+fn idempotency_in_flight_check(c: &Client, anonymous: bool) -> Result<Option<Note>, String> {
+    let route = "confinflight:hold";
+    held_deploy(c, route, "", &held_source(true))?;
+    let latch = httpv_fresh_key("flight");
+    held_latch_set(c, &latch, "0")?;
+    let req = HeldRequest {
+        path: format!("/act/{route}"),
+        headers: vec![("content-type".into(), "text/plain".into()), ("idempotency-key".into(), httpv_fresh_key("key"))],
+        body: latch.clone().into_bytes(),
+    };
+    let ignored = || {
+        format!("{UNAVAILABLE}no RESTACT_CONFORMANCE_TOKEN: the server ignored an Idempotency-Key from the anonymous principal")
+    };
+    let (first, note) = match held_repeat(c, &latch, &req)? {
+        Held::Answered { repeat, first } => {
+            request_in_flight(&repeat).map_err(|e| format!("a repeat while the first runs: {e}"))?;
+            (first, None)
+        }
+        Held::Waited(a, b) => {
+            if anonymous && held_runs(c, &latch)? != 1 {
+                return Err(ignored());
+            }
+            // Either may be the first; the other waited for it, or was refused late.
+            let (first, other) = if a.status == 200 { (a, b) } else { (b, a) };
+            status(&first, 200).map_err(|e| format!("neither held request succeeded: {e}"))?;
+            if other.status != 200 {
+                request_in_flight(&other).map_err(|e| format!("a repeat of a held request: {e}"))?;
+            } else if other.body != first.body {
+                return Err(format!("a repeat that waited answered {:?}, the first {:?}", other.body, first.body));
+            }
+            (first, Some(Note("the server held the repeat until the first finished".to_string())))
+        }
+    };
+    let replay = req.send(c)?;
+    status(&replay, 200).map_err(|e| format!("a repeat after the first finished: {e}"))?;
+    if replay.body != first.body {
+        return Err(format!(
+            "the repeat after the first finished answered {:?}, the first {:?}",
+            replay.body, first.body
+        ));
+    }
+    match held_runs(c, &latch)? {
+        1 => Ok(note),
+        _ if anonymous => Err(ignored()),
+        n => Err(format!("one Idempotency-Key ran the verb {n} times")),
+    }
+}
+
+/// What the second of two identical deliveries got while the first was held.
+fn second_delivery_refused_at_once(held: &Held) -> Result<(), String> {
+    match held {
+        Held::Answered { repeat, .. } => {
+            request_in_flight(repeat).map_err(|e| format!("a second delivery while the first runs: {e}"))
+        }
+        // Neither was answered inside the bound, whatever it says once the first has finished.
+        Held::Waited(a, b) => Err(format!(
+            "a second delivery was not answered at once: held until the first finished, then {} and {}",
+            a.status, b.status
+        )),
+    }
+}
+
+/// HTTP Verbs "Claims": a second delivery of an identity whose first is running is answered `request-in-flight` at
+/// once, without waiting for the first; after the first commits, a later one is the replay.
+fn webhook_in_flight_check(c: &Client, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
+    let (mount, owner) = webhook_env()?;
+    if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == "github")) {
+        return Err(format!("{UNAVAILABLE}webhookSchemes does not list 'github'"));
+    }
+    let key = to_hex(&webhook_random_key()?);
+    let route = "confwhflight:recv";
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhflight", webhook_runs_as(owner_run));
+    // The delivery is anonymous, so the verb writes the latch object only where it runs as the deployer.
+    let source = held_source(owner_run);
+    let rx = WebhookReceiver {
+        mount: &mount,
+        name: "confwhflight",
+        route,
+        value: &key,
+        verifiers: &verifiers,
+        deploy_params: &params,
+        script: Some(&source),
+    };
+    webhook_receiver(c, &rx, || {
+        let latch = httpv_fresh_key("whflight");
+        held_latch_set(c, &latch, "0")?;
+        let mut headers = webhook_headers("github", key.as_bytes(), 0, "", latch.as_bytes());
+        headers.push(("content-type".into(), "text/plain".into()));
+        let req = HeldRequest { path: format!("/act/{route}"), headers, body: latch.clone().into_bytes() };
+        let anon = c.anonymous();
+        // The latch is the deployer's to open; the deliveries themselves carry no credential.
+        second_delivery_refused_at_once(&held_repeat_as(c, &anon, &latch, &req)?)?;
+        let later = req.send(&anon)?;
+        status(&later, 200).map_err(|e| format!("the delivery after the first committed: {e}"))?;
+        if !later.body.is_empty() || later.header_values("restact-webhook-replay") != ["1"] {
+            return Err(format!(
+                "after the first committed, a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}",
+                later.header_values("restact-webhook-replay"),
+                truncate(&later.body)
+            ));
+        }
+        if owner_run {
+            let n = held_runs(c, &latch)?;
+            if n != 1 {
+                return Err(format!("one delivery identity ran the verb {n} times"));
+            }
+        }
+        Ok(())
+    })
+}
+
 fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     use Level::Optional;
     let tok = Optional(HTTPV_TOKEN);
     let has_token = r.features.contains(HTTPV_TOKEN);
     let has_mcp = r.features.contains("mcp-facet");
     let has_composition = r.features.contains("composition");
+    let has_js = r.features.contains("source-languages") && disc.body.contains("text/javascript");
     let has_webhooks = r.features.contains("webhook-verification");
     let ceiling = httpv_ceiling(&disc.body);
 
@@ -7233,7 +7814,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
 
     // The Location field: the vectors of the draft, judged on what the server sent. An accepted value is checked
     // by resolving it against the request URL (RFC 3986 section 5), never by its exact bytes.
-    r.run("OPT/HTTPV-LOCATION", tok, |c| {
+    // A host that advertises verb-relative-location admits a relative reference, which OPT/HTTPV-LOCATION-RELATIVE covers.
+    let relative_admitted = r.features.contains(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION", tok, move |c| {
         httpv_deploy(c, "httpv-loc:act", "action", "&redirects=same-origin")?;
         httpv_deploy(c, "httpv-loc:fn", "function", "&redirects=same-origin")?;
         let base = url::Url::parse(&client::join_base(c.base(), "/")).map_err(|e| e.to_string())?;
@@ -7292,6 +7875,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("an absolute URL under same-origin", "https://partner.example/cb"),
             ("an empty value", ""),
         ] {
+            if relative_admitted && what == "a relative reference" {
+                continue;
+            }
             let r = httpv_act(c, "httpv-loc:act", &redirect(v), &[])?;
             httpv_refused(&r, what)?;
             if let Some(sent) = &r.location {
@@ -7334,6 +7920,114 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+
+    // The relative Location (form 3): resolved against the request URL as the client sent it, the way a client
+    // resolves it. Which values are admitted is judged from the value alone, then from where it resolves: on the
+    // origin, and a path that does not begin with two slashes. The prefix of the base URL moves the answer for the
+    // dot-segment vectors, so the expectation is computed from the base URL and never fixed.
+    let rel_tok = Optional(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION-RELATIVE", rel_tok, |c| {
+        httpv_deploy(c, "httpv-rl:act", "action", "")?;
+        let request_url = client::join_base(c.base(), "/act/httpv-rl:act");
+        let base = url::Url::parse(&request_url).map_err(|e| e.to_string())?;
+        let created =
+            |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
+        let mut accepted = 0;
+        for value in [
+            "orders/17",
+            "17?x=1#y",
+            "./orders:view",
+            "orders:view",
+            "evil.example/x",
+            "../../x",
+            "..//evil.example/",
+            "../..//evil.example/",
+            ".\\evil.example/",
+            "%2F%2Fevil.example/",
+            "a%2fb",
+            "a%5Cb",
+            "a b",
+            "",
+        ] {
+            let abs = url::Url::parse(&client::resolve_ref(&request_url, value)).ok();
+            let want_ok = httpv_relative_value_ok(value)
+                && abs.as_ref().is_some_and(|u| u.origin() == base.origin() && !u.path().starts_with("//"));
+            let r = httpv_act(c, "httpv-rl:act", &created(value), &[])?;
+            if !want_ok {
+                httpv_refused(&r, &format!("the relative Location {value:?}"))?;
+                if let Some(sent) = &r.location {
+                    return Err(format!("{value:?}: the refused value was sent as a Location: {sent:?}"));
+                }
+                continue;
+            }
+            httpv_status(&r, 201, &format!("the relative Location {value:?}"))?;
+            let sent = r.location.clone().ok_or_else(|| format!("{value:?}: no Location in the response"))?;
+            let got =
+                url::Url::parse(&client::resolve_ref(&request_url, &sent)).map_err(|e| format!("{value:?}: {e}"))?;
+            if Some(&got) != abs.as_ref() {
+                return Err(format!("{value:?}: the Location sent ({sent:?}) names {got}, the value names {abs:?}"));
+            }
+            if sent.starts_with("//") || sent.starts_with("/\\") {
+                return Err(format!("{value:?}: the Location sent begins with two slashes: {sent:?}"));
+            }
+            accepted += 1;
+        }
+        // The control that keeps the loop above from passing on refusals alone.
+        if accepted < 4 {
+            return Err(format!("only {accepted} relative values were admitted; the plain ones must be"));
+        }
+        // The colon refusal says how to write the reference.
+        let r = httpv_act(c, "httpv-rl:act", &created("orders:view"), &[])?;
+        httpv_refused(&r, "a first segment holding a colon")?;
+        contains(&problem_detail(&r), "./").map_err(|e| format!("the detail must say to begin with ./: {e}"))?;
+        // Admitted wherever a path is: a redirect needs its grant, relative or not.
+        httpv_deploy(c, "httpv-rl-none:act", "action", "")?;
+        httpv_refused(
+            &httpv_act(
+                c,
+                "httpv-rl-none:act",
+                &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+                &[],
+            )?,
+            "a 303 with a relative Location and no redirect grant",
+        )?;
+        httpv_deploy(c, "httpv-rl-same:act", "action", "&redirects=same-origin")?;
+        let r = httpv_act(
+            c,
+            "httpv-rl-same:act",
+            &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+            &[],
+        )?;
+        httpv_status(&r, 303, "a 303 with a relative Location under same-origin")?;
+        if r.location.is_none() {
+            return Err("a 303's relative Location was not sent".into());
+        }
+        Ok(())
+    });
+
+    // The API root: `api-root()` is the base URL's path prefix and `/act`, in the root frame. A script verb
+    // reads it, so the check needs a JavaScript tier; the expectation comes from the base URL given to the run.
+    let api_tok = "request-api-root";
+    if js_gate(r, has_js, "OPT/HTTPV-API-ROOT", api_tok) {
+        r.run("OPT/HTTPV-API-ROOT", Optional(api_tok), |c| {
+            let prefix = base_prefix(c.base());
+            let want = if prefix.is_empty() { "/act".to_string() } else { format!("/{prefix}/act") };
+            let src = b"function handle(i){ return {body: request.apiRoot()}; }";
+            let up = c.send(
+                "POST",
+                "/act/modules?verb=httpv-ar:act&kind=action&http=true&lang=text/javascript&wall_ms=30000",
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?;
+            status(&up, 201)?;
+            let r = httpv_act(c, "httpv-ar:act", &serde_json::json!({}), &[])?;
+            httpv_status(&r, 200, "a verb returning api-root()")?;
+            if r.body != want {
+                return Err(format!("api-root() returned {:?}, the base URL's path and /act is {want:?}", r.body));
+            }
+            Ok(())
+        });
+    }
 
     // Content type and body: a type the verb sets is one it declared, and exactly one media type.
     r.run("OPT/HTTPV-CONTENT-TYPE", tok, |c| {
@@ -7651,6 +8345,185 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         r.absent("OPT/HTTPV-REQUEST-FRAMES", "composition");
     }
 
+    // Declared query parameters (feature `verb-http-query`): a verb declares the names it reads in `request_query`; the probe's
+    // `query` op appends request.query(name) (nothing when absent, or ERR:<code>:<message>;) and `query-all`
+    // appends every value, in order, as "[" + values joined by "|" + "]".
+    let has_query = r.features.contains("verb-http-query");
+    // The query ops need `request.query`, which a server without the token refuses at upload, so they ride a second
+    // fixture (`RESTACT_FIX_HTTP_QUERY`; a check SKIPs when it is unset) and the base probe stays deployable everywhere.
+    if has_query {
+        r.run("OPT/HTTPV-QUERY-READ", tok, |c| {
+            httpq_deploy(c, "httpv-qr:fn", "function", "&request_query=tag,n")?;
+            httpq_deploy(c, "httpv-qr:act", "action", "&request_query=tag,n")?;
+            let ops = serde_json::json!([
+                {"op": "query", "name": "tag"}, {"op": "body", "value": "|"}, {"op": "query-all", "name": "tag"}
+            ]);
+            let want = [("&tag=a&tag=b", "a|[a|b]"), ("", "|[]"), ("&tag=a+b%20c", "a b c|[a b c]"), ("&tag", "|[]")];
+            for (q, body) in want {
+                let r = httpv_fn_q(c, "httpv-qr:fn", &ops, q)?;
+                httpv_status(&r, 200, &format!("a function with {q:?}"))?;
+                if r.body != body {
+                    return Err(format!("{q:?}: want {body:?}, got {:?}", r.body));
+                }
+            }
+            let h = [("content-type", "application/json")];
+            let r = c.send("POST", "/act/httpv-qr:act?tag=x&n=1", &h, Some(ops.to_string().as_bytes()))?;
+            httpv_status(&r, 200, "an action")?;
+            if r.body != "x|[x]" {
+                return Err(format!("an action reads its declared parameter: {:?}", r.body));
+            }
+            // A function keeps input beside a declared name.
+            let r =
+                c.send("GET", &format!("/act/httpv-qr:fn?input={}&tag=z", form_enc(&ops.to_string())), &[], None)?;
+            httpv_status(&r, 200, "input beside a declared name")?;
+            if r.body != "z|[z]" {
+                return Err(format!("input beside a declared name: {:?}", r.body));
+            }
+            Ok(())
+        });
+        r.run("OPT/HTTPV-QUERY-REFUSE", tok, |c| {
+            httpv_deploy(c, "httpv-qx:fn", "function", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qx:act", "action", "&request_query=tag")?;
+            let ops = serde_json::json!([{"op": "body", "value": "httpv-q-ran-marker"}]);
+            let refused = |r: &Resp, name: &str, what: &str| -> Result<(), String> {
+                vnd_problem(r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
+                detail_names(r, name).map_err(|e| format!("{what}: {e}"))?;
+                if r.body.contains("httpv-q-ran-marker") {
+                    return Err(format!("{what}: the verb ran"));
+                }
+                Ok(())
+            };
+            refused(
+                &httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=a&zz=1")?,
+                "zz",
+                "a declared name beside an undeclared one",
+            )?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&Tag=a")?, "Tag", "names are case-sensitive")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&_x=1")?, "_x", "a _ name")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&access_token=t")?, "access_token", "access_token")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=%FF")?, "tag", "a declared value that is not UTF-8")?;
+            let post = |q: &str| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qx:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            refused(&post("?zz=1")?, "zz", "an action with an undeclared name")?;
+            refused(&post("?input=x")?, "input", "input on an action")?;
+            httpv_status(&post("?tag=a")?, 200, "control: a declared name on an action")
+        });
+        r.run("OPT/HTTPV-QUERY-STAR", tok, |c| {
+            httpq_deploy(c, "httpv-qs:act", "action", "&request_query=tag,*")?;
+            let ops = serde_json::json!([{"op": "query", "name": "tag"}]);
+            let post = |q: &str, ops: &serde_json::Value| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qs:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            let r = post("?tag=a&zz=1&yy=%FF", &ops)?;
+            httpv_status(&r, 200, "* accepts and drops undeclared names")?;
+            if r.body != "a" {
+                return Err(format!("the declared value is read beside dropped ones: {:?}", r.body));
+            }
+            // The verb cannot read what the server dropped.
+            let r = post("?zz=1", &serde_json::json!([{"op": "query", "name": "zz"}]))?;
+            httpv_status(&r, 200, "a read of a dropped name")?;
+            for want in ["ERR:invalid-input:", "request_query"] {
+                contains(&r.body, want).map_err(|e| format!("a dropped name is an error naming request_query: {e}"))?;
+            }
+            // '*' admits neither a _ name nor access_token nor input on an action.
+            for (q, name) in [("?_x=1", "_x"), ("?access_token=t", "access_token"), ("?input=x", "input")] {
+                let r = post(q, &ops)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            // The star is not a parameter name: a request that sends "*" under * is dropped, and one without it is refused.
+            httpq_deploy(c, "httpv-qs:plain", "action", "&request_query=tag")?;
+            let r = c.send(
+                "POST",
+                "/act/httpv-qs:plain?*=1",
+                &[("content-type", "application/json")],
+                Some(ops.to_string().as_bytes()),
+            )?;
+            vnd_problem(&r, 400, "invalid-input")
+                .map_err(|e| format!("a parameter named * without the star declared: {e}"))
+        });
+        r.run("OPT/HTTPV-QUERY-DEPLOY", tok, |c| {
+            httpv_deploy(c, "httpv-qd:ok", "action", "&request_query=tag")?;
+            let seventeen = (1..=17).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+            let vectors: Vec<(String, &str)> = vec![
+                ("&http=true&request_query=input".into(), "request_query"),
+                ("&http=true&request_query=access_token".into(), "request_query"),
+                ("&http=true&request_query=_x".into(), "request_query"),
+                ("&http=true&request_query=a,,b".into(), "request_query"),
+                ("&http=true&request_query=a%20b".into(), "request_query"),
+                (format!("&http=true&request_query={seventeen}"), "request_query"),
+                ("&request_query=tag".into(), "request_query"),
+            ];
+            for (q, name) in vectors {
+                let r = httpv_upload(c, "httpv-qd:bad", "action", &q)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            Ok(())
+        });
+        if has_composition {
+            r.run("OPT/HTTPV-QUERY-FRAMES", tok, |c| {
+                httpq_deploy(c, "httpv-qf:child", "function", "&request_query=tag")?;
+                httpq_deploy(c, "httpv-qf:parent", "function", "&request_query=tag&calls=httpv-qf:child")?;
+                let child = serde_json::json!([{"op": "query", "name": "tag"}, {"op": "body", "value": "|m="}, {"op": "method"}]);
+                let ops = serde_json::json!([
+                    {"op": "query", "name": "tag"}, {"op": "body", "value": "|"},
+                    {"op": "compose", "route": "httpv-qf:child", "input": child.to_string()}
+                ]);
+                let r = httpv_fn_q(c, "httpv-qf:parent", &ops, "&tag=root-value")?;
+                httpv_status(&r, 200, "the parent")?;
+                if r.body != "root-value||m=GET" {
+                    return Err(format!("the root frame reads the parameter and a composed frame none: {:?}", r.body));
+                }
+                Ok(())
+            });
+        } else {
+            r.absent("OPT/HTTPV-QUERY-FRAMES", "composition");
+        }
+        r.run("OPT/HTTPV-QUERY-DISCOVERY", tok, |c| {
+            httpv_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let found = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-qdisc:fn")))
+                .map(|e| &e["verb"])
+                .ok_or("the verb is not in discovery")?;
+            let names: Vec<&str> = found["httpVerb"]["requestQuery"]
+                .as_array()
+                .ok_or_else(|| format!("httpVerb.requestQuery is not a list: {}", found["httpVerb"]))?
+                .iter()
+                .filter_map(|n| n.as_str())
+                .collect();
+            if names != ["tag", "n", "*"] {
+                return Err(format!("requestQuery must list the declared names then *: {names:?}"));
+            }
+            Ok(())
+        });
+    } else {
+        for id in [
+            "OPT/HTTPV-QUERY-READ",
+            "OPT/HTTPV-QUERY-REFUSE",
+            "OPT/HTTPV-QUERY-STAR",
+            "OPT/HTTPV-QUERY-DEPLOY",
+            "OPT/HTTPV-QUERY-FRAMES",
+            "OPT/HTTPV-QUERY-DISCOVERY",
+        ] {
+            r.absent(id, "verb-http-query");
+        }
+    }
+
     // Discovery: `service.httpVerbs` carries the ceiling, lowercase, and never a name on the fixed deny.
     r.run("OPT/HTTPV-DISCOVERY-SERVICE", tok, |c| {
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
@@ -7708,6 +8581,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed, owner_run));
         r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed, owner_run));
         r.run("OPT/WEBHOOK-METHOD", wtok, |c| webhook_method_check(c, owner_run));
+        if gate(r, "OPT/WEBHOOK-IN-FLIGHT", "object-data-access") {
+            r.run("OPT/WEBHOOK-IN-FLIGHT", wtok, |c| webhook_in_flight_check(c, &listed, owner_run));
+        }
     }
 
     // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.
@@ -14278,6 +15154,22 @@ mod tests {
             body: body.to_string(),
             headers: Vec::new(),
             body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_second_delivery_the_server_held_fails_even_when_it_is_then_refused_in_flight() {
+        let answer = |status: u16| {
+            let mut r = problem(r#"{"restact_code":"request-in-flight"}"#);
+            r.status = status;
+            r.headers = vec![("retry-after".to_string(), "1".to_string())];
+            r
+        };
+        let prompt = super::Held::Answered { repeat: answer(409), first: answer(200) };
+        assert!(super::second_delivery_refused_at_once(&prompt).is_ok());
+        for held in [super::Held::Waited(answer(409), answer(200)), super::Held::Waited(answer(200), answer(409))] {
+            let why = super::second_delivery_refused_at_once(&held).expect_err("held past the bound");
+            assert!(why.contains("not answered at once"), "{why}");
         }
     }
 

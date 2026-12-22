@@ -113,7 +113,7 @@ A binary write is a write like any other, whether it comes from a `PUT` or a ver
 
 ## Inherited values
 
-A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation.
+A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. The child's declaration is evaluated against the ancestor that holds the value: that ancestor's owner, and the members the caller can read there, not the child's owner. An ancestor that refuses is skipped and the walk continues upward. An ancestor the store cannot read fails a single-object read with `503`; it is not skipped. A listing or query leaves out an object whose ancestor cannot be read instead of failing. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads. Inheritance and the `default` apply only to an object that exists, one holding stored data of its own: a read of an absent object finds nothing, on the data plane and in a verb's `get`. A verb that writes to its bound object has made it exist for its own later `get` calls in that invocation. In a verb, an inherited value also reflects the call's own earlier writes to the ancestor that holds it, including writes [held until it returns](#make-an-invocation-atomic).
 
 ## List objects and page through them
 
@@ -171,6 +171,10 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
+| Delete this object | `obj.delete()` | `obj.delete()` | `delete()` |
+| Delete another object | `obj.deleteAt(p)` | `obj.delete_at(p)` | `delete_at(p)` |
+| Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
+| Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
@@ -265,11 +269,15 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. When the target is the verb's own object, a later `get` returns the new value, which replaces an earlier `set` or `remove` of that property by the same call. The host advertises it as `object-cas`.
 
 ### Remove a property
 
 `remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
+### Delete an object
+
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape` and `query` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 
@@ -277,7 +285,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 

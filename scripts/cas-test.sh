@@ -134,6 +134,21 @@ concurrent_posts() {
   rm -f "$out".*
 }
 
+# get and get-at answer from the object as the call's own earlier writes leave it.
+RYW_HOLDER='function invoke(i){ var a=obj.get("p"); obj.setAt("ryw/h","p","v2"); return a+"|"+obj.get("p")+"|"+obj.getAt(obj.path(),"p"); }'
+RYW_SWAP='function invoke(i){ var me=obj.path(); obj.setAtIf(me,"p","v2","v1"); var g=obj.get("p"), at=obj.getAt(me,"p"); obj.set("p",g+"x"); return g+"|"+at; }'
+
+# ryw_holder P: the bound child inherits p, and the call writes it on the holder.
+ryw_holder() {
+  local p="$1"
+  code "[$p] seed ryw/h" 201 -X PUT -H "$JA" --data '{"p":"v1"}' "$B/act/ryw/h"
+  code "[$p] seed ryw/h/c" 201 -X PUT -H "$JA" --data '{"own":"c"}' "$B/act/ryw/h/c"
+  code "[$p] deploy ryw/h/c:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RYW_HOLDER" "$B/act/modules?verb=ryw/h/c:run&kind=action&lang=text/javascript&$WALL"
+  code "[$p] declare ryw/h/c:run props" 204 -X PUT -H "$JA" --data '{"dataProperties":[{"name":"p","inherit":true}]}' "$B/act/ryw/h/c:run/props"
+  exact "[$p] get and get-at see the call's set-at of the holder" 'v1|v2|v2' -X POST --data go "$B/act/ryw/h/c:run"
+  body "[$p] the holder write is stored" '"p":"v2"' "$B/act/ryw/h"
+}
+
 cas_and_self_path_matrix() {
   local p="$1"
 
@@ -214,6 +229,12 @@ cas_and_self_path_matrix() {
   code "[$p] GET If-None-Match:* on existing → 304"       304 -H 'If-None-Match: *' "$B/act/dl/1"
 
   if need_js "[$p] verb-tier CAS + self-path"; then
+    say "[$p] read your writes"
+    ryw_holder "$p"
+    code "[$p] seed ryw/own" 201 -X PUT -H "$JA" --data '{"p":"v1"}' "$B/act/ryw/own"
+    code "[$p] deploy ryw/own:run" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RYW_SWAP" "$B/act/modules?verb=ryw/own:run&kind=action&lang=text/javascript&$WALL"
+    exact "[$p] get and get-at(self) see the call's own swap" 'v2|v2' -X POST --data go "$B/act/ryw/own:run"
+    body "[$p] a set computed from that get is stored" '"p":"v2x"' "$B/act/ryw/own"
     say "[$p] verb-tier CAS via obj.setAtIf + concurrency + policy write storm"
     code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/act/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
     code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/act/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
@@ -317,6 +338,8 @@ atomic_open_matrix() {
   code "[$p] the invocation itself does not trap (200)" 200 -X POST --data-binary 'go' "$B/act/cas:refused"
   body "[$p] the guest sees unsupported-consistency" "unsupported-consistency" -X POST --data-binary 'go' "$B/act/cas:refused"
   code "[$p] set-at-if wrote nothing (404)" 404 "$B/act/cas/refused"
+
+  ryw_holder "$p"
 
   code "[$p] deploy resv:probe" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$RESV" "$B/act/modules?verb=resv:probe&kind=action&lang=text/javascript&$WALL"
   body "[$p] the guest sees forbidden" "forbidden" -X POST --data-binary 'go' "$B/act/resv:probe"

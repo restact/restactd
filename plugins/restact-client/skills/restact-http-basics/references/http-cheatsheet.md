@@ -54,9 +54,11 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `create/update/set/delete`; never `302`/`303`).
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
-  declared in `request_headers`.
+  declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
-  to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
+  to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
+  resolved to a path). Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
   header names; a function's `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
   `Prefer: respond-async` is ignored. With an `Idempotency-Key` the whole stored response replays, below `400`
@@ -67,8 +69,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
   credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result.
-- **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409`; an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
-- **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `produces`, `redirects`); `/openapi.json`
+- **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409` `request-in-flight` (`Retry-After: 1`); an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
+- **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
   header on `302`/`303`.
 
@@ -79,7 +81,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | Write object data | `PUT /act/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /act/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs |
-| Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
+| Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`); any verb removes one with `remove-bytes`; a verb deletes an object with `delete`/`delete-at` (`object-delete`) |
 | List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /act?filter=kind=note&readMask=title,kind` | feature `object-query` |
@@ -108,7 +110,7 @@ POST /act/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mim
      [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
      [&object=deny][&compose=deny][&event=allow][&llm=allow]   # event/llm/webhook: withheld unless allow
-     [&http=true][&request_headers=a,b][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
+     [&http=true][&request_headers=a,b][&request_query=a,b|*][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
@@ -141,7 +143,7 @@ the caller's execute permission first and then runs the verb as its owner.
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
-| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay (under process isolation a worker lost without a reply, or a store fault at the commit when the host can't tell what was written, leaves the key at `409`: read back the state the call would have changed and send a new key only if the write is missing); a synchronous run that ended in an error normally keeps no result, so a repeat with the same key runs again; `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409` `request-in-flight` (`Retry-After: 1`; wait that long and repeat with the same key), then a replay (under process isolation a worker lost without a reply, a store fault at the commit when the host can't tell what was written, or on PostgreSQL a key left with no recorded outcome, answers `409` `conflict`, which is not to be retried: read back the state the call would have changed and send a new key only if the write is missing); a synchronous run that ended in an error normally keeps no result, so a repeat with the same key runs again; `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
