@@ -340,7 +340,10 @@ async fn rxs_builtin_reservations_unchanged() {
 
 // ---- /mcp and the exchange -------------------------------------------------------------
 
-async fn mcp_call(st: &std::sync::Arc<crate::app_state::AppState>, tok: String) -> (String, Value) {
+async fn mcp_call(
+    st: &std::sync::Arc<crate::app_state::AppState>,
+    tok: String,
+) -> (StatusCode, axum::http::HeaderMap, String, Value) {
     let r = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -352,10 +355,11 @@ async fn mcp_call(st: &std::sync::Arc<crate::app_state::AppState>, tok: String) 
         .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
         .unwrap();
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(r).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
     let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    (text, json)
+    (status, headers, text, json)
 }
 
 async fn rxs_mcp_facet_reserved_prefix() {
@@ -363,10 +367,11 @@ async fn rxs_mcp_facet_reserved_prefix() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { mcp: true, ..cfg(Some(&key), "agent:", "") });
-        let (t, r) = mcp_call(&st, key.token("agent:ws:slug")).await;
-        assert_eq!(r["result"]["isError"], json!(true), "[{n}] {t}");
-        assert_eq!(r["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] {t}");
-        let (t, ok) = mcp_call(&st, token("agent:ws:slug")).await;
+        let (s, h, t, r) = mcp_call(&st, key.token("agent:ws:slug")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {t}");
+        assert!(h.contains_key(header::WWW_AUTHENTICATE), "[{n}] {h:?}");
+        assert_eq!(r["restact_code"], json!("unauthorized"), "[{n}] {t}");
+        let (_, _, t, ok) = mcp_call(&st, token("agent:ws:slug")).await;
         assert_eq!(ok["result"]["isError"], json!(false), "[{n}] hs256 {t}");
     }
 }

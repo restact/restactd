@@ -72,7 +72,7 @@ tokio = { version = "1", features = ["full"] }
 # `CancellationToken`, the type of an MCP call's `RequestContext::ct`; already in the tree through rmcp, adds no crate.
 tokio-util = { version = "0.7", default-features = false }
 # Outer request timeout and a global in-flight cap so slow verbs can't saturate the blocking pool.
-tower = { version = "0.5", features = ["limit"] }
+tower = { version = "0.5", features = ["limit", "util"] }
 # Only `cors::CorsLayer` is used; it derives `Vary` from the config, so this host emits `Vary: origin` alone.
 tower-http = { version = "0.7", features = ["timeout", "cors"] }
 # SSE (ADR-0030): wraps the per-topic broadcast receiver as a stream.

@@ -10,7 +10,7 @@ summary: >-
 ---
 # ADR-0194 — The reference host serves no website; the playground is a static example (restactd#2001)
 
-**Status.** Accepted 2026-12-09 (proposed 2026-12-08); scope ruled by Chris on 2026-12-08 (full extraction now, the marketing and use-case pages deleted, the playground moved, `docs.html` and `reference.html` dropped, the loopback CORS preset, `frame-ancestors 'self'` kept, no `Allow` via CORS). **Date:** 2026-12-08 · **Supersedes:** ADR-0106 · **Amends:** ADR-0022 D7 (the `repo_doc`
+**Status.** Accepted 2026-12-09 (proposed 2026-12-08); scope ruled by Chris on 2026-12-08 (full extraction now, the marketing and use-case pages deleted, the playground moved, `docs.html` and `reference.html` dropped, the loopback CORS preset, `frame-ancestors 'self'` kept, no `Allow` via CORS; the last is reversed by ADR-0213). **Date:** 2026-12-08 · **Supersedes:** ADR-0106 · **Amends:** ADR-0022 D7 (the `repo_doc`
 allowlist goes), ADR-0052 (the `with_builtin_site` builder method goes), ADR-0054 (the `repo_doc` contrast goes) ·
 **Feature token:** none · **Driven by:** restactd#2001, restactd#2002, restactd#1996.
 
@@ -49,7 +49,7 @@ https only), holding no credential and the only copy of the six example scripts 
 sandboxed iframe, and every other origin is refused.
 
 ### D7 — CORS
-CORS does not expose `Allow`.
+CORS exposes `Allow`, as the header field registry requires ([ADR-0213](0213-cors-field-registry.md)).
 
 ### D8 — Image
 The image stops copying `site/`, `openapi/`, `wit/` and `conformance/` and copies the playground's example scripts for the seed

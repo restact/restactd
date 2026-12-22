@@ -60,13 +60,15 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 
 ## Text in, and the object-value trap
 
-- `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
+- `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded, ill-formed
+  bytes as U+FFFD; `""` when there is none).
   If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
   a manual parse in Python).
 - The return value becomes the body: a string passes through, so a verb that
   returns text sets `produces=text/plain` (a script verb answers
   `application/json` unless it declares another type);
-  object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
+  object/array/dict/number/boolean are JSON-serialized; `null`/`None` → empty body
+  (in JS so is a function or symbol; a BigInt or cycle is `script-error`);
   a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes
   under the verb's `produces` type, so a verb that returns bytes sets its own
   (`application/octet-stream` if it has no better one).

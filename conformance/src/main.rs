@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod guest_contract;
 mod write_scope;
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -1446,6 +1447,48 @@ fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
+    if gate(r, "OPT/MCP-RESULT-TEXT", "mcp-facet") && gate(r, "OPT/MCP-RESULT-TEXT", "data-plane") {
+        r.run("OPT/MCP-RESULT-TEXT", Level::Optional("mcp-facet"), |c| {
+            let u = run_uid();
+            let (obj, path) = (format!("mcpt{u}"), format!("mcpt{u}/o"));
+            let hj = [("content-type", "application/json")];
+            for p in [&obj, &path] {
+                stored(&c.send("PUT", &format!("/act/{p}"), &hj, Some(br#"{"b":1,"a":"x y"}"#))?)?;
+            }
+            // A success carries the bytes the HTTP response carries.
+            let same = |what: &str, uri: &str, tool: &str, args: serde_json::Value| -> Result<(), String> {
+                let before = c.send("GET", uri, &[], None)?;
+                status(&before, 200)?;
+                let v = mcp_call(c, None, tool, args)?;
+                let after = c.send("GET", uri, &[], None)?;
+                status(&after, 200)?;
+                if before.body != after.body {
+                    return Err(format!("control: two GETs of {uri} must agree"));
+                }
+                let text = mcp_only_text(&v, what)?;
+                if mcp_is_error(&v) || text != before.body || json_of(&before) != v["structuredContent"] {
+                    return Err(format!(
+                        "{what}: want the response's bytes as the text item; facet {v}, http {}",
+                        truncate(&before.body)
+                    ));
+                }
+                Ok(())
+            };
+            same("get_object", &format!("/act/{path}"), "get_object", serde_json::json!({"path": path}))?;
+            if has_js {
+                // Odd spacing and member order, so a re-serialised body does not pass.
+                let src = r#"function invoke(i){ return '{  "z": 1,\n "a" : [ ] }'; }"#;
+                let verb = format!("{obj}:fn");
+                let deploy = format!(
+                    "/act/modules?verb={verb}&kind=function&exec=public&lang=text/javascript&produces=application/json&wall_ms=30000"
+                );
+                status(&c.send("POST", &deploy, &[("content-type", "text/javascript")], Some(src.as_bytes()))?, 201)?;
+                same("call_function", &format!("/act/{verb}"), "call_function", serde_json::json!({"route": verb}))?;
+            }
+            let v = mcp_call(c, None, "get_object", serde_json::json!({"path": format!("mcpt{u}/absent")}))?;
+            mcp_refusal_text(&v, "get_object on an absent object")
+        });
+    }
     if gate(r, "OPT/MCP-WRONG-KIND", "mcp-facet")
         && gate(r, "OPT/MCP-WRONG-KIND", "data-plane")
         && gate(r, "OPT/MCP-WRONG-KIND", "object-data-access")
@@ -1758,6 +1801,105 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
+/// 366b36c60): (field, binding token; `None` is every server).
+const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
+    ("authorization", None),
+    ("content-type", None),
+    ("if-match", None),
+    ("if-none-match", None),
+    ("idempotency-key", None),
+    ("prefer", None),
+    ("restact-write-scope", Some("invocation-write-scope")),
+    ("last-event-id", Some("event-subscriptions")),
+];
+const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
+    ("etag", None),
+    ("location", None),
+    ("retry-after", None),
+    ("link", None),
+    ("allow", None),
+    ("www-authenticate", None),
+    ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-read-set", Some("targeted-invalidation")),
+    ("restact-read-set-coarse", Some("targeted-invalidation")),
+    ("content-disposition", Some("verb-http-handler")),
+    ("restact-webhook-replay", Some("webhook-verification")),
+];
+
+/// Core, Cross-origin scripts. `RESTACT_CONFORMANCE_CORS_ORIGIN` names an origin the server was told to allow;
+/// unset, the server may allow none and the check skips. Set, a missing `Access-Control-Allow-Origin` fails.
+fn cors_checks(r: &mut Runner) {
+    let features = r.features.clone();
+    r.run_cond("CORE/CORS-01", |c| {
+        let Some(origin) = std::env::var("RESTACT_CONFORMANCE_CORS_ORIGIN").ok().filter(|s| !s.is_empty()) else {
+            return Ok(Some("RESTACT_CONFORMANCE_CORS_ORIGIN is unset: no origin is known to be allowed".into()));
+        };
+        let bound = |rows: &[(&'static str, Option<&'static str>)]| -> Vec<&'static str> {
+            rows.iter().filter(|(_, t)| t.is_none_or(|t| features.contains(t))).map(|(f, _)| *f).collect()
+        };
+        let listed = |resp: &Resp, name: &str| -> HashSet<String> {
+            resp.header_values(name).iter().flat_map(|v| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect()
+        };
+        let allows = |resp: &Resp, what: &str| -> Result<(), String> {
+            match resp.header_values("access-control-allow-origin").as_slice() {
+                [v] if *v == origin || *v == "*" => Ok(()),
+                other => Err(format!("{what}: status {}, Access-Control-Allow-Origin {other:?}", resp.status)),
+            }
+        };
+        let mut methods = vec!["GET", "HEAD", "POST"];
+        if features.contains("data-plane") {
+            methods.extend(["PUT", "DELETE"]);
+        }
+        let anonymous = c.anonymous();
+        for path in ["/.well-known/restact", "/act/conf-cors-absent/x:nothing"] {
+            for method in &methods {
+                let what = format!("preflight {method} {path}");
+                let p = anonymous.send(
+                    "OPTIONS",
+                    path,
+                    &[("origin", &origin), ("access-control-request-method", method)],
+                    None,
+                )?;
+                if !(200..300).contains(&p.status) {
+                    return Err(format!("{what}: status {} (wanted 2xx)", p.status));
+                }
+                allows(&p, &what)?;
+                let named = listed(&p, "access-control-allow-methods");
+                if !named.contains(&method.to_ascii_lowercase()) && !named.contains("*") {
+                    return Err(format!("{what}: Access-Control-Allow-Methods lacks {method}: {named:?}"));
+                }
+                let headers = listed(&p, "access-control-allow-headers");
+                for field in bound(CORS_REQUEST_ROWS) {
+                    if !headers.contains(field) {
+                        return Err(format!("{what}: Access-Control-Allow-Headers lacks {field}: {headers:?}"));
+                    }
+                }
+            }
+        }
+        // A 200, a 404 and a refused credential (401 where the server authenticates).
+        let answers: [(&str, &[(&str, &str)]); 3] = [
+            ("/.well-known/restact", &[]),
+            ("/act/conf-cors-absent/x", &[]),
+            ("/.well-known/restact", &[("authorization", "Bearer conf-not-a-token")]),
+        ];
+        for (path, extra) in answers {
+            let mut h = vec![("origin", origin.as_str())];
+            h.extend_from_slice(extra);
+            let a = anonymous.send("GET", path, &h, None)?;
+            let what = format!("GET {path} ({})", a.status);
+            allows(&a, &what)?;
+            let exposed = listed(&a, "access-control-expose-headers");
+            for field in bound(CORS_RESPONSE_ROWS) {
+                if !exposed.contains(field) {
+                    return Err(format!("{what}: Access-Control-Expose-Headers lacks {field}: {exposed:?}"));
+                }
+            }
+        }
+        Ok(None)
+    });
+}
+
 /// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
 fn base_url_checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
@@ -1934,6 +2076,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let has_py = disc.body.contains("text/x-python");
 
     base_url_checks(r, disc);
+    cors_checks(r);
 
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
@@ -5780,6 +5923,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     owned_by_caller_checks(r, anon);
 
     vnd_checks(r, has_py, r.features.contains("source-languages"));
+    guest_contract::checks(r, disc);
     http_verb_checks(r, disc);
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
@@ -5806,6 +5950,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
+                "AUTHZ/MCP-BADTOKEN-401",
+                "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
                 "AUTHZ/OWNER-FIXED-VERB",
                 "AUTHZ/OWNER-CLIENT-SUBJECT",
@@ -9318,6 +9464,47 @@ fn authz_checks(
             Ok(None)
         });
     }
+    if gate(r, "AUTHZ/MCP-BADTOKEN-401", "mcp-facet") {
+        r.run("AUTHZ/MCP-BADTOKEN-401", Level::Optional("mcp-facet"), |c| {
+            let bad = "Bearer not.a.jwt";
+            let http = c.anonymous().send("POST", "/act/conf:run", &[("authorization", bad)], Some(b"echo x"))?;
+            status(&http, 401).map_err(|e| format!("basis: the HTTP route refuses the credential: {e}"))?;
+            let got = mcp_tool_call(c, bad, "list_verbs", serde_json::json!({}))?;
+            mcp_http_401(&got)?;
+            if !got.ctype.as_deref().is_some_and(|t| t.starts_with("application/problem+json")) {
+                return Err(format!("the refusal must be application/problem+json, got {:?}", got.ctype));
+            }
+            let (p, want) = (json_of(&got), json_of(&http));
+            if p["status"] != serde_json::json!(401) || p["restact_code"] != want["restact_code"] {
+                return Err(format!("the refusal must be the problem the HTTP call gets: {}", truncate(&got.body)));
+            }
+            let good = mcp_tool_result(&mcp_tool_call(c, &ah, "list_verbs", serde_json::json!({}))?)?;
+            if mcp_is_error(&good) {
+                return Err(format!("control: a good credential is admitted: {good}"));
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "AUTHZ/MCP-ANON-TOOL-ERROR", "mcp-facet") {
+        r.run("AUTHZ/MCP-ANON-TOOL-ERROR", Level::Optional("mcp-facet"), |c| {
+            let http = c.anonymous().send("POST", "/act/conf:secret", &[], Some(b"echo ok"))?;
+            status(&http, 401)?;
+            let args = serde_json::json!({"route": "conf:secret", "input": "echo ok"});
+            // A policy refusal is the call's outcome, so it stays inside a 200 answer.
+            let v = mcp_call(&c.anonymous(), None, "call_action", args.clone())?;
+            let (p, want) = (&v["structuredContent"], json_of(&http));
+            if p["status"] != want["status"] || p["restact_code"] != want["restact_code"] {
+                return Err(format!("the tool error must carry the problem the HTTP call got: {v}"));
+            }
+            mcp_refusal_text(&v, "anonymous call_action")?;
+            // Control: the owner's call reaches the verb. What the verb answers is its own business.
+            let owner = mcp_call(c, Some(&ah), "call_action", args)?;
+            if matches!(owner["structuredContent"]["status"].as_u64(), Some(401 | 403)) {
+                return Err(format!("control: the owner is not refused by the policy: {owner}"));
+            }
+            Ok(())
+        });
+    }
     // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
     // an object with `$policy.read:[owner]`; the owner reads it, a non-owner is
     // denied — indistinguishable from absent (404, no existence oracle). Gated on
@@ -12598,6 +12785,38 @@ fn mcp_tool_call(c: &Client, auth: &str, tool: &str, args: serde_json::Value) ->
     c.anonymous().send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))
 }
 
+/// The HTTP refusal of a credential that failed verification.
+fn mcp_http_401(r: &Resp) -> Result<(), String> {
+    status(r, 401)?;
+    let challenge = r.headers.iter().find(|(k, _)| k == "www-authenticate");
+    if challenge.is_none_or(|(_, v)| v.is_empty()) {
+        return Err("a 401 must carry a WWW-Authenticate field".into());
+    }
+    Ok(())
+}
+
+/// The one text item of a tool result that carries `structuredContent`.
+fn mcp_only_text<'a>(v: &'a serde_json::Value, what: &str) -> Result<&'a str, String> {
+    let texts: Vec<&str> = v["content"]
+        .as_array()
+        .map(|c| c.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect())
+        .unwrap_or_default();
+    match texts[..] {
+        [t] if v.get("structuredContent").is_some() => Ok(t),
+        _ => Err(format!("{what}: want structuredContent and exactly one text item: {v}")),
+    }
+}
+
+/// A refusal's text item says what its structured content says.
+fn mcp_refusal_text(v: &serde_json::Value, what: &str) -> Result<(), String> {
+    let text = mcp_only_text(v, what)?;
+    let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{what}: the text ({e}): {v}"))?;
+    if !mcp_is_error(v) || parsed != v["structuredContent"] {
+        return Err(format!("{what}: want a tool error whose text equals its structuredContent: {v}"));
+    }
+    Ok(())
+}
+
 /// The tool result of a call the server answered `200`.
 fn mcp_tool_result(r: &Resp) -> Result<serde_json::Value, String> {
     status(r, 200)?;
@@ -12795,24 +13014,9 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
                 grants_status(&grants_req(c, "DELETE", &format!("/act/tokens/grants/{g}"), Some(ah), None)?, 204)?;
                 std::thread::sleep(std::time::Duration::from_secs(latency_secs));
-                // Refused with 401, as an HTTP status or as the tool error.
+                // An HTTP 401, not a tool error: it is what makes a client renew its credential.
                 let after = mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?;
-                if after.status == 401 {
-                    return Ok(());
-                }
-                let v = mcp_tool_result(&after)?;
-                let sc = &v["structuredContent"];
-                if mcp_is_error(&v)
-                    && (sc["status"] == serde_json::json!(401)
-                        || sc["restact_code"] == serde_json::json!("unauthorized"))
-                {
-                    return Ok(());
-                }
-                Err(format!(
-                    "after the grant is deleted the token's next /mcp call must be a 401: {} {}",
-                    after.status,
-                    truncate(&after.body)
-                ))
+                mcp_http_401(&after).map_err(|e| format!("after the grant is deleted: {e}"))
             })();
             reap.reap(c);
             res

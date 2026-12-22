@@ -134,6 +134,9 @@ checks and the root-scope replace check (which skips unless its subject is a `su
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
+`RESTACT_CONFORMANCE_CORS_ORIGIN` names an origin the server is configured to allow; `CORE/CORS-01` then checks the
+preflight answers and the allowed and exposed header fields for it, and a missing `Access-Control-Allow-Origin` fails.
+Unset, the check SKIPs, since a server need allow no origin.
 With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
 `Prefer: respond-async` for the anonymous principal, and `REC/IDEM-01` skips when the server ignores the
 anonymous caller's `Idempotency-Key`.

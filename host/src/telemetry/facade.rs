@@ -515,11 +515,9 @@ pub(crate) fn record_auth_success(
     // `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
     // whatever span its caller passes as `current()` — today that is one of:
-    // `restact.auth` (every authenticating call site, the MCP facet's included);
-    // `http.server` (it is ROUTER-WIDE, so it is ambient-current for every
-    // embedder-registered custom/native route's `authenticate_request` call in
-    // `custom_routes.rs`'s generic `on(...)` wrapper, a route with no dedicated
-    // `restact.auth` span); or the disabled `Span::none()` itself (recording off
+    // `restact.auth` (every authenticating call site);
+    // `http.server` (ambient when the `restact.auth` span is filtered out);
+    // or the disabled `Span::none()` itself (recording off
     // entirely). `http_server_span` declares NO auth-overlapping field, so
     // `.record()`ing onto it is a documented no-op, same as `None`.
     // A call site that authenticates directly under the facet's `restact.mcp.call_tool`
@@ -892,8 +890,8 @@ pub(crate) fn worker_root_span() -> tracing::Span {
 
 /// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
 /// and result never recorded (D4's never-list: verb inputs/results). It declares no
-/// field: the call authenticates in a `restact.auth` child, which records the
-/// subject, actor and grant (ADR-0188 D8).
+/// field: the request is authenticated in a `restact.auth` span beside this one,
+/// which records the subject, actor and grant (ADR-0212 D6).
 pub(crate) fn mcp_call_tool_span() -> tracing::Span {
     tracing::info_span!(SPAN_MCP_CALL_TOOL)
 }

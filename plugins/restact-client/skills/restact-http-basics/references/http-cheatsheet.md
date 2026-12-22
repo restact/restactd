@@ -65,7 +65,8 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   A composed HTTP verb answering `400` or more fails its caller with the `invalid-input`/`forbidden`/`not-found`/
   `conflict` code the status names.
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
-  `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN".
+  `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
+  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result.
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409`; an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
@@ -153,6 +154,13 @@ the caller's execute permission first and then runs the verb as its owner.
 | List / read / delete | `GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` |
 
 Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501`.
+
+## Browser calls from another origin
+Only on a host that lists the page's origin (`RESTACT_CORS_ALLOW_ORIGIN`). A script may send `Authorization`,
+`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope` and `Last-Event-ID`, and
+read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on refusals too. A field tied to a
+feature is listed only while the feature is advertised. A verb's declared request headers are not allowed cross-origin.
+A preflight to a `Host` the server does not serve gets `403`, like any request.
 
 ## Discovery & health
 

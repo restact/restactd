@@ -49,6 +49,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "Extension specifications",
             "Addressing",
             "Base URL",
+            "Cross-origin scripts",
             "Grammar",
             "The three addressing forms",
             "HTTP Method Semantics",
@@ -288,6 +289,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/JS-COMPOSE-CALLER",
     "AUTHZ/JS-OTHER-403",
     "AUTHZ/KEEP-ON-REPLACE",
+    "AUTHZ/MCP-ANON-TOOL-ERROR",
+    "AUTHZ/MCP-BADTOKEN-401",
     "AUTHZ/MCP-OPERATION-OWNER",
     "AUTHZ/MCP-SUBTOKEN-REFUSED",
     "AUTHZ/OBJLIST-FILTER",
@@ -315,6 +318,51 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/REDEPLOY-MANAGE-403",
     "AUTHZ/REDEPLOY-NONGRANTEE-403",
     "AUTHZ/ROOT-SCOPE-DEFINE-403",
+    "OPT/JSG-ASYNC-HANDLE",
+    "OPT/JSG-ASYNC-PENDING",
+    "OPT/JSG-ASYNC-REJECT",
+    "OPT/JSG-ASYNC-VALUE",
+    "OPT/JSG-ERR-CAUGHT",
+    "OPT/JSG-ERR-MALFORMED-CODE",
+    "OPT/JSG-ERR-OWN-CODE",
+    "OPT/JSG-ERR-RETHROW",
+    "OPT/JSG-ERR-SERVER-CODE",
+    "OPT/JSG-ERR-THROW",
+    "OPT/JSG-HANDLE-ABSENT",
+    "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HTTP-HANDLE",
+    "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-INPUT-EMPTY",
+    "OPT/JSG-INPUT-UTF8",
+    "OPT/JSG-INVOKE",
+    "OPT/JSG-PLAIN-HANDLE",
+    "OPT/JSG-RETURN-BYTES",
+    "OPT/JSG-RETURN-JSON",
+    "OPT/JSG-RETURN-NONE",
+    "OPT/JSG-RETURN-STRING",
+    "OPT/JSG-RETURN-UNSERIALIZABLE",
+    "OPT/PYG-ASYNC-DEF",
+    "OPT/PYG-ERR-CAUGHT",
+    "OPT/PYG-ERR-MALFORMED-CODE",
+    "OPT/PYG-ERR-OWN-CODE",
+    "OPT/PYG-ERR-RETHROW",
+    "OPT/PYG-ERR-SERVER-CODE",
+    "OPT/PYG-ERR-THROW",
+    "OPT/PYG-HANDLE-ABSENT",
+    "OPT/PYG-HANDLE-APPLY",
+    "OPT/PYG-HANDLE-REFUSED",
+    "OPT/PYG-HTTP-HANDLE",
+    "OPT/PYG-HTTP-INVOKE",
+    "OPT/PYG-INPUT-EMPTY",
+    "OPT/PYG-INPUT-UTF8",
+    "OPT/PYG-INVOKE",
+    "OPT/PYG-PLAIN-HANDLE",
+    "OPT/PYG-RETURN-BIG-INT",
+    "OPT/PYG-RETURN-BYTES",
+    "OPT/PYG-RETURN-JSON",
+    "OPT/PYG-RETURN-NONE",
+    "OPT/PYG-RETURN-STRING",
     "OPT/WSCOPE-ROWS",
     "OPT/WSCOPE-INSIDE",
     "OPT/WSCOPE-SAME-ANSWER",
@@ -371,6 +419,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/BASE-01",
     "CORE/BASE-02",
     "CORE/BASE-03",
+    "CORE/CORS-01",
     "CORE/BASE-04",
     "CORE/CONS-01",
     "CORE/DISC-01",
@@ -544,6 +593,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/LEADSLASH-TOPIC",
     "OPT/LEADSLASH-VERB",
     "OPT/MCP-GET-OPERATION",
+    "OPT/MCP-RESULT-TEXT",
     "OPT/MCP-TOOLS",
     "OPT/MCP-WRONG-KIND",
     "OPT/JS-OBJECT-DENY",
@@ -639,8 +689,10 @@ const RENAMED_TO: [(&str, Doc, &str); 3] = [
 fn runner_source() -> String {
     let src = include_str!("main.rs").replace("\r\n", "\n");
     match src.split_once("#[cfg(test)]\nmod tests") {
-        // The write-scope group lives in its own file; its call sites register ids like any other.
-        Some((head, _)) => format!("{head}\n{}", include_str!("write_scope.rs").replace("\r\n", "\n")),
+        // The groups in their own files register ids at their call sites like any other.
+        Some((head, _)) => {
+            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs")].join("\n").replace("\r\n", "\n")
+        }
         None => panic!("the test module marker moved; update runner_source"),
     }
 }
@@ -831,14 +883,17 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 9] = [
+const MCP_ROWS: [(&str, &str); 12] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
+    ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Model Context Protocol Facet"),
     ("OPT/LEADSLASH-MCP", "Model Context Protocol Facet"),
     ("OPT/MCP-GET-OPERATION", "Model Context Protocol Facet"),
+    ("OPT/MCP-RESULT-TEXT", "Model Context Protocol Facet"),
     ("OPT/MCP-TOOLS", "Model Context Protocol Facet"),
     ("OPT/MCP-WRONG-KIND", "Model Context Protocol Facet"),
 ];
@@ -1000,6 +1055,40 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-STATUS-REFUSED", "Status"),
 ];
 
+/// The script guest contracts' `handle` checks, in `guest_contract.rs`.
+const SCRIPT_HANDLE_ROWS: [&str; 13] = [
+    "OPT/JSG-ASYNC-HANDLE",
+    "OPT/JSG-HANDLE-ABSENT",
+    "OPT/JSG-HANDLE-APPLY",
+    "OPT/JSG-HANDLE-REFUSED",
+    "OPT/JSG-HTTP-HANDLE",
+    "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-PLAIN-HANDLE",
+    "OPT/PYG-HANDLE-ABSENT",
+    "OPT/PYG-HANDLE-APPLY",
+    "OPT/PYG-HANDLE-REFUSED",
+    "OPT/PYG-HTTP-HANDLE",
+    "OPT/PYG-HTTP-INVOKE",
+    "OPT/PYG-PLAIN-HANDLE",
+];
+
+#[test]
+fn script_handle_rows_and_token_gates() {
+    let src = runner_source();
+    for id in SCRIPT_HANDLE_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, "The guest contract"), "{id}");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+        let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
+        assert!(gated.is_some_and(|s| s.contains("Some(HTTP_TOKEN)")), "{id} is not gated on verb-http-handler");
+    }
+    // The cells that obtain a refusal from `compose`.
+    for id in ["OPT/JSG-ERR-CAUGHT", "OPT/JSG-ERR-RETHROW", "OPT/PYG-ERR-CAUGHT", "OPT/PYG-ERR-RETHROW"] {
+        let gated = src.split(&format!("ready(r, \"{id}\", ")).nth(1).and_then(|s| s.lines().next());
+        assert!(gated.is_some_and(|s| s.contains("Some(\"composition\")")), "{id} is not gated on composition");
+    }
+}
+
 #[test]
 fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
     assert_eq!(Doc::HttpVerbs.slug(), "http-verbs");
@@ -1037,7 +1126,9 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
     let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
     for id in &rows {
         assert!(
-            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
+            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id)
+                || WEBHOOK_ROWS.iter().any(|(i, _)| i == id)
+                || SCRIPT_HANDLE_ROWS.contains(id),
             "{id} is a Doc::HttpVerbs row that this list does not pin"
         );
     }

@@ -19,7 +19,8 @@
 // A function argument given as undefined is not the same as one left out: where a parameter is
 // optional, leave it out.
 //
-// The script defines the entry point itself: function invoke(input: string): string | object | Uint8Array | ArrayBuffer | null.
+// The script defines the entry point itself:
+//   function invoke(input: string): string | number | boolean | object | Uint8Array | ArrayBuffer | null | undefined
 // It is not declared here, so your own definition does not collide with it.
 //
 // A verb deployed with http=true may define function handle(input: string) instead. The host then
@@ -30,8 +31,8 @@
 //   headers: an object of header names to string values. Names match without regard to case, a
 //            returned header replaces an earlier response.setHeader call for that name, and
 //            content-type is applied as response.setContentType.
-//   body:    what invoke may return: a string, an object (sent as JSON), a Uint8Array or an ArrayBuffer;
-//            null or undefined is an empty body.
+//   body:    what invoke may return: a string, a Uint8Array, an ArrayBuffer, or a number, boolean or
+//            object (sent as JSON); null or undefined is an empty body.
 // Returning undefined is the same as returning {}. Any other key, or a value that is not an object
 // (null and an array included), fails the call as invalid-verb-response. A response the host refuses,
 // from a setter or from a returned member, fails the call the same way. Without http=true the runner

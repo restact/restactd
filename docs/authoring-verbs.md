@@ -524,11 +524,13 @@ which is why the code is folded into the message there.
 
 The JavaScript tier is interpreted, and a few properties follow from that design:
 
-- Text in, text or bytes out. A script's `invoke(input)` receives the request input decoded as UTF-8
-  (invalid bytes are replaced lossily, so binary input is not preserved). Its return value becomes
-  the body: a `Uint8Array` or `ArrayBuffer` is sent as raw bytes, a string passes through, an
-  object/array is JSON-stringified, and `null`/`undefined` is an empty body. Compose results are
-  decoded as UTF-8. To accept binary input, author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input decoded as UTF-8,
+  with each ill-formed sequence replaced by U+FFFD (so binary input is not preserved), and `""` when
+  there is no input. Its return value becomes the body: a `Uint8Array` or `ArrayBuffer` is sent as
+  raw bytes, a string passes through, `null`/`undefined` is an empty body, and anything else is
+  JSON-stringified. A function or symbol has no JSON text and gives an empty body; a BigInt or a
+  value with a cycle fails the call `422` `script-error`. Compose results are decoded as UTF-8. To
+  accept binary input, author the verb in Rust.
 - `invoke` may be `async`. Queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`) run to completion inside the call,
   and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
 - A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
@@ -633,10 +635,11 @@ at first invoke. Runtime errors still surface at invoke as `script-error`.
 
 The Python tier is interpreted, so the same properties as the JS tier apply:
 
-- Text in, text or bytes out. A script's `invoke(input)` receives the request input as a string, and its
-  return value becomes the body: `bytes` are sent unchanged, a `str` passes through, a
-  `dict`/`list`/number is JSON-serialized, and `None` is an empty body. To accept binary input,
-  author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input as a string,
+  decoded as in the JavaScript tier, and its return value becomes the body: `bytes` are sent
+  unchanged, a `str` passes through, a `dict`/`list`/number/`bool` is JSON-serialized, and `None` is
+  an empty body. The [Python guide](guides/python.md#a-function-you-can-call-with-get) lists what
+  other values become. To accept binary input, author the verb in Rust.
 - A raised error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
   and treat a script's diagnostics as caller-visible.

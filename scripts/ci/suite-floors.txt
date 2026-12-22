@@ -5,7 +5,7 @@ auth-test.sh 333 4
 binary-test.sh 476 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 29 1
-cas-test.sh 826 9
+cas-test.sh 840 9
 check-verb-types-test.sh 113 0
 checkpoint-test.sh 152 4
 cli-test.sh 1344 1
@@ -29,14 +29,14 @@ query-test.sh 284 5
 quota-deploy-test.sh 63 0
 quota-test.sh 332 13
 read-limit-test.sh 71 0
-replay-floor-test.sh 314 6
+replay-floor-test.sh 326 6
 response-budget-test.sh 95 2
 schedule-test.sh 268 8
 sdk-http-world-test.sh 6 0
 seed-test.sh 99 2
 source-validate-test.sh 82 7
-transport-test.sh 106 3
-verb-contract-test.sh 620 8
+transport-test.sh 117 4
+verb-contract-test.sh 624 8
 webhook-test.sh 204 1
 worker-env-test.sh 19 1
 spike-smoke.sh 815 0
