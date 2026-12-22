@@ -7544,6 +7544,7 @@ mod tests {
         ("RESTACT_COMPILE_MAX_MEMORY_MB", "only the parent compiles"),
         ("RESTACT_CONFINE_PROBE_CHILD", "the parent sets it on its boot probe child alone, whose environment is otherwise empty; a worker never holds it"),
         ("RESTACT_DURABLE_EVENTS", "only the serving parent opens the durable event log"),
+        ("RESTACT_REQUEST_TIMEOUT_MS", "only the serving parent claims Idempotency-Keys; a worker takes its wall limit from the request"),
         ("RESTACT_EGRESS_ALLOW", "the worker's own read finds nothing; the parent hands over the resolved connector prefix"),
         ("RESTACT_EGRESS_ALLOW_LOOPBACK", "mediated_call runs only in the server"),
         ("RESTACT_EGRESS_CONNECTOR_PREFIX", "the parent hands over the resolved prefix in the request"),

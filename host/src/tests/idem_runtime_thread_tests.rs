@@ -1180,7 +1180,7 @@ async fn a_delivery_the_replay_guard_cannot_record_is_unavailable_and_its_resend
             let lines: Vec<String> = layer
                 .events()
                 .iter()
-                .filter(|e| e.target == "restact.webhook.audit")
+                .filter(|e| e.target == crate::telemetry::facade::TARGET_WEBHOOK_AUDIT)
                 .filter_map(|e| e.fields.get("message").cloned())
                 .filter(|l| l.ends_with(&g.route))
                 .collect();

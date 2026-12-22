@@ -539,7 +539,7 @@ fn unknown_outcome_problem(route: &str) -> Response {
     problem(
         StatusCode::CONFLICT,
         "conflict",
-        "the outcome of the first request with this Idempotency-Key is unknown: it may have run, and it is not run again under this key. Find out what happened before sending it under a new one".to_string(),
+        "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again under this key. Find out what happened before sending it under a new one".to_string(),
         route,
     )
 }
