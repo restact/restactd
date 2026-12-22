@@ -55,6 +55,9 @@ pub(crate) enum WebhookClaim {
     Accepted,
     InFlight,
     Full(FullScope),
+    /// The guard could not be read or written: refused, with nothing known about another holder.
+    #[allow(dead_code)] // only a shared store can fail
+    Unavailable,
 }
 
 /// What the start re-stamp answers: run the verb, or the answer `webhook_claim` would now give.
@@ -64,6 +67,8 @@ pub(crate) enum WebhookStart {
     Run,
     InFlight,
     Accepted,
+    /// The claim is gone or the guard could not be read: the verb must not run, and no other holder is known.
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

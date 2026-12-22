@@ -11,6 +11,7 @@ use crate::sync::LockExt as _;
 use axum::http::HeaderName;
 
 use crate::claim_limiter::Admission;
+use crate::http_util::{claim_unavailable_problem, request_in_flight_problem};
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
@@ -455,9 +456,9 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 }
 
 /// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
-/// replayed result, an in-flight repeat, a full claim table or a node that cannot take the claim now. The
-/// entry is scoped to the route so a key reused against another verb re-executes (ADR-0022). The claim is
-/// atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
+/// replayed result, an in-flight repeat, a full claim table, a store that cannot answer or a node that cannot
+/// take the claim now. The entry is scoped to the route so a key reused against another verb re-executes
+/// (ADR-0022). The claim is atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
 /// PostgreSQL), so two concurrent requests with one key cannot both execute the side effect.
 ///
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
@@ -507,12 +508,10 @@ async fn idem_gate_in(
     };
     Err(Box::new(match outcome {
         IdemOutcome::Replay(stored) => replay_response(state, route, stored, http),
-        IdemOutcome::InProgress => problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!("a request with Idempotency-Key '{key}' is already in progress"),
-            route,
-        ),
+        IdemOutcome::InProgress => {
+            request_in_flight_problem(format!("a request with Idempotency-Key '{key}' is already in progress"), route)
+        }
+        IdemOutcome::Unavailable => claim_unavailable_problem(route),
         IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -967,7 +966,13 @@ async fn run_http_verb(
             match w.guard.state.shared.webhook_start(&w.guard.id, &w.guard.token) {
                 crate::webhook_replay::WebhookStart::Run => {}
                 other => {
-                    w.guard.settled = true;
+                    // The verb will not run, so a claim the store may still hold is given back: left pending it
+                    // would answer the sender's retry as in flight.
+                    if other == crate::webhook_replay::WebhookStart::Unavailable {
+                        w.guard.release();
+                    } else {
+                        w.guard.settled = true;
+                    }
                     *lost2.lock_safe() = Some(other);
                     return Err(InvokeError::Unavailable("the delivery is no longer ours to run".to_string()));
                 }
@@ -1050,11 +1055,16 @@ async fn run_http_verb(
             lost_record("replay");
             return Err(Box::new(accepted_replay_response()));
         }
-        Some(_) => {
+        Some(crate::webhook_replay::WebhookStart::InFlight) => {
             lost_record("in-flight");
             return Err(Box::new(in_flight_response(route)));
         }
-        None => {}
+        Some(crate::webhook_replay::WebhookStart::Unavailable) => {
+            let refused = crate::http_verb::webhook::verify::guard_unavailable();
+            lost_record(refused.reason);
+            return Err(Box::new(refusal_response(route, &refused)));
+        }
+        Some(crate::webhook_replay::WebhookStart::Run) | None => {}
     }
     Ok((result, reqctx, requesting_principal))
 }
@@ -1262,7 +1272,7 @@ fn accepted_replay_response() -> Response {
 }
 
 fn in_flight_response(route: &str) -> Response {
-    problem(StatusCode::CONFLICT, "conflict", "this delivery is already being processed".to_string(), route)
+    request_in_flight_problem("this delivery is already being processed".to_string(), route)
 }
 
 /// Steps 1 to 8 of the draft's "Verifying a delivery" (ADR-0161 D17), in order. `Err` is the answer.
@@ -1386,6 +1396,7 @@ async fn webhook_pipeline(
             return Err(Box::new(in_flight_response(route)));
         }
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
+        Err(WebhookClaim::Unavailable) => return Err(refuse(v::guard_unavailable())),
         Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
     };
     // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.

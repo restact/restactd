@@ -597,15 +597,16 @@ async fn pg_a_database_error_fails_closed() {
     .await;
 }
 
-/// A start whose claim was lost and whose row is gone answers `InFlight`; the sender's retry claims afresh.
+/// A start whose claim was lost and whose row is gone is refused with no holder attested; the sender's retry claims
+/// afresh.
 #[tokio::test(flavor = "multi_thread")]
-async fn pg_a_start_whose_row_is_gone_answers_in_flight() {
-    with_scratch("pg_a_start_whose_row_is_gone_answers_in_flight", 1, |u| async move {
+async fn pg_a_start_whose_row_is_gone_is_unavailable() {
+    with_scratch("pg_a_start_whose_row_is_gone_is_unavailable", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         exec(&b, "DELETE FROM webhook_replay");
-        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::InFlight);
+        assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Unavailable);
         won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "the retry claims afresh");
     })
     .await;

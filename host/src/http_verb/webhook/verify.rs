@@ -54,6 +54,17 @@ pub(crate) fn unavailable(reason: &'static str) -> Refused {
     }
 }
 
+/// Step 7's refusal when the guard's store does not answer: nothing runs, and no first delivery is attested.
+pub(crate) fn guard_unavailable() -> Refused {
+    let r = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the replay guard could not record this delivery; retry later".to_string(),
+        "guard-full",
+    );
+    Refused { retry_after: true, ..r }
+}
+
 /// A delivery the claim limiter did not admit (ADR-0183), refused before anything was claimed: the owner's
 /// account share is `429` `quota`, a node with no capacity left `503` `unavailable`. The detail says it is
 /// the node's claim capacity, not the replay guard, so no variable is named.

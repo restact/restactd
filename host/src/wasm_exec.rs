@@ -5007,9 +5007,9 @@ impl HostState {
 type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
 
 /// Codes whose status the host decides from machinery a native verb does not run: the quota
-/// ledger and the request deadline. A native that returns one is judged as a forgery unless that
-/// machinery raised it in the tree (ADR-0147, ADR-0052).
-const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout"];
+/// ledger, the request deadline and the claim store. A native that returns one is judged as a
+/// forgery unless that machinery raised it in the tree (ADR-0147, ADR-0052).
+const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout", "request-in-flight"];
 
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
@@ -6761,8 +6761,8 @@ fn invoke_native(
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }
-        // A native verb is host code: what it refuses with is the host's word, except the codes the
-        // quota and deadline machinery decides; those reach the record only when it raised them.
+        // A native verb is host code: what it refuses with is the host's word, except the codes in
+        // `HOST_TRACKED_CODES`; those reach the record only when the host's own machinery raised them.
         if let Err(g) = &result {
             if !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
                 delegation_refusal.lock_safe().record(&g.code, &g.message);

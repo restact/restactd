@@ -4,10 +4,11 @@
 //!
 //! The `SharedState` trait mirrors the in-memory contract, which cannot fail, so every
 //! seam but `op_list` is infallible. The PostgreSQL impl can hit a DB error; it logs it
-//! and chooses a SAFE outcome per seam by its risk: `idem_claim` fails **closed**
-//! (`InProgress` → the HTTP layer 409s and the client retries; review SEC-H3 — a
+//! and chooses a SAFE outcome per seam by its risk: `idem_claim` and the webhook
+//! replay guard fail **closed** (`Unavailable` → `503` and the client retries — a
 //! refusal beats letting a transient blip during a double-submit run BOTH
-//! side-effecting actions), `op_create` fails closed (`Saturated`), `op_get` returns
+//! side-effecting actions; never `request-in-flight`, which attests a running
+//! first request), `op_create` fails closed (`Saturated`), `op_get` returns
 //! none, and `op_list` returns the error (the HTTP layer answers 503, since an empty
 //! list would claim the caller has no operations). Quota ([`PgQuotaStore`]) fails
 //! **open** — the cumulative circuit breaker opens on a DB blip rather than blocking
@@ -254,20 +255,17 @@ impl SharedState for PgSharedState {
                     None => {}
                 }
             }
-            Ok(IdemOutcome::InProgress)
+            Ok(IdemOutcome::Unavailable)
         });
         outcome.unwrap_or_else(|e| {
-            // Fail CLOSED (review SEC-H3): a DB error must NOT silently grant the claim —
-            // on a transient blip during a double-submit that would let BOTH side-effecting
-            // actions run. Return InProgress → the HTTP layer 409s and the client retries,
-            // matching the fail-closed posture `claim_subscription_fire` takes for the same
-            // duplicate-side-effect risk (a refusal beats a double-execute).
+            // Fail CLOSED: a grant on a database blip during a double-submit would let both side-effecting
+            // actions run (ADR-0050).
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} claim_failed fail_closed=true err={e}",
                 crate::telemetry::facade::LOG_PG_IDEMPOTENCY
             );
-            IdemOutcome::InProgress
+            IdemOutcome::Unavailable
         })
     }
 
@@ -547,7 +545,7 @@ impl SharedState for PgSharedState {
         }
     }
 
-    // The replay guard fails closed: a database error answers `InFlight` (a 409 the sender retries), never a claim.
+    // The replay guard fails closed: a database error answers `Unavailable` (a 503 the sender retries), never a claim.
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let Some(token) = HolderToken::random() else {
             tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
@@ -562,7 +560,7 @@ impl SharedState for PgSharedState {
             Ok(c) => c,
             Err(e) => {
                 self.replay_error("count", &e);
-                return WebhookClaim::InFlight;
+                return WebhookClaim::Unavailable;
             }
         };
         let host_full = host_n >= caps.host;
@@ -616,11 +614,11 @@ impl SharedState for PgSharedState {
                 Ok(ClaimRow::Absent) => {}
                 Err(e) => {
                     self.replay_error("claim", &e);
-                    return WebhookClaim::InFlight;
+                    return WebhookClaim::Unavailable;
                 }
             }
         }
-        WebhookClaim::InFlight
+        WebhookClaim::Unavailable
     }
 
     fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
@@ -650,12 +648,14 @@ impl SharedState for PgSharedState {
             .map_err(to_io)?;
             Ok(match state.as_deref() {
                 Some("accepted") => WebhookStart::Accepted,
-                _ => WebhookStart::InFlight,
+                // Pending under another holder, or our own restamp would have matched it.
+                Some(_) => WebhookStart::InFlight,
+                None => WebhookStart::Unavailable,
             })
         });
         r.unwrap_or_else(|e| {
             self.replay_error("start", &e);
-            WebhookStart::InFlight
+            WebhookStart::Unavailable
         })
     }
 
@@ -1466,6 +1466,7 @@ mod tests {
             IdemOutcome::Claimed => "Claimed".into(),
             IdemOutcome::Replay(b) => format!("Replay({})", String::from_utf8_lossy(b)),
             IdemOutcome::InProgress => "InProgress".into(),
+            IdemOutcome::Unavailable => "Unavailable".into(),
             IdemOutcome::Saturated => "Saturated".into(),
             IdemOutcome::PrincipalSaturated => "PrincipalSaturated".into(),
         }

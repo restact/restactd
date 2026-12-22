@@ -172,6 +172,7 @@ const REGISTERED_CODES: &[&str] = &[
     "unsupported-feature",
     "unsupported-consistency",
     "conflict",
+    "request-in-flight",
     "precondition-failed",
     "property-final",
     "object-too-large",
@@ -277,6 +278,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("unsupported-feature", 501, false),
     ("unsupported-consistency", 501, false),
     ("conflict", 409, true),
+    ("request-in-flight", 409, false),
     ("property-final", 409, false),
     ("ancestor-claim", 409, false),
     ("governing-anchor", 409, false),
@@ -407,6 +409,26 @@ macro_rules! task_failed {
     }};
 }
 pub(crate) use task_failed;
+
+/// 409 `request-in-flight` + `Retry-After`: another run holds this request's claim. Answer it only when the claim
+/// store says so, since the code attests that the first is still running.
+pub(crate) fn request_in_flight_problem(detail: String, instance: &str) -> Response {
+    let mut resp = problem(StatusCode::CONFLICT, "request-in-flight", detail, instance);
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// 503 `unavailable` + `Retry-After`: the store could not say whether the key is free, so nothing was run.
+pub(crate) fn claim_unavailable_problem(instance: &str) -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the Idempotency-Key could not be claimed; retry later".to_string(),
+        instance,
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
 
 /// The detail of the host-saturated refusal, shared with the embedder seam.
 pub(crate) const WASM_SATURATED_DETAIL: &str = "too many verbs executing; retry later";
