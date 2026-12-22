@@ -43,12 +43,19 @@ pub(crate) mod work {
         pub(super) static SEG_EQ: Cell<u64> = const { Cell::new(0) };
         pub(super) static PATTERN_MATCH: Cell<u64> = const { Cell::new(0) };
         pub(super) static ENTRY_VISIT: Cell<u64> = const { Cell::new(0) };
+        pub(super) static MOUNT_JOIN: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         SEG_EQ.with(|c| c.set(0));
         PATTERN_MATCH.with(|c| c.set(0));
         ENTRY_VISIT.with(|c| c.set(0));
+        MOUNT_JOIN.with(|c| c.set(0));
+    }
+
+    /// Concrete paths joined to ask whether they are on the secrets mount.
+    pub(crate) fn mount_join() -> u64 {
+        MOUNT_JOIN.with(Cell::get)
     }
 
     /// `Seg` equality checks since the last reset: the entry comparisons of an exact-key scan.
@@ -493,12 +500,25 @@ struct Pin {
     entry: Entry,
 }
 
+/// A stored definition the pin takes paths from.
+pub(crate) struct Shadowed {
+    pub(crate) route: String,
+    /// Every path it could serve at its own depth is on the mount.
+    pub(crate) wholly: bool,
+}
+
 /// The one verb name the server pins.
 const PINNED_VERB: &str = "seal";
 
 impl Pin {
     /// Whether `concrete` is a path on the mount.
     fn on_mount(&self, concrete: &[&str]) -> bool {
+        // Length first, so a walk up a deep path joins one ancestor only.
+        if concrete.len() != self.entry.path.len() {
+            return false;
+        }
+        #[cfg(test)]
+        work::MOUNT_JOIN.with(|c| c.set(c.get() + 1));
         crate::secrets::mount_matches(&self.pattern, &concrete.join("/"))
     }
 
@@ -861,13 +881,13 @@ impl Registry {
         (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
     }
 
-    /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the routes of the definitions
-    /// it takes paths from, sorted.
-    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<String> {
+    /// Pin the server-provided `seal` (`dv`) on the mount `pattern` and return the definitions it takes paths
+    /// from, sorted by route.
+    pub(crate) fn pin_seal(&self, pattern: &str, dv: DeployedVerb) -> Vec<Shadowed> {
         // Read as `mount_matches` reads it, so the pin and every mount check agree.
         let path = split_segments(pattern)
             .into_iter()
-            .map(|s| if crate::secrets::mount_matches(s, "x") { Seg::Wild } else { Seg::Lit(s.to_string()) })
+            .map(|s| if crate::secrets::is_wild_segment(s) { Seg::Wild } else { Seg::Lit(s.to_string()) })
             .collect();
         let entry = Entry {
             path,
@@ -882,18 +902,29 @@ impl Registry {
         let mut shadowed = Vec::new();
         let mut covered = Vec::new();
         for (stamp, e) in &w.by_stamp {
+            let wholly = pin.covers(&e.path, &e.verb);
             if pin.overlaps(&e.path, &e.verb) {
-                shadowed.push(render_route(&e.path, &e.verb));
+                shadowed.push(Shadowed { route: render_route(&e.path, &e.verb), wholly });
             }
-            if pin.covers(&e.path, &e.verb) {
+            if wholly {
                 covered.push(*stamp);
             }
         }
         w.dormant.extend(covered);
         w.pin = Some(pin);
-        shadowed.sort();
-        shadowed.dedup();
+        shadowed.sort_by(|a, b| a.route.cmp(&b.route));
+        shadowed.dedup_by(|a, b| a.route == b.route);
         shadowed
+    }
+
+    /// Whether `dv` is the pinned entry itself.
+    pub(crate) fn is_pin(&self, dv: &Arc<DeployedVerb>) -> bool {
+        self.inner.read_safe().pin.as_ref().is_some_and(|p| Arc::ptr_eq(&p.entry.dv, dv))
+    }
+
+    /// The canonical route of every uploaded entry, a dormant one included.
+    pub(crate) fn uploaded_routes(&self) -> Vec<String> {
+        self.inner.read_safe().iter_all().filter(|e| !e.is_native).map(|e| render_route(&e.path, &e.verb)).collect()
     }
 
     fn insert_entry(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {

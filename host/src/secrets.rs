@@ -790,7 +790,7 @@ pub(crate) fn mount_matches(pattern: &str, path: &str) -> bool {
     pat.len() == seg.len() && pat.iter().zip(seg.iter()).all(|(p, s)| is_wild_segment(p) || p == s)
 }
 
-fn is_wild_segment(seg: &str) -> bool {
+pub(crate) fn is_wild_segment(seg: &str) -> bool {
     seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}')
 }
 
@@ -807,12 +807,22 @@ pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path:
 }
 
 /// The boot log: one warning per stored definition the server's `seal` shadows.
-pub(crate) fn warn_shadowed_seal(routes: &[String]) {
-    for route in routes {
+pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
+    // Stored routes are tenant text and unbounded in number, so the lines are capped.
+    const LINES: usize = 20;
+    for s in shadowed.iter().take(LINES) {
+        let rest = if s.wholly { "" } else { " for paths on the mount; it still serves its other paths" };
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: on the secrets mount the server-provided seal answers in place of the verb {}",
-            crate::egress::escape_field(route)
+            "warning: on the secrets mount the server-provided seal answers in place of the verb {}{rest}",
+            crate::egress::escape_field(&s.route)
+        );
+    }
+    if shadowed.len() > LINES {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: the server-provided seal answers in place of {} more verbs, not listed",
+            shadowed.len() - LINES
         );
     }
 }

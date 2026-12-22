@@ -583,8 +583,8 @@ impl WasmtimeExecutor {
         self.ctx.registry.insert_native(object_path, verb, dv, deny_shadow);
     }
 
-    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored routes it shadows.
-    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<String> {
+    /// Registers the server-provided `seal` at the mount `pattern` and returns the stored definitions it shadows.
+    pub(crate) fn pin_secret_seal(&self, pattern: &str) -> Vec<crate::registry::Shadowed> {
         // Nobody passes this policy: every list is empty and no credential can name the owner. The verb is
         // answered at the HTTP edge, so whatever reaches it through the engine is refused (ADR-0087).
         let policy = crate::policy::Policy {
@@ -618,7 +618,7 @@ impl WasmtimeExecutor {
 
     /// [`pin_secret_seal`](Self::pin_secret_seal) on the configured mount, if any: the one registration the server
     /// and an isolation worker share.
-    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<String> {
+    pub(crate) fn pin_configured_secret_seal(&self) -> Vec<crate::registry::Shadowed> {
         self.ctx.secrets_mount_pattern().map_or_else(Vec::new, |p| self.pin_secret_seal(p))
     }
 }

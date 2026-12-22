@@ -70,6 +70,8 @@ pub struct ExactRegistration {
     /// The registration's authorization policy — `write` gates the replacement
     /// (D1); a non-owner replacement preserves this verbatim (D2).
     pub policy: Policy,
+    /// The hash `:code`'s ETag names: the source's for a source-language verb, else the component's.
+    pub code_sha: String,
     /// Whether the registration executes with its OWNER's authority (ADR-0044).
     /// A non-owner may never replace a runs-as-owner registration's code, and
     /// may never set `runs_as=owner` on a replacement (D2).

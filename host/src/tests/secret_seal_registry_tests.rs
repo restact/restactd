@@ -43,25 +43,30 @@ struct Opts {
     /// No secrets mount at all.
     no_mount: bool,
     quota_fuel: Option<u64>,
+    /// A mount other than [`MOUNT`].
+    mount: Option<&'static str>,
+    /// Leave the pin to the test, so it can upload first.
+    late_pin: bool,
 }
 
 /// A host with a file secrets backend mounted at [`MOUNT`]; `setup` runs before the pin, as a stored load does.
 fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig {
+    let mount = opts.mount.unwrap_or(MOUNT);
     let dir = tempfile::tempdir().expect("tempdir");
     let secrets = dir.path().join("secrets.json");
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let backend: Arc<dyn SecretsBackend> = Arc::new(FileSecretsBackend::open(&secrets).expect("file backend"));
     if !opts.no_mount {
-        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_mount_pattern(Some(mount.to_string()));
         exec.set_secrets_backend(backend.clone());
     }
     if let Some(fuel) = opts.quota_fuel {
         exec.set_quotas(Some(fuel), None);
     }
     setup(&exec);
-    if !opts.no_mount {
-        exec.pin_secret_seal(MOUNT);
+    if !opts.no_mount && !opts.late_pin {
+        exec.pin_secret_seal(mount);
     }
     let exec = Arc::new(exec);
     let jwt = (!opts.open).then(|| SECRET.to_vec());
@@ -73,7 +78,7 @@ fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig {
     // Root-scope routes are operator-only; alice is one, so the route's own refusal is what answers.
     st.reset_policy = Some(vec![Subject::Sub("alice".to_string())]);
     if !opts.no_mount {
-        st.secrets_mount = Some(MOUNT.to_string());
+        st.secrets_mount = Some(mount.to_string());
         st.secrets_backend = Some(backend);
     }
     Rig { st: Arc::new(st), exec, store, secrets, _dir: dir }
@@ -569,4 +574,235 @@ async fn no_mount_no_pin() {
     assert!(dv.native.is_none(), "nothing is pinned");
     // Control for the refusal cells: a deploy that runs does debit this measure.
     assert!(r.exec.quota_exceeded("alice").is_some(), "a performed deploy debits quota");
+}
+
+// ---- 12: a mount with a one-letter literal ------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn literal_mount_segments_stay_literal() {
+    const LIT: &str = "x/{w}/secrets/{n}";
+    const LIT_ROUTE: &str = "x/{id}/secrets/{id}:seal";
+    let r = rig_with(Opts { mount: Some(LIT), ..Default::default() }, |_| {});
+    let (doc, oas) = documents(&r, Some(&token("alice"))).await;
+    assert_eq!(seal_entry(&doc).expect("seal is listed")["route"], LIT_ROUTE);
+    let paths = seal_paths(&oas);
+    assert!(paths.len() == 1 && paths[0].0.contains("/x/"), "{paths:?}");
+    assert_eq!(r.exec.registry().info("x/a/secrets/b", "seal").expect("the pin").route, LIT_ROUTE);
+    let own = upload(&r, "x/{a}/secrets/{b}:seal", wat_unique(1400)).await;
+    assert_eq!((own.status, &own.json["detail"]), (StatusCode::FORBIDDEN, &json!(NATIVE_KEY)), "{}", own.text);
+    let other = upload(&r, "y/{a}/secrets/{b}:seal", wat_unique(1401)).await;
+    assert_eq!(other.status, StatusCode::CREATED, "another literal is off the mount: {}", other.text);
+    let dv = r.exec.registry().resolve("y/a/secrets/b", "seal").expect("the upload resolves");
+    assert!(dv.native.is_none(), "y/a/secrets/b is the upload's");
+}
+
+// ---- 13: a declared call to the pinned verb -------------------------------------------------------
+
+async fn upload_calling(r: &Rig, route: &str, callee: &str, bytes: Vec<u8>) -> R {
+    let uri = format!("/act/modules?verb={}&kind=action&exec=public&wall_ms=30000&calls={}", enc(route), enc(callee));
+    call(r, "POST", &uri, Some(&token("alice")), Some("application/wasm"), bytes).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_edge_to_the_pin_records_no_owner() {
+    let r = rig_with(Opts::default(), |e| {
+        e.register_native_verb(
+            "c/target:ok",
+            NativeVerbSpec::new(VerbKind::Action, public_policy("alice")),
+            Arc::new(|_| Ok(Vec::new())),
+        );
+    });
+    for (i, callee) in ["a/secrets/b:seal", "c/target:ok"].into_iter().enumerate() {
+        let res = upload_calling(&r, &format!("app/x{i}:go"), callee, wat_unique(1500 + i)).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{callee}: {}", res.text);
+    }
+    let pinned = r.store.deployment("app/x0:go").expect("read").expect("record");
+    assert!(pinned.call_owners.is_empty(), "no owner is recorded for the pin: {:?}", pinned.call_owners);
+    let record = serde_json::to_string(&pinned).expect("serialize");
+    assert!(!record.contains(r"\u0000"), "PostgreSQL jsonb refuses U+0000: {record}");
+    let ordinary = r.store.deployment("app/x1:go").expect("read").expect("record");
+    assert_eq!(ordinary.call_owners.get("c/target:ok").map(String::as_str), Some("alice"), "other natives keep theirs");
+}
+
+/// The same deploy on the PostgreSQL store. Without a database URL it skips; under `RESTACT_TEST_REQUIRE_PG` it fails.
+#[cfg(feature = "postgres")]
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_seal_call_edge_deploys() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        return;
+    };
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let pg = crate::pg::test_support::connect(&url).expect("connect");
+    let mut exec = WasmtimeExecutor::with_backends(
+        pg.store.clone(),
+        pg.coordinator.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
+    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+    exec.pin_secret_seal(MOUNT);
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = pg.store.clone();
+    st.coordinator = pg.coordinator.clone();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let route = format!("pgseal{nanos}/x:go");
+    let uri = format!("/act/modules?verb={route}&kind=action&exec=public&calls=a/secrets/b:seal");
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(wat_unique(1510)))
+        .expect("request");
+    let resp = crate::grants::test_router(&Arc::new(st)).oneshot(req).await.expect("response");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let stored = pg.store.deployment(&route).expect("read");
+    pg.store.delete_deployment(&route).expect("clean up");
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    assert!(stored.expect("stored").call_owners.is_empty(), "no owner is recorded for the pin");
+}
+
+// ---- 14: removing a shadowed upload -------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadowed_upload_is_removed_by_its_owner_only() {
+    use StatusCode as S;
+    const SHADOWED: &str = "a/secrets/gh:seal";
+    let cases = [
+        ("no If-Match", Some("alice"), None, S::NO_CONTENT),
+        ("its own etag", Some("alice"), Some("own"), S::NO_CONTENT),
+        ("any etag", Some("alice"), Some("*"), S::NO_CONTENT),
+        ("a wrong etag", Some("alice"), Some("\"deadbeef\""), S::PRECONDITION_FAILED),
+        ("a stranger", Some("bob"), None, S::FORBIDDEN),
+        ("anonymous", None, None, S::UNAUTHORIZED),
+    ];
+    for (what, who, if_match, want) in cases {
+        let r = rig_with(Opts { late_pin: true, ..Default::default() }, |_| {});
+        let up = upload(&r, SHADOWED, wat_unique(1600)).await;
+        assert_eq!(up.status, S::CREATED, "{what}: {}", up.text);
+        let own = format!("\"{}\"", r.exec.verb_code(SHADOWED).expect("code").1);
+        r.exec.pin_secret_seal(MOUNT);
+        let mut req = Request::builder().method("DELETE").uri(format!("/act/{SHADOWED}/code"));
+        if let Some(who) = who {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+        }
+        if let Some(v) = if_match {
+            req = req.header(header::IF_MATCH, if v == "own" { own.as_str() } else { v });
+        }
+        let req = req.body(Body::empty()).expect("request");
+        let res = crate::grants::test_router(&r.st).oneshot(req).await.expect("response");
+        assert_eq!(res.status(), want, "{what}");
+        let held = r.store.deployments().expect("deployments").len();
+        assert_eq!(held, usize::from(want != S::NO_CONTENT), "{what}");
+        assert_pinned(&r.exec, "a/secrets/gh");
+    }
+}
+
+// ---- 15: what a lookup costs and reaches ----------------------------------------------------------
+
+#[test]
+fn a_deep_lookup_joins_one_ancestor() {
+    let r = rig();
+    let deep = vec!["a"; 500].join("/");
+    crate::registry::work::reset();
+    assert!(r.exec.registry().resolve(&deep, "seal").is_none());
+    assert_eq!(crate::registry::work::mount_join(), 1, "only the mount's depth is compared as a path");
+}
+
+#[test]
+fn a_shallower_upload_serves_below_a_slot_and_not_the_slot() {
+    for route in ["a", "a/secrets", "{x}"] {
+        let r = rig_with(Opts::default(), |e| {
+            e.registry().insert(route, "seal", uploaded(vec![]));
+        });
+        assert_pinned(&r.exec, "a/secrets/b");
+        for below in ["a/secrets/b/c", "a/secrets/b/c/d"] {
+            let dv = r.exec.registry().resolve(below, "seal").unwrap_or_else(|| panic!("{route} serves {below}"));
+            assert!(dv.native.is_none(), "{route} at {below}");
+        }
+    }
+}
+
+#[test]
+fn slashes_do_not_change_what_the_mount_answers() {
+    let r = rig();
+    for path in ["a/secrets/b", "/a/secrets/b", "a/secrets/b/", "//a//secrets//b//"] {
+        assert_eq!(
+            lookups(&r.exec, path).map(|l| l.map(|(native, _)| native)),
+            [Some(true), Some(true), Some(true), Some(true)],
+            "{path}"
+        );
+    }
+    for path in ["a/secrets/", "//secrets/b", "a//b", "a/secrets/b/c/", ""] {
+        assert_eq!(lookups(&r.exec, path), [None, None, None, None], "nothing is provided at {path:?}");
+    }
+}
+
+// ---- 16: the boot warnings ------------------------------------------------------------------------
+
+/// The warnings the pin logs for `routes`, each a stored upload.
+fn boot_warnings(routes: &[String]) -> Vec<String> {
+    let layer = CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("executor");
+    for route in routes {
+        exec.registry().insert(route, "seal", uploaded(vec![]));
+    }
+    crate::secrets::warn_shadowed_seal(&exec.pin_secret_seal(MOUNT));
+    layer
+        .events()
+        .iter()
+        .filter(|e| e.level == "WARN")
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.contains("server-provided seal"))
+        .collect()
+}
+
+#[test]
+fn boot_warnings_name_a_partial_overlap_and_are_capped() {
+    let lines = boot_warnings(&["a/secrets/gh".to_string(), "{x}/{y}/{z}".to_string()]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (route, partial) in [("a/secrets/gh:seal", false), ("{id}/{id}/{id}:seal", true)] {
+        let line = lines.iter().find(|m| m.contains(route)).unwrap_or_else(|| panic!("{route}: {lines:?}"));
+        assert_eq!(line.contains("still serves its other paths"), partial, "{line}");
+    }
+    let lines = boot_warnings(&(0..25).map(|i| format!("a/secrets/n{i:02}")).collect::<Vec<_>>());
+    assert_eq!(lines.len(), 21, "20 lines and the count of the rest: {lines:?}");
+    assert!(lines[20].contains("5 more"), "{}", lines[20]);
+}
+
+// ---- 17: a covered upload a peer removed ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_drops_a_dormant_upload_its_store_no_longer_holds() {
+    let r = rig_with(Opts { late_pin: true, ..Default::default() }, |_| {});
+    for (i, route) in ["a/secrets/gh:seal", "n/target:v"].into_iter().enumerate() {
+        let up = upload(&r, route, wat_unique(1700 + i)).await;
+        assert_eq!(up.status, StatusCode::CREATED, "{route}: {}", up.text);
+    }
+    r.exec.pin_secret_seal(MOUNT);
+    r.exec.register_native_verb(
+        "n/target:v",
+        NativeVerbSpec::new(VerbKind::Action, public_policy("alice")),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let held = |path: &str, verb: &str| r.exec.registry().exists_exact_uploaded(path, verb);
+    r.exec.reload_all();
+    assert!(held("a/secrets/gh", "seal") && held("n/target", "v"), "control: a stored record stays");
+    for route in ["a/secrets/gh:seal", "n/target:v"] {
+        r.store.delete_deployment(route).expect("a peer's delete");
+    }
+    r.exec.reload_all();
+    assert!(!held("a/secrets/gh", "seal"), "under the pin");
+    assert!(!held("n/target", "v"), "under a native");
 }

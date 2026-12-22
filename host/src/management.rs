@@ -2437,8 +2437,13 @@ fn property_op_locked(
     let removes_on_mount = matches!((prop, method), ("code", &Method::DELETE))
         && verb == "seal"
         && crate::secrets::is_mount_path(state, object_path);
+    // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
+    let mut shadowed_etag = None;
     let found = if removes_on_mount {
-        state.exec.verb_registration_at(route).map(|r| r.policy)
+        state.exec.verb_registration_at(route).map(|r| {
+            shadowed_etag = Some(format!("\"{}\"", r.code_sha));
+            r.policy
+        })
     } else {
         state.exec.verb_policy(route)
     };
@@ -2738,7 +2743,8 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
+                let current = shadowed_etag.or_else(|| current_code_etag(state, route));
+                if !current.is_some_and(|c| if_match_admits(im, &c)) {
                     return precondition_failed(route);
                 }
             }
