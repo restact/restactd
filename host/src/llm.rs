@@ -195,6 +195,8 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone)]
 pub(crate) struct CompletionResponse {
     pub text: String,
+    /// A non-text block of the provider's response was left out of `text`.
+    pub dropped_content: bool,
     pub stop_reason: String,
     pub model: String,
     pub usage: Usage,
@@ -1219,8 +1221,8 @@ fn build_anthropic_request(model: &str, req: &CompletionRequest, max_output_toke
 
 /// Parse the `anthropic-messages/v1` response (the LLM Providers registry):
 /// `{content[{type:"text", text}], model, stop_reason, usage}`. Text content
-/// blocks only — a non-text block is dropped from `text` silently (the
-/// registry's own wording). A non-2xx status, a truncated body (D6), or a
+/// blocks only; a block left out of `text` sets `dropped_content` (the
+/// registry row). A non-2xx status, a truncated body (D6), or a
 /// non-JSON body all refuse `llm-upstream-error` with a BOUNDED, SCRUBBED
 /// excerpt — never the raw body.
 fn parse_anthropic_response(
@@ -1249,13 +1251,20 @@ fn parse_anthropic_response(
         EgressError::new(LLM_UPSTREAM_ERROR, format!("the provider's response was not valid JSON: {}", excerpt()))
             .with_metering(resp.metering.clone())
     })?;
+    // A text block whose `text` is not a string is left out too, so it counts as dropped.
+    let is_text = |b: &Value| {
+        b.get("type").and_then(Value::as_str) == Some("text") && b.get("text").is_some_and(Value::is_string)
+    };
+    // A `content` that is present but not a list was not kept either.
+    let dropped_content =
+        v.get("content").is_some_and(|c| !c.as_array().is_some_and(|blocks| blocks.iter().all(is_text)));
     let text = v
         .get("content")
         .and_then(Value::as_array)
         .map(|blocks| {
             blocks
                 .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter(|b| is_text(b))
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("")
@@ -1279,6 +1288,7 @@ fn parse_anthropic_response(
     let get_u64 = |member: &str| usage_v.and_then(|u| u.get(member)).and_then(Value::as_u64).unwrap_or(0);
     Ok(CompletionResponse {
         text,
+        dropped_content,
         stop_reason,
         model,
         usage: Usage {
@@ -2671,10 +2681,91 @@ mod tests {
             };
             let out = parse_anthropic_response(resp, Some("claude-3-5-sonnet")).expect("parses");
             assert_eq!(out.text, "ab", "non-text blocks must be dropped from text");
+            assert!(out.dropped_content, "a tool_use block left out of text must be reported as dropped content");
             assert_eq!(out.stop_reason, "max-tokens");
             assert_eq!(out.usage.input_tokens, 5);
             assert_eq!(out.usage.output_tokens, 7);
             assert_eq!(out.usage.cache_read_tokens, 2);
+        }
+        fn text_only_response_does_not_report_dropped_content() {
+            let body = br#"{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"model":"m",
+                "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert_eq!(out.text, "ab");
+            assert!(!out.dropped_content, "nothing was left out of text");
+        }
+        fn response_of_only_non_text_blocks_has_empty_text_and_dropped_content() {
+            let body = br#"{"content":[{"type":"tool_use","id":"x","name":"n","input":{}}],"model":"m",
+                "stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert_eq!(out.text, "");
+            assert!(out.dropped_content, "an empty text must be distinguishable from an empty-but-complete one");
+            assert_eq!(out.stop_reason, "other", "dropped content does not change stop-reason normalization");
+        }
+        fn thinking_and_malformed_text_blocks_report_dropped_content() {
+            for content in [
+                r#"[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]"#,
+                r#"[{"type":"text","text":"a"},{"type":"text"}]"#,
+                r#"[{"type":"text","text":"a"},"not an object"]"#,
+            ] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "a", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
+        fn a_content_member_that_is_not_a_list_reports_dropped_content() {
+            for content in [r#""a""#, r#"{"type":"text","text":"a"}"#] {
+                let body = format!(
+                    r#"{{"content":{content},"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}"#
+                );
+                let resp = MediatedResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: body.into_bytes(),
+                    truncated: false,
+                    metering: Default::default(),
+                };
+                let out = parse_anthropic_response(resp, None).expect("parses");
+                assert_eq!(out.text, "", "{content}");
+                assert!(out.dropped_content, "{content}");
+            }
+        }
+        fn empty_content_array_does_not_report_dropped_content() {
+            let body =
+                br#"{"content":[],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
+            let resp = MediatedResponse {
+                status: 200,
+                headers: vec![],
+                body: body.to_vec(),
+                truncated: false,
+                metering: Default::default(),
+            };
+            let out = parse_anthropic_response(resp, None).expect("parses");
+            assert!(!out.dropped_content, "no block was left out");
         }
         fn cache_read_tokens_absent_defaults_to_zero() {
             let body = br#"{"content":[{"type":"text","text":"x"}],"model":"m","stop_reason":"end_turn",
@@ -2705,6 +2796,11 @@ mod tests {
         crate::tests::test_support::run_cases!(
             a_response_over_the_response_byte_ceiling_is_truncated_and_refused,
             stop_reason_and_usage_and_text_block_filtering,
+            text_only_response_does_not_report_dropped_content,
+            response_of_only_non_text_blocks_has_empty_text_and_dropped_content,
+            thinking_and_malformed_text_blocks_report_dropped_content,
+            a_content_member_that_is_not_a_list_reports_dropped_content,
+            empty_content_array_does_not_report_dropped_content,
             cache_read_tokens_absent_defaults_to_zero,
             unrecognized_stop_reason_maps_to_other,
         );

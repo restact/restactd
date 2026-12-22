@@ -10,6 +10,7 @@
 use super::*;
 use crate::store::Query;
 use crate::telemetry::facade::TARGET_ANCESTRY;
+use std::collections::BTreeSet;
 
 /// The `restact_code` of the refusal.
 pub(crate) const ANCHOR_CODE: &str = "governing-anchor";
@@ -58,7 +59,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         bound: usize,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound)
+        self.ctx.refuse_delete_of_governing_anchor_within(anchor, principal, bound, &Default::default())
     }
 }
 
@@ -85,14 +86,19 @@ impl ExecCtx {
     }
 
     /// Refuse the delete of governing anchor `anchor` while it governs a stored object, or the walk
-    /// reaches its bound. Called under the anchor's write lock, after every other refusal a caller
-    /// can cause and before anything is published or removed.
+    /// reaches its bound. The commit calls it under the anchor's write lock, after every other refusal
+    /// a caller can cause and before anything is published or removed; a verb's call-time check calls
+    /// it with no lock.
+    ///
+    /// `departing` holds the paths the same commit deletes with the anchor (an atomic invocation's write set, or
+    /// the frame's earlier deletes judged at a call): they are gone when the anchor goes, so they govern nothing.
     pub(crate) fn refuse_delete_of_governing_anchor(
         &self,
         anchor: &str,
         principal: &Principal,
+        departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND)
+        self.refuse_delete_of_governing_anchor_within(anchor, principal, GOVERNED_DESCENDANT_BOUND, departing)
     }
 
     /// [`Self::refuse_delete_of_governing_anchor`] with the bound given, so a test can reach it.
@@ -101,8 +107,9 @@ impl ExecCtx {
         anchor: &str,
         principal: &Principal,
         bound: usize,
+        departing: &BTreeSet<String>,
     ) -> std::result::Result<(), InvokeError> {
-        let found = self.first_governed_below(anchor, bound)?;
+        let found = self.first_governed_below(anchor, bound, departing)?;
         let x = crate::egress::escape_field(anchor);
         let who = crate::egress::escape_field(principal.label());
         match found {
@@ -124,19 +131,66 @@ impl ExecCtx {
         Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) })
     }
 
+    /// [`Self::refuse_delete_of_governing_anchor`] for the objects an atomic frame has buffered but not stored:
+    /// a create under `anchor` with no surviving marked anchor between would take its policy from `anchor`
+    /// once the commit removes it, so the delete is refused as it is for a stored one (ADR-0199 D2).
+    pub(crate) fn refuse_delete_of_anchor_over_creates(
+        &self,
+        anchor: &str,
+        principal: &Principal,
+        created: &BTreeSet<String>,
+        departing: &BTreeSet<String>,
+    ) -> std::result::Result<(), InvokeError> {
+        let anchor = anchor.trim_matches('/');
+        for c in created {
+            let c = c.trim_matches('/');
+            if departing.contains(c) || !c.strip_prefix(anchor).is_some_and(|r| r.starts_with('/')) {
+                continue;
+            }
+            let mut nearer = false;
+            for a in super::data::ancestor_paths(c).iter().take_while(|a| a.len() > anchor.len()) {
+                if departing.contains(a.as_str()) {
+                    continue;
+                }
+                // An unreadable row is no proof the child is governed elsewhere: fail closed.
+                let attrs = self.store.get_attrs(a).map_err(|e| super::data::store_fault(a, "read", &e))?;
+                if stores_governing_anchor(&attrs) {
+                    nearer = true;
+                    break;
+                }
+            }
+            if !nearer {
+                let x = crate::egress::escape_field(anchor);
+                let who = crate::egress::escape_field(principal.label());
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "governing-anchor: refused delete of '{x}' by {who}: the invocation creates an object below it"
+                );
+                return Err(InvokeError::Refused { code: ANCHOR_CODE.into(), detail: anchor_detail(anchor) });
+            }
+        }
+        Ok(())
+    }
+
     /// Walk the stored objects strictly below `anchor` in path order. A row is governed by `anchor`
     /// when it stores no `$policy` and no marked anchor lies between the two. A parent sorts before
     /// its children, so every nearer anchor of a row has been seen when the row is reached. A
     /// descendant whose `$policy` does not parse stores one and is not counted; it is no anchor
     /// either, so what lies below it still is.
-    fn first_governed_below(&self, anchor: &str, bound: usize) -> std::result::Result<Governed, InvokeError> {
+    fn first_governed_below(
+        &self,
+        anchor: &str,
+        bound: usize,
+        departing: &BTreeSet<String>,
+    ) -> std::result::Result<Governed, InvokeError> {
         let anchor = anchor.trim_matches('/');
         let deadline = lazy_deadline();
         let mut nearer: HashSet<String> = HashSet::new();
         let mut cursor = None;
         let mut visited = 0usize;
-        // A live isolation worker may have stored objects this process's cached index lacks. The
-        // caller's lock on the anchor means each of those writes has finished (ADR-0209).
+        // A live isolation worker may have stored objects this process's cached index lacks. At commit
+        // the anchor's lock means each of those writes has finished; a call-time check holds no lock
+        // and the commit repeats it (ADR-0209).
         self.store.note_foreign_write();
         loop {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -159,6 +213,9 @@ impl ExecCtx {
                 }
             })?;
             for row in rows {
+                if departing.contains(row.path.trim_matches('/')) {
+                    continue;
+                }
                 if visited >= bound {
                     return Ok(Governed::Bound);
                 }

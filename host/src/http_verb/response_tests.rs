@@ -926,3 +926,115 @@ fn assembled_response_rules_and_host_codes() {
         assert!(!guest_raisable(code), "{code}");
     }
 }
+
+// ---- relative-reference Location (feature `verb-relative-location`) -----------------------------
+//
+// A value that is neither a path nor an absolute URL is an RFC 3986 relative reference. The host resolves
+// it against the URL a request to the frame's route would have (path and query, as sent) and checks and
+// sends the RESOLVED value, so a client that resolves it differently cannot read another target.
+
+const ORDERS_PLACE: &str = "/act/orders:place";
+
+fn resolved(value: &str, grant: RedirectGrant, request_target: &str) -> String {
+    check_location_at(value, grant, &[PARTNER], request_target)
+        .unwrap_or_else(|r| panic!("{value:?} against {request_target}: {}", r.detail))
+}
+
+#[test]
+fn a_relative_location_is_resolved_against_the_request_target_and_the_resolved_value_is_sent() {
+    for (value, want) in [
+        ("orders/17", "/act/orders/17"),
+        ("17?x=1#y", "/act/17?x=1#y"),
+        ("./orders:view", "/act/orders:view"),
+        ("evil.example/x", "/act/evil.example/x"),
+        ("../../x", "/x"),
+        ("../x", "/x"),
+        (".", "/act/"),
+        ("..", "/"),
+    ] {
+        for grant in [NoGrant, SameOrigin, ListedOrigins] {
+            let got = resolved(value, grant, ORDERS_PLACE);
+            assert_eq!(got, want, "{value:?} under {grant:?}");
+            assert_eq!(
+                check_location(&got, grant, &[PARTNER]).expect("the sent value is a path"),
+                got,
+                "{value:?}: the value that is sent re-checks to itself as a path"
+            );
+        }
+    }
+    // The query of the request is the base's: a bare fragment keeps it, a bare query replaces it.
+    assert_eq!(resolved("#f", SameOrigin, "/act/orders:place?a=1"), "/act/orders:place?a=1#f");
+    assert_eq!(resolved("?z=2", SameOrigin, "/act/orders:place?a=1"), "/act/orders:place?z=2");
+    // Dot segments are resolved in the sent value, never left for the client.
+    let got = resolved("a/./b/../c", SameOrigin, ORDERS_PLACE);
+    assert_eq!(got, "/act/a/c");
+}
+
+#[test]
+fn a_relative_location_whose_first_segment_holds_a_colon_is_refused_and_the_detail_names_the_dot_slash_form() {
+    for grant in [NoGrant, SameOrigin, ListedOrigins] {
+        let r = refused(check_location_at("orders:view", grant, &[PARTNER], ORDERS_PLACE));
+        assert!(r.detail.contains("./"), "the detail must say such a reference begins with ./: {}", r.detail);
+        assert!(!r.detail.contains("orders:view"), "the detail does not repeat the value: {}", r.detail);
+    }
+    // The same text after a segment is no scheme, and ./ makes the first segment a dot.
+    assert_eq!(resolved("./orders:view", SameOrigin, ORDERS_PLACE), "/act/orders:view");
+    assert_eq!(resolved("a/b:c", SameOrigin, ORDERS_PLACE), "/act/a/b:c");
+}
+
+#[test]
+fn a_relative_location_that_could_leave_the_origin_or_read_as_another_host_is_refused() {
+    for (what, value) in [
+        ("dot segments that leave a leading //", "..//evil.example/"),
+        ("more dot segments that leave a leading //", "../..//evil.example/"),
+        ("a backslash after a dot", ".\\evil.example/"),
+        ("a backslash", "a\\b"),
+        ("encoded slashes", "%2F%2Fevil.example/"),
+        ("an encoded slash in lower case", "a%2fb"),
+        ("an encoded backslash", "a%5Cb"),
+        ("an encoded backslash in lower case", "a%5cb"),
+        ("an empty value", ""),
+        ("a space", "a b"),
+        ("a tab", "a\tb"),
+        ("a line feed", "a\nb"),
+        ("a NUL", "a\0b"),
+        ("a DEL", "a\x7fb"),
+        ("a scheme", "javascript:alert(1)"),
+        ("a scheme and no authority", "https:evil.example"),
+    ] {
+        for grant in [NoGrant, SameOrigin, ListedOrigins] {
+            let r = check_location_at(value, grant, &[PARTNER], ORDERS_PLACE);
+            assert!(r.is_err(), "{what}: {value:?} under {grant:?} was accepted as {r:?}");
+            assert!(!r.expect_err("refused").detail.contains("evil.example"), "{what}: the detail repeats the value");
+        }
+    }
+}
+
+/// The 2048 bytes bound the verb's value, as for form 1, not the resolved result.
+#[test]
+fn a_relative_location_is_at_most_2048_bytes_and_the_resolved_value_is_not_bounded_by_it() {
+    let at_cap = format!("../{}", "a".repeat(2045));
+    assert_eq!(at_cap.len(), 2048);
+    let got = resolved(&at_cap, SameOrigin, ORDERS_PLACE);
+    assert_eq!(got, format!("/{}", "a".repeat(2045)));
+    refused(check_location_at(&format!("{at_cap}a"), SameOrigin, &[PARTNER], ORDERS_PLACE));
+    // A value within the bound whose resolution is longer than the bound is accepted.
+    let long_when_resolved = "a".repeat(2048);
+    let got = resolved(&long_when_resolved, SameOrigin, ORDERS_PLACE);
+    assert_eq!(got, format!("/act/{long_when_resolved}"));
+    assert!(got.len() > 2048);
+    refused(check_location_at(&"a".repeat(2049), SameOrigin, &[PARTNER], ORDERS_PLACE));
+}
+
+/// Forms 1 and 2 are unchanged by the base: an absolute path replaces the base's path, an absolute
+/// URL still needs the listed-origins grant.
+#[test]
+fn the_other_location_forms_are_unchanged_by_the_request_target() {
+    assert_eq!(resolved("/a/b?c=d#e", NoGrant, ORDERS_PLACE), "/a/b?c=d#e");
+    refused(check_location_at("//evil.example/", SameOrigin, &[PARTNER], ORDERS_PLACE));
+    refused(check_location_at("https://partner.example/cb", SameOrigin, &[PARTNER], ORDERS_PLACE));
+    assert_eq!(resolved("https://partner.example/cb", ListedOrigins, ORDERS_PLACE), "https://partner.example/cb");
+    // The entry point without a request target refuses a relative value.
+    refused(check_location("orders/17", SameOrigin, &[PARTNER]));
+    refused(check_location("evil.example/x", SameOrigin, &[PARTNER]));
+}

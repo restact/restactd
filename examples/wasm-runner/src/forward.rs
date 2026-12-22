@@ -99,6 +99,18 @@ impl object::Host for ForwardHost {
     fn remove_at(&mut self, path: String, name: String) -> Reply<()> {
         self.reply(o_object::remove_at(&path, &name))
     }
+    fn delete(&mut self) -> Reply<()> {
+        self.reply(o_object::delete())
+    }
+    fn delete_at(&mut self, path: String) -> Reply<()> {
+        self.reply(o_object::delete_at(&path))
+    }
+    fn remove_bytes(&mut self) -> Reply<()> {
+        self.reply(o_object::remove_bytes())
+    }
+    fn remove_bytes_at(&mut self, path: String) -> Reply<()> {
+        self.reply(o_object::remove_bytes_at(&path))
+    }
     fn set_subject(&mut self, name: String) -> Reply<()> {
         self.reply(o_object::set_subject(&name))
     }
@@ -200,6 +212,7 @@ impl llm::Host for ForwardHost {
         };
         let r = o_llm::complete(&req).map(|c| llm::Completion {
             text: c.text,
+            dropped_content: c.dropped_content,
             stop_reason: c.stop_reason,
             model: c.model,
             usage: llm::Usage {
@@ -219,8 +232,17 @@ impl request::Host for ForwardHost {
     fn method(&mut self) -> wasmtime::Result<String> {
         Ok(o_request::method())
     }
+    fn api_root(&mut self) -> wasmtime::Result<String> {
+        Ok(o_request::api_root())
+    }
     fn header(&mut self, name: String) -> Reply<Option<String>> {
         self.reply(o_request::header(&name))
+    }
+    fn query(&mut self, name: String) -> Reply<Option<String>> {
+        self.reply(o_request::query(&name))
+    }
+    fn query_all(&mut self, name: String) -> Reply<Vec<String>> {
+        self.reply(o_request::query_all(&name))
     }
 }
 

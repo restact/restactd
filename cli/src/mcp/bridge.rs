@@ -1407,6 +1407,7 @@ impl BridgeServer {
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
+        let listed = matches!(found, RouteKind::Kind(_));
         let kind = match found {
             RouteKind::Kind(kind) => kind,
             // Not in this caller's listing. Discovery lists a verb only to a caller who may
@@ -1457,6 +1458,11 @@ impl BridgeServer {
         }
 
         let input = args.input.map(serde_json::Value::Object);
+        let query = match args.query.as_ref() {
+            Some(raw) if listed => tools::query_pairs(http, raw)?,
+            Some(raw) => tools::query_pairs_unlisted(raw)?,
+            None => Vec::new(),
+        };
         // `idempotency_key` rides an action only: a function is a GET and has nothing to
         // dedupe.
         let options = match kind {
@@ -1474,7 +1480,7 @@ impl BridgeServer {
             }
         }
         let sent_scope = call.write_scope().map(str::to_owned);
-        match call.invoke(&args.route, kind, input.as_ref()).await {
+        match call.invoke_with_query(&args.route, kind, input.as_ref(), &query).await {
             // Identical success/problem shaping to a discovered verb's own tool
             // (`call_tool`'s dynamic path) — same `body_result`, same
             // problem-to-tool-error mapping — so an agent switching between the two
@@ -1619,6 +1625,15 @@ impl BridgeServer {
             return Ok(refused);
         }
 
+        // An HTTP verb's declared query parameters ride in the URL under the reserved `__query` argument.
+        let mut arguments = arguments;
+        // Taken out and checked for every verb: a plain verb has no declared names, so any name is refused.
+        // Left in the body when the verb's own schema declares it and the tool offers no query argument.
+        let query = match arguments.as_mut().filter(|_| !entry.own_query).and_then(|a| a.remove(tools::QUERY_ARG_NAME))
+        {
+            Some(raw) => tools::query_pairs(http, &raw)?,
+            None => Vec::new(),
+        };
         let input = if entry.wrapped_input {
             // ADR-0137 D8: the body is `arguments.input`; nothing else may ride along.
             let mut args = arguments.unwrap_or_default();
@@ -1653,7 +1668,7 @@ impl BridgeServer {
             }
         }
         let sent_scope = call.write_scope().map(str::to_owned);
-        match call.invoke(&route, entry.kind, input.as_ref()).await {
+        match call.invoke_with_query(&route, entry.kind, input.as_ref(), &query).await {
             // Shared with the generic invokers (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
@@ -2989,6 +3004,7 @@ mod tests {
             route: "demo:shout".to_string(),
             kind: VerbKind::Function,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server.call_dynamic_verb_impl(&entry, None, None).await.unwrap();
@@ -3576,6 +3592,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3604,6 +3621,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3635,6 +3653,7 @@ mod tests {
             route: "ws/{id}/tables/{id}:cellSet".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -3660,6 +3679,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let err = server
@@ -3681,6 +3701,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let err = server
@@ -3700,6 +3721,7 @@ mod tests {
             route: route.to_string(),
             kind: VerbKind::Function,
             wrapped_input: true,
+            own_query: false,
             declared_output_schema: false,
         }
     }
@@ -3830,6 +3852,7 @@ mod tests {
             route: "demo:save".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         server.call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None).await.unwrap();
@@ -3871,6 +3894,7 @@ mod tests {
             route: "ws/{id}:rowCreate".to_string(),
             kind: VerbKind::Action,
             wrapped_input: false,
+            own_query: false,
             declared_output_schema: false,
         };
         let result = server
@@ -6159,6 +6183,7 @@ mod m9_verb_admin_tests {
                 route: "things/{id}:inc".to_string(),
                 kind: VerbKind::Action,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None)).await;
@@ -6178,6 +6203,7 @@ mod m9_verb_admin_tests {
                 route: route.to_string(),
                 kind: VerbKind::Function,
                 wrapped_input: false,
+                own_query: false,
                 declared_output_schema: false,
             };
             let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
@@ -10422,5 +10448,272 @@ mod get_access_tests {
                 "{path}: the access request must have been sent"
             );
         }
+    }
+}
+
+/// Declared query parameters on a verb call (restactd#2206): a discovered HTTP verb takes them in the reserved
+/// `__query` argument and `call_function`/`call_action` in `query`, both checked against the verb's `httpVerb.requestQuery`
+/// before anything is sent, so the host's 400 is never the first answer to a name the bridge could have refused.
+#[cfg(test)]
+mod http_query_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, CapturedRequest, MockHost};
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+    }
+
+    fn entry(route: &str, query: &[&str]) -> Value {
+        let name = route.rsplit(':').next().unwrap();
+        json!({"route": route, "verb": {"name": name, "kind": "action", "httpVerb": {
+            "requestHeaders": [], "produces": ["application/json"], "redirects": "none", "requestQuery": query}}})
+    }
+
+    /// An HTTP verb whose own input schema also names `__query`.
+    fn entry_own_query(route: &str, query: &[&str]) -> Value {
+        let mut e = entry(route, query);
+        e["verb"]["inputSchema"] = json!({"type": "object", "properties": {"__query": {"type": "string"}}});
+        e
+    }
+
+    fn function(route: &str, query: &[&str]) -> Value {
+        let mut e = entry(route, query);
+        e["verb"]["kind"] = json!("function");
+        e
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["verb-http-handler", "verb-http-query"]},
+            "verbs": [entry("demo:go", &["a", "b"]), entry("demo:star", &["a", "*"]), entry("demo:none", &[]),
+                entry("demo:only", &["*"]), entry_own_query("demo:both", &["a"]),
+                function("demo:fetch", &["a"]),
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+                {"route": "demo:own", "verb": {"name": "own", "kind": "action", "inputSchema": {"type": "object",
+                    "properties": {"__query": {"type": "string"}, "who": {"type": "string"}}}}}]
+        });
+        mock_router(move |req| {
+            if req.method == "GET" && req.path.split('?').next() == Some("/.well-known/restact") {
+                return json_reply(200, &doc);
+            }
+            // An unlisted route the host still knows: the bridge's unauthenticated probe finds its kind here.
+            if req.method == "OPTIONS" && req.path.starts_with("/act/demo:ghost") {
+                return (204, "allow: POST, OPTIONS\r\n".to_string(), Vec::new());
+            }
+            (200, "content-type: application/json\r\n".to_string(), br#"{"ok":true}"#.to_vec())
+        })
+        .await
+    }
+
+    fn args(v: Value) -> Option<rmcp::model::JsonObject> {
+        match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn verb_calls(h: &MockHost) -> Vec<CapturedRequest> {
+        h.requests().into_iter().filter(|r| r.path.starts_with("/act/demo:") && r.method != "OPTIONS").collect()
+    }
+
+    fn pairs(path: &str) -> Vec<(String, String)> {
+        let Some((_, q)) = path.split_once('?') else { return Vec::new() };
+        reqwest::Url::parse(&format!("http://h/?{q}"))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn kv(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// True when the call was refused: a protocol error or a tool error, never a verb call.
+    fn refused(r: &Result<CallToolResult, McpError>) -> bool {
+        match r {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    async fn discovered(h: &MockHost, tool: &str, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(server(&h.url).call_discovered_verb_impl(tool, args(a), None)).await
+    }
+
+    async fn invoked(h: &MockHost, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(server(&h.url).call_verb_tool_impl("call_action", args(a), None)).await
+    }
+
+    #[tokio::test]
+    async fn declared_names_ride_in_the_query_and_never_in_the_body() {
+        let h = host().await;
+        let r = discovered(&h, "demo__go", json!({"who": "z", "__query": {"a": "1", "b": ["x", "y"]}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].method, "POST");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1"), ("b", "x"), ("b", "y")]), "{}", sent[0].path);
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body, json!({"who": "z"}), "__query is the bridge's, the verb never sees it");
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_or_reserved_name_is_refused_before_anything_is_sent() {
+        for (tool, q) in [
+            ("demo__go", json!({"zz": "1"})),
+            ("demo__go", json!({"a": "1", "zz": "1"})),
+            ("demo__none", json!({"a": "1"})),
+            ("demo__plain", json!({"a": "1"})),
+            ("demo__go", json!({"access_token": "t"})),
+            ("demo__only", json!({"_x": "1"})),
+            ("demo__star", json!({"access_token": "t"})),
+            ("demo__star", json!({"_x": "1"})),
+            ("demo__go", json!({"input": "x"})),
+            ("demo__go", json!({"a": {"nested": 1}})),
+            ("demo__go", json!({"a": 5})),
+        ] {
+            let h = host().await;
+            let r = discovered(&h, tool, json!({"__query": q})).await;
+            assert!(refused(&r), "{tool} {q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{tool} {q}: the host must not be called: {:?}", verb_calls(&h));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_own_query_input_reaches_the_verb_in_the_body() {
+        let h = host().await;
+        let r = discovered(&h, "demo__own", json!({"who": "z", "__query": "mine"})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(!sent[0].path.contains('?'), "nothing rides in the URL: {}", sent[0].path);
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body, json!({"who": "z", "__query": "mine"}));
+    }
+
+    #[tokio::test]
+    async fn an_http_verb_naming_query_in_its_own_schema_stays_on_the_checked_path() {
+        for q in [json!({"access_token": "t"}), json!({"_x": "1"})] {
+            let h = host().await;
+            let r = discovered(&h, "demo__both", json!({"__query": q})).await;
+            assert!(refused(&r), "{q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{q}: {:?}", verb_calls(&h));
+        }
+        let h = host().await;
+        let r = discovered(&h, "demo__both", json!({"__query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]), "{}", sent[0].path);
+        let body = String::from_utf8_lossy(&sent[0].body).into_owned();
+        assert!(!body.contains("__query"), "the value must not reach the verb's body: {body}");
+    }
+
+    #[tokio::test]
+    async fn a_star_only_verb_takes_any_name_but_the_reserved_ones() {
+        let h = host().await;
+        let r = discovered(&h, "demo__only", json!({"__query": {"utm": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        assert_eq!(pairs(&verb_calls(&h)[0].path), kv(&[("utm", "1")]));
+    }
+
+    #[tokio::test]
+    async fn call_action_on_an_unlisted_route_lets_the_host_judge_the_names() {
+        let h = host().await;
+        let r = invoked(&h, json!({"route": "demo:ghost", "query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]));
+
+        for q in [json!({"access_token": "t"}), json!({"_x": "1"}), json!({"input": "x"})] {
+            let h = host().await;
+            let r = invoked(&h, json!({"route": "demo:ghost", "query": q})).await;
+            assert!(refused(&r), "{q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{q}: {:?}", verb_calls(&h));
+        }
+    }
+
+    async fn fetched(h: &MockHost, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(server(&h.url).call_verb_tool_impl("call_function", args(a), None)).await
+    }
+
+    #[tokio::test]
+    async fn call_function_sends_a_declared_query_on_a_get() {
+        let h = host().await;
+        let r = fetched(&h, json!({"route": "demo:fetch", "query": {"a": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].method, "GET");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1")]), "{}", sent[0].path);
+
+        let h = host().await;
+        let r = fetched(&h, json!({"route": "demo:fetch", "query": {"zz": "1"}})).await;
+        assert!(refused(&r), "{r:?}");
+        assert!(verb_calls(&h).is_empty(), "{:?}", verb_calls(&h));
+    }
+
+    #[tokio::test]
+    async fn the_wrong_kind_is_answered_before_the_query_is_checked() {
+        // A reserved name: the query check would refuse it with a different answer.
+        for (tool, route, other) in
+            [("call_function", "demo:go", "call_action"), ("call_action", "demo:fetch", "call_function")]
+        {
+            let h = host().await;
+            let a = json!({"route": route, "query": {"access_token": "t"}});
+            let r = bounded(server(&h.url).call_verb_tool_impl(tool, args(a), None)).await.expect("a tool result");
+            assert_eq!(r.is_error, Some(true), "{tool}: {r:?}");
+            let body = r.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("wrong verb kind"), "{tool}: {r:?}");
+            assert!(body["detail"].as_str().is_some_and(|d| d.contains(other)), "{tool}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{tool}: {:?}", verb_calls(&h));
+        }
+    }
+
+    #[tokio::test]
+    async fn call_action_takes_the_same_query_under_the_same_checks() {
+        let h = host().await;
+        let r =
+            invoked(&h, json!({"route": "demo:go", "input": {"who": "z"}, "query": {"a": "1", "b": ["x", "y"]}})).await;
+        assert!(!refused(&r), "{r:?}");
+        let sent = verb_calls(&h);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(pairs(&sent[0].path), kv(&[("a", "1"), ("b", "x"), ("b", "y")]), "{}", sent[0].path);
+        assert_eq!(serde_json::from_slice::<Value>(&sent[0].body).unwrap(), json!({"who": "z"}));
+
+        for (route, q) in [
+            ("demo:go", json!({"zz": "1"})),
+            ("demo:none", json!({"a": "1"})),
+            ("demo:plain", json!({"a": "1"})),
+            ("demo:star", json!({"access_token": "t"})),
+            ("demo:star", json!({"_x": "1"})),
+            ("demo:go", json!({"input": "x"})),
+        ] {
+            let h = host().await;
+            let r = invoked(&h, json!({"route": route, "query": q})).await;
+            assert!(refused(&r), "{route} {q}: {r:?}");
+            assert!(verb_calls(&h).is_empty(), "{route} {q}: {:?}", verb_calls(&h));
+        }
+
+        // A star verb takes any other name.
+        let h = host().await;
+        let r = invoked(&h, json!({"route": "demo:star", "query": {"anything": "1"}})).await;
+        assert!(!refused(&r), "{r:?}");
+        assert_eq!(pairs(&verb_calls(&h)[0].path), kv(&[("anything", "1")]));
     }
 }

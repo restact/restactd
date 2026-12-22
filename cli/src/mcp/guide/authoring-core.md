@@ -101,6 +101,10 @@ anything). Without it a verb answers `200` with its output.
   (`request.header("accept-language")`, `null` when absent). A name outside the host's
   ceiling, or one it never lets a verb read (credentials and the like), fails the deploy
   `400` naming `request_headers`.
+- **`request_query`.** `handle` can read only the query parameters you list
+  (`request.query("limit")`; `request.query_all` for a repeated one). `"*"` accepts and drops the
+  rest. Needs the host's `verb-http-query` feature, and `http`; not allowed with `verify`. A caller sends them
+  in the `__query` argument of the verb's tool (or the `query` argument of `call_function`/`call_action`), never in the body.
 - **The tool result** is `{status, location?, body?}` in `structuredContent`; read what
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,

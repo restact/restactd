@@ -361,6 +361,7 @@ pub(crate) async fn serve(
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
+    wexec.set_object_binding(object_binding);
     wexec.set_verb_cap(verb_cap);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the

@@ -216,6 +216,12 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
+    /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
+    /// switch discovery's token and the upload refusal both read.
+    fn object_delete_supported(&self) -> bool {
+        false
+    }
+
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 
@@ -228,6 +234,19 @@ pub(crate) trait Executor: Send + Sync {
     /// The route the verb is actually DEFINED on after ancestry resolution (differs
     /// from `route` for an inherited verb; MIN-10). `None` if no verb resolves.
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
+
+    /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy does not
+    /// admit, a differing kind, or `account` over its quota. Required of every executor so a wrapper cannot skip
+    /// it. Reads the policy, so call it off the reactor.
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError>;
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;

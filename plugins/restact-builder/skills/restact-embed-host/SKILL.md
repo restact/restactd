@@ -84,7 +84,7 @@ per-tenant quota.
 - **Grants are deny-by-default.** `NativeVerbSpec::new(kind, policy)` grants nothing; opt in
   with `spec.granted_data = true` (the `object` capability), `granted_compose`,
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
-- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
+- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`/`delete`/`delete_at`/`remove_bytes`/`remove_bytes_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
   `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),

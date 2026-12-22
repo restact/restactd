@@ -38,6 +38,9 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits at the call (held until success under `atomic-invocation` and in an HTTP verb) |
 | `obj.remove(name)` | remove a property of the bound object (buffered like `obj.set`); removing an unset property succeeds; throws `property-final` for a set `final` property |
 | `obj.removeAt(path, name)` | remove a property of another object at `path`; commits at the call like `obj.setAt` (held until success under `atomic-invocation` and in an HTTP verb); throws `not-found` when no object is stored there |
+| `obj.delete()` | delete `this` object (feature `object-delete`, as a data-plane DELETE by the runs-as principal); takes no arguments; buffered like `obj.set`; under strict binding refused `object-binding` when a verb is anchored at the object; later writes to it throw `conflict` |
+| `obj.deleteAt(path)` | delete another object; commits at the call like `obj.setAt` (held until success under `atomic-invocation` and in an HTTP verb); throws `not-found` when none is stored |
+| `obj.removeBytes()` / `obj.removeBytesAt(path)` | remove the binary value of `this` / another object, nothing else; succeeds where there is none |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
 | `obj.shapeAt(path)` | same shape summary for another object at `path` |
 | `obj.setSubject(name)` / `obj.setSubjectAt(path, name)` | store the caller's REAL subject in a property of `this` / another object (a `set` of it, same checks); feature `object-set-subject`; refused for an anonymous caller and, on a pairwise host, unless the verb's owner started the work (directly or through a `runs_as=owner` verb, with each verb below it owned by the same principal; a verb of yours called from someone else's verb is not exempt) or the caller's own (not delegated) token carries the `identity:disclose` scope. An older runner lacks these |
@@ -67,12 +70,14 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 - **`obj.get`/`obj.getAt` can't distinguish "absent" from "read-denied".** Both return
   `undefined`. Don't use a missing value as an authorization oracle.
 - **`obj.set` is buffered; `obj.setAt` commits at the call.** `obj.get` sees what you
-  `obj.set` on `this` in the same call; other requests see it once the call succeeds. A
-  property you `obj.setAt` on another object writes through right away, unless the host
-  runs `atomic-invocation` or the verb is an HTTP verb, which hold it until success.
+  `obj.set` on `this` in the same call; other requests see it once the call succeeds.
+  `obj.remove`, `obj.delete` and `obj.removeBytes` are held the same way. `obj.setAt`,
+  `obj.removeAt`, `obj.deleteAt` and `obj.removeBytesAt` on another object write through
+  right away, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which
+  hold them until success.
 - **`obj.shape`/`obj.shapeAt`/`obj.query` reflect committed state only.** They never see a
   write this call still holds: a `query` row matches, orders and reads as stored, and an
-  object the write would create has no row. Read your own write back with `obj.get`/`obj.getAt`.
+  object the write would create has no row, and one whose delete is still held keeps its row. Read your own write back with `obj.get`/`obj.getAt`.
 
 ### Examples
 
