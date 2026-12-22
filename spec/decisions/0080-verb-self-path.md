@@ -213,7 +213,8 @@ The bound `get` and `get-at` answer from the object as the call's own earlier wr
 (the Objects draft, "What a read sees").
 
 - A successful write of a property to another object (`set-at`, `set-subject-at`, `set-at-if`, `remove-at`) makes
-  the call forget the inherited value it remembered for that name, so the next read resolves it again.
+  the call forget every inherited value it remembered, so the next read resolves it again. A write can change who
+  may read a value as well as the value, since a `prop:` matcher names another member of the holder.
 - Where the call holds writes to other objects (`atomic-invocation`, an HTTP verb), `get` and `get-at` resolve an
   inherited value with each buffered ancestor in place of its stored record, under the three holder checks of
   [ADR-0112](0112-property-acl-only-narrows.md) A1. A pending create is owned by the principal.
@@ -221,5 +222,7 @@ The bound `get` and `get-at` answer from the object as the call's own earlier wr
 - A `set-at-if` on `path()` that succeeds becomes the bound object's value for `get`, and replaces an earlier
   uncommitted `set` or `remove` of that name, which is not committed over it. This narrows the first amendment:
   a name the call wrote reads from the buffer only until such a swap. A failed swap changes nothing.
+  A swap that creates the object loads the row it stored, owner included, so the rest of the call treats the object
+  as existing.
 - Unchanged: a buffered `set` of the bound object is not seen by a `get-at` of one of its children that
   inherits the name. The walk takes it from the stored record.
