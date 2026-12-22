@@ -10,6 +10,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 ### Changed
 
 - The field mask of the object listing is spelled `readMask` (`GET /act?readMask=title,kind`), and the `restact` client sends it that way. `read_mask` is still accepted as an alias, and a request that carries both with different values is refused `400 invalid-input`.
+- The conformance check `OPT/LEADSLASH-VERB` deploys its verbs without `event=allow`, so a host that does not implement the `event` capability can pass it.
 - Deleting a policy anchor (an object whose `$policy` carries `inherit: true`) under `RESTACT_POLICY_INHERITANCE` now needs the authority that sets its `$policy`: a caller who is only on the anchor's `delete` list gets `403` (`404` if they cannot read it). The delete is also refused `409` `governing-anchor` while a stored object below it still takes its policy from the anchor; delete or give a `$policy` to those objects, or un-mark the anchor first.
 - **Breaking:** the API root is `/act`, not `/v1`. Object, verb and verb-property paths, the listing, `/act/modules`, `/act/tokens/...` (`sub`, `exchange`, `grants`), `/act/schedules` and `/act/subscriptions` move under it, while `/operations` keeps its path; reown (`POST /admin/reown`, `restactd reown`) now refuses a path whose first segment is `act` and accepts `v1/...`, and the `restact` client, the `restact mcp` bridge, the conformance runner and the docs build the new paths. The host does not answer `/v1` as well and advertises no feature token for the change: a request to `/v1/...` gets the `404` of an unrouted path. OpenBao, the Anthropic Messages endpoint and OTLP keep their own `/v1` paths.
 - **Breaking:** `GET …:verb/meta` answers the verb's discovery entry (`route` and `verb`, exactly as discovery gives them) plus `owner`, `grants` (the gated capabilities the verb holds), `limits`, and `sourceMediaType` for a verb deployed from source. `boundVia` and `paused` move from `verb` to the top level, and `verb` no longer carries a data property's `default` or `acl`: read them from `…/props`. Every verb property that serves `GET` lists `HEAD` in `Allow`. `restact mcp`'s `get_verb` adds the verb's `props`.
@@ -102,6 +103,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A Python verb whose only entry point is a top-level `async def invoke` or `async def handle` is refused at upload with `422` `invalid-source`, and an entry point that returns a coroutine fails the call with `script-error`.
 - The host drops a guest log line already over `RESTACT_GUEST_LOG_MAX_BYTES` before escaping it.
 - With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
+- Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
 
 ### Compatibility
 

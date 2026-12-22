@@ -211,7 +211,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   reading the buffered value, so such a loop converges only for names the call has not written. The
   exception: while the call is creating the object and the store does not hold it yet, an inherited member
   reads as `get` does, so a swap on it cannot match until the object is stored. Any other path reads the
-  stored object. A property that is absent or not readable
+  stored object, except that under `atomic-invocation` and in an HTTP verb it reads back the writes this
+  call still holds for it. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
@@ -225,12 +226,12 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
-  readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
-  reflects committed state, so a `set` earlier in the same invocation is not visible yet.
+  readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()` and
+  `shape-at` reflect committed state, so a write this call still holds is not visible yet.
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. It reads committed state only: a write this call still holds does not change how a row matches, orders or reads, an object it would create has no row, and `get` or `get-at` reads it back. A non-empty prefix must end in `/`, as the `GET /act` listing prefix does; any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` (`422` for a verb call) before anything is read. A verb without the `object` grant still gets an empty page. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
