@@ -21,7 +21,7 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
 
 ## A function you can call with GET
 
-1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string.
+1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string. The bytes are decoded as UTF-8, with each ill-formed sequence replaced by U+FFFD, and a call with no input passes `""`.
 
    ```python
    # hello.py
@@ -50,7 +50,23 @@ curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":
    {"greeting":"Hello, Ada!","length":3}
    ```
 
-What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
+What just happened: the return value is turned into a response body. A `str` passes through unchanged, so a verb that returns text deploys with `produces=text/plain` (a script verb answers `application/json` unless it declares another type). `bytes` pass through as bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). `None` is an empty body, and a `dict` with `str` keys, a `list`, a number or a `bool` is serialized as JSON.
+
+Other values are this runner's own choice, so do not count on another host to treat them the same way. Most come back tagged, at any depth:
+
+| Value | JSON |
+|---|---|
+| `collections.deque` | a plain array |
+| `tuple`, `set`, `frozenset` | `{"$tuple":[...]}`, `{"$set":[...]}`, `{"$frozenset":[...]}` |
+| `bytes` inside a list or dict | `{"$bytes":[104,105]}` |
+| a `dict` with a key that is not a `str` | `{"$dict":[[key,value],...]}` |
+| `nan`, `inf`, `-inf` | `{"$float":"nan"}`, `{"$float":"inf"}`, `{"$float":"-inf"}` |
+| an instance of a class or dataclass, including what `obj.shape()` and `obj.query()` return | `{"$dataclass":{...},"name":"A"}` |
+| a named tuple | `{"$namedtuple":{...},"name":"Pt"}` |
+| a date, time, `timedelta` or time zone | a plain object of its fields |
+| anything else | another `$` object, such as `{"$repr":"(1+2j)"}` |
+
+A value nested more than 200 levels deep, an `int` over 14,000 bits or more than 16 MiB of JSON fails the call `422` `script-error`. When a client will read the result, return a `str`, `bytes`, `None` or JSON-shaped data.
 
 Replace a verb's source with `PUT /act/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
 
@@ -81,12 +97,21 @@ These work:
 - `match` statements and dataclass `field`.
 - `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime`, `time` (the clock, not `sleep`), `random`, `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
 
-These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
+Code outside the subset fails in one of two places.
 
-- Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
-- `time.sleep()`, `os.urandom()`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`.
+Refused at upload (`422` `invalid-source`), before the verb is stored:
+
+- A script that does not parse.
+- Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`).
+- `async def invoke` and `async def handle`: the host calls the entry point directly, so it must be a plain `def`. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call.
+
+Not detected at upload, so the verb deploys and fails when the call gets there:
+
+- `time.sleep()`, `os.urandom()`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads end the call `422` `script-error` with `unsupported operation (os/filesystem)`.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
-- `async def invoke` and `async def handle`: the host calls the entry point directly, so it must be a plain `def`. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
+- An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
+
+Apart from those coroutines and the size and depth limits, a returned value with no plain JSON form is not a failure: it comes back as shown [above](#a-function-you-can-call-with-get).
 
 `print()` does not reach the response; use `log()`.
 
@@ -289,7 +314,7 @@ def invoke(input):
 {"code":"not-declared"}
 ```
 
-Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
+Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception keeps the code only if its message carries the tag, and otherwise becomes a generic `script-error`. A tag you write yourself cannot claim a code only the host may raise, such as `quota` or `unauthorized`: that is answered `422` `invalid-input`, unless the host itself raised that code earlier in the same request. In a composed call, `verb-not-deployed`, and only that code, means nothing is deployed at the route; any other code, `not-found` included, is a refusal. See [Distinguishing host errors](../authoring-verbs.md#distinguishing-host-errors-both-scripting-tiers).
 
 ## Limits
 

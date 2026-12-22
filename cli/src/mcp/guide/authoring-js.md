@@ -11,7 +11,7 @@ function invoke(input) {
 ```
 
 `invoke(input)` is the ONLY thing the host looks for: `input` is the request's UTF-8
-string body (see "Input delivery" above); a common idiom is to parse it as JSON up
+string body, `""` when there is none, ill-formed bytes as U+FFFD (see "Input delivery" above); a common idiom is to parse it as JSON up
 front:
 
 ```js
