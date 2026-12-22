@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod failure_detail;
 mod guest_contract;
 mod write_scope;
 #[cfg(test)]
@@ -5933,6 +5934,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
+    failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(
