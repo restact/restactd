@@ -114,6 +114,11 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - With `RESTACT_POLICY_INHERITANCE` on, the owner of the nearest governing anchor sets, clears and reads back the `$policy` of an object beneath it even when that object is itself a governing anchor owned by someone else.
 - Conformance checks that `query`, `shape` and `shape-at` read committed state while `get` and `get-at` see the call's own writes, and documentation of that read rule. Behaviour is unchanged.
 
+### Fixed
+
+- A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
+- A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+
 ### Compatibility
 
 - A verb holds `event`, `llm` or `webhook` only when it is deployed with `event=allow`, `llm=allow` or `webhook=allow` (`restact deploy --allow CAP`; the bridge's `deploy_verb` takes `"allow"`). A deploy that leaves the flag out used to grant `event` and `llm`; it now withholds them, for a compiled verb and a script alike, the `201` names each one in `warnings`, and the call is refused `403 forbidden` with a detail that names the flag. `object` and `compose` are still granted unless denied. A redeploy that omits a flag keeps the stored grant, so a verb already stored keeps what it was deployed with. `deny` is accepted for all five flags; `allow` for a capability the server does not implement (`webhook`, or `llm` without `llm-connector`) is `400`. The `201` body's `imports`, discovery and `meta` list the interfaces a verb holds, a compiled verb's too (ADR-0205).

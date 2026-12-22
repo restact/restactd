@@ -35,7 +35,8 @@ pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
 /// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
 /// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
-pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+pub(crate) const RUNNER_CODES: &[&str] =
+    &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.

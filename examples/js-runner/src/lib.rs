@@ -507,7 +507,7 @@ fn forged_sentence(code: &str, message: &str) -> String {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 thread_local! {
     /// Set by the first `invoke`; a wasm instance has one copy of thread-local state, so this is per instance.
@@ -1467,8 +1467,13 @@ fn apply_handle_return<'js>(
     // Own properties only, non-enumerable ones included, so a misspelled key cannot hide and an
     // inherited member is never applied.
     let (mut has_status, mut has_headers, mut has_body) = (false, false, false);
-    for key in obj.own_keys::<String>(Filter::new().string()) {
+    for key in obj.own_keys::<Value>(Filter::new().string().symbol()) {
         let key = key.map_err(script_err)?;
+        // A symbol's description is the script's own text, so it stays out of the attested detail.
+        let Some(key) = key.as_string() else {
+            return Err(bad_return("handle returned a symbol key; its keys are status, headers, body".to_string()));
+        };
+        let key = key.to_string().map_err(script_err)?;
         match key.as_str() {
             "status" => has_status = true,
             "headers" => has_headers = true,

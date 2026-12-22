@@ -163,7 +163,7 @@ fn host_exc(code: &str, message: &str) -> MontyException {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"];
 
 thread_local! {
     /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
