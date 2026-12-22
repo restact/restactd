@@ -1,6 +1,6 @@
 # Errors and status codes
 
-restactd reports errors as RFC 9457 problem documents with the extension members `restact_code` and `restact_verb`, and one more on a single refusal. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
+restactd reports errors as RFC 9457 problem documents with the extension members `restact_code` and `restact_verb`. Some refusals add a member of their own. This page lists the response shape, every status code the API returns, and the `restact_code` values you can match on. Nearly every code is registered in the [REST:ACT specification](https://github.com/restact/restact), so another compliant server answers with the same code for the same condition. The one code only restactd uses is in [Codes outside the registry](#codes-outside-the-registry). A client that does not recognise a code should act on the status alone.
 
 ## Response shape
 
