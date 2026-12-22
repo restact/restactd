@@ -8,6 +8,8 @@ summary: >-
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob reclaim counters and the `restact.store.blob.path` label.
 
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): in D4's note on the `/mcp` facet, `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (amended 2026-12-22).
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -220,7 +222,9 @@ is a child of `http.server` only, and a `restact.auth` span is its child: the fa
 `authenticate_in_span` like every other caller. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md) D8):
 this note said the `/mcp` transport, owned by the `rmcp` SDK, left no dedicated `restact.auth` seam; the span now
 records `enduser.id`, the actor and the grant id for a facet call, and `restact.mcp.call_tool` carries no
-`enduser.id` field of its own.* The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
+`enduser.id` field of its own.* *Amended 2026-12-22 ([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md) D6):
+the facet authenticates each `POST` before the tool call, so `restact.auth` is a child of `http.server` and ends
+before `restact.mcp.call_tool` starts beside it.* The blocking-pool hop `run_wasm_blocking` captures `Span::current()` and
 enters it inside the task. SSE subscriptions get an event and a gauge, never a long-lived span (it
 would not export until it closes and is lost on `SIGKILL`). An async operation's continuation is a new
 root linked to its kickoff (D8).
