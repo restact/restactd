@@ -660,7 +660,7 @@ schedule-test: ## Schedules + topic subscriptions as registered resources, both 
 	./scripts/schedule-test.sh
 
 .PHONY: object-delete-test
-object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes (restactd#2234)
+object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes
 	./scripts/object-delete-test.sh
 
 .PHONY: cas-test
