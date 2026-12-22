@@ -1378,8 +1378,13 @@ fi
 # OPTIONS reports each verb's method (function=GET, action=POST).
 check_code   "OPTIONS function -> 204"   204    -X OPTIONS "$B/act/text:wc2"
 check_header "OPTIONS function Allow GET" "GET"  -X OPTIONS "$B/act/text:wc2"
+check_header "OPTIONS function Allow HEAD" "HEAD" -X OPTIONS "$B/act/text:wc2"
+check_code   "HEAD function -> 200"      200    -I "$B/act/text:wc2?input=count%20a"
+check_header "HEAD function carries ETag" "etag"  -I "$B/act/text:wc2?input=count%20a"
 check_code   "OPTIONS action -> 204"     204    -X OPTIONS "$B/act/demo:run"
 check_header "OPTIONS action Allow POST" "POST" -X OPTIONS "$B/act/demo:run"
+_AACT="$(_allow_of -X OPTIONS "$B/act/demo:run")"
+case "$_AACT" in ""|*GET*|*HEAD*) bad "OPTIONS action Allow names GET or HEAD, or is absent ('$_AACT')";; *) ok "OPTIONS action Allow names neither GET nor HEAD";; esac
 check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/act/no:such"
 
 # ---- BEGIN delegated tokens (ADR-0109, Task 6) -----------------------------------------

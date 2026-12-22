@@ -3156,7 +3156,11 @@ pub(crate) fn verb_allowed_methods(
 ) -> Option<Vec<&'static str>> {
     match property {
         Some(p) => verb_property_methods(p),
-        None => state.exec.resolve_kind(route).map(|kind| vec![kind.method(), "OPTIONS"]),
+        // A function serves `HEAD` wherever it serves `GET`, as the properties above do.
+        None => state.exec.resolve_kind(route).map(|kind| match kind {
+            VerbKind::Function => vec!["GET", "HEAD", "OPTIONS"],
+            VerbKind::Action => vec!["POST", "OPTIONS"],
+        }),
     }
 }
 

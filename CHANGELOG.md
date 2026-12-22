@@ -122,6 +122,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+- `OPTIONS` and a `405` on a function's path list `HEAD` in `Allow` beside `GET`. The path already served it.
+- The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
+- A component that imports an interface whose name only begins like `request` or `response`, such as `rest-act:plugin/requests`, is refused `403` `disallowed-import` like any unknown interface, not with the HTTP-handler refusal.
 
 ### Compatibility
 

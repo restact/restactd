@@ -891,7 +891,7 @@ async fn handle_act_inner(
                     )
                     .await;
                     log_invocation_access("POST", &route, &who, resp.status());
-                    return resp;
+                    return with_allow_on_405(&state, &route, None, resp);
                 }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers

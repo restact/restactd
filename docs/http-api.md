@@ -881,7 +881,7 @@ Clients never assume a feature; they ask.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
-OPTIONS /act/<obj>:<verb>          # 204 with Allow: the verb's method and OPTIONS
+OPTIONS /act/<obj>:<verb>          # 204 with Allow: GET, HEAD, OPTIONS (function) or POST, OPTIONS (action)
 OPTIONS /act/<obj>:<verb>/<prop>   # the Allow set for a property
 ```
 
@@ -1173,6 +1173,9 @@ deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PU
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
+
+A function's path serves `HEAD` as its `GET` without the body, so its `Allow` is `GET, HEAD, OPTIONS`; an action's is
+`POST, OPTIONS`.
 
 On the four registration paths (`/act/schedules`, `/act/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
 
