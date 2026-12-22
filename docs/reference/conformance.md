@@ -129,7 +129,7 @@ Every check id maps to one document of the specification, except the few `restac
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
 | Connectors | Yes | `OPT/SECRETS-BIRTH-POLICY` checks that the secrets mount refuses a new reference with a policy broader than owner-only, with or without a value. |
 | Presentation | Yes | The view role in discovery (a function whose `produces` is the UI type by type and subtype, a reserved name excluded) and the refusal of an action that declares the UI type. |
-| MCP | Yes | Four checks cover the server's `/mcp` facet. It rejects path-scoped sub-tokens. With `mcp-delegated-tokens`, it enforces read-only, write and revoked grants as over HTTP. Without it, the server refuses delegated tokens with `403 delegation-bound`. The `restact mcp` bridge has separate black-box tests. |
+| MCP | Yes | Checks of the server's `/mcp` facet. It lists exactly the six tools with their annotations, refuses a call of the wrong kind before the verb runs, reads an operation as its `GET` does and keeps it from another principal, rejects path-scoped sub-tokens and accepts a route with one leading `/`. With `mcp-delegated-tokens`, it enforces read-only, write and revoked grants as over HTTP. Without it, the server refuses delegated tokens with `403 delegation-bound`. The `restact mcp` bridge has separate black-box tests. |
 
 The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../conformance/src/checkdocs.rs); the runner prints each check's document and section next to its id.
 
