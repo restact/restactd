@@ -1923,8 +1923,8 @@ struct ObjData {
 }
 
 impl ObjData {
-    /// This frame's swap created the object. `row` is what it committed, whose `$owner` may be another
-    /// principal's; the writes still buffered lie over it.
+    /// This frame's first swap on an object it loaded as absent. `row` is what the swap committed, whose
+    /// `$owner` may be another principal's; the writes still buffered lie over it.
     fn adopt_created(&mut self, row: crate::store::Attrs) {
         let mut view = row.clone();
         for name in &self.wrote_instance {
