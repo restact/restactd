@@ -770,3 +770,93 @@ fn a_creating_swap_keeps_what_the_call_had_buffered() {
     }
     f.done();
 }
+
+/// Holder `t/g/h` is bob's and stores `p`; `t/g` stores a farther one. Alice's call writes ANOTHER member of the
+/// near holder, so the frame holds that whole row, then reads `p` through its bound object `t/g/h/c`. `setup`
+/// puts the one gate on the near holder, closed or open to alice.
+fn a_held_holder_is_gated(setup: fn(&Rig, bool) -> Value) {
+    let mut f = Fails::default();
+    for leg in LEGS {
+        for (level, http) in [(ATOMIC, false), (ATOMIC, true), (COND, true)] {
+            for (open, first_get, by_self) in
+                [(false, false, true), (false, true, false), (true, false, true), (true, true, false)]
+            {
+                let at = format!("{leg:?}/{level}/http={http}/open={open}/first_get={first_get}/self={by_self}");
+                let r = Rig::new(leg, level);
+                r.seed("t/g", json!({"p": "far", "reader": "alice"}));
+                r.seed("t/g/h/c", json!({"own": "c"}));
+                let decl = setup(&r, open);
+                let over = if http { json!({"http": {}}) } else { json!({}) };
+                if by_self {
+                    r.put_with("t/g/h/c:run", &[decl], over);
+                } else {
+                    r.put_with("t/g/h/c:run", &[], over);
+                    r.put("t/g/h/c:declares", &[decl]);
+                }
+                let read = json!({"op": "get", "name": "p"});
+                let shown = if open { "near" } else { "far" };
+                let mut ops = Vec::new();
+                let mut want = String::new();
+                if first_get {
+                    ops.push(read.clone());
+                    want.push_str(&format!("get={shown};"));
+                }
+                ops.push(json!({"op": "set-at", "path": "t/g/h", "name": "other", "value": "mine"}));
+                ops.extend([read, json!({"op": "get-at", "name": "p"})]);
+                want.push_str(&format!("get={shown};at={shown};"));
+                let out = if http {
+                    ops.insert(0, json!({"op": "set-status", "value": 201}));
+                    let input = serde_json::to_vec(&ops).unwrap();
+                    let entry = crate::http_verb::frame_tests::entry("POST");
+                    r.exec.invoke_http("t/g/h/c:run", None, &who("alice"), input, entry).map(|o| {
+                        f.eq(&at, "status", o.status, 201);
+                        String::from_utf8_lossy(&o.body).into_owned()
+                    })
+                } else {
+                    r.run("t/g/h/c:run", &ops)
+                };
+                f.out(&at, out, &want);
+                // The write was admitted, so the frame did hold the holder's row.
+                f.eq(&at, "stored write", r.stored("t/g/h", "other"), json!("mine"));
+            }
+        }
+    }
+    f.done();
+}
+
+const ALICE_MAY_WRITE: &str = r#"{"read":["public"],"write":["sub:alice","sub:bob"]}"#;
+
+fn plain_p() -> Value {
+    json!({"name": "p", "inherit": true, "acl": {}})
+}
+
+#[test]
+fn a_held_holder_the_caller_may_not_read_is_skipped() {
+    a_held_holder_is_gated(|r, open| {
+        let readers = if open { r#"["sub:alice","sub:bob"]"# } else { r#"["sub:bob"]"# };
+        let policy = format!(r#"{{"read":{readers},"write":["sub:alice","sub:bob"]}}"#);
+        r.seed_as("t/g/h", "bob", json!({"p": "near", "$policy": policy}));
+        plain_p()
+    });
+}
+
+/// The child's declaration admits by a `prop:` member of the holder.
+#[test]
+fn a_held_holder_the_childs_declaration_refuses_is_skipped() {
+    a_held_holder_is_gated(|r, open| {
+        let reader = if open { "alice" } else { "bob" };
+        r.seed_as("t/g/h", "bob", json!({"p": "near", "reader": reader, "$policy": ALICE_MAY_WRITE}));
+        json!({"name": "p", "inherit": true, "acl": {"read": ["prop:reader"]}})
+    });
+}
+
+/// The declaration in effect at the holder refuses, though the child's admits.
+#[test]
+fn a_held_holder_whose_own_member_acl_refuses_is_skipped() {
+    a_held_holder_is_gated(|r, open| {
+        r.seed_as("t/g/h", "bob", json!({"p": "near", "$policy": ALICE_MAY_WRITE}));
+        let reader = if open { "sub:alice" } else { "sub:bob" };
+        r.put("t/g/h:declares", &[json!({"name": "p", "acl": {"read": [reader]}})]);
+        plain_p()
+    });
+}
