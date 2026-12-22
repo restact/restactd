@@ -276,7 +276,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_executors_registry = restactd.host.executors -> restactd.host.registry "uses" "" "Minor"
         r_executors_store = restactd.host.executors -> restactd.host.store "uses" "" "Minor"
         r_executors_wasm_exec = restactd.host.executors -> restactd.host.wasm_exec "uses"
-        r_failure_process_exec = restactd.host.failure -> restactd.host.process_exec "uses" "" "Minor"
+        r_failure_wasm_exec = restactd.host.failure -> restactd.host.wasm_exec "uses" "" "Minor"
         r_frames_sync = restactd.host.frames -> restactd.host.sync "uses" "" "Minor"
         r_grants_app_state = restactd.host.grants -> restactd.host.app_state "uses" "" "Minor"
         r_grants_auth = restactd.host.grants -> restactd.host.auth "uses" "" "Minor"
@@ -296,8 +296,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_identity_boot = restactd.host.identity -> restactd.host.boot "uses" "" "Minor"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_claim_limiter = restactd.host.invoke -> restactd.host.claim_limiter "uses" "" "Minor"
+        r_invoke_delegation = restactd.host.invoke -> restactd.host.delegation "uses" "" "Minor"
+        r_invoke_http_util = restactd.host.invoke -> restactd.host.http_util "uses" "" "Minor"
         r_invoke_http_verb = restactd.host.invoke -> restactd.host.http_verb "uses"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
+        r_invoke_management = restactd.host.invoke -> restactd.host.management "uses" "" "Minor"
         r_invoke_shared_state = restactd.host.invoke -> restactd.host.shared_state "uses" "" "Minor"
         r_invoke_sync = restactd.host.invoke -> restactd.host.sync "uses" "" "Minor"
         r_invoke_webhook_replay = restactd.host.invoke -> restactd.host.webhook_replay "uses" "" "Minor"
@@ -866,6 +869,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             exclude r_egress_secrets
             exclude r_egress_store
+            exclude r_failure_wasm_exec
+            exclude r_invoke_delegation
             exclude r_llm_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
