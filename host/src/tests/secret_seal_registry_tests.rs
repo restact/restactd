@@ -706,6 +706,46 @@ async fn a_shadowed_upload_is_removed_by_its_owner_only() {
     }
 }
 
+/// A shadowed source upload's ETag is its source's, so the one its owner read before the mount removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadowed_source_upload_is_removed_under_the_etag_of_its_source() {
+    const SHADOWED: &str = "a/secrets/gh:seal";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(runner) = std::fs::read(&path) else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js_runner.wasm");
+        return;
+    };
+    let r = rig_with(Opts { late_pin: true, ..Default::default() }, |e| {
+        e.register_script_runtime("text/javascript", &runner).expect("runner");
+    });
+    let uri = format!("/act/modules?verb={}&lang=text/javascript&kind=action&exec=public", enc(SHADOWED));
+    let source = b"function invoke() { return {}; }".to_vec();
+    let up = call(&r, "POST", &uri, Some(&token("alice")), Some("text/javascript"), source).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.text);
+    let own = format!("\"{}\"", r.exec.verb_source(SHADOWED).expect("source").1);
+    r.exec.pin_secret_seal(MOUNT);
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/act/{SHADOWED}/code"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .header(header::IF_MATCH, own)
+        .body(Body::empty())
+        .expect("request");
+    let res = crate::grants::test_router(&r.st).oneshot(req).await.expect("response");
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(r.store.deployments().expect("deployments").is_empty());
+}
+
+/// With nothing uploaded at a mount route there is no code to remove, and the pin stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_code_of_a_mount_route_with_no_upload_is_404() {
+    let r = rig();
+    let res = call(&r, "DELETE", "/act/a/secrets/gh:seal/code", Some(&token("alice")), None, Vec::new()).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.text);
+    assert_pinned(&r.exec, "a/secrets/gh");
+}
+
 // ---- 15: what a lookup costs and reaches ----------------------------------------------------------
 
 #[test]
@@ -805,4 +845,8 @@ async fn reload_drops_a_dormant_upload_its_store_no_longer_holds() {
     r.exec.reload_all();
     assert!(!held("a/secrets/gh", "seal"), "under the pin");
     assert!(!held("n/target", "v"), "under a native");
+    assert_pinned(&r.exec, "a/secrets/gh");
+    let res =
+        call(&r, "POST", "/act/n/target:v", Some(&token("alice")), Some("application/json"), b"{}".to_vec()).await;
+    assert_eq!(res.status, StatusCode::OK, "the native still answers: {}", res.text);
 }
