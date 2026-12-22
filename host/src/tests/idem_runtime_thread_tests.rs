@@ -44,6 +44,8 @@ struct Rec {
     armed: AtomicBool,
     /// Hold the next webhook replay claim at the gate, as `armed` does for an idempotency claim.
     wh_armed: AtomicBool,
+    /// Every webhook start answers that another holder is running the delivery.
+    wh_lose_start: AtomicBool,
     /// Claims whose ck starts with this prefix are held until released (`HOLD` at most, once one has timed out).
     hold: Mutex<Option<String>>,
     /// Hold the next operation create at the gate.
@@ -72,6 +74,7 @@ impl Rec {
             calls: Mutex::new(Vec::new()),
             armed: AtomicBool::new(false),
             wh_armed: AtomicBool::new(false),
+            wh_lose_start: AtomicBool::new(false),
             hold: Mutex::new(None),
             op_armed: AtomicBool::new(false),
             op_hold: Mutex::new(None),
@@ -246,6 +249,9 @@ impl SharedState for RecShared {
         token: &crate::webhook_replay::HolderToken,
     ) -> crate::webhook_replay::WebhookStart {
         self.0.note("webhook_start");
+        if self.0.wh_lose_start.load(Ordering::SeqCst) {
+            return crate::webhook_replay::WebhookStart::InFlight;
+        }
         self.0.inner.webhook_start(id, token)
     }
     fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
@@ -1151,4 +1157,14 @@ fn webhook_delivery_off_runtime_thread_cases() {
         a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing,
         a_delivery_refused_after_its_claim_has_released_it_before_it_answers,
     );
+}
+
+/// A delivery whose claim another holder took before the verb started is the in-flight answer too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_whose_claim_is_taken_before_its_start_is_request_in_flight() {
+    let Some((rig, rec, g)) = wh_host(Be::InProc, None).await else { return };
+    rec.wh_lose_start.store(true, Ordering::SeqCst);
+    let r = wh_deliver(&rig.st, &g, "lost").await;
+    assert!(rec.has("webhook_start"), "the start never reached the replay guard");
+    assert_wh_refused(&r, StatusCode::CONFLICT, "request-in-flight", "a delivery that lost its claim at the start");
 }

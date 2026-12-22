@@ -627,6 +627,13 @@ mod tests {
     use crate::wasm_exec::VerbKind;
 
     #[test]
+    fn request_in_flight_is_a_409_that_no_verb_may_raise() {
+        let row = CODES.iter().find(|r| r.0 == "request-in-flight").expect("CODES has no row for request-in-flight");
+        assert_eq!((row.1, row.2), (409, false));
+        assert!(is_host_code("request-in-flight") && !guest_raisable("request-in-flight"));
+    }
+
+    #[test]
     fn exactly_the_four_codes_are_guest_raisable() {
         let mut raisable: Vec<&str> = CODES.iter().filter(|r| r.2).map(|r| r.0).collect();
         raisable.sort_unstable();

@@ -886,7 +886,8 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
             "[{be:?}] a delivery with the same identity while it runs: {}",
             second.text
         );
-        assert_eq!(second.code(), "conflict", "[{be:?}] {}", second.text);
+        assert_eq!(second.code(), "request-in-flight", "[{be:?}] {}", second.text);
+        assert_eq!(second.header("retry-after"), Some("1"), "[{be:?}] {}", second.text);
         assert_eq!(rig.held("alice"), 1, "[{be:?}] the 409 changed no claim");
 
         // The client goes away. Once the run started, only the outcome decides the claim.
@@ -894,6 +895,7 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let _ = first.await;
         let third = deliver(&rig.st, &g.route, &body, &github(KEY, &body)).await;
         assert_eq!(third.status, StatusCode::CONFLICT, "[{be:?}] a resend after a disconnect, mid-run: {}", third.text);
+        assert_eq!(third.code(), "request-in-flight", "[{be:?}] {}", third.text);
 
         let r = send(
             &rig.st,

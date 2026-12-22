@@ -2227,6 +2227,7 @@ mod tests {
             StatusCode::CONFLICT,
             "the unknown-outcome marker still answers 409 inside the wrapper"
         );
+        assert_eq!(unknown.headers().get(axum::http::header::RETRY_AFTER), None, "a retry of it can never succeed");
         let accepted = replay_response(
             &state,
             "ws:act",
