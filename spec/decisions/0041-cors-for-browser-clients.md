@@ -50,6 +50,8 @@ Fixed allowlists cover the REST:ACT surface and live in `cors_layer()`; later AD
   `if-none-match`, `prefer`.
 - **Exposed response headers:** `etag`, `location`.
 
+The lists are now the header field registry's, and `HEAD` is an allowed method ([ADR-0213](0213-cors-field-registry.md)).
+
 `allow_credentials` is **intentionally never set**. `tower_http`'s `CorsLayer` auto-handles the
 preflight `OPTIONS` request, so no per-route work is needed.
 

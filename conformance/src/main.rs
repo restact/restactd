@@ -1800,6 +1800,105 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
+/// 366b36c60): (field, binding token; `None` is every server).
+const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
+    ("authorization", None),
+    ("content-type", None),
+    ("if-match", None),
+    ("if-none-match", None),
+    ("idempotency-key", None),
+    ("prefer", None),
+    ("restact-write-scope", Some("invocation-write-scope")),
+    ("last-event-id", Some("event-subscriptions")),
+];
+const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
+    ("etag", None),
+    ("location", None),
+    ("retry-after", None),
+    ("link", None),
+    ("allow", None),
+    ("www-authenticate", None),
+    ("restact-write-scope", Some("invocation-write-scope")),
+    ("restact-read-set", Some("targeted-invalidation")),
+    ("restact-read-set-coarse", Some("targeted-invalidation")),
+    ("content-disposition", Some("verb-http-handler")),
+    ("restact-webhook-replay", Some("webhook-verification")),
+];
+
+/// Core, Cross-origin scripts. `RESTACT_CONFORMANCE_CORS_ORIGIN` names an origin the server was told to allow;
+/// unset, the server may allow none and the check skips. Set, a missing `Access-Control-Allow-Origin` fails.
+fn cors_checks(r: &mut Runner) {
+    let features = r.features.clone();
+    r.run_cond("CORE/CORS-01", |c| {
+        let Some(origin) = std::env::var("RESTACT_CONFORMANCE_CORS_ORIGIN").ok().filter(|s| !s.is_empty()) else {
+            return Ok(Some("RESTACT_CONFORMANCE_CORS_ORIGIN is unset: no origin is known to be allowed".into()));
+        };
+        let bound = |rows: &[(&'static str, Option<&'static str>)]| -> Vec<&'static str> {
+            rows.iter().filter(|(_, t)| t.is_none_or(|t| features.contains(t))).map(|(f, _)| *f).collect()
+        };
+        let listed = |resp: &Resp, name: &str| -> HashSet<String> {
+            resp.header_values(name).iter().flat_map(|v| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect()
+        };
+        let allows = |resp: &Resp, what: &str| -> Result<(), String> {
+            match resp.header_values("access-control-allow-origin").as_slice() {
+                [v] if *v == origin || *v == "*" => Ok(()),
+                other => Err(format!("{what}: status {}, Access-Control-Allow-Origin {other:?}", resp.status)),
+            }
+        };
+        let mut methods = vec!["GET", "HEAD", "POST"];
+        if features.contains("data-plane") {
+            methods.extend(["PUT", "DELETE"]);
+        }
+        let anonymous = c.anonymous();
+        for path in ["/.well-known/restact", "/act/conf-cors-absent/x:nothing"] {
+            for method in &methods {
+                let what = format!("preflight {method} {path}");
+                let p = anonymous.send(
+                    "OPTIONS",
+                    path,
+                    &[("origin", &origin), ("access-control-request-method", method)],
+                    None,
+                )?;
+                if !(200..300).contains(&p.status) {
+                    return Err(format!("{what}: status {} (wanted 2xx)", p.status));
+                }
+                allows(&p, &what)?;
+                let named = listed(&p, "access-control-allow-methods");
+                if !named.contains(&method.to_ascii_lowercase()) && !named.contains("*") {
+                    return Err(format!("{what}: Access-Control-Allow-Methods lacks {method}: {named:?}"));
+                }
+                let headers = listed(&p, "access-control-allow-headers");
+                for field in bound(CORS_REQUEST_ROWS) {
+                    if !headers.contains(field) {
+                        return Err(format!("{what}: Access-Control-Allow-Headers lacks {field}: {headers:?}"));
+                    }
+                }
+            }
+        }
+        // A 200, a 404 and a refused credential (401 where the server authenticates).
+        let answers: [(&str, &[(&str, &str)]); 3] = [
+            ("/.well-known/restact", &[]),
+            ("/act/conf-cors-absent/x", &[]),
+            ("/.well-known/restact", &[("authorization", "Bearer conf-not-a-token")]),
+        ];
+        for (path, extra) in answers {
+            let mut h = vec![("origin", origin.as_str())];
+            h.extend_from_slice(extra);
+            let a = anonymous.send("GET", path, &h, None)?;
+            let what = format!("GET {path} ({})", a.status);
+            allows(&a, &what)?;
+            let exposed = listed(&a, "access-control-expose-headers");
+            for field in bound(CORS_RESPONSE_ROWS) {
+                if !exposed.contains(field) {
+                    return Err(format!("{what}: Access-Control-Expose-Headers lacks {field}: {exposed:?}"));
+                }
+            }
+        }
+        Ok(None)
+    });
+}
+
 /// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
 fn base_url_checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
@@ -1976,6 +2075,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let has_py = disc.body.contains("text/x-python");
 
     base_url_checks(r, disc);
+    cors_checks(r);
 
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).

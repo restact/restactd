@@ -992,10 +992,16 @@ actor's identity.
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
 `403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets
-`400 invalid-input`. A request that is not `GET`/`HEAD`/`OPTIONS`, or any request to `/mcp`, is refused with
+`400 invalid-input`. A CORS preflight is no exception. A request that is not `GET`/`HEAD`/`OPTIONS`, or any request to `/mcp`, is refused with
 `403 forbidden` when a browser marks it cross-origin (`Sec-Fetch-Site`, else `Origin` against the request's
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
+
+With `RESTACT_CORS_ALLOW_ORIGIN` set, the host answers a preflight (an `OPTIONS` with `Origin` and
+`Access-Control-Request-Method`) with a permitted `Host` `200` on every path without authentication; any other
+`OPTIONS` answers as it does without the variable. Every response to an admitted origin, a refusal included, exposes the same
+header fields, among them `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`; the two lists are
+in the `RESTACT_CORS_ALLOW_ORIGIN` row of [Configuration](configuration.md).
 
 A URL path containing `%00` (a decoded U+0000) is `400 invalid-input` on every route and method, reads and
 deletes included, before authentication; the query string is not checked, because verb input travels there.
