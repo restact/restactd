@@ -7,7 +7,7 @@ curl -gsS "$BASE/act"                                   # first page
 curl -gsS "$BASE/act?pageSize=50&pageToken=$NEXT"       # keyset pagination
 curl -gsS "$BASE/act?prefix=library/book/"              # feature object-listing-prefix
 curl -gsS "$BASE/act?filter=kind=note"                  # feature object-query
-curl -gsS "$BASE/act?filter=kind=note&read_mask=title,kind"
+curl -gsS "$BASE/act?filter=kind=note&readMask=title,kind"
 ```
 
 - `nextPageToken` is opaque and issued by the server, bound to the filter and the
@@ -23,7 +23,7 @@ curl -gsS "$BASE/act?filter=kind=note&read_mask=title,kind"
   Encode a literal `+` as `%2B`. The token is bound to its prefix: repeat the same
   `prefix` on every page. Send it only when discovery advertises
   `object-listing-prefix`; an older host may ignore it.
-- `filter=<prop>=<value>` matches a readable property; `read_mask=a,b` adds a
+- `filter=<prop>=<value>` matches a readable property; `readMask=a,b` adds a
   `values` map of just those properties per entry.
 - Different tokens see different lists — an "empty" listing may just mean your
   identity can't read anything.

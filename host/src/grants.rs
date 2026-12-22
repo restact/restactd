@@ -21,6 +21,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -32,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::http_util::{json_response, options_response, problem};
+use crate::http_util::{json_response, options_response, problem, problem_value};
 use crate::store::{now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation};
 
 /// `grantTtl.defaultSeconds` (D12 reference value): one hour.
@@ -86,11 +87,48 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
         .layer(axum::middleware::map_response(|r: Response| async move { ns(r) }))
 }
 
-/// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (ADR-0109
-/// E1)? Being named binds no one. The one predicate the grants `POST` /
-/// `PATCH` refusal uses, and the one the sub-token refusal must call.
-pub(crate) fn is_bound_actor(store: &dyn crate::store::Store, subject: &str, now: u64) -> std::io::Result<bool> {
-    Ok(store.exchanged_grants_for_actor(subject)?.iter().any(|g| g.binds_its_actor(now)))
+/// The most entries `restact_bound_by` holds.
+pub(crate) const BOUND_BY_MAX: usize = 16;
+// A refusal to a bound actor always names at least one grant.
+const _: () = assert!(BOUND_BY_MAX >= 1);
+
+/// One `restact_bound_by` entry. These two members are all a refusal may carry of a grant.
+#[derive(serde::Serialize)]
+pub(crate) struct BoundBy {
+    id: String,
+    expires_at: u64,
+}
+
+/// The grants that bind `subject` by D7: the LIVE ones it has EXCHANGED as actor (ADR-0109
+/// E1), so empty means not bound.
+/// The one predicate of the grants `POST` / `PATCH` and sub-token mint refusals.
+pub(crate) fn binding_grants(
+    store: &dyn crate::store::Store,
+    subject: &str,
+    now: u64,
+) -> std::io::Result<Vec<BoundBy>> {
+    let mut bound = store.exchanged_grants_for_actor(subject)?;
+    bound.retain(|g| g.binds_its_actor(now));
+    Ok(bound_by_entries(bound))
+}
+
+/// Latest expiry first, then id, so a list cut at [`BOUND_BY_MAX`] still shows when the caller is
+/// free at the earliest. It does not rely on the store's order.
+pub(crate) fn bound_by_entries(grants: Vec<GrantRecord>) -> Vec<BoundBy> {
+    let mut entries: Vec<BoundBy> =
+        grants.into_iter().map(|g| BoundBy { id: g.id, expires_at: g.expires_at }).collect();
+    entries.sort_by(|a, b| b.expires_at.cmp(&a.expires_at).then_with(|| a.id.cmp(&b.id)));
+    entries.truncate(BOUND_BY_MAX);
+    entries
+}
+
+/// The D7 refusal to a bound actor, naming its grants in `restact_bound_by`. `no-store`: it holds grant ids.
+pub(crate) fn bound_actor_refusal(detail: &str, bound: &[BoundBy], route: &str) -> Response {
+    let mut body = problem_value(StatusCode::FORBIDDEN, "delegation-bound", detail.into(), route);
+    body["restact_bound_by"] = json!(bound);
+    let mut resp = problem(StatusCode::FORBIDDEN, "delegation-bound", detail.into(), route);
+    *resp.body_mut() = Body::from(serde_json::to_vec(&body).unwrap_or_default());
+    ns(resp)
 }
 
 /// The reserved delegation paths (D12, spec §Delegated tokens): object paths
@@ -296,10 +334,12 @@ async fn gate(
     if mutating {
         let st = state.clone();
         let who = subject.clone();
-        let actor_of_live = blocking(move || is_bound_actor(st.store.as_ref(), &who, now_unix())).await?;
-        if actor_of_live {
-            return Err(delegation_bound(
+        let bound = blocking(move || binding_grants(st.store.as_ref(), &who, now_unix())).await?;
+        if !bound.is_empty() {
+            return Err(bound_actor_refusal(
                 "a principal that is the actor of a live grant it has exchanged may not create or renew grants",
+                &bound,
+                ROUTE,
             ));
         }
     }

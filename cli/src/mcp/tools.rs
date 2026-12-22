@@ -1485,7 +1485,7 @@ pub struct ListObjectsArgs {
     pub page_size: Option<u32>,
     #[serde(rename = "pageToken")]
     pub page_token: Option<String>,
-    // M9: the host's `filter=` / `read_mask=` (`object-query` feature).
+    // M9: the host's `filter=` / `readMask=` (`object-query` feature).
     pub filter: Option<String>,
     pub read_mask: Option<String>,
 }

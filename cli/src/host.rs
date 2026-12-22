@@ -561,7 +561,7 @@ impl HostClient {
             params.push(("filter", filter.to_string()));
         }
         if let Some(mask) = read_mask {
-            params.push(("read_mask", mask.to_string()));
+            params.push(("readMask", mask.to_string()));
         }
         // `object-listing-prefix` (ADR-0028 amendment L10): the head, form-encoded.
         if let Some(prefix) = prefix {
@@ -1140,7 +1140,7 @@ impl HostCall<'_> {
         self.list_objects_query(page_size, page_token, None, None, None).await
     }
 
-    /// `list_objects` with the `filter`/`read_mask` query parameters and the
+    /// `list_objects` with the `filter`/`readMask` query parameters and the
     /// `object-listing-prefix` `prefix` (the head only; callers check the token).
     pub async fn list_objects_query(
         &self,
@@ -1648,6 +1648,17 @@ mod tests {
             "{}",
             reqs[5].path
         );
+    }
+
+    /// `readMask` is the preferred spelling on the listing; `read_mask` is only the server's alias.
+    #[tokio::test]
+    async fn list_objects_sends_the_field_mask_as_read_mask_camel_case() {
+        let mock = mock_router(|_| crate::testing::json_reply(200, &json!({"objects": []}))).await;
+        let client = HostClient::new(&mock.url, None).unwrap();
+        client.with_bearer(None).list_objects_query(None, None, None, Some("title,kind"), None).await.unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/act?readMask=title%2Ckind");
     }
 
     #[tokio::test]

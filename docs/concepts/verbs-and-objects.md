@@ -56,7 +56,7 @@ curl localhost:8080/act/docs/page          # {"title":"Hello"}
 
 ## Collections
 
-`GET /act` lists the objects you can read, ordered by path and paged with `pageSize` and `pageToken`. `filter=kind=note` keeps objects whose readable `kind` property equals `note`, and `read_mask=title,kind` adds those properties to each entry. A verb can read a page of objects under a prefix with the `query` function of the `object` capability. Both honour the same read rules as a direct `GET`, so a listing contains only what you could fetch one by one.
+`GET /act` lists the objects you can read, ordered by path and paged with `pageSize` and `pageToken`. `filter=kind=note` keeps objects whose readable `kind` property equals `note`, and `readMask=title,kind` adds those properties to each entry. A verb can read a page of objects under a prefix with the `query` function of the `object` capability. Both honour the same read rules as a direct `GET`, so a listing contains only what you could fetch one by one.
 
 ## Binding modes
 
