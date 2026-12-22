@@ -2756,3 +2756,140 @@ fn ga_get_at_on_the_bound_path_is_fresh_cases() {
         ga_native_get_at_on_the_bound_path_reads_a_shared_name_fresh_on_a_new_object,
     );
 }
+
+const HELD_NAMES: usize = 1024;
+const HELD_BYTES: usize = 1024 * 1024;
+
+/// `<op> r0` to `<op> r<n-1>`, one per line.
+fn removals(op: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{op} r{i}")).collect::<Vec<_>>().join("\n")
+}
+
+/// The names one invocation removes are held until it commits, so they are bounded per object by the
+/// object's own property limit. A name already held costs nothing, `set` is not affected, and the
+/// removals taken before the refusal still commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_held_for_one_object_are_bounded_by_the_property_limit() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-count");
+        fx.seed_raw(&o, json!({"keep":"1","r0":"1","r1023":"1","last":"1","once":"1","locked":"1"}));
+        let out = fx.run(
+            "bob",
+            "run",
+            &o,
+            &format!("{}\nrm last\nrm r0\nset late 1\nrm late\nrm locked\nrm once", removals("rm", HELD_NAMES)),
+        );
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}] the object's own number of names fits");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}] {}", out[HELD_NAMES]);
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] a name already held");
+        assert_eq!(out[HELD_NAMES + 2], "ok", "[{n}] a set is not a removal");
+        assert_eq!(code(&out[HELD_NAMES + 3]), "object-too-large", "[{n}] a set name counts once removed");
+        assert_eq!(code(&out[HELD_NAMES + 4]), "forbidden", "[{n}] authority is decided before the bound");
+        assert_eq!(code(&out[HELD_NAMES + 5]), "property-final", "[{n}] and so is final");
+        let m = fx.stored(&o).expect("stored");
+        assert!(!m.contains_key("r0") && !m.contains_key("r1023"), "[{n}] the admitted removals committed");
+        assert!(["keep", "last", "late"].iter().all(|k| m.contains_key(*k)), "[{n}] a refused removal removes nothing");
+    }
+}
+
+/// Names a call sets and leaves set are not removals, so they use none of the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_left_set_do_not_use_the_removal_bound() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-mixed");
+        fx.seed(&o, json!({"a":"1"})).await;
+        let sets = (0..600).map(|i| format!("set s{i} 1")).collect::<Vec<_>>().join("\n");
+        let out = fx.run("bob", "run", &o, &format!("{sets}\n{}", removals("rm", 600)));
+        assert!(out.iter().all(|l| l == "ok"), "[{n}] {:?}", out.iter().find(|l| *l != "ok"));
+        assert!(fx.stored(&o).expect("stored").contains_key("s599"), "[{n}]");
+    }
+}
+
+/// A removal that is not held leaves a pending create as it was: in view while a property is set, and
+/// not created once none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unstorable_removal_leaves_a_pending_create_as_it_was() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-free");
+        let long = "x".repeat(HELD_BYTES + 1);
+        let out = fx.run("bob", "run", &o, &format!("rm {long}\nset n 1\nrm {long}\nrm n\nrm {long}"));
+        assert_eq!(code(&out[0]), "not-found", "[{n}]");
+        assert_eq!(&out[1..4], ["ok", "ok", "ok"], "[{n}]");
+        assert_eq!(code(&out[4]), "not-found", "[{n}]");
+        assert!(fx.stored(&o).is_none(), "[{n}] no object was created");
+    }
+}
+
+/// A shared name is declared, so its removals are finite already and do not use the object's bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_names_of_shared_state_are_counted_apart_from_the_object() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        let o = fx.p("held-shared");
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.run("bob", "run", &o, "set cnt 5");
+        let out = fx.run("bob", "run", &o, &format!("{}\nrm over\nrm cnt", removals("rm", HELD_NAMES)));
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}]");
+        assert_eq!(fx.run("bob", "run", &o, "get cnt"), ["<none>"], "[{n}]");
+    }
+}
+
+/// A buffered foreign removal has the bound per foreign object.
+#[tokio::test(flavor = "multi_thread")]
+async fn atomic_removed_names_held_for_a_foreign_object_are_bounded() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let (home, p, q) = (fx.p("held-home"), fx.p("held-far"), fx.p("held-far2"));
+        for o in [&home, &p, &q] {
+            fx.seed(o, json!({"r0":"1","last":"1"})).await;
+        }
+        let ops = format!("{}\nrmat {p} last\nrmat {q} last", removals(&format!("rmat {p}"), HELD_NAMES));
+        let out = fx.run("bob", "run", &home, &ops);
+        assert!(out[..HELD_NAMES].iter().all(|l| l == "ok"), "[{n}]");
+        assert_eq!(code(&out[HELD_NAMES]), "object-too-large", "[{n}]");
+        assert_eq!(out[HELD_NAMES + 1], "ok", "[{n}] another object has its own bound");
+        let m = fx.stored(&p).expect("stored");
+        assert!(!m.contains_key("r0") && m.contains_key("last"), "[{n}]");
+        assert!(!fx.stored(&q).expect("stored").contains_key("last"), "[{n}]");
+    }
+}
+
+/// The names' text is bounded too. A name too long for any object to hold is not kept: its removal
+/// succeeds, has no effect and leaves the whole bound to the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_name_text_is_bounded_and_an_unstorable_name_is_not_held() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (o, far) = (fx.p("held-text"), fx.p("held-text-far"));
+            fx.seed(&o, json!({"a":"1"})).await;
+            fx.seed(&far, json!({"a":"1"})).await;
+            for op in if atomic { vec!["rm".to_string(), format!("rmat {far}")] } else { vec!["rm".to_string()] } {
+                let long = |c: &str, len: usize| format!("{op} {}", c.repeat(len));
+                let ops = [
+                    long("x", HELD_BYTES + 1),
+                    long("y", HELD_BYTES + 1),
+                    long("z", HELD_BYTES - 1),
+                    format!("{op} a"),
+                    format!("{op} b"),
+                ]
+                .join("\n");
+                let out = fx.run("bob", "run", &o, &ops);
+                assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {op}");
+                assert_eq!(code(&out[4]), "object-too-large", "[{n}] {op}");
+                assert!(out[4].len() < 300, "[{n}] the refusal does not quote the name");
+            }
+            assert!(!fx.stored(&o).expect("stored").contains_key("a"), "[{n}]");
+        }
+    }
+}

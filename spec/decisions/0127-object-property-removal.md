@@ -104,7 +104,8 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
 7. The removal is recorded: buffered for a bound `remove` (and for any removal at
    `atomic-invocation`), committed at once for a foreign `remove-at`. Whether it removes anything is
    decided against the state it commits to (D5); a property that is not set there is left alone, and
-   the call still succeeds.
+   the call still succeeds. A buffered removal past the bound on held names (D5, Size) gets
+   `object-too-large` here, after every check above, and records nothing.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
 on what is stored for a caller who lacks authority. The credential's bounds are decided before
@@ -284,7 +285,9 @@ A removal joins the invocation's write set like a `set` of the same name.
   some buffered write leaves a property or a binary value set there. A `set` then `remove` of the
   same name leaves nothing, so the path behaves as if neither call had been made. One predicate
   (`leaves_set`: a written name still in the overlay) decides this for the bound and foreign buffers.
-- **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
+- **Size.** A removal only shrinks an object, so the result never fails the size caps. The names of the
+  removals a call holds for one object are themselves bounded by those caps, 1,024 names and 1 MiB of text;
+  the next one is refused (D1 step 7). A name longer than 1 MiB fits no object, so it is not held. A `PUT` that mixes
   sets and removals is checked on its result.
 
 Every store already replaces an object's whole attribute map on write (`put_attrs` in

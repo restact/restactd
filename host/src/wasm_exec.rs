@@ -1924,6 +1924,32 @@ fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
     overlay.keys().any(|k| wrote.contains(k))
 }
 
+/// Whether a removal of `name` is held in `wrote` until the commit. The host holds the name outside the verb's
+/// memory limit, so one object's held removals stay within the limits of the object itself. A name too
+/// long for any object is not held: its removal can have no effect.
+fn hold_removal(
+    wrote: &HashSet<String>,
+    overlay: &crate::store::Attrs,
+    name: &str,
+) -> std::result::Result<bool, InvocationError> {
+    if name.len() > MAX_OBJECT_BYTES {
+        return Ok(false);
+    }
+    let removed = |n: &str| !overlay.contains_key(n);
+    if wrote.contains(name) && removed(name) {
+        return Ok(true);
+    }
+    let (names, bytes) =
+        wrote.iter().filter(|n| removed(n)).fold((1, name.len()), |(names, bytes), n| (names + 1, bytes + n.len()));
+    if names > MAX_OBJECT_KEYS || bytes > MAX_OBJECT_BYTES {
+        return Err(ie(
+            "object-too-large",
+            format!("an invocation may remove at most {MAX_OBJECT_KEYS} distinct properties of one object, with {MAX_OBJECT_BYTES} bytes of names"),
+        ));
+    }
+    Ok(true)
+}
+
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
@@ -4205,6 +4231,9 @@ impl HostState {
         if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
             return Err(ie("property-final", m));
         }
+        if !hold_removal(&buf.wrote, &buf.attrs, &name)? {
+            return Ok(());
+        }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
         // A cancelled pending create is not counted, so its cached admission (the owner-count
@@ -4406,6 +4435,9 @@ impl rest_act::plugin::object::Host for HostState {
                     return Err(ie("property-final", m));
                 }
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
+                if !hold_removal(&d.wrote_instance, &d.instance_attrs, &name)? {
+                    return Ok(());
+                }
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
                 // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
