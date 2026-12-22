@@ -5,6 +5,7 @@
 //! the coordinator for the anchor or to finish, so nothing sleeps. Every case loops [`nodes`] (Mem,
 //! Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`, PostgreSQL).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -202,6 +203,22 @@ fn nodes(tag: &str) -> Vec<Node> {
         .collect()
 }
 
+/// Every path below a root that a case here locks.
+const LOCKED: [&str; 12] =
+    ["a", "a/kid", "a/n", "a/n/kid", "a/mid", "a/mid/kid", "a/own", "b", "b/kid", "drv", "keep", "plain/kid"];
+
+/// `base`, suffixed until no two of [`LOCKED`] share a stripe: a parked side would otherwise block a
+/// write on a key it never asked for, and the case would hang.
+fn distinct_root(coord: &dyn Coordinator, base: &str) -> String {
+    std::iter::once(base.to_string())
+        .chain((1..100).map(|i| format!("{base}r{i}")))
+        .find(|root| {
+            let mut seen = HashSet::new();
+            LOCKED.iter().all(|p| seen.insert(coord.stripe_of(&format!("{root}/{p}"))))
+        })
+        .unwrap_or_else(|| panic!("no root near {base:?} keeps the locked paths on separate stripes"))
+}
+
 fn tag() -> String {
     let t: String = uniq("acr").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     t.to_lowercase()
@@ -299,7 +316,8 @@ fn run_async<F: std::future::Future>(f: F) -> F::Output {
 impl Fx {
     fn new(node: &Node, cfg: Cfg, tag: &str) -> Arc<Fx> {
         let n = uniq("n").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        Fx::on(node.store.clone(), node.coord.clone(), cfg, format!("{tag}x{n}"), Chan::new(), true)
+        let root = distinct_root(node.coord.as_ref(), &format!("{tag}x{n}"));
+        Fx::on(node.store.clone(), node.coord.clone(), cfg, root, Chan::new(), true)
     }
 
     fn on(
@@ -755,6 +773,17 @@ fn create_with_between(
     anchor: &str,
     hook: impl FnOnce(&Fx) + Send + 'static,
 ) -> (Out, bool) {
+    write_with_between(fx, path, anchor, hook, |fx| fx.create(kind, path))
+}
+
+/// [`create_with_between`] for any `write` that asks for `path` and `anchor`.
+fn write_with_between(
+    fx: &Arc<Fx>,
+    path: &str,
+    anchor: &str,
+    hook: impl FnOnce(&Fx) + Send + 'static,
+    write: impl FnOnce(&Fx) -> Out,
+) -> (Out, bool) {
     let ran = Arc::new(AtomicUsize::new(0));
     let (other, count) = (fx.clone(), ran.clone());
     *fx.tap.between.lock().unwrap() = Some((
@@ -764,7 +793,7 @@ fn create_with_between(
             count.fetch_add(1, Ordering::SeqCst);
         }),
     ));
-    let out = fx.create(kind, path);
+    let out = write(fx);
     // A hook that never ran holds the fixture, which holds the hook: the backend would never drop.
     fx.tap.between.lock().unwrap().take();
     (out, ran.load(Ordering::SeqCst) == 1)
@@ -916,6 +945,32 @@ fn an_atomic_set_over_two_anchors_is_discarded_whole_when_one_is_deleted() {
     });
 }
 
+/// The second pass holds `a` only, so an object that came under `b` meanwhile has no lock against
+/// `b`'s delete.
+#[test]
+fn an_atomic_set_gaining_an_anchor_it_does_not_hold_between_the_passes_is_a_conflict() {
+    each_node(ATOMIC, |fx| {
+        let (a, b) = (fx.p("a"), fx.p("b"));
+        fx.anchor(&a);
+        let (ka, kb) = (fx.p("a/kid"), fx.p("b/kid"));
+        let ops = format!("setat {ka} k v\nsetat {kb} k v");
+        let drv = fx.p("drv");
+        let (out, ran) = write_with_between(fx, &ka, &a, move |fx| fx.anchor(&b), |fx| fx.invoke(&drv, &ops));
+        if !ran {
+            return Err(NEVER_ASKED.into());
+        }
+        if fx.exists(&ka) || fx.exists(&kb) {
+            return Err(format!(
+                "part of the set was stored (answered {}): under a {}, under b {}",
+                out.code(),
+                fx.exists(&ka),
+                fx.exists(&kb)
+            ));
+        }
+        lost(&out, &fx.root)
+    });
+}
+
 #[test]
 fn control_an_atomic_set_that_also_writes_its_anchor_commits() {
     each_node(ATOMIC, |fx| {
@@ -1045,7 +1100,8 @@ fn isolated_pair() -> Pair {
     let worker_fs = open();
     let parent_locks = Arc::new(FileLockCoordinator::open_server(dir.path(), parent_fs.clone()).expect("parent locks"));
     let worker_locks = Arc::new(FileLockCoordinator::open_worker(dir.path(), worker_fs.clone()).expect("worker locks"));
-    let (chan, root) = (Chan::new(), tag());
+    // Both share the stripe seed, so one choice holds for both.
+    let (chan, root) = (Chan::new(), distinct_root(parent_locks.as_ref(), &tag()));
     let parent = Fx::on(parent_fs.clone(), parent_locks, CFG, root.clone(), chan.clone(), true);
     let worker = Fx::on(worker_fs, worker_locks, CFG, root, chan, false);
     Pair { parent, worker, parent_fs, _dir: dir }
