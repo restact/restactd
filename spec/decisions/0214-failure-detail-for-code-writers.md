@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [146, 147, 150, 161]
+amends: [100, 146, 147, 150, 161]
 summary: >-
   A failed verb's runtime message and source position leave detail for every caller. They go out as
   restact_failure, only to a caller who may replace the code of the verb that failed. script-error and trap are
@@ -9,8 +9,9 @@ summary: >-
 # ADR-0214 — A failed verb's runtime text goes only to a caller who may replace its code (restactd#2235)
 
 **Status.** Accepted 2026-12-22. Chris Byrd ruled on 2026-12-22 that `restact_failure` is withheld for an
-owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the four decisions
-below. · **Amends:** ADR-0146 (D3: a script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
+owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the decisions
+below. · **Amends:** ADR-0100 (D3: the stderr filter drops `rmcp`'s `trace` lines; accepted by Christopher Byrd,
+2026-12-22), ADR-0146 (D3: a script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
 `script-error` are attested by how the frame ended), ADR-0150 (D3: `script-error` is a server code, not the
 verb's own), ADR-0161 (D6: the trap message that names the missing declaration is in `restact_failure.message`) ·
 **Feature token:** none; this brings an existing surface to a MUST of the core · **Driven by:** restactd#2235,
