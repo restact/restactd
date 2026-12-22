@@ -128,8 +128,8 @@ problem; anything else as the usual `HTTP <status>` problem line. The client cor
 as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
 decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
 TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
-discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads every
-non-success body to at most 128 KiB and a discovery document to at most 8 MiB, stopping at the cap
+discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads a
+non-success body to at most 64 KiB (128 KiB for a verb call or an object read, whose problem may carry `restact_failure`) and a discovery document to at most 8 MiB, stopping at the cap
 without reading the rest of the stream; a 2xx answer stops at the caller's cap: `RESTACT_MCP_MAX_BLOB_BYTES` on the inline
 paths (`get_object`, `resources/read`, `call_function`, `call_action`, a discovered verb's tool), 25 MiB
 elsewhere, and code and blob fetches at their own limit. A request deadline overrun is a
@@ -1942,8 +1942,8 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 - **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
   that is not an object is a tool error. It keeps the envelope's `status` and `Location` (the verb
   answered, and may have written) and leaves out `body`, so the result still validates.
-- **Error bodies.** The host's error body is read up to 128 KiB; a longer one is cut and the result says
-  so (`(truncated at 128 KiB)`, `_meta["restact/http-response"].truncated`).
+- **Error bodies.** The verb's error body is read up to 64 KiB; a longer one is cut and the result says
+  so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
 - **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
   `POST /act/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy

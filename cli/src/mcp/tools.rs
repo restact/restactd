@@ -1796,8 +1796,9 @@ pub(crate) fn http_verb_result(
                     status,
                     location: None,
                     content_type: problem.content_type.as_deref(),
-                    body: &problem.body,
-                    truncated: problem.body_truncated,
+                    // Untrusted text handed to a model, so it keeps the smaller cap.
+                    body: &problem.body[..problem.body.len().min(restact::host::PROBLEM_BODY_CAP)],
+                    truncated: problem.body_truncated || problem.body.len() > restact::host::PROBLEM_BODY_CAP,
                 };
                 return http_envelope_result(verb, route, base_url, &uri, &answer, true);
             }

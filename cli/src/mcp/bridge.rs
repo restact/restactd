@@ -8925,11 +8925,12 @@ mod http_verb_result_tests {
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true));
         assert!(
-            texts(&r).iter().any(|t| t.contains("truncated at 128 KiB")),
+            texts(&r).iter().any(|t| t.contains("truncated at 64 KiB")),
             "{:?}",
             texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>()
         );
         assert_eq!(meta(&r)["truncated"], true);
+        assert_eq!(sc(&r)["body"].as_str().map(str::len), Some(restact::host::PROBLEM_BODY_CAP));
         let small = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"short")).await;
         assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
     }
