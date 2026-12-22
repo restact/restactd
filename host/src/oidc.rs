@@ -344,7 +344,7 @@ impl HttpJwksProvider {
         // redirect; a 3xx is refused outright by the explicit status check
         // in `fetch()` below (fail-closed), never silently followed or
         // accidentally accepted as success.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = crate::ureq_tls::agent_config()
             .max_redirects(0)
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
@@ -934,6 +934,7 @@ pub(crate) const TEST_NOW: u64 = 1_500_000_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_support::TlsListener;
 
     // Re-export the shared fixtures under the names these tests use.
     const JWKS: &str = TEST_JWKS;
@@ -1452,6 +1453,19 @@ mod tests {
             let result = p.fetch();
             assert!(result.is_err(), "a non-200 status (302 with valid JWKS body) must be refused: {result:?}");
         }
+    }
+
+    // ureq gets no default provider from its features, so an agent without one panics on `https`.
+    #[test]
+    fn an_https_jwks_fetch_reports_a_certificate_error() {
+        let origin = TlsListener::start("localhost");
+        let p = HttpJwksProvider::new(format!("https://localhost:{}/jwks", origin.port), DEFAULT_JWKS_TTL_SECS);
+        let e = p.fetch().expect_err("a self-signed certificate must be refused");
+        assert!(e.0.contains("certificate"), "not a certificate error: {e:?}");
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
     // ---- restact#202: the parsed DecodingKey is cached per JWKS key ------------

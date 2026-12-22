@@ -97,7 +97,7 @@ impl OpenBaoSecretsBackend {
         // fail-closed, never a silently-followed second hop that leaks the
         // token, and never a redirect response merely accepted because
         // nothing checked its status.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = crate::ureq_tls::agent_config()
             .max_redirects(0)
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
@@ -549,6 +549,7 @@ fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_support::TlsListener;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -600,6 +601,25 @@ mod tests {
             .call()
             .expect("the test agent must reach the local mock directly, not via a dead proxy");
         assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // ureq gets no default provider from its features, so an agent without one panics on `https`.
+    #[test]
+    fn an_https_ping_reports_a_certificate_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let origin = TlsListener::start("localhost");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "test-token").expect("write token");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod token");
+        let url = format!("https://localhost:{}/secret", origin.port);
+        let backend = OpenBaoSecretsBackend::open(&url, token.to_str().expect("utf-8 path")).expect("open");
+        let e = backend.ping().expect_err("a self-signed certificate must be refused");
+        assert!(e.to_string().contains("certificate"), "not a certificate error: {e}");
+        let saw = origin.server_saw();
+        assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello reached the listener: {saw:?}");
+        assert!(!saw.completed, "the handshake must not complete");
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none(), "a process-wide provider was installed");
     }
 
     // --- pure parsing: URL + RFC3339 -----------------------------------------
