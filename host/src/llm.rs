@@ -513,7 +513,8 @@ fn dispatch(
             )
         })?;
     // D1 rules 1 + 3 (reused verbatim by D2).
-    let policy = egress::connector_policy(ctx.object_own_policy_raw(&req.connector), &req.connector)?;
+    let own_policy = ctx.object_own_policy_raw(&req.connector).map_err(|_| egress::connector_unreadable())?;
+    let policy = egress::connector_policy(own_policy, &req.connector)?;
     if policy.read.is_empty() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
@@ -673,8 +674,7 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            // A secret read fault refuses the splice (fail closed), reported as the same denial as absent.
-            |path, princ| ctx.read_object_checked(path, princ).ok().flatten(),
+            |path, princ| ctx.read_object_checked(path, princ),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -1721,7 +1721,7 @@ mod tests {
         /// "no connector readable" denial that an absent record gets.
         fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
             use crate::tests::fault_store_tests::FaultStore;
-            let mut unavailable = 0;
+            // Reads 1 to 3 are the record, its own policy and its owner.
             for n in 1..=3 {
                 let listener = Listener::start(ok_reply(r#"{}"#));
                 let store = FaultStore::new(Arc::new(MemStore::new()));
@@ -1729,20 +1729,30 @@ mod tests {
                 store.fail_get_attrs_nth(CONN, n);
                 let err =
                     complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
-                if store.injected() >= 1 {
-                    // The own-policy lookup has no error channel and fails closed as ungoverned.
-                    if err.code == "unavailable" {
-                        assert_eq!(err.status(), 503u16, "read {n}: {}", err.detail);
-                        unavailable += 1;
-                    } else {
-                        assert_eq!(err.code, "egress-connector-ungoverned", "read {n}: {}", err.detail);
-                    }
-                }
+                assert!(store.injected() >= 1, "read {n}: the fault never fired");
+                assert_eq!((err.code, err.status()), ("unavailable", 503u16), "read {n}: {}", err.detail);
+                assert!(listener.requests().is_empty(), "read {n}: nothing was sent");
             }
-            assert!(
-                unavailable >= 2,
-                "the record read and the owner read must both answer unavailable, got {unavailable}"
-            );
+        }
+        /// A store fault on the secret reference is `unavailable`, not the denial an absent one gets,
+        /// and the reservation is released.
+        fn a_store_fault_reading_a_secret_reference_is_503_unavailable_and_releases_the_reservation() {
+            use crate::tests::fault_store_tests::FaultStore;
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let connector = llm_connector(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "500")]);
+            let exec = executor_on(store.clone(), connector, &[]);
+            store.fail_get_attrs_nth(SECRET, 1);
+            let err =
+                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
+            assert!(store.injected() >= 1, "the fault fired");
+            assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
+            assert!(!err.detail.contains("injected"), "no store error text: {}", err.detail);
+            assert!(listener.requests().is_empty(), "nothing was sent");
+            let totals = budget_totals(&exec);
+            assert_eq!(totals.get("reservedUsdMicros").and_then(Value::as_str).unwrap_or("0"), "0");
+            assert_eq!(totals.get("calls").and_then(Value::as_str).unwrap_or("0"), "0");
+            assert_eq!(budget_row(&exec, 1).str_of("released"), Some("true"));
         }
         fn a_granted_action_completes_and_the_stub_saw_the_spliced_credential() {
             let listener = Listener::start(ok_reply(
@@ -1776,6 +1786,7 @@ mod tests {
             a_served_listener_keeps_its_port_bound_until_drop,
             a_store_fault_reading_the_connector_owner_is_503_unavailable,
             a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied,
+            a_store_fault_reading_a_secret_reference_is_503_unavailable_and_releases_the_reservation,
             a_granted_action_completes_and_the_stub_saw_the_spliced_credential,
         );
     }

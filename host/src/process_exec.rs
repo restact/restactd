@@ -2066,8 +2066,16 @@ impl Executor for ProcessExecutor {
     }
     // The object data plane is parent-side state (the registry + store live in
     // the parent), so it delegates to `inner` rather than a worker.
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(object_path, principal)
+    }
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.inner.object_get_checked(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process
@@ -2157,7 +2165,7 @@ impl Executor for ProcessExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         self.inner.quota_debit_egress(tenant, bytes, wall_ms)
     }
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like
         // `object_directly_readable` below.

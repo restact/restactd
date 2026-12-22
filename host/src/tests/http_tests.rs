@@ -28108,7 +28108,8 @@ async fn issue_815_cases() {
             let r =
                 re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
             assert!(r.is_ok(), "[{v}] {r:?}");
-            assert_eq!(re.object_get("t815/route", &anon).unwrap()["n"], v, "[{v}] reads back typed");
+            let back = re.object_get("t815/route", &anon).expect("readable").expect("stored");
+            assert_eq!(back["n"], v, "[{v}] reads back typed");
         }
         let r = re.object_put(
             "t815/route2",
@@ -28119,7 +28120,7 @@ async fn issue_815_cases() {
             Err(e) => assert_eq!(e.code, "invalid-input"),
             other => panic!("expected invalid-input, got {other:?}"),
         }
-        assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
+        assert!(re.object_get("t815/route2", &anon).expect("readable").is_none(), "nothing stored");
     }
     /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
     /// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
@@ -30315,6 +30316,29 @@ mod issue_999_native_blob_read {
             assert_eq!(route_read(&exec, "alice", "media/nope"), "none");
             assert_eq!(route_read(&exec, "bob", "media/secret"), "none");
         }
+        fn route_executor_object_get_reports_faults() {
+            let (exec, fs, _) = seeded();
+            let re = crate::RouteExecutor::new(
+                &mk_state(exec.clone(), None, Default::default()),
+                crate::auth::Principal::anonymous(),
+            );
+            let read = |who: &str, path: &str| match re.object_get(path, &subj(who)) {
+                Ok(Some(_)) => "some".to_string(),
+                Ok(None) => "none".to_string(),
+                Err(e) => e.code,
+            };
+            assert_eq!(read("alice", "media/logo"), "some", "control");
+            fs.fail_get_attrs("media/logo");
+            assert_eq!(read("alice", "media/logo"), "unavailable", "get_attrs error");
+            assert!(fs.injected() >= 1, "the fault fired");
+            fs.heal();
+            assert_eq!(read("alice", "media/nope"), "none", "absent");
+            assert_eq!(read("bob", "media/secret"), "none", "unreadable");
+            // While the registry may not describe the store, the read is refused as the blob read is.
+            fs.fail_deployments();
+            exec.reindex_after_failed_wipe(0);
+            assert_eq!(read("alice", "media/logo"), "unavailable", "registry unknown");
+        }
         fn native_ctx_get_bytes_reports_faults() {
             // The native verb reads "media/probe-target"; point it at each case by re-seeding that path.
             let (exec, fs, sha) = seeded();
@@ -30341,6 +30365,7 @@ mod issue_999_native_blob_read {
         }
         crate::tests::test_support::run_cases!(
             route_executor_object_get_blob_reports_faults,
+            route_executor_object_get_reports_faults,
             native_ctx_get_bytes_reports_faults,
         );
     }
@@ -30902,7 +30927,7 @@ mod route_executor_quota {
         assert!(re.object_put("q/j1", &subj("alice"), props()).is_ok());
         assert!(re.object_put("q/j2", &subj("alice"), props()).is_ok());
         assert_quota(re.object_put("q/j3", &subj("alice"), props()), "the third metered write");
-        assert!(re.object_get("q/j3", &subj("alice")).is_none(), "the refused write stores nothing");
+        assert!(re.object_get("q/j3", &subj("alice")).expect("readable").is_none(), "the refused write stores nothing");
         assert!(re.object_put("q/j4", &subj("bob"), props()).is_ok(), "the charge is per passed principal");
     }
 
