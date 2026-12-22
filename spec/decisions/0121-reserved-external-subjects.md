@@ -138,7 +138,8 @@ works for a prefix without `:`, or under `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`.
 is reserved grants nothing.
 
 Every caller of `authenticate_request_inner` gets the refusal: each `/v1` route; the remote `/mcp`
-facet, as a tool result with `isError: true` and `restact_code` `unauthorized`; and the exchange's
+facet, as an HTTP `401` with `WWW-Authenticate` and `restact_code` `unauthorized`
+([ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md)); and the exchange's
 `actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
 exchange failure limit like any bad proof.
 
@@ -307,7 +308,7 @@ with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` 
 | `rxs_hs256_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` served |
 | `rxs_hs256_served_beside_oidc` | OIDC on, prefix `agent:` | HS256 `agent:ws:slug` on the OIDC header served (benign fall-through; an embedder's direct-OIDC posture) |
 | `rxs_sub_token_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` creates an object, then a (read-only) sub-token it mints `GET`s it: `200` |
-| `rxs_mcp_facet_reserved_prefix` | prefix `agent:`, OIDC on | `POST /mcp` `tools/call list_verbs`: OIDC `agent:ws:slug` gives `isError: true`, `restact_code` `unauthorized`; HS256 `agent:ws:slug` succeeds |
+| `rxs_mcp_facet_reserved_prefix` | prefix `agent:`, OIDC on | `POST /mcp` `tools/call list_verbs`: OIDC `agent:ws:slug` is an HTTP `401` with `WWW-Authenticate`, `restact_code` `unauthorized` (ADR-0212); HS256 `agent:ws:slug` succeeds |
 | `rxs_exchange_actor_token_reserved_prefix` | grant whose actor is `agent:ws:slug`, set up as in `d8cs_exchange_actor_token_with_client_subject_is_refused` | OIDC actor_token: `401`, body equal to `invalid_grant`'s; HS256 actor_token: `200` with a token |
 | `rxs_colon_allow_admits_workload_subject` | none, then allow `colon` | OIDC `repo:o/r:ref:refs/heads/main` refused, then served |
 | `rxs_colon_allow_keeps_reserved_prefixes` | prefix `agent:`, allow `colon` | OIDC `agent:ws:slug` refused; OIDC `repo:o/r:x` served |
