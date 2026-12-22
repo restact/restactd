@@ -204,8 +204,21 @@ fn nodes(tag: &str) -> Vec<Node> {
 }
 
 /// Every path below a root that a case here locks.
-const LOCKED: [&str; 12] =
-    ["a", "a/kid", "a/n", "a/n/kid", "a/mid", "a/mid/kid", "a/own", "b", "b/kid", "drv", "keep", "plain/kid"];
+const LOCKED: [&str; 13] = [
+    "a",
+    "a/kid",
+    "a/n",
+    "a/n/kid",
+    "a/mid",
+    "a/mid/kid",
+    "a/other",
+    "a/own",
+    "b",
+    "b/kid",
+    "drv",
+    "keep",
+    "plain/kid",
+];
 
 /// `base`, suffixed until no two of [`LOCKED`] share a stripe: a parked side would otherwise block a
 /// write on a key it never asked for, and the case would hang.
@@ -965,6 +978,38 @@ fn an_atomic_set_gaining_an_anchor_it_does_not_hold_between_the_passes_is_a_conf
                 out.code(),
                 fx.exists(&ka),
                 fx.exists(&kb)
+            ));
+        }
+        lost(&out, &fx.root)
+    });
+}
+
+/// The pass holds `a` for the other object, but the one that fell to it was admitted below `a/mid`.
+#[test]
+fn an_atomic_set_losing_a_nearer_anchor_to_a_held_one_between_the_passes_is_a_conflict() {
+    each_node(ATOMIC, |fx| {
+        let (a, mid) = (fx.p("a"), fx.p("a/mid"));
+        fx.anchor(&a);
+        fx.anchor(&mid);
+        let (kid, other) = (fx.p("a/mid/kid"), fx.p("a/other"));
+        let ops = format!("setat {kid} k v\nsetat {other} k v");
+        let (drv, gone) = (fx.p("drv"), mid.clone());
+        let (out, ran) = write_with_between(
+            fx,
+            &kid,
+            &mid,
+            move |fx| assert_eq!(fx.delete(&gone), Out::Stored, "hook delete"),
+            |fx| fx.invoke(&drv, &ops),
+        );
+        if !ran {
+            return Err(NEVER_ASKED.into());
+        }
+        if fx.exists(&kid) || fx.exists(&other) {
+            return Err(format!(
+                "part of the set was stored (answered {}): under a/mid {}, under a {}",
+                out.code(),
+                fx.exists(&kid),
+                fx.exists(&other)
             ));
         }
         lost(&out, &fx.root)
