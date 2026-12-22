@@ -698,7 +698,7 @@ fn a_swap_on_the_pending_bound_object_takes_the_last_slot_once() {
     let mut f = Fails::default();
     for (leg, level) in matrix(&[COND]) {
         for earlier in [true, false] {
-            for path in [None, Some("t/o")] {
+            for path in [None, Some("t/o"), Some("/t/o")] {
                 let at = format!("{leg:?}/earlier_set={earlier}/path={path:?}");
                 let r = Rig::capped(leg, level, Some(1), None);
                 r.put("t/o:run", &[]);
@@ -750,6 +750,69 @@ fn a_failed_compare_beside_a_pending_creation_is_a_precondition_failure() {
         f.eq(&at, "objects held", r.objects(), 1);
     }
     f.done();
+}
+
+/// A write of `path` through `op`: `set-at`, `set-at-if` (create-if-absent) or `set-bytes-at`.
+fn create_at(op: &str, path: &str) -> Value {
+    match op {
+        "set-at" => set_at(path, "s"),
+        "set-at-if" => swap_absent(Some(path), "value"),
+        _ => json!({"op": op, "path": path, "content_type": "application/octet-stream", "data": "s"}),
+    }
+}
+
+/// An object the caller may not read answers a creating write as an empty path does, the object cap and the
+/// bound object's pending creation included (ADR-0129 D4). With a slot free it stays `not-found`.
+fn a_hidden_object_answers_as_an_empty_path(op: &str) {
+    let mut f = Fails::default();
+    for (leg, level) in matrix(&[COND]) {
+        // (cap, whether the bound object is pending, whether no slot is free for a second object)
+        for (cap, pending, full) in [(1, true, true), (1, false, false), (2, true, false)] {
+            let at = format!("{leg:?}/{op}/cap={cap}/pending={pending}");
+            let answer = |path: &str| {
+                let r = Rig::capped(leg, level, Some(cap), None);
+                r.put("t/o:run", &[]);
+                let private = r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#;
+                r.seed_as("t/hidden", "bob", json!({"k": "v", "$policy": private}));
+                let mut ops = if pending { vec![set("w")] } else { Vec::new() };
+                ops.extend([create_at(op, path), mark()]);
+                let out = r.run("t/o:run", &ops).map_err(|e| format!("{e:?}"));
+                let kept = (r.stored("t/hidden", "k"), r.stored("t/hidden", "value"), r.stored("t/hidden", "$blob"));
+                let bound = r.stored("t/o", "value");
+                (out.map(|s| s.replace(path, "PATH")), kept, bound)
+            };
+            let (hidden, kept, bound) = answer("t/hidden");
+            f.eq(&at, "the hidden object is untouched", kept, (json!("v"), Value::Null, Value::Null));
+            f.eq(&at, "stored bound", bound, if pending { json!("w") } else { Value::Null });
+            let code = if full { "quota" } else { "not-found" };
+            if !matches!(&hidden, Ok(s) if s.starts_with(&format!("ERR:{code}:"))) {
+                f.0.push(format!("{at}: hidden object: want {code}, got {hidden:?}"));
+            }
+            if full {
+                let (empty, _, _) = answer("t/empty");
+                if !matches!(&empty, Ok(s) if s.starts_with("ERR:quota:")) {
+                    f.0.push(format!("{at}: empty path: want quota, got {empty:?}"));
+                }
+                f.eq(&at, "hidden answers as the empty path", hidden, empty);
+            }
+        }
+    }
+    f.done();
+}
+
+#[test]
+fn a_set_at_of_a_hidden_object_counts_the_pending_creation_as_an_empty_path_does() {
+    a_hidden_object_answers_as_an_empty_path("set-at");
+}
+
+#[test]
+fn a_swap_of_a_hidden_object_counts_the_pending_creation_as_an_empty_path_does() {
+    a_hidden_object_answers_as_an_empty_path("set-at-if");
+}
+
+#[test]
+fn a_binary_write_of_a_hidden_object_counts_the_pending_creation_as_an_empty_path_does() {
+    a_hidden_object_answers_as_an_empty_path("set-bytes-at");
 }
 
 /// An object the swap created inherits like any stored one once the member is removed.
