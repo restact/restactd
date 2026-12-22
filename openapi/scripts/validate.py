@@ -154,7 +154,10 @@ def _webhook_without_secrets(doc: dict) -> None:
 
 
 def _webhook_without_http_handler(doc: dict) -> None:
-    doc["info"]["x-restact"]["features"].remove("verb-http-handler")
+    features = doc["info"]["x-restact"]["features"]
+    features.remove("verb-http-handler")
+    # verb-http-query needs the handler too, so it goes: only the webhook rule may refuse the document.
+    features.remove("verb-http-query")
 
 
 def _query_underscore(doc: dict) -> None:
