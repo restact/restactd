@@ -10954,7 +10954,7 @@ mod tests {
 
     #[test]
     fn issue_1020_secret_mount_cases() {
-        fn issue_1020_secret_mount_put_event_precedes_a_racing_delete() {
+        fn issue_1020_secret_seal_event_precedes_a_racing_delete() {
             let (exec, _backend) = exec_secrets();
             let (exec, probe) = order_probe(exec, |e| {
                 let _ = e.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false);
@@ -10995,7 +10995,7 @@ mod tests {
             );
         }
         crate::tests::test_support::run_cases!(
-            issue_1020_secret_mount_put_event_precedes_a_racing_delete,
+            issue_1020_secret_seal_event_precedes_a_racing_delete,
             object_delete_is_refused_and_nothing_is_deleted_when_the_boundary_cannot_be_published,
             issue_1020_durable_bus_delete_is_refused_when_the_boundary_cannot_be_persisted,
         );
@@ -11241,7 +11241,7 @@ mod tests {
         /// R1/D1: after a mediated PUT, the stored attrs carry metadata only — no
         /// `value` key, and the sentinel value never appears anywhere in the
         /// object's stored representation (byte-grep, not just key-absence).
-        fn secret_mount_put_never_persists_the_value() {
+        fn secret_seal_never_persists_the_value() {
             let (exec, _backend) = exec_secrets();
             seal_core(&exec, &alice(), MOUNT_PATH, SENTINEL).expect("create");
             let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -11258,7 +11258,7 @@ mod tests {
         /// `$update_time`, and the born-owner-only UNMARKED `$policy` — and
         /// `$owner` becomes the creator (first-writer-owns, "for free" from the
         /// shared write core).
-        fn secret_mount_put_create_stamps_version_timestamps_and_birth_policy() {
+        fn secret_seal_create_stamps_version_timestamps_and_birth_policy() {
             let (exec, _backend) = exec_secrets();
             let created = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert!(created, "first put is a creation");
@@ -11277,18 +11277,18 @@ mod tests {
         }
         crate::tests::test_support::run_cases!(
             a_verb_tier_create_under_the_connector_prefix_is_refused,
-            secret_mount_put_never_persists_the_value,
-            secret_mount_put_create_stamps_version_timestamps_and_birth_policy,
+            secret_seal_never_persists_the_value,
+            secret_seal_create_stamps_version_timestamps_and_birth_policy,
         );
     }
 
     #[test]
-    fn secret_mount_put_cases() {
+    fn secret_seal_cases() {
         /// R1/D5: a second put ROTATES — version bumps, `$create_time` is
         /// unchanged (birth-only), `$update_time` advances, and `$policy` is
         /// UNTOUCHED (R2/D6.3: post-birth, `$`-members stay off the mediated PUT
         /// path — the mediation never re-stamps on rotation).
-        fn secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone() {
+        fn secret_seal_rotate_bumps_version_leaves_create_time_and_policy_alone() {
             let (exec, _backend) = exec_secrets();
             seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let before = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -11301,7 +11301,7 @@ mod tests {
         }
         /// R3: authorization is the reference's own effective `$policy` — a
         /// stranger may not rotate (write-gated) or read (owner-only from birth).
-        fn secret_mount_put_is_owner_gated_after_birth() {
+        fn secret_seal_is_owner_gated_after_birth() {
             let (exec, _backend) = exec_secrets();
             seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             let err = seal_core(&exec, &bob(), MOUNT_PATH, b"v2").unwrap_err();
@@ -11312,16 +11312,16 @@ mod tests {
             assert!(exec.object_get(MOUNT_PATH, &alice()).is_some());
         }
         crate::tests::test_support::run_cases!(
-            secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone,
-            secret_mount_put_is_owner_gated_after_birth,
+            secret_seal_rotate_bumps_version_leaves_create_time_and_policy_alone,
+            secret_seal_is_owner_gated_after_birth,
         );
     }
 
     #[test]
-    fn secret_mount_put_refused_write_cases() {
+    fn secret_seal_refused_write_cases() {
         /// R5: a refused write (unauthorized rotation attempt) never touches the
         /// backend at all — authorization is checked BEFORE any backend I/O.
-        fn secret_mount_put_refused_write_never_calls_the_backend() {
+        fn secret_seal_refused_write_never_calls_the_backend() {
             let (exec, backend) = exec_secrets();
             seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
             assert_eq!(backend.put_calls(), 1);
@@ -11331,7 +11331,7 @@ mod tests {
         /// R5: the backend unreachable at runtime → `Unavailable` (mapped to `503`
         /// at the HTTP layer), never a fallback to storing the value — and the
         /// object is left exactly as it was (no partial write).
-        fn secret_mount_put_backend_failure_is_unavailable_and_leaves_no_partial_write() {
+        fn secret_seal_backend_failure_is_unavailable_and_leaves_no_partial_write() {
             let (exec, backend) = exec_secrets();
             backend.set_fail(true);
             let err = seal_core(&exec, &alice(), MOUNT_PATH, b"v1").unwrap_err();
@@ -11342,7 +11342,7 @@ mod tests {
         /// mediated creation's OWN `$policy` (injected before `check_creation_gate`
         /// runs) satisfies branch 2, admitted for ANY principal (no anchor to
         /// restrict to).
-        fn secret_mount_put_self_anchors_under_the_governed_creation_gate() {
+        fn secret_seal_self_anchors_under_the_governed_creation_gate() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
             exec.set_policy_inheritance(true);
@@ -11353,19 +11353,19 @@ mod tests {
             assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("bob"));
         }
         crate::tests::test_support::run_cases!(
-            secret_mount_put_refused_write_never_calls_the_backend,
-            secret_mount_put_backend_failure_is_unavailable_and_leaves_no_partial_write,
-            secret_mount_put_self_anchors_under_the_governed_creation_gate,
+            secret_seal_refused_write_never_calls_the_backend,
+            secret_seal_backend_failure_is_unavailable_and_leaves_no_partial_write,
+            secret_seal_self_anchors_under_the_governed_creation_gate,
         );
     }
 
     #[test]
-    fn secret_mount_put_under_a_marked_cases() {
+    fn secret_seal_under_a_marked_cases() {
         /// D6.2: under a MARKED anchor governing the mount, creating a secret is a
         /// MANAGE act reserved to the ANCHOR's owner — an editor merely admitted to
         /// the anchor's `write` list is refused, even though `check_creation_gate`
         /// alone would have admitted them.
-        fn secret_mount_put_under_a_marked_anchor_is_owner_only_even_for_a_write_admitted_editor() {
+        fn secret_seal_under_a_marked_anchor_is_owner_only_even_for_a_write_admitted_editor() {
             let (mut exec, _backend) = exec_secrets();
             exec.set_policy_inheritance(true);
             // alice owns the workspace anchor; bob is admitted to WRITE (editor) but
@@ -11391,7 +11391,7 @@ mod tests {
         /// the first mediated `value` write, so the editor's inherited access ends
         /// there. Seeded straight into the store (that state cannot be produced
         /// through the write path).
-        fn secret_mount_put_value_onto_a_policyless_preexisting_slot_stamps_birth_policy() {
+        fn secret_seal_value_onto_a_policyless_preexisting_slot_stamps_birth_policy() {
             let (mut exec, _backend) = exec_secrets();
             exec.set_policy_inheritance(true);
             seed(
@@ -11426,7 +11426,7 @@ mod tests {
         /// refused (no stamp, backend untouched), so a planter can never lock the
         /// real owner out of a legacy slot; and the owner's stamping write keeps
         /// `op=rotate` but carries `restamped=true` in its audit line.
-        fn secret_mount_put_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
+        fn secret_seal_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
             let lines = capture_audit_lines(|| {
                 let (exec, backend) = exec_secrets();
                 seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
@@ -11445,9 +11445,9 @@ mod tests {
             assert!(ok[0].contains("op=rotate") && ok[0].contains("restamped=true"), "{}", ok[0]);
         }
         crate::tests::test_support::run_cases!(
-            secret_mount_put_under_a_marked_anchor_is_owner_only_even_for_a_write_admitted_editor,
-            secret_mount_put_value_onto_a_policyless_preexisting_slot_stamps_birth_policy,
-            secret_mount_put_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner,
+            secret_seal_under_a_marked_anchor_is_owner_only_even_for_a_write_admitted_editor,
+            secret_seal_value_onto_a_policyless_preexisting_slot_stamps_birth_policy,
+            secret_seal_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner,
         );
     }
 
@@ -11470,10 +11470,10 @@ mod tests {
     }
 
     #[test]
-    fn secret_mount_put_value_cases() {
+    fn secret_seal_value_cases() {
         /// Rule 2 must not clobber an explicit policy a pre-existing slot already
         /// carries (the grant flow): only a POLICY-LESS slot is stamped.
-        fn secret_mount_put_value_keeps_a_preexisting_explicit_policy() {
+        fn secret_seal_value_keeps_a_preexisting_explicit_policy() {
             let (exec, _backend) = exec_secrets();
             let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
             seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
@@ -11484,7 +11484,7 @@ mod tests {
         /// Rule 3: the audit line stays honest about birth vs rotate. A value write
         /// onto an existing slot is `op=rotate`; only the creating write is
         /// `op=create`.
-        fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
+        fn secret_seal_audit_op_is_create_for_birth_and_rotate_after() {
             let lines = capture_audit_lines(|| {
                 let (exec, _backend) = exec_secrets();
                 seal_core(&exec, &alice(), MOUNT_PATH, b"v1").expect("create");
@@ -11507,8 +11507,8 @@ mod tests {
                 .expect("a non-reserved name on a mount path is an ordinary write");
         }
         crate::tests::test_support::run_cases!(
-            secret_mount_put_value_keeps_a_preexisting_explicit_policy,
-            secret_mount_put_audit_op_is_create_for_birth_and_rotate_after,
+            secret_seal_value_keeps_a_preexisting_explicit_policy,
+            secret_seal_audit_op_is_create_for_birth_and_rotate_after,
             verb_tier_set_at_refuses_value_and_version_on_a_mount_path,
         );
     }
@@ -14088,7 +14088,7 @@ mod tests {
             assert!(matches!(r, Err(InvokeError::Forbidden(_))), "[blob_pending] {r:?}");
         }
         /// A secrets-mount PUT on an object with an unresolvable own policy is unavailable.
-        fn secret_mount_put_on_an_unresolvable_policy_is_unavailable() {
+        fn secret_seal_on_an_unresolvable_policy_is_unavailable() {
             let (exec, _backend) = exec_secrets();
             for bad_owner in [true, false] {
                 seed_unresolvable(&exec, MOUNT_PATH, bad_owner);
@@ -14099,7 +14099,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             m295_m3c_set_at_if_declared_public_write_does_not_widen_object_policy,
             unresolvable_policy_write_and_stateless_refusal_matrix,
-            secret_mount_put_on_an_unresolvable_policy_is_unavailable,
+            secret_seal_on_an_unresolvable_policy_is_unavailable,
         );
     }
 

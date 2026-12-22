@@ -1466,8 +1466,8 @@ fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503
 /// without a second identity: `create` (ok), `rotate` (ok), `delete` of a
 /// path that was never created (`not-found`), and `delete` of an existing
 /// one (ok). `object_path`/`principal` are the HTTP CALLER's own values
-/// (never guest-authored -- `secret_mount_put`/`secret_mount_delete` are
-/// reachable only from `data_plane.rs`'s HTTP handlers, confirmed above),
+/// (never guest-authored -- `secret_seal`/`secret_mount_delete` are
+/// reachable only from the HTTP edge, `server/seal.rs` and `data_plane.rs`),
 /// but `path={object_path}` is still the concrete object path the caller
 /// asked to mount -- per the orchestrator's ruling
 /// this rides `TARGET_GUEST_AUDIT_SECRETS` (`restact.guest.audit.secrets`),

@@ -10,7 +10,7 @@
 //!   `401` on EVERY authentication path, unconditionally (not only while delegation is
 //!   live, unlike `client:`), because an absent `$owner` resolves to "anonymous" and
 //!   `Subject::Owner` would otherwise match it. Near-misses stay ordinary subjects.
-//! * #275 -- `secret_mount_put` must not record an owner on an existing ownerless
+//! * #275 -- `secret_seal` must not record an owner on an existing ownerless
 //!   (legacy) mount slot (ADR-0111 D1: "No write records an owner on an existing
 //!   ownerless object").
 //!
@@ -741,7 +741,7 @@ async fn sp276_the_client_prefix_reservation_is_unchanged() {
 }
 
 // =========================================================================
-// #275 -- secret_mount_put does not claim a legacy ownerless mount slot
+// #275 -- secret_seal does not claim a legacy ownerless mount slot
 // =========================================================================
 
 const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
