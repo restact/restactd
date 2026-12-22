@@ -87,18 +87,16 @@ facet: `delete: true` can still meet it.
   un-marks the anchor first.
 - An anchor with more than 10,000 stored descendants, none governed, cannot be deleted while marked. Its owner
   un-marks it and deletes it.
-- **Not closed: a creation that races the delete** (restactd#2262, https://github.com/restact/restactd/issues/2262). The walk runs under the anchor's write lock. A creating write
-  below the anchor takes the new object's lock, not the anchor's, so one that is admitted between the walk and the
-  removal lands under a deleted anchor and resolves to the default. The window is one request wide and needs a
-  principal the anchor's `write` policy admits. The draft asks for one step as a SHOULD.
+- A creation below the anchor and the delete of the anchor run one after the other, and the walk sees every object
+  stored before it (ADR-0209).
 - The descendant walk costs one paged prefix read per 500 rows on the delete of a marked anchor only.
 
 ## Compatibility
 
 The change tightens existing behavior without a token (restact/restact CONTRIBUTING, "A wire change"). In this
 repository the only deletes of an anchor that still governed a stored descendant were the ADR-0158 D4 tests
-(`host/src/tests/replay_floor_tests.rs`, `scripts/replay-floor-test.sh`). The Rust tests model the creation race
-with a `FaultStore` hook that makes the descendant query empty for the one delete. The shell suite publishes below
+(`host/src/tests/replay_floor_tests.rs`, `scripts/replay-floor-test.sh`). The Rust tests give the delete an empty
+descendant query, through a `FaultStore` hook, to exercise the tombstone alone. The shell suite publishes below
 the anchor on a path that holds no stored object, deletes the anchor, then stores the object. No example, script,
 CLI command, bridge tool or conformance check deleted one, and none deleted an anchor as a non-owner on its `delete`
 list.

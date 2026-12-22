@@ -325,6 +325,12 @@ For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`)
 
 A `DELETE` of an object whose `$policy` carries `inherit: true` answers `409` with this code while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects below it. Deleting the anchor would leave those objects on the default policy, which anyone may read. The refusal is not retryable and names no object; the operator log names the first one (`governing-anchor: refused delete of …`). The anchor's owner picks one: delete the objects below it first; give each a `$policy` of its own; or rewrite the anchor's `$policy` without `inherit` and then delete it, which does move those objects to the default policy.
 
+### A `409 conflict` below a governing anchor
+
+With `RESTACT_POLICY_INHERITANCE` on, a write that creates an object with no `$policy` of its own below a governing anchor, removes an object's `$policy` there, or un-marks a nested anchor, waits its turn against a `DELETE` of that anchor. If the anchor was deleted, un-marked or replaced by a nearer one during the write, the answer is `409` `conflict` with the detail "the policy that governs this object changed while the write was in progress", and nothing is stored by the refused write. A verb gets the code from a `set-at` it can handle; a refusal at commit fails the invocation, and foreign writes that already landed under the `conditional` level stay.
+
+Read the anchor before sending the write again. If it is gone and no other anchor is above the object, the same write stores an object with no inherited policy, readable by anyone, unless `RESTACT_GOVERNED_CREATION` refuses it. The operator log names the object, the anchor and the caller (`governing anchor changed: refused write of …`).
+
 ### Recovering from `ancestor-claim`
 
 ```json
