@@ -377,7 +377,7 @@ webhook_leg() {
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
   for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
       OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
-      AUTHZ/DELEG-SECRET-VALUE; do
+      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-REGISTRATION AUTHZ/DELEG-SECRET-VALUE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 5 ]; then echo "FAIL ($label webhook): all five OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
