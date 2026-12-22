@@ -476,7 +476,7 @@ jp_cells() {
 
 # ---- only the host attests host codes ---------------------------------------------------------------
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid trap"
+RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error invalid-verb-response signature-invalid request-in-flight trap"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.

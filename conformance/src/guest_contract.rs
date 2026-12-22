@@ -142,8 +142,13 @@ fn own_code(r: &Resp, code: &str, msg: &str) -> Result<(), String> {
 
 /// Codes only the server attests, each of which a script's tag gets answered as `invalid-input`, with the feature
 /// token, if any, that makes the code one a server knows. `verb-not-deployed` is `OPT/VND-08`'s.
-const SERVER_CODES: &[(&str, Option<&str>)] =
-    &[("quota", None), ("cpu-budget", None), ("trap", None), ("invalid-verb-response", Some(HTTP_TOKEN))];
+const SERVER_CODES: &[(&str, Option<&str>)] = &[
+    ("quota", None),
+    ("cpu-budget", None),
+    ("trap", None),
+    ("request-in-flight", None),
+    ("invalid-verb-response", Some(HTTP_TOKEN)),
+];
 
 /// The `SERVER_CODES` that apply to a server with these features.
 fn server_codes_for(features: &std::collections::HashSet<String>) -> Vec<&'static str> {

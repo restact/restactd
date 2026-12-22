@@ -57,6 +57,11 @@ impl Passed for () {
 /// A pass with a note. A newtype, so a `run_cond` closure (whose `Some` is a skip) cannot
 /// be passed to `run` and turn into a pass.
 struct Note(String);
+impl Passed for Option<Note> {
+    fn note(self) -> Option<String> {
+        self.map(|n| n.0)
+    }
+}
 impl Passed for Note {
     fn note(self) -> Option<String> {
         Some(self.0)
@@ -2352,6 +2357,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&replay, 200)?;
         contains(&replay.body, "one")
     });
+
+    if gate(r, "OPT/IDEM-IN-FLIGHT", "object-data-access") {
+        r.run("OPT/IDEM-IN-FLIGHT", Level::Optional("idempotency-key"), |c| idempotency_in_flight_check(c, idem_anon));
+    }
 
     // A deploy's `calls` entry is a verb route on this server, never a URL: a scheme-qualified entry is refused
     // whole and nothing is deployed. A path that is not UTF-8 once decoded is a client error with a problem body
@@ -6581,6 +6590,8 @@ struct WebhookReceiver<'a> {
     value: &'a str,
     verifiers: &'a str,
     deploy_params: &'a str,
+    /// A JavaScript source deployed in place of the probe fixture.
+    script: Option<&'a str>,
 }
 
 /// Writes the key, deploys the receiver, runs `check`, then always removes the verb and the secret. A failed check
@@ -6591,7 +6602,7 @@ fn webhook_receiver(
     rx: &WebhookReceiver,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params } = rx;
+    let WebhookReceiver { mount, name, route, value, verifiers, deploy_params, script } = rx;
     let json = [("content-type", "application/json")];
     let meta = serde_json::json!({"verifiers": verifiers}).to_string();
     let put = c.send("PUT", &format!("/act/{mount}/{name}"), &json, Some(meta.as_bytes()))?;
@@ -6608,8 +6619,11 @@ fn webhook_receiver(
         return Err(refused(&sealed));
     }
     // The receiver needs only its own body output, so object data and composition are withheld.
-    let outcome =
-        httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")).and_then(|()| check());
+    let deployed = match script {
+        Some(source) => held_deploy(c, route, &format!("&http=true&compose=deny{deploy_params}"), source),
+        None => httpv_deploy(c, route, "action", &format!("&object=deny&compose=deny{deploy_params}")),
+    };
+    let outcome = deployed.and_then(|()| check());
     match (outcome, webhook_teardown(c, mount, name, route)) {
         (Ok(()), td) => td,
         (Err(e), Ok(())) => Err(e),
@@ -6633,6 +6647,7 @@ fn webhook_method_check(c: &Client, owner_run: bool) -> Result<(), String> {
         value: &key,
         verifiers: &verifiers,
         deploy_params: &params,
+        script: None,
     };
     webhook_receiver(c, &rx, || {
         let anon = c.anonymous();
@@ -6683,6 +6698,7 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
         value: &value,
         verifiers: &verifiers,
         deploy_params: &params,
+        script: None,
     };
     webhook_receiver(c, &rx, || {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -6735,6 +6751,270 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
                 again.header_values("restact-webhook-replay"),
                 truncate(&again.body)
             ));
+        }
+        Ok(())
+    })
+}
+
+// ---- A repeat of a request that is still running ---------------------------------------------------
+//
+// Both checks hold the first run open on a latch: the verb loops until an object property says go, and the check
+// sets it only after the repeat is answered. A first run that then answers 200 was therefore still running when the
+// repeat was answered; one that ended any other way (a wall or compute limit, a stale read) proves nothing: SKIP.
+
+/// Logs the run in the latch object, so a second execution shows as `n` = 2.
+const HELD_VERB: &str = r#"function invoke(i){
+  var p = String(i);
+  for (;;) { if (String(obj.getAt(p, "release")) === "1") break; }
+  if (WRITES) obj.setAt(p, "n", String(Number(obj.getAt(p, "n") || 0) + 1));
+  return "released " + p;
+}"#;
+
+/// The head start of the first request. Either order of arrival is judged, so it only has to be usual.
+const HELD_HEAD_START: Duration = Duration::from_millis(500);
+/// How long a repeat may take to be answered before the server is taken to be holding it.
+const HELD_REPEAT_BOUND: Duration = Duration::from_secs(10);
+/// Past the client's own request timeout, so a stuck request reports rather than hangs.
+const HELD_DRAIN_BOUND: Duration = Duration::from_secs(35);
+
+/// The source of the held verb, and the deploy parameter that lets it loop where the server takes one.
+fn held_source(writes: bool) -> String {
+    HELD_VERB.replace("WRITES", if writes { "true" } else { "false" })
+}
+
+/// Deploys the held verb. The loop needs a large compute budget; a server that does not take `fuel` gets the plain deploy.
+fn held_deploy(c: &Client, route: &str, params: &str, source: &str) -> Result<(), String> {
+    let h = [("content-type", "text/javascript")];
+    let mut last = String::new();
+    for fuel in ["&fuel=100000000000", ""] {
+        let path = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000{fuel}{params}");
+        let r = c.send("POST", &path, &h, Some(source.as_bytes()))?;
+        if deploy_replaced(&r).is_ok() {
+            return Ok(());
+        }
+        last = format!("status {}: {}", r.status, truncate(&r.body));
+    }
+    Err(format!("{UNAVAILABLE}no way to hold a run open: the server refused the JavaScript verb ({last})"))
+}
+
+fn held_latch_set(c: &Client, latch: &str, release: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "release": release }).to_string();
+    let r = c.send("PUT", &format!("/act/{latch}"), &[("content-type", "application/json")], Some(body.as_bytes()))?;
+    stored(&r).map_err(|e| format!("{UNAVAILABLE}no way to hold a run open: the latch object was not stored ({e})"))
+}
+
+/// How many runs wrote to the latch object.
+fn held_runs(c: &Client, latch: &str) -> Result<i64, String> {
+    let r = c.send("GET", &format!("/act/{latch}"), &[], None)?;
+    status(&r, 200)?;
+    let v: serde_json::Value = serde_json::from_str(&r.body).map_err(|e| format!("latch object JSON: {e}"))?;
+    v["n"].as_str().and_then(|n| n.parse().ok()).ok_or_else(|| format!("no run count on the latch: {}", r.body))
+}
+
+/// One request, sent from as many threads as a check needs.
+#[derive(Clone)]
+struct HeldRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HeldRequest {
+    fn send(&self, c: &Client) -> Result<Resp, String> {
+        let h: Vec<(&str, &str)> = self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        c.send("POST", &self.path, &h, Some(&self.body))
+    }
+}
+
+enum Held {
+    /// The repeat was answered while the first run was held; `first` then finished with a 200.
+    Answered { repeat: Resp, first: Resp },
+    /// Neither was answered until the latch opened.
+    Waited(Resp, Resp),
+}
+
+/// A refusal for want of capacity, or a limit ending a run: neither says anything about a repeat.
+fn held_inconclusive(r: &Resp) -> bool {
+    matches!(r.status, 429 | 503 | 504)
+}
+
+/// Sends `req`, repeats it while the latch holds the run, then opens the latch and collects both answers.
+fn held_repeat(c: &Client, latch: &str, req: &HeldRequest) -> Result<Held, String> {
+    held_repeat_as(c, c, latch, req)
+}
+
+/// `held_repeat` with `sender` making the requests and `c`, who owns the latch object, opening it.
+fn held_repeat_as(c: &Client, sender: &Client, latch: &str, req: &HeldRequest) -> Result<Held, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawn = || {
+        let (tx, c, req) = (tx.clone(), sender.fresh(), req.clone());
+        std::thread::spawn(move || {
+            // The receiver is gone once the check has its verdict.
+            let _ = tx.send(req.send(&c));
+        });
+    };
+    let early = |r: Result<Resp, String>| match r {
+        Ok(r) => format!(
+            "{UNAVAILABLE}the first run ended before a repeat was sent: status {} {}",
+            r.status,
+            truncate(&r.body)
+        ),
+        Err(e) => format!("{UNAVAILABLE}the first request failed before a repeat was sent: {e}"),
+    };
+    spawn();
+    if let Ok(r) = rx.recv_timeout(HELD_HEAD_START) {
+        let _ = held_latch_set(c, latch, "1");
+        return Err(early(r));
+    }
+    spawn();
+    let prompt = rx.recv_timeout(HELD_REPEAT_BOUND);
+    held_latch_set(c, latch, "1")?;
+    let drain = || -> Result<Resp, String> {
+        rx.recv_timeout(HELD_DRAIN_BOUND)
+            .map_err(|_| format!("{UNAVAILABLE}a held request was never answered"))?
+            .map_err(|e| format!("{UNAVAILABLE}a held request failed: {e}"))
+    };
+    let ran_out = |r: &Resp| {
+        format!("{UNAVAILABLE}the server ended a held request on its own: status {} {}", r.status, truncate(&r.body))
+    };
+    match prompt {
+        Ok(repeat) => {
+            let repeat = repeat.map_err(|e| format!("{UNAVAILABLE}the repeat failed: {e}"))?;
+            let first = drain()?;
+            match (held_inconclusive(&repeat), first.status) {
+                (true, _) => Err(ran_out(&repeat)),
+                (false, 200) => Ok(Held::Answered { repeat, first }),
+                (false, _) => Err(ran_out(&first)),
+            }
+        }
+        Err(_) => {
+            let (a, b) = (drain()?, drain()?);
+            if let Some(r) = [&a, &b].into_iter().find(|r| held_inconclusive(r)) {
+                return Err(ran_out(r));
+            }
+            Ok(Held::Waited(a, b))
+        }
+    }
+}
+
+/// The answer a server that rejects a repeat of a running request gives (core draft, "Errors").
+fn request_in_flight(r: &Resp) -> Result<(), String> {
+    vnd_problem(r, 409, "request-in-flight")?;
+    if r.header_values("retry-after").iter().all(|v| v.trim().is_empty()) {
+        return Err("409 request-in-flight with no Retry-After header field".to_string());
+    }
+    Ok(())
+}
+
+/// Core draft "Retries": a repeat under the key of a running request does not execute; it waits, or is refused
+/// `request-in-flight`. Once the first has finished, the repeat replays its result.
+fn idempotency_in_flight_check(c: &Client, anonymous: bool) -> Result<Option<Note>, String> {
+    let route = "confinflight:hold";
+    held_deploy(c, route, "", &held_source(true))?;
+    let latch = httpv_fresh_key("flight");
+    held_latch_set(c, &latch, "0")?;
+    let req = HeldRequest {
+        path: format!("/act/{route}"),
+        headers: vec![("content-type".into(), "text/plain".into()), ("idempotency-key".into(), httpv_fresh_key("key"))],
+        body: latch.clone().into_bytes(),
+    };
+    let ignored = || {
+        format!("{UNAVAILABLE}no RESTACT_CONFORMANCE_TOKEN: the server ignored an Idempotency-Key from the anonymous principal")
+    };
+    let (first, note) = match held_repeat(c, &latch, &req)? {
+        Held::Answered { repeat, first } => {
+            request_in_flight(&repeat).map_err(|e| format!("a repeat while the first runs: {e}"))?;
+            (first, None)
+        }
+        Held::Waited(a, b) => {
+            if anonymous && held_runs(c, &latch)? != 1 {
+                return Err(ignored());
+            }
+            // Either may be the first; the other waited for it, or was refused late.
+            let (first, other) = if a.status == 200 { (a, b) } else { (b, a) };
+            status(&first, 200).map_err(|e| format!("neither held request succeeded: {e}"))?;
+            if other.status != 200 {
+                request_in_flight(&other).map_err(|e| format!("a repeat of a held request: {e}"))?;
+            } else if other.body != first.body {
+                return Err(format!("a repeat that waited answered {:?}, the first {:?}", other.body, first.body));
+            }
+            (first, Some(Note("the server held the repeat until the first finished".to_string())))
+        }
+    };
+    let replay = req.send(c)?;
+    status(&replay, 200).map_err(|e| format!("a repeat after the first finished: {e}"))?;
+    if replay.body != first.body {
+        return Err(format!(
+            "the repeat after the first finished answered {:?}, the first {:?}",
+            replay.body, first.body
+        ));
+    }
+    match held_runs(c, &latch)? {
+        1 => Ok(note),
+        _ if anonymous => Err(ignored()),
+        n => Err(format!("one Idempotency-Key ran the verb {n} times")),
+    }
+}
+
+/// What the second of two identical deliveries got while the first was held.
+fn second_delivery_refused_at_once(held: &Held) -> Result<(), String> {
+    match held {
+        Held::Answered { repeat, .. } => {
+            request_in_flight(repeat).map_err(|e| format!("a second delivery while the first runs: {e}"))
+        }
+        // Neither was answered inside the bound, whatever it says once the first has finished.
+        Held::Waited(a, b) => Err(format!(
+            "a second delivery was not answered at once: held until the first finished, then {} and {}",
+            a.status, b.status
+        )),
+    }
+}
+
+/// HTTP Verbs "Claims": a second delivery of an identity whose first is running is answered `request-in-flight` at
+/// once, without waiting for the first; after the first commits, a later one is the replay.
+fn webhook_in_flight_check(c: &Client, listed: &Option<Vec<String>>, owner_run: bool) -> Result<(), String> {
+    let (mount, owner) = webhook_env()?;
+    if listed.as_ref().is_some_and(|l| !l.iter().any(|s| s == "github")) {
+        return Err(format!("{UNAVAILABLE}webhookSchemes does not list 'github'"));
+    }
+    let key = to_hex(&webhook_random_key()?);
+    let route = "confwhflight:recv";
+    let verifiers = serde_json::json!([{"route": route, "owner": owner}]).to_string();
+    let params = format!("&exec=public{}&verify=github&verify_secret={mount}/confwhflight", webhook_runs_as(owner_run));
+    // The delivery is anonymous, so the verb writes the latch object only where it runs as the deployer.
+    let source = held_source(owner_run);
+    let rx = WebhookReceiver {
+        mount: &mount,
+        name: "confwhflight",
+        route,
+        value: &key,
+        verifiers: &verifiers,
+        deploy_params: &params,
+        script: Some(&source),
+    };
+    webhook_receiver(c, &rx, || {
+        let latch = httpv_fresh_key("whflight");
+        held_latch_set(c, &latch, "0")?;
+        let mut headers = webhook_headers("github", key.as_bytes(), 0, "", latch.as_bytes());
+        headers.push(("content-type".into(), "text/plain".into()));
+        let req = HeldRequest { path: format!("/act/{route}"), headers, body: latch.clone().into_bytes() };
+        let anon = c.anonymous();
+        // The latch is the deployer's to open; the deliveries themselves carry no credential.
+        second_delivery_refused_at_once(&held_repeat_as(c, &anon, &latch, &req)?)?;
+        let later = req.send(&anon)?;
+        status(&later, 200).map_err(|e| format!("the delivery after the first committed: {e}"))?;
+        if !later.body.is_empty() || later.header_values("restact-webhook-replay") != ["1"] {
+            return Err(format!(
+                "after the first committed, a redelivery must be an empty 200 with Restact-Webhook-Replay: 1, got {:?} {}",
+                later.header_values("restact-webhook-replay"),
+                truncate(&later.body)
+            ));
+        }
+        if owner_run {
+            let n = held_runs(c, &latch)?;
+            if n != 1 {
+                return Err(format!("one delivery identity ran the verb {n} times"));
+            }
         }
         Ok(())
     })
@@ -7710,6 +7990,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/WEBHOOK-SLACK", wtok, |c| webhook_scheme_check(c, "slack", &listed, owner_run));
         r.run("OPT/WEBHOOK-STANDARD", wtok, |c| webhook_scheme_check(c, "standard-webhooks", &listed, owner_run));
         r.run("OPT/WEBHOOK-METHOD", wtok, |c| webhook_method_check(c, owner_run));
+        if gate(r, "OPT/WEBHOOK-IN-FLIGHT", "object-data-access") {
+            r.run("OPT/WEBHOOK-IN-FLIGHT", wtok, |c| webhook_in_flight_check(c, &listed, owner_run));
+        }
     }
 
     // Discovery: an HTTP verb's descriptor carries `httpVerb`, and names the world and interfaces it imports.
@@ -14280,6 +14563,22 @@ mod tests {
             body: body.to_string(),
             headers: Vec::new(),
             body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_second_delivery_the_server_held_fails_even_when_it_is_then_refused_in_flight() {
+        let answer = |status: u16| {
+            let mut r = problem(r#"{"restact_code":"request-in-flight"}"#);
+            r.status = status;
+            r.headers = vec![("retry-after".to_string(), "1".to_string())];
+            r
+        };
+        let prompt = super::Held::Answered { repeat: answer(409), first: answer(200) };
+        assert!(super::second_delivery_refused_at_once(&prompt).is_ok());
+        for held in [super::Held::Waited(answer(409), answer(200)), super::Held::Waited(answer(200), answer(409))] {
+            let why = super::second_delivery_refused_at_once(&held).expect_err("held past the bound");
+            assert!(why.contains("not answered at once"), "{why}");
         }
     }
 

@@ -502,6 +502,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
+    "OPT/IDEM-IN-FLIGHT" Core "HTTP Method Semantics";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
@@ -521,6 +522,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
     "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-IN-FLIGHT" HttpVerbs "Replay";
     "OPT/WEBHOOK-METHOD" HttpVerbs "Verifying a delivery";
     "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";

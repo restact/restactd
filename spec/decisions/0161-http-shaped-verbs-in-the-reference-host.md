@@ -614,6 +614,8 @@ Several of the draft's rules meet the engine as it stands:
       - If that updates no row, the claim was lost to a lapse: the verb does not run, and the
         delivery answers as `webhook_claim` would now answer for that identity (`InFlight` → `409`;
         `Accepted` → the `200` replay).
+        *(Amended 2026-12-21, [ADR-0050](0050-postgres-active-active-backend.md): a row that is gone, or a
+        database that does not answer, is instead `503` `unavailable`, and the claim is released.)*
       - An accept or release that updates no row writes a `claim-lost` audit line.
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution

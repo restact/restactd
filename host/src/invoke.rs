@@ -13,7 +13,7 @@ use axum::http::HeaderName;
 use crate::claim_limiter::Admission;
 use crate::delegation::Delegation;
 use crate::failure::Failure;
-use crate::http_util::failed_verb_problem;
+use crate::http_util::{claim_unavailable_problem, failed_verb_problem, request_in_flight_problem};
 use crate::management::{may_replace_code, may_replace_code_in};
 use crate::shared_state::{IdemOutcome, OpCreate, OpError, OperationView};
 
@@ -526,10 +526,11 @@ pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option
 }
 
 /// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
-/// replayed result, an in-flight repeat, a full claim table or a node that cannot take the claim now. The
-/// entry is scoped to the route so a key reused against another verb re-executes (ADR-0022). The claim is
-/// atomic inside the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on
-/// PostgreSQL), so two concurrent requests with one key cannot both execute the side effect.
+/// replayed result, an in-flight repeat, a key whose first outcome is unknown, a full claim table, a store
+/// that cannot answer or a node that cannot take the claim now. The entry is scoped to the route so a key
+/// reused against another verb re-executes (ADR-0022). The claim is atomic inside the `SharedState` impl (a
+/// lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two concurrent requests with one
+/// key cannot both execute the side effect.
 ///
 /// The store call runs in a blocking hop that holds a claim-limiter permit, and the guard is built in the
 /// hop, so a claim the store grants has an owner even if the request is dropped mid-hop (ADR-0183).
@@ -578,12 +579,11 @@ async fn idem_gate_in(
     };
     Err(Box::new(match outcome {
         IdemOutcome::Replay(stored) => replay_response(state, route, stored, http),
-        IdemOutcome::InProgress => problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!("a request with Idempotency-Key '{key}' is already in progress"),
-            route,
-        ),
+        IdemOutcome::InProgress => {
+            request_in_flight_problem(format!("a request with Idempotency-Key '{key}' is already in progress"), route)
+        }
+        IdemOutcome::Unavailable => claim_unavailable_problem(route),
+        IdemOutcome::Unknown => stale_claim_problem(route),
         IdemOutcome::Saturated => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -602,6 +602,27 @@ async fn idem_gate_in(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "claim outcome lost".to_string(), route)
         }
     }))
+}
+
+/// A key claimed for longer than the age bound. A node with other limits may still be running it, so this claims
+/// only that no outcome was recorded (ADR-0050).
+fn stale_claim_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the first request with this Idempotency-Key recorded no outcome; it may have run or may still be running, and this key does not run it again. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
+}
+
+/// A key whose first request may or may not have run: never run again, and no `Retry-After`.
+fn unknown_outcome_problem(route: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again under this key. Find out what happened before sending it under a new one".to_string(),
+        route,
+    )
 }
 
 /// The response for a stored idempotent result: the original synchronous output, the original `202` of
@@ -626,12 +647,7 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bo
 
 fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
     if stored == [ENVELOPE_UNKNOWN] {
-        return problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again. Send a new key to start over".to_string(),
-            route,
-        );
+        return unknown_outcome_problem(route);
     }
     if let Some((location, body)) = decode_async_replay(&stored) {
         let mut resp = Response::new(Body::from(body));
@@ -1042,7 +1058,13 @@ async fn run_http_verb(
             match w.guard.state.shared.webhook_start(&w.guard.id, &w.guard.token) {
                 crate::webhook_replay::WebhookStart::Run => {}
                 other => {
-                    w.guard.settled = true;
+                    // The verb will not run, so a claim the store may still hold is given back: left pending it
+                    // would answer the sender's retry as in flight.
+                    if other == crate::webhook_replay::WebhookStart::Unavailable {
+                        w.guard.release();
+                    } else {
+                        w.guard.settled = true;
+                    }
                     *lost2.lock_safe() = Some(other);
                     let error = InvokeError::Unavailable("the delivery is no longer ours to run".to_string());
                     return (Err(error), slot);
@@ -1131,11 +1153,16 @@ async fn run_http_verb(
             lost_record("replay");
             return Err(Box::new(accepted_replay_response()));
         }
-        Some(_) => {
+        Some(crate::webhook_replay::WebhookStart::InFlight) => {
             lost_record("in-flight");
             return Err(Box::new(in_flight_response(route)));
         }
-        None => {}
+        Some(crate::webhook_replay::WebhookStart::Unavailable) => {
+            let refused = crate::http_verb::webhook::verify::guard_unavailable();
+            lost_record(refused.reason);
+            return Err(Box::new(refusal_response(route, &refused)));
+        }
+        Some(crate::webhook_replay::WebhookStart::Run) | None => {}
     }
     Ok((result, reqctx, requesting_principal))
 }
@@ -1343,7 +1370,7 @@ fn accepted_replay_response() -> Response {
 }
 
 fn in_flight_response(route: &str) -> Response {
-    problem(StatusCode::CONFLICT, "conflict", "this delivery is already being processed".to_string(), route)
+    request_in_flight_problem("this delivery is already being processed".to_string(), route)
 }
 
 /// Steps 1 to 8 of the draft's "Verifying a delivery" (ADR-0161 D17), in order. `Err` is the answer.
@@ -1467,6 +1494,7 @@ async fn webhook_pipeline(
             return Err(Box::new(in_flight_response(route)));
         }
         Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
+        Err(WebhookClaim::Unavailable) => return Err(refuse(v::guard_unavailable())),
         Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
     };
     // Step 8: the owner's webhook account; a refusal releases the claim and waits for it.
@@ -2413,6 +2441,7 @@ mod tests {
             StatusCode::CONFLICT,
             "the unknown-outcome marker still answers 409 inside the wrapper"
         );
+        assert_eq!(unknown.headers().get(axum::http::header::RETRY_AFTER), None, "a retry of it can never succeed");
         let accepted = replay_response(
             &state,
             "ws:act",

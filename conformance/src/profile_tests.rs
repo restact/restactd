@@ -590,6 +590,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/IDEM-IN-FLIGHT",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/SECRETS-PUT-VALUE",
     "OPT/SECRETS-SEAL",
@@ -601,6 +602,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/SECRETS-SEAL-REFUSALS",
     "OPT/SECRETS-SEAL-REGISTRATION",
     "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-IN-FLIGHT",
     "OPT/WEBHOOK-METHOD",
     "OPT/WEBHOOK-SLACK",
     "OPT/WEBHOOK-STANDARD",
@@ -1535,7 +1537,8 @@ fn the_http_verb_discovery_check_accepts_the_worlds_the_draft_allows() {
 }
 
 /// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
-const WEBHOOK_ROWS: [(&str, &str); 5] = [
+const WEBHOOK_ROWS: [(&str, &str); 6] = [
+    ("OPT/WEBHOOK-IN-FLIGHT", "Replay"),
     ("OPT/WEBHOOK-METHOD", "Verifying a delivery"),
     ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
     ("OPT/WEBHOOK-SLACK", "Scheme rules"),
