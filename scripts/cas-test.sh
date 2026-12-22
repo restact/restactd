@@ -19,7 +19,8 @@
 #   Group 4 (HS256, atomic-invocation): ADR-0112 inherited values gated at holder + object-parity at atomic-invocation;
 #   Group 5 (HS256, policy-inheritance): ADR-0062 prefix-inherited policy + governed-creation gate-off +
 #                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy) +
-#                                       restactd#2183 caller access facet (?meta=access), both backends;
+#                                       restactd#2183 caller access facet (?meta=access) +
+#                                       restactd#2329 parent/child creation race, both backends;
 #   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
 #                                       consistency levels & backends);
 #   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
@@ -1281,6 +1282,61 @@ PY
   scrub_clean "[$p] legacy probe response" "$R"
 }
 
+# A private parent and another principal's object below it, created at once. One at a time the second of
+# the two is refused, so no round may leave both (restactd#2329). Judged from the stored objects.
+create_race_suite() {
+  local m="$1" out line k v rounds=100
+  say "[$m] a private parent and a child below it, created at once (restactd#2329)"
+  out="$(B="$B" T_ALICE="$(mint alice)" T_BOB="$(mint bob)" python3 -I - "$rounds" <<'PY'
+import json, os, random, sys, threading, time, urllib.error, urllib.request
+base, alice, bob = "http://" + os.environ["B"], os.environ["T_ALICE"], os.environ["T_BOB"]
+def rq(tok, method, path, body=None):
+    req = urllib.request.Request(base + "/act/" + path, method=method,
+        data=None if body is None else json.dumps(body).encode(), headers={"Authorization": "Bearer " + tok})
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+private = {"p": "1", "$policy": {"inherit": True, "read": ["owner"], "write": ["owner"], "delete": ["owner"]}}
+def owner(tok, path):
+    st, b = rq(tok, "GET", path + "?meta=policy")
+    return json.loads(b).get("owner") if st == 200 else None
+done = stray = lost = odd = 0
+for i in range(int(sys.argv[1])):
+    box = "crace%d/box" % i
+    res = {}
+    def go(name, tok, path, body):
+        time.sleep(random.random() * 0.003)
+        res[name] = rq(tok, "PUT", path, body)[0]
+    ts = [threading.Thread(target=go, args=("box", alice, box, private))]
+    ts += [threading.Thread(target=go, args=("x%d" % j, bob, box + "/x%d" % j, {"x": "1"})) for j in range(4)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    if len(res) != 5 or any(s not in (201, 404, 409) for s in res.values()):
+        odd += 1
+        continue
+    done += 1
+    has_box = owner(alice, box) == "alice"
+    # Alice sees a row below her own object; bob sees it when she has none.
+    rows = sum("bob" in (owner(alice, box + "/x%d" % j), owner(bob, box + "/x%d" % j)) for j in range(4))
+    if has_box and rows:
+        stray += 1
+    # A 201 is stored, and a round stores the parent or at least one child.
+    if (res["box"] == 201) != has_box or sum(res["x%d" % j] == 201 for j in range(4)) != rows or not (has_box or rows):
+        lost += 1
+print("done=%d stray=%d lost=%d odd=%d" % (done, stray, lost, odd))
+PY
+)"
+  line="${out##*$'\n'}"
+  for k in "done=$rounds" "stray=0" "lost=0" "odd=0"; do
+    v=" $line "
+    case "$v" in *" $k "*) ok "[$m] creation race: $k";; *) bad "[$m] creation race: wanted $k, got '$line'";; esac
+  done
+}
+
 # ---- Group 6 helpers: Governed Creation (ADR-0085) + Verb Write on Unreadable Object ------------
 governed_creation_suite() {
   local m="$1" AH BH CH
@@ -1486,6 +1542,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
     nested_anchor_suite "in-process"
     access_facet_suite "inproc"
     live_create_delete_suite "in-process"
+    create_race_suite "in-process"
     # governed creation off (inheritance on, gate off)
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
@@ -1494,6 +1551,7 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
     live_create_delete_suite "isolation"
+    create_race_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
     access_facet_suite "isolation"
   fi
