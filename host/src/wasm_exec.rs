@@ -5053,6 +5053,15 @@ const HOST_TRACKED_CODES: &[&str] = &["quota", "timeout"];
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
 
+/// The most of one detail the host hands a guest or keeps: what a worker's reply carries, so both backends answer
+/// alike. A detail can quote text the verb chose, and the record is outside the verb's memory limit.
+const MAX_DETAIL_BYTES: usize = crate::process_exec::WORKER_DETAIL_MAX_BYTES;
+
+/// `detail` cut to [`MAX_DETAIL_BYTES`] at a character boundary.
+fn clip_detail(detail: &str) -> &str {
+    &detail[..detail.floor_char_boundary(MAX_DETAIL_BYTES)]
+}
+
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
 /// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
@@ -5063,6 +5072,7 @@ struct TreeRefusals {
 
 impl TreeRefusals {
     fn record(&mut self, code: &str, detail: &str) {
+        let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
             details.push(detail.to_string());
@@ -5072,7 +5082,7 @@ impl TreeRefusals {
     /// The host's own words for `code`: the guest's message when it equals one the host gave,
     /// else the first the host gave. `None` when the host never minted the code in this tree.
     fn attested_detail(&self, code: &str, message: &str) -> Option<String> {
-        let details = self.minted.get(code)?;
+        let (details, message) = (self.minted.get(code)?, clip_detail(message));
         Some(details.iter().find(|d| *d == message).or(details.first())?.clone())
     }
 }
@@ -5140,7 +5150,8 @@ fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal:
     }
 }
 
-fn ie(code: &str, message: String) -> InvocationError {
+fn ie(code: &str, mut message: String) -> InvocationError {
+    message.truncate(clip_detail(&message).len());
     record_minted(code, &message);
     InvocationError { code: code.to_string(), message }
 }
@@ -9064,6 +9075,31 @@ mod frame_boundary_tests {
         assert_eq!(t.attested_detail("quota", "forged words").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("quota", "").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("timeout", "second words"), None);
+    }
+
+    /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a
+    /// propagated refusal still finds its own entry. The three-byte character puts the limit inside a character.
+    #[test]
+    fn a_long_detail_is_cut_alike_for_the_guest_and_the_record() {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        let scope = TreeScope::enter(&tree);
+        let first = ie("not-declared", "first".into());
+        let long = ie("not-declared", "\u{20ac}".repeat(MAX_DETAIL_BYTES));
+        let exact = ie("forbidden", "x".repeat(MAX_DETAIL_BYTES));
+        drop(scope);
+        assert_eq!(first.message, "first");
+        assert_eq!(exact.message.len(), MAX_DETAIL_BYTES);
+        assert_eq!(long.message.len(), MAX_DETAIL_BYTES - 1);
+        let mut t = tree.lock_safe();
+        assert_eq!(t.minted["not-declared"], ["first", long.message.as_str()]);
+        assert_eq!(t.attested_detail("not-declared", &long.message).as_deref(), Some(long.message.as_str()));
+
+        // The records that do not pass through `ie` (a runner's code, a native's error) are held to it too.
+        let raw = "r".repeat(3 * MAX_DETAIL_BYTES);
+        t.record("internal", "first");
+        t.record("internal", &raw);
+        assert_eq!(t.minted["internal"][1].len(), MAX_DETAIL_BYTES);
+        assert_eq!(t.attested_detail("internal", &raw).as_deref(), Some(&raw[..MAX_DETAIL_BYTES]));
     }
 
     /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
