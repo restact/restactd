@@ -252,7 +252,7 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 |---|---|
 | The verb ran and committed | the verb's own status, for example `202` |
 | The same signed delivery arrives again after a commit | `200`, an empty body and `Restact-Webhook-Replay: 1`; the verb does not run |
-| The same delivery arrives while the first still runs | `409` `conflict` at once |
+| The same delivery arrives while the first still runs | `409` `request-in-flight` with `Retry-After: 1`, at once |
 | The verb failed, answered `400` or more, or the host refused it after the signature check | the failure; the claim is released, so a resend runs again |
 | Header field missing, malformed or stale, or the signature does not match | `403` `signature-invalid`, with no `WWW-Authenticate`; the detail ends in one reason |
 | The request reached the verb by inheritance and not at its own route | `403` `forbidden` |
@@ -260,7 +260,8 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 | The key, the binding or the owner's read could not be confirmed | `503` `unavailable` with `Retry-After: 1`, the same for every cause |
 | The owner's webhook account is over its limit for the window, or has too many deliveries running at once on this node | `429` `quota`, naming the owner's webhook account |
 | The replay guard is full | `503` `unavailable`, the detail naming the variable |
-| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. The replay guard's `503` has no `Retry-After` and names a variable |
+| The replay guard cannot record the delivery (its database does not answer, or its log cannot be written), or the claim was lost before the verb started | `503` `unavailable` with `Retry-After: 1`; the verb does not run, so resend |
+| This node is starting too many deliveries at once (its claim capacity is full for a second) | `503` `unavailable` with `Retry-After: 1`, the detail naming the claim capacity; resend, nothing was claimed. A full replay guard's `503` has no `Retry-After` and names a variable |
 | The owner's webhook account has too many deliveries starting on this node at once | `429` `quota` with `Retry-After: 1`; resend, nothing was claimed |
 
 The reasons behind a `403` are `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp` and "does not match". They describe only the request. A failure on your side is always the same `503`, so an anonymous sender learns nothing about whether the secret exists, who may read it or how long it is.

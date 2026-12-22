@@ -342,7 +342,8 @@ for k in $(seq 1 12); do
     case "$code" in
       200) ok200=$((ok200+1)); bodies="$bodies
 $body";;
-      409) ;;
+      409) case "$body" in *'"restact_code":"request-in-flight"'*) ;; *) other=$((other+1)); bodies="$bodies
+$body";; esac ;;
       *) other=$((other+1));;
     esac
   done
@@ -365,6 +366,15 @@ c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
 printf '%s' "$c" | grep -q '"1"' && ok "the refused keys ran no verb (count still 1)" || bad "refused keys changed the counter: $c"
 ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik255" "$A/act/counters/idem:increment")
 [ "$ic" = "200" ] && ok "255-byte Idempotency-Key accepted" || bad "255-byte Idempotency-Key: HTTP $ic (want 200)"
+
+# 3c. A claim the database cannot take runs nothing and is 503 unavailable + Retry-After, not an in-flight answer.
+pg_sql "ALTER TABLE idempotency RENAME TO idempotency_away" >/dev/null
+dbe=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik-dberr" "$A/act/counters/idem:increment" | tr -d '\r')
+pg_sql "ALTER TABLE idempotency_away RENAME TO idempotency" >/dev/null
+case "$dbe" in "HTTP/1.1 503"*'"restact_code":"unavailable"'*) ok "a claim on a failing database is 503 unavailable";; *) bad "claim on a failing database: $(printf '%s' "$dbe" | head -c 500) (want 503 unavailable)";; esac
+printf '%s\n' "$dbe" | grep -qix 'retry-after: 1' && ok "... with Retry-After: 1" || bad "claim on a failing database: no Retry-After: 1"
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/counters/idem")
+printf '%s' "$c" | grep -q '"2"' && ok "... and ran nothing" || bad "claim on a failing database changed the counter: $c (want 2)"
 
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
 acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/act/counters/async:increment")
@@ -2467,6 +2477,8 @@ else
   [ ! -s "$RUN_DIR/y.first" ] && ok "Phase Y: the first delivery is still running on A (the hold is real)" || bad "Phase Y: the first delivery had already answered $(cat "$RUN_DIR/y.first"); the 409 proves nothing"
   y_deliver "$B" yflight:recv "$RUN_DIR/y.flight"
   [ "$YS" = 409 ] && ok "Phase Y: the same delivery on node B while A runs it is 409 ($YS)" || bad "Phase Y: the in-flight delivery on B: HTTP $YS $YB (want 409)"
+  case "$YB" in *'"restact_code":"request-in-flight"'*) ok "Phase Y: ... as request-in-flight";; *) bad "Phase Y: the in-flight delivery's code: $YB (want request-in-flight)";; esac
+  printf '%s\n' "$YH" | tr -d '\r' | grep -qix 'retry-after: 1' && ok "Phase Y: ... with Retry-After: 1" || bad "Phase Y: no Retry-After: 1 in: $YH"
   code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"1"}' "$A/act/yflight" >/dev/null
   wait "$yfp"
   [ "$(cat "$RUN_DIR/y.first")" = 200 ] && ok "Phase Y: the first delivery commits once released" || bad "Phase Y: the first delivery answered '$(cat "$RUN_DIR/y.first")'"

@@ -104,7 +104,8 @@ host port mapping differs.
   writes (each holds one lock connection for its critical section) — raise it for write-heavy clusters.
 - **Front a large cluster with PgBouncer in *session* mode** — transaction mode breaks the session
   advisory locks the write serialization relies on.
-- **Degradation is deliberate:** the idempotency claim **fails closed** (→ `409`) and the cross-node
+- **Degradation is deliberate:** the idempotency claim and the webhook replay guard **fail closed** (`503`
+  `unavailable`, `Retry-After: 1`) and the cross-node
   quota read **fails open** on a DB error; the prune loop is leader-elected (one node/tick).
 - **Process isolation composes with PG:** the worker inherits `RESTACT_DATABASE_URL` and shares the
   DB via one lazy connection (no data dir needed).

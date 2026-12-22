@@ -744,3 +744,46 @@ cell!(a_source_nested_deeper_than_the_parser_can_follow_is_422_invalid_source, |
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", r.text);
     assert!(r.text.contains("invalid-source"), "[{be}] {}", r.text);
 });
+
+/// An HTTP verb's repeat under the key of a running call is refused like any other action's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_of_a_running_keyed_http_verb_is_request_in_flight() {
+    const HELD: &str = r#"function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } return {status: 200, body: "ran"}; }"#;
+    let Some(js) = runner() else { return };
+    for b in backends() {
+        let st = open(b.store.clone(), &js);
+        let tok = token("alice");
+        let route = http_action(&st, &tok, "&fuel=100000000000", HELD).await;
+        let object = route.split(':').next().unwrap().to_string();
+        let release = |v: &str| format!(r#"{{"release":"{v}"}}"#).into_bytes();
+        let uri = format!("/act/{object}");
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("0"), &[]).await;
+        assert!(put.status.is_success(), "[{}] setup: {}", b.name, put.text);
+
+        let idle = st.wasm_limiter.available_permits();
+        let first = {
+            let (st, tok, route) = (st.clone(), tok.clone(), route.clone());
+            tokio::spawn(async move { post(&st, &tok, &route, &[("idempotency-key", "k-http")]).await })
+        };
+        let t = std::time::Instant::now();
+        while st.wasm_limiter.available_permits() >= idle {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "[{}] the verb never started", b.name);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Bounded, so a repeat that ran the verb instead fails here rather than spinning on the latch.
+        let repeat = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            post(&st, &tok, &route, &[("idempotency-key", "k-http")]),
+        )
+        .await;
+        let put = send(&st, "PUT", &uri, &tok, "application/json", release("1"), &[]).await;
+        assert!(put.status.is_success(), "[{}] release: {}", b.name, put.text);
+        let first = first.await.expect("first");
+        assert_eq!(first.status, StatusCode::OK, "[{}] {}", b.name, first.text);
+
+        let repeat = repeat.expect("the repeat must be answered while the first runs");
+        assert_eq!(repeat.status, StatusCode::CONFLICT, "[{}] {}", b.name, repeat.text);
+        assert!(repeat.text.contains(r#""restact_code":"request-in-flight""#), "[{}] {}", b.name, repeat.text);
+        assert_eq!(repeat.header("retry-after"), Some("1"), "[{}] {}", b.name, repeat.text);
+    }
+}
