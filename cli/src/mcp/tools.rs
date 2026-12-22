@@ -1265,8 +1265,9 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "type": "string",
             "description": "Sent as Idempotency-Key on an action (POST) invocation, so a \
                 retried call is applied once on a host that honors it. Ignored for a function. \
-                A 409 request-in-flight means the first call is still running: repeat it with the \
-                same key, no sooner than its Retry-After. Do not retry a 409 conflict."
+                A 409 request-in-flight means the first call is still running: wait at least a second, \
+                then repeat it with the same key. Do not simply repeat a 409 conflict for a key: find \
+                out what happened first."
         }),
     );
     if multi_host {
@@ -2967,7 +2968,8 @@ mod tests {
         let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
         let t = tool_input(find_tool(&open, INVOKE_VERB_TOOL_NAME));
         let d = t["properties"]["idempotency_key"]["description"].as_str().unwrap();
-        assert!(d.contains("request-in-flight") && d.contains("Retry-After"), "{d}");
+        assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{d}");
+        assert!(d.contains("conflict") && d.contains("find out what happened"), "{d}");
     }
 
     #[test]
