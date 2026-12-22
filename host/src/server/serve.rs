@@ -1022,7 +1022,8 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl);
+    let cors_features = crate::discovery::advertised_features(&slot_state);
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl, &cors_features);
     let cors_on = cors.is_some();
     let app = if let Some(cors) = cors { app.layer(cors) } else { app };
 

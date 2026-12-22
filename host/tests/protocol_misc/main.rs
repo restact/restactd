@@ -22,6 +22,7 @@ mod adr0120_event_name_validation;
 mod adr0120_publish_integrity;
 mod adr0121_reserved_subjects;
 mod bootstrap_optin_677;
+mod cors_registry_2236;
 mod docs_allowlist_423;
 mod event_data_bytes;
 mod native_late_success_1407;

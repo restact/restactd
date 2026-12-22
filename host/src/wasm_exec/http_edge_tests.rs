@@ -406,6 +406,7 @@ async fn the_cors_layer_exposes_content_disposition() {
         None,
         crate::auth::TrustedHeaders::default(),
         None,
+        &crate::tests::cors_registry_tests::every_token(),
     )
     .expect("CORS on");
     let app = axum::Router::new().route("/act", axum::routing::get(|| async { "ok" })).layer(layer);

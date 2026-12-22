@@ -166,6 +166,7 @@ pub(crate) fn cors_layer(
     jwt_secret: Option<Vec<u8>>,
     trusted_headers: auth::TrustedHeaders,
     jwt_max_ttl: Option<u64>,
+    _features: &std::collections::BTreeSet<String>,
 ) -> Option<tower_http::cors::CorsLayer> {
     use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION};
     use axum::http::HeaderName;
@@ -264,6 +265,7 @@ mod cors_tests {
                 Some(secret.clone()),
                 auth::TrustedHeaders::default(),
                 cap,
+                &crate::tests::cors_registry_tests::every_token(),
             )
             .expect("CORS on");
             let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -296,22 +298,42 @@ mod cors_tests {
         // 1. Unset → no layer.
         val = None;
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(),
+            cors_layer(
+                &origin_guard::CorsOrigins::parse(val.as_deref()),
+                None,
+                no_trusted(),
+                None,
+                &crate::tests::cors_registry_tests::every_token()
+            )
+            .is_none(),
             "unset env var → CORS off"
         );
 
         // 2. Empty → still no layer.
         val = Some("  ".to_string());
         assert!(
-            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(),
+            cors_layer(
+                &origin_guard::CorsOrigins::parse(val.as_deref()),
+                None,
+                no_trusted(),
+                None,
+                &crate::tests::cors_registry_tests::every_token()
+            )
+            .is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         val = Some("http://localhost:8090".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
-            .expect("set env var → CORS on");
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(val.as_deref()),
+            None,
+            no_trusted(),
+            None,
+            &crate::tests::cors_registry_tests::every_token(),
+        )
+        .expect("set env var → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let resp = rt.block_on(async {
@@ -343,8 +365,14 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         val = Some("*".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
-            .expect("`*` → CORS on");
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(val.as_deref()),
+            None,
+            no_trusted(),
+            None,
+            &crate::tests::cors_registry_tests::every_token(),
+        )
+        .expect("`*` → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
         let resp = rt.block_on(async {
             app.oneshot(
@@ -380,6 +408,7 @@ mod cors_tests {
             Some(cors_secret.clone()),
             no_trusted(),
             None,
+            &crate::tests::cors_registry_tests::every_token(),
         )
         .expect("set env var → CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
@@ -552,9 +581,14 @@ mod cors_tests {
         // the ambient full-authority principal, ignoring the sub-token
         // bearer entirely, so CORS must not open the door for it either.
         let trusted = auth::TrustedHeaders { subject_header: Some("x-forwarded-user".into()), ..Default::default() };
-        let layer2 =
-            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted, None)
-                .expect("set env var → CORS on");
+        let layer2 = cors_layer(
+            &origin_guard::CorsOrigins::parse(val.as_deref()),
+            Some(cors_secret.clone()),
+            trusted,
+            None,
+            &crate::tests::cors_registry_tests::every_token(),
+        )
+        .expect("set env var → CORS on");
         let app2 = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer2);
         let resp = rt.block_on(async {
             app2.clone()
@@ -602,6 +636,7 @@ mod cors_tests {
             None,
             auth::TrustedHeaders::default(),
             None,
+            &crate::tests::cors_registry_tests::every_token(),
         )
         .expect("CORS on");
         let app = axum::Router::new().route("/act", get(|| async { "ok" })).layer(layer);
