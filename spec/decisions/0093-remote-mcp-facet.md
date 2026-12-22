@@ -1,9 +1,11 @@
 ---
 status: accepted
 summary: >-
-  An optional MCP facet mounts at /mcp on the host's own router (RESTACT_MCP=1, off by default), speaking Streamable HTTP statelessly via rmcp. It authenticates through the ordinary identity chain, refuses sub-tokens centrally, and exposes a fixed four-tool set (invoke_verb, list_verbs, list_objects, get_object), never per-route tools. Advertised as mcp-facet only when enabled.
+  An optional MCP facet mounts at /mcp on the host's own router (RESTACT_MCP=1, off by default), speaking Streamable HTTP statelessly via rmcp. It authenticates through the ordinary identity chain, refuses sub-tokens centrally, and exposes a fixed six-tool set (ADR-0211), never per-route tools. Advertised as mcp-facet only when enabled.
 ---
 # ADR-0093 — Remote MCP facet (feature `mcp-facet`)
+
+Amended by [ADR-0211](0211-mcp-facet-six-tools.md): D4's list is six tools, with `call_function` and `call_action` in place of `invoke_verb` and with `get_operation` added (amended 2026-12-21).
 
 - Feature token: `mcp-facet` (Specification Required registry addition)
 

@@ -904,14 +904,14 @@ async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
     assert_eq!(doc_reads(&store), 1, "the read ran once and was not repeated");
 }
 
-/// `invoke_verb` is never raced, not even at its wasm permit wait: a call dropped while queued stays queued,
+/// `call_action` is never raced, not even at its wasm permit wait: a call dropped while queued stays queued,
 /// takes the permit when it frees and runs its invocation to the end. A race would hand the permit back
 /// (`available_permits() == 1`) and never reach the parked execute check on `gate:run`.
-async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs() {
+async fn c6_a_call_action_dropped_while_queued_still_takes_the_permit_and_runs() {
     let (st, store) = built_with_wasm(1);
     let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
     let park = store.park_next_get_attrs("acl");
-    let task = spawn_tool(&st, "invoke_verb", json!({"route": "gate:run"}));
+    let task = spawn_tool(&st, "call_action", json!({"route": "gate:run"}));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!park.wait_reached(Duration::from_millis(0)), "the invocation ran before it held a permit");
     task.abort();
@@ -930,7 +930,7 @@ async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs(
     );
     park.release();
     until("the invocation to finish and the wasm permit to be free", || st.wasm_limiter.available_permits() == 1).await;
-    let v = tool(&st, "invoke_verb", json!({"route": "gate:run"})).await;
+    let v = tool(&st, "call_action", json!({"route": "gate:run"})).await;
     assert!(v["result"].is_object(), "the verb answers again after the dropped call: {v}");
 }
 
@@ -940,6 +940,6 @@ fn c4_a_list_object_invoke_cases() {
         unpaused;
         c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end,
         c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end,
-        c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs,
+        c6_a_call_action_dropped_while_queued_still_takes_the_permit_and_runs,
     );
 }

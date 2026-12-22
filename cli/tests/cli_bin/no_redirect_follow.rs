@@ -185,8 +185,8 @@ fn bridge_calls(host: &MockHost, calls: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn invoke_greet() -> Value {
-    json!({"name": "invoke_verb", "arguments": {"route": "demo:greet", "input": {"name": "x"}}})
+fn call_greet() -> Value {
+    json!({"name": "call_function", "arguments": {"route": "demo:greet", "input": {"name": "x"}}})
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn a_302_or_303_renders_as_a_success_with_status_and_location() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     for status in [302u16, 303] {
         let host = rt.block_on(redirecting_host(status));
-        let r = bridge_calls(&host, vec![invoke_greet()]).remove(0);
+        let r = bridge_calls(&host, vec![call_greet()]).remove(0);
         let result = &r["result"];
         assert_eq!(result["isError"], json!(false), "{status}: {r}");
         assert_eq!(result["structuredContent"]["status"], json!(status), "{status}: {r}");
@@ -202,7 +202,7 @@ fn a_302_or_303_renders_as_a_success_with_status_and_location() {
         let text = result["content"].to_string();
         assert!(text.contains(&format!("HTTP {status}")), "{status}: one `HTTP <status>` line: {r}");
         assert!(!text.contains("resource_link"), "{status}: no resource_link: {r}");
-        assert_not_followed(&host, status, "bridge invoke_verb");
+        assert_not_followed(&host, status, "bridge call_function");
     }
 }
 
@@ -211,11 +211,11 @@ fn a_301_307_or_308_renders_as_an_error_that_names_status_and_location() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     for status in [301u16, 307, 308] {
         let host = rt.block_on(redirecting_host(status));
-        let r = bridge_calls(&host, vec![invoke_greet()]).remove(0);
+        let r = bridge_calls(&host, vec![call_greet()]).remove(0);
         assert_eq!(r["result"]["isError"], json!(true), "{status}: {r}");
         let all = r["result"].to_string();
         assert!(all.contains(&status.to_string()) && all.contains(LANDING), "{status}: {r}");
-        assert_not_followed(&host, status, "bridge invoke_verb");
+        assert_not_followed(&host, status, "bridge call_function");
     }
 }
 
@@ -281,7 +281,7 @@ fn discovery_with_a_bearer_follows_no_redirect() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     for status in [301u16, 302, 307, 308] {
         let host = rt.block_on(redirecting_discovery_host(status));
-        let _ = bridge_calls(&host, vec![invoke_greet()]);
+        let _ = bridge_calls(&host, vec![call_greet()]);
         let moved: Vec<_> = host.requests().into_iter().filter(|r| r.path.starts_with("/moved/")).collect();
         assert!(
             moved.iter().all(|r| r.header("authorization").is_none()),
@@ -342,7 +342,7 @@ fn the_get_object_hint_appears_only_for_a_path_get_object_accepts() {
                 (302, format!("location: {location}\r\n"), Vec::new())
             }
         }));
-        let r = bridge_calls(&host, vec![invoke_greet()]).remove(0);
+        let r = bridge_calls(&host, vec![call_greet()]).remove(0);
         let text = r["result"]["content"].to_string();
         assert_eq!(text.contains("get_object"), hinted, "{location}: {r}");
         assert_eq!(r["result"]["isError"], json!(false), "{location}: {r}");

@@ -7,6 +7,8 @@ summary: >-
 ---
 # ADR-0187 — A caller-set write scope for one invocation (feature `invocation-write-scope`)
 
+Amended by [ADR-0211](0211-mcp-facet-six-tools.md): at `/mcp` the field is read on a call of `call_function` or `call_action`, which replace `invoke_verb` (amended 2026-12-21).
+
 **Status.** Accepted 2026-11-29 by Nathan Byrd (maintainer), who also chose R1 to R6; see "Rulings". Amended
 2026-11-29 to match the normative text (restact/restact#227): D1, D2, D4a, D9 and R1. Implemented
 in restactd#1847 (see "Decided in the implementation"); the registry row flip is pending · **Feature token:**

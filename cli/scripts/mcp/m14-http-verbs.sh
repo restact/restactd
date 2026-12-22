@@ -5,7 +5,7 @@
 # tool declared; the verb's own error is told from a server's or a proxy's by provenance; and
 # deploy_verb carries the HTTP declaration (parameters, host warnings, options redeploy). A
 # verify-gated webhook receiver is no tool: its deploy says "signed deliveries only" and hands out
-# no invoke_verb recipe.
+# no call_action recipe.
 # Each cell drives the real bridge over stdio against a live host and checks the outcome.
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -179,9 +179,9 @@ run_envelope_round() {
   printf '%s' "$BODY" | jq -e '(.result._meta // {}) | has("restact/http-response") | not' >/dev/null 2>&1 \
     && ok "...and carries no restact/http-response meta" || bad "a plain verb's result carries http-response meta"
 
-  call invoke_verb '{"route":"hv:see"}'
+  call call_action '{"route":"hv:see"}'
   is_ok && sc_is '{"status":303,"location":"/act/notes/1"}' \
-    && ok "invoke_verb renders the same envelope for an HTTP verb" || bad "invoke_verb on an HTTP verb: $BODY"
+    && ok "call_action renders the same envelope for an HTTP verb" || bad "call_action on an HTTP verb: $BODY"
 
   mcp_stop
   stop_host
@@ -466,10 +466,10 @@ run_webhook_round() {
   else
     bad "verify-gated deploy: $BODY"
   fi
-  if texts | grep -q 'invoke_verb' || texts | grep -q 'callable as MCP tool'; then
+  if texts | grep -q 'call_action' || texts | grep -q 'callable as MCP tool'; then
     bad "the deploy result still offers a way to call the verb: $(texts)"
   else
-    ok "...and offers no invoke_verb recipe or tool name"
+    ok "...and offers no call_action recipe or tool name"
   fi
   curl -gs -H "authorization: Bearer $ALICE" "$BASE/act/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1 \
     && ok "control: the host recorded the gate (discovery names the scheme, never the reference)" || bad "setup: the host's meta shows no verify gate"
@@ -484,12 +484,12 @@ run_webhook_round() {
     bad "tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
   fi
 
-  # invoke_verb and get_verb on the receiver
-  call invoke_verb '{"route":"hv:hook"}'
+  # call_action and get_verb on the receiver
+  call call_action '{"route":"hv:hook"}'
   if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q "$SIGNED_ONLY" || printf '%s' "$MCP_ERR" | grep -q "$SIGNED_ONLY"; }; then
-    ok "invoke_verb on the receiver is refused and says '$SIGNED_ONLY'"
+    ok "call_action on the receiver is refused and says '$SIGNED_ONLY'"
   else
-    bad "invoke_verb on the receiver: $BODY $MCP_ERR"
+    bad "call_action on the receiver: $BODY $MCP_ERR"
   fi
   call get_verb '{"object":"hv","verb":"hook"}'
   if is_ok && printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent.reachable == $r' >/dev/null 2>&1; then

@@ -51,8 +51,19 @@ struct DeleteArgs {
 }
 
 #[derive(Debug, Deserialize)]
-struct IdArgs {
-    id: String,
+struct OperationArgs {
+    name: String,
+}
+
+/// The id in an operation name, exactly `operations/<id>`; the id passes `check_id`, so no
+/// name can reach another path.
+fn operation_id(name: &str) -> Result<&str, McpError> {
+    name.strip_prefix("operations/").filter(|id| check_id("name", id).is_ok()).ok_or_else(|| {
+        invalid(format!(
+            "'name' ({name:?}) is not an operation name: it is exactly `operations/<id>`, the \
+             `name` of a 202 response, with no leading '/'; nothing was sent"
+        ))
+    })
 }
 
 fn refusal(title: &str, detail: String) -> CallToolResult {
@@ -253,8 +264,8 @@ pub(crate) async fn call(
             )
         }
         crate::mcp::admin_tools::GET_OPERATION => {
-            let args: IdArgs = deserialize_args(arguments, name)?;
-            check_id("id", &args.id)?;
+            let args: OperationArgs = deserialize_args(arguments, name)?;
+            let id = operation_id(&args.name)?;
             let doc = match discover(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -263,7 +274,7 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, "`async-operations` feature"));
             }
             finish(
-                call.registry_request(reqwest::Method::GET, &format!("/operations/{}", args.id), None).await,
+                call.registry_request(reqwest::Method::GET, &format!("/operations/{id}"), None).await,
                 tools::json_success_result,
             )
         }

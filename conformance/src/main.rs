@@ -1316,7 +1316,7 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
             Ok(())
         });
     }
-    if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") {
+    if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") && gate(r, "OPT/LEADSLASH-MCP", "data-plane") {
         r.run("OPT/LEADSLASH-MCP", Level::Optional("mcp-facet"), |c| {
             let hj = [("content-type", "application/json")];
             for p in ["conflsm/a/1", "conflsm/a/2"] {
@@ -1355,9 +1355,192 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
                 let path = "/act/modules?verb=conflsm:hi&kind=function&exec=public&lang=text/javascript&wall_ms=30000";
                 let src = br#"function invoke(i){ return JSON.stringify({ok: true}); }"#;
                 status(&c.send("POST", path, &[("content-type", "text/javascript")], Some(src))?, 201)?;
-                same("invoke_verb", "route", "conflsm:hi")?;
+                same("call_function", "route", "conflsm:hi")?;
             }
             Ok(())
+        });
+    }
+}
+
+/// One JSON-RPC request at `/mcp`, as `auth` (a full `Bearer ...` value) or the configured bearer.
+fn mcp_request(
+    c: &Client,
+    auth: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let mut h = vec![
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+        // The revision the draft requires of every server.
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let got = match auth {
+        Some(a) => {
+            h.push(("authorization", a));
+            c.anonymous().send("POST", "/mcp", &h, Some(req.as_bytes()))?
+        }
+        None => c.send("POST", "/mcp", &h, Some(req.as_bytes()))?,
+    };
+    mcp_tool_result(&got)
+}
+
+fn mcp_call(c: &Client, auth: Option<&str>, tool: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    mcp_request(c, auth, "tools/call", serde_json::json!({"name": tool, "arguments": args}))
+}
+
+/// `get_operation` takes exactly one argument, a required `name`.
+fn mcp_operation_schema(c: &Client, auth: Option<&str>) -> Result<(), String> {
+    let list = mcp_request(c, auth, "tools/list", serde_json::json!({}))?;
+    let tool = list["tools"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "get_operation"))
+        .ok_or_else(|| format!("tools/list has no get_operation: {list}"))?;
+    let schema = &tool["inputSchema"];
+    let only_name = schema["properties"].as_object().is_some_and(|p| p.len() == 1 && p.contains_key("name"));
+    if !only_name || schema["required"] != serde_json::json!(["name"]) {
+        return Err(format!("get_operation must take exactly one required argument, name: {tool}"));
+    }
+    Ok(())
+}
+
+/// Poll the `conf:run` operation at `loc` until it is done; the last `GET`.
+fn mcp_settled_get(c: &Client, loc: &str, headers: &[(&str, &str)]) -> Result<Resp, String> {
+    let mut got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
+    for _ in 0..150 {
+        status(&got, 200)?;
+        if json_of(&got)["done"] == serde_json::json!(true) {
+            return Ok(got);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        got = c.send_ref("GET", loc, "/act/conf:run", headers, None)?;
+    }
+    Err("operation did not complete within 15s".into())
+}
+
+const OP_EVICTED: &str = "the server evicted the completed operation after one read";
+
+/// A server may evict a completed operation once it was read: is it gone over HTTP too?
+fn mcp_op_evicted(c: &Client, loc: &str, headers: &[(&str, &str)]) -> Result<bool, String> {
+    Ok(c.send_ref("GET", loc, "/act/conf:run", headers, None)?.status == 404)
+}
+
+fn mcp_tool_checks(r: &mut Runner, has_js: bool) {
+    if gate(r, "OPT/MCP-TOOLS", "mcp-facet") {
+        r.run("OPT/MCP-TOOLS", Level::Optional("mcp-facet"), |c| {
+            let list = mcp_request(c, None, "tools/list", serde_json::json!({}))?;
+            let tools = list["tools"].as_array().ok_or_else(|| format!("no tools: {list}"))?;
+            let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+            names.sort_unstable();
+            let want = ["call_action", "call_function", "get_object", "get_operation", "list_objects", "list_verbs"];
+            if names != want {
+                return Err(format!("tools/list must hold exactly {want:?}, got {names:?}"));
+            }
+            for t in tools {
+                let a = &t["annotations"];
+                let read_only = a["readOnlyHint"] == serde_json::json!(true);
+                if t["name"] == "call_action" {
+                    if read_only || a.get("destructiveHint").is_some() {
+                        return Err(format!("call_action is not read-only and claims no destructiveHint: {t}"));
+                    }
+                } else if !read_only {
+                    return Err(format!("every tool but call_action has readOnlyHint true: {t}"));
+                }
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/MCP-WRONG-KIND", "mcp-facet")
+        && gate(r, "OPT/MCP-WRONG-KIND", "data-plane")
+        && gate(r, "OPT/MCP-WRONG-KIND", "object-data-access")
+    {
+        if !has_js {
+            r.skip("OPT/MCP-WRONG-KIND", "needs a JS source tier");
+        } else {
+            r.run("OPT/MCP-WRONG-KIND", Level::Optional("mcp-facet"), |c| {
+                let u = run_uid();
+                let (act, func, obj) = (format!("mcpk{u}:act"), format!("mcpk{u}:fn"), format!("mcpk{u}/o"));
+                let hj = [("content-type", "application/json")];
+                stored(&c.send("PUT", &format!("/act/mcpk{u}"), &hj, Some(br#"{"s":"v"}"#))?)?;
+                stored(&c.send("PUT", &format!("/act/{obj}"), &hj, Some(br#"{"s":"v"}"#))?)?;
+                let writer = format!(r#"function invoke(i){{ obj.setAt("{obj}","k","1"); return "wrote"; }}"#);
+                let reader = r#"function invoke(i){ return "read"; }"#;
+                for (verb, kind, src) in [(&act, "action", writer.as_str()), (&func, "function", reader)] {
+                    let path =
+                        format!("/act/modules?verb={verb}&kind={kind}&exec=public&lang=text/javascript&wall_ms=30000");
+                    status(&c.send("POST", &path, &[("content-type", "text/javascript")], Some(src.as_bytes()))?, 201)?;
+                }
+                let written = || -> Result<bool, String> {
+                    let got = c.send("GET", &format!("/act/{obj}"), &[], None)?;
+                    status(&got, 200)?;
+                    Ok(json_of(&got).get("k").is_some())
+                };
+                for (tool, route, other) in
+                    [("call_function", &act, "call_action"), ("call_action", &func, "call_function")]
+                {
+                    let v = mcp_call(c, None, tool, serde_json::json!({"route": route}))?;
+                    let p = &v["structuredContent"];
+                    if !mcp_is_error(&v)
+                        || p["status"] != serde_json::json!(405)
+                        || p["restact_code"] != serde_json::json!("method-not-allowed")
+                        || !p.to_string().contains(other)
+                    {
+                        return Err(format!(
+                            "{tool} of the other kind must be a 405 method-not-allowed naming {other}: {v}"
+                        ));
+                    }
+                }
+                if written()? {
+                    return Err(format!("the refused call ran {act}"));
+                }
+                // Control: the right tool runs the action, so the unchanged object above means something.
+                let v = mcp_call(c, None, "call_action", serde_json::json!({"route": act}))?;
+                if mcp_is_error(&v) || !written()? {
+                    return Err(format!("control: call_action of {act} must run it: {v}"));
+                }
+                Ok(())
+            });
+        }
+    }
+    let both = |r: &mut Runner, id| gate(r, id, "mcp-facet") && gate(r, id, "async-operations");
+    if both(r, "OPT/MCP-GET-OPERATION") {
+        let anon = r.anonymous;
+        r.run_cond("OPT/MCP-GET-OPERATION", |c| {
+            mcp_operation_schema(c, None)?;
+            let start = c.send("POST", "/act/conf:run", &[("prefer", "respond-async")], Some(b"echo mcp"))?;
+            if anon && start.location.is_none() {
+                return Ok(Some("the server declined Prefer: respond-async for the anonymous principal".into()));
+            }
+            status(&start, 202)?;
+            let loc = start.location.ok_or("no Location for the async operation")?;
+            let id = c.location_id(&loc, "/act/conf:run").ok_or("the Location names no operation id")?;
+            let got = mcp_settled_get(c, &loc, &[])?;
+            let v = mcp_call(c, None, "get_operation", serde_json::json!({"name": format!("operations/{id}")}))?;
+            if mcp_is_error(&v) && mcp_op_evicted(c, &loc, &[])? {
+                return Ok(Some(OP_EVICTED.into()));
+            }
+            if mcp_is_error(&v) || v["structuredContent"] != json_of(&got) {
+                return Err(format!(
+                    "get_operation must answer what the GET answers; facet {v}, http {}",
+                    truncate(&got.body)
+                ));
+            }
+            let absent = format!("conformance-absent-{}", run_uid());
+            let http = c.send("GET", &format!("/operations/{absent}"), &[], None)?;
+            status(&http, 404)?;
+            let v = mcp_call(c, None, "get_operation", serde_json::json!({"name": format!("operations/{absent}")}))?;
+            let p = &v["structuredContent"];
+            if !mcp_is_error(&v)
+                || p["status"] != json_of(&http)["status"]
+                || p["restact_code"] != json_of(&http)["restact_code"]
+            {
+                return Err(format!(
+                    "an unknown operation must be refused as the GET is; facet {v}, http {}",
+                    truncate(&http.body)
+                ));
+            }
+            Ok(None)
         });
     }
 }
@@ -4338,6 +4521,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
     event_integrity_checks(r, disc.body.contains("text/javascript"));
     leading_slash_checks(r, disc.body.contains("text/javascript"));
+    mcp_tool_checks(r, disc.body.contains("text/javascript"));
 
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
@@ -6114,10 +6298,10 @@ fn httpv_mcp_result(r: &Resp) -> Result<serde_json::Value, String> {
     v.get("result").cloned().ok_or_else(|| format!("no result in {}", truncate(&json)))
 }
 
-fn httpv_invoke_verb(c: &Client, route: &str, ops: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn httpv_call_action(c: &Client, route: &str, ops: &serde_json::Value) -> Result<serde_json::Value, String> {
     let req = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "invoke_verb", "arguments": {"route": route, "input": {"ops": ops}}}
+        "params": {"name": "call_action", "arguments": {"route": route, "input": {"ops": ops}}}
     });
     let h = [("content-type", "application/json"), ("accept", "application/json, text/event-stream")];
     let r = c.send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))?;
@@ -7715,7 +7899,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
-    // The MCP facet's `invoke_verb` returns the server-written object with the status, whatever the status, and a
+    // The MCP facet's `call_action` returns the server-written object with the status, whatever the status, and a
     // tool error from 400 up; both tokens are needed.
     if has_mcp {
         r.run("OPT/HTTPV-MCP-RESPONSE", tok, |c| {
@@ -7723,7 +7907,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             let created = serde_json::json!([
                 {"op": "set-status", "value": 201}, httpv_set_header("Location", "/httpv-mc/1"), {"op": "body", "value": "{\"a\":1}"}
             ]);
-            let res = httpv_invoke_verb(c, "httpv-mc:act", &created)?;
+            let res = httpv_call_action(c, "httpv-mc:act", &created)?;
             if res["isError"].as_bool() == Some(true) {
                 return Err(format!("a 201 is a tool error: {}", truncate(&res.to_string())));
             }
@@ -7747,7 +7931,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
             // A status of 400 or more is a tool error, and the verb's own body is never taken for a refusal.
             let failed = httpv_with_status(404, serde_json::json!([{"op": "body", "value": "{\"why\":\"mine\"}"}]));
-            let res = httpv_invoke_verb(c, "httpv-mc:act", &failed)?;
+            let res = httpv_call_action(c, "httpv-mc:act", &failed)?;
             if res["isError"].as_bool() != Some(true) {
                 return Err(format!("a 404 from the verb is not a tool error: {}", truncate(&res.to_string())));
             }
@@ -7774,7 +7958,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
                 let ops = serde_json::json!([
                     {"op": "set-content-type", "value": ctype}, {"op": "body-hex", "value": hex}
                 ]);
-                httpv_invoke_verb(c, "httpv-mb:act", &ops)
+                httpv_call_action(c, "httpv-mb:act", &ops)
             };
             let item = |res: &serde_json::Value, what: &str| -> Result<serde_json::Value, String> {
                 if res["isError"].as_bool() == Some(true) {
@@ -9381,6 +9565,42 @@ fn authz_checks(
         }
         Ok(())
     });
+    if gate(r, "AUTHZ/MCP-OPERATION-OWNER", "mcp-facet") && gate(r, "AUTHZ/MCP-OPERATION-OWNER", "async-operations") {
+        r.run_cond("AUTHZ/MCP-OPERATION-OWNER", |c| {
+            let start = c.send(
+                "POST",
+                "/act/conf:run",
+                &[("authorization", ah.as_str()), ("prefer", "respond-async")],
+                Some(b"echo owned"),
+            )?;
+            status(&start, 202)?;
+            let loc = start.location.ok_or("no Location for async op")?;
+            let id = c.location_id(&loc, "/act/conf:run").ok_or("the Location names no operation id")?;
+            let name = format!("operations/{id}");
+            let done = mcp_settled_get(c, &loc, &[("authorization", ah.as_str())])?;
+            let own = mcp_call(c, Some(&ah), "get_operation", serde_json::json!({"name": name}))?;
+            if mcp_is_error(&own) && mcp_op_evicted(c, &loc, &[("authorization", ah.as_str())])? {
+                return Ok(Some(OP_EVICTED.into()));
+            }
+            if mcp_is_error(&own) || own["structuredContent"] != json_of(&done) {
+                return Err(format!(
+                    "control: the owner reads its operation as its GET does; facet {own}, http {}",
+                    truncate(&done.body)
+                ));
+            }
+            let http = c.send_ref("GET", &loc, "/act/conf:run", &[("authorization", bh.as_str())], None)?;
+            status(&http, 404)?;
+            let v = mcp_call(c, Some(&bh), "get_operation", serde_json::json!({"name": name}))?;
+            let (p, want) = (&v["structuredContent"], json_of(&http));
+            if !mcp_is_error(&v) || p["status"] != want["status"] || p["restact_code"] != want["restact_code"] {
+                return Err(format!(
+                    "another principal's operation must be refused as the GET is; facet {v}, http {}",
+                    truncate(&http.body)
+                ));
+            }
+            Ok(None)
+        });
+    }
     // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
     // an object with `$policy.read:[owner]`; the owner reads it, a non-owner is
     // denied — indistinguishable from absent (404, no existence oracle). Gated on
@@ -12194,7 +12414,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                         ("authorization", auth),
                         ("content-type", "application/json"),
                         ("accept", "application/json, text/event-stream"),
-                        ("mcp-protocol-version", "2025-11-25"),
+                        ("mcp-protocol-version", "2025-06-18"),
                     ];
                     any(c).send("POST", "/mcp", &h, Some(call))
                 };
@@ -12656,7 +12876,7 @@ fn mcp_tool_call(c: &Client, auth: &str, tool: &str, args: serde_json::Value) ->
         ("authorization", auth),
         ("content-type", "application/json"),
         ("accept", "application/json, text/event-stream"),
-        ("mcp-protocol-version", "2025-11-25"),
+        ("mcp-protocol-version", "2025-06-18"),
     ];
     c.anonymous().send("POST", "/mcp", &h, Some(req.to_string().as_bytes()))
 }
@@ -12739,21 +12959,21 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
                 let hv = any(c).send("GET", &format!("/act/{func}"), &h, None)?;
                 status(&hv, 200)?;
-                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": func}))?)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "call_function", serde_json::json!({"route": func}))?)?;
                 if mcp_is_error(&v) || !mcp_text(&v).contains("plain") || !hv.body.contains("plain") {
-                    return Err(format!("invoke_verb of a function must return what GET returns; facet {v}, http {}", truncate(&hv.body)));
+                    return Err(format!("call_function of a function must return what GET returns; facet {v}, http {}", truncate(&hv.body)));
                 }
 
                 // An action: the HTTP POST's refusal, and the object it would write is unchanged.
                 for route in [&act, &private] {
                     let post = any(c).send("POST", &format!("/act/{route}"), &h, Some(b"x"))?;
                     is_delegation_bound(&post)?;
-                    let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": route}))?)?;
+                    let v = mcp_tool_result(&mcp_tool_call(c, &dt, "call_action", serde_json::json!({"route": route}))?)?;
                     mcp_matches_problem(&v, &post, route)?;
                 }
                 // Control: the private action is refused by policy for the subject's own bearer, so the
                 // delegation-bound above is the ordering and not the policy.
-                let own_priv = mcp_tool_result(&mcp_tool_call(c, ah, "invoke_verb", serde_json::json!({"route": private}))?)?;
+                let own_priv = mcp_tool_result(&mcp_tool_call(c, ah, "call_action", serde_json::json!({"route": private}))?)?;
                 if !mcp_is_error(&own_priv) || own_priv["structuredContent"]["restact_code"] != serde_json::json!("forbidden") {
                     return Err(format!("control: the subject's own call to {private} must be forbidden by policy: {own_priv}"));
                 }
@@ -12763,8 +12983,8 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 }
 
                 // An undeployed route: the 404 the subject's own token gets.
-                let own = mcp_tool_result(&mcp_tool_call(c, ah, "invoke_verb", serde_json::json!({"route": nope}))?)?;
-                let via = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": nope}))?)?;
+                let own = mcp_tool_result(&mcp_tool_call(c, ah, "call_action", serde_json::json!({"route": nope}))?)?;
+                let via = mcp_tool_result(&mcp_tool_call(c, &dt, "call_action", serde_json::json!({"route": nope}))?)?;
                 if !mcp_is_error(&own) || own["structuredContent"]["restact_code"] == serde_json::json!("delegation-bound") {
                     return Err(format!("control: the subject's own call to an undeployed route: {own}"));
                 }
@@ -12796,7 +13016,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 let h = [("authorization", dt.as_str())];
                 let http = any(c).send("POST", &format!("/act/{act_h}:run"), &h, Some(b"x"))?;
                 status(&http, 200)?;
-                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": format!("{act_m}:run")}))?)?;
+                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "call_action", serde_json::json!({"route": format!("{act_m}:run")}))?)?;
                 if mcp_is_error(&v) {
                     return Err(format!("a write grant's action must run through the facet: {v}"));
                 }
@@ -12826,7 +13046,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                     status(&deploy_kind(c, ah, &format!("{evact}:run"), "action", "&exec=public", writer(&hooked).as_bytes())?, 201)?;
                     let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",i); return "ok"; }}"#);
                     status(&deploy_kind(c, ah, &format!("{hooked}:onChange"), "action", "", hook.as_bytes())?, 201)?;
-                    let called = mcp_tool_result(&mcp_tool_call(c, &dt, "invoke_verb", serde_json::json!({"route": format!("{evact}:run")}))?)?;
+                    let called = mcp_tool_result(&mcp_tool_call(c, &dt, "call_action", serde_json::json!({"route": format!("{evact}:run")}))?)?;
                     if mcp_is_error(&called) {
                         return Err(format!("the hooked action must run through the facet: {called}"));
                     }
@@ -12899,7 +13119,9 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                 ("list_verbs", serde_json::json!({})),
                 ("list_objects", serde_json::json!({})),
                 ("get_object", serde_json::json!({"path": obj})),
-                ("invoke_verb", serde_json::json!({"route": format!("dgms{u}:none")})),
+                ("call_function", serde_json::json!({"route": format!("dgms{u}:none")})),
+                ("call_action", serde_json::json!({"route": format!("dgms{u}:none")})),
+                ("get_operation", serde_json::json!({"name": format!("operations/dgms{u}")})),
             ] {
                 let v = mcp_tool_result(&mcp_tool_call(c, &sub, tool, args)?)?;
                 let sc = &v["structuredContent"];
