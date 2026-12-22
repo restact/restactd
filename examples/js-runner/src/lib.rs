@@ -1842,6 +1842,36 @@ mod tests {
     }
 
     #[test]
+    fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
+        use super::run;
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime};
+        let forged = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01script-error\\x01x'); }";
+        let e = run(forged, b"").expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert_eq!(e.message, "the verb raised 'script-error', a code only the host may raise: x");
+
+        let e = run(b"function invoke(i){ throw new Error('boom'); }", b"").expect_err("a plain throw");
+        assert_eq!(e.code, "script-error", "{}", e.message);
+        assert!(e.message.contains("boom"), "{}", e.message);
+
+        // A callee that really ended `script-error`, uncaught or rethrown, keeps the code: `compose` raises it
+        // through `throw`, which a native test drives directly (the import itself is wasm-only).
+        for body in ["refused();", "try { refused(); } catch (e) { throw e; }"] {
+            let rt = Runtime::new().unwrap();
+            let ctx = Context::full(&rt).unwrap();
+            let got = ctx.with(|ctx| {
+                let refused = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+                    Err(super::throw(&ctx, "script-error", "callee boom"))
+                });
+                ctx.globals().set("refused", refused.unwrap()).unwrap();
+                let caught = ctx.eval::<(), _>(body).catch(&ctx).expect_err("it throws");
+                super::host_error_from(&caught)
+            });
+            assert_eq!(got, Some(("script-error".to_string(), "callee boom".to_string())), "{body}");
+        }
+    }
+
+    #[test]
     fn instance_lifecycle_and_forged_host_error_tags() {
         use super::{run_with_heap, validate_with_heap, Component, Guest};
         // An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
@@ -2318,6 +2348,47 @@ mod http_mode_tests {
         let e = call(HTTP, script).expect_err("a bad return is refused");
         assert_eq!(e.code, "invalid-verb-response", "{}", e.message);
         e.message
+    }
+
+    #[test]
+    fn handle_own_symbol_keys_are_unknown_keys() {
+        const WANT: &str = "handle returned a symbol key; its keys are status, headers, body";
+        for script in [
+            "function handle(i){ return { [Symbol('s')]: 1 }; }",
+            "function handle(i){ return { [Symbol()]: 1 }; }",
+            "function handle(i){ return { [Symbol.for('s')]: 1 }; }",
+            "function handle(i){ return { body: 'x', [Symbol.toStringTag]: 'y' }; }",
+            "function handle(i){ return { status: 201, headers: {}, body: 'x', [Symbol('s')]: undefined }; }",
+            "function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, Symbol('s'), { value: 1, enumerable: false }); return o; }",
+        ] {
+            let m = refusal(script);
+            assert!(m.contains(WANT), "{script}: {m}");
+        }
+        // The description is the script's own text, and none of it rides into the attested detail.
+        let m = refusal("function handle(i){ return { [Symbol('hunter2')]: 1 }; }");
+        assert!(m.contains(WANT) && !m.contains("hunter2"), "{m}");
+    }
+
+    #[test]
+    fn handle_inherited_symbol_keys_are_ignored() {
+        for script in [
+            "function handle(i){ const o = Object.create({ [Symbol('p')]: 1 }); o.body = 'x'; return o; }",
+            "class R { get [Symbol.toStringTag]() { return 'R'; } } function handle(i){ const o = new R(); o.body = 'x'; return o; }",
+        ] {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"x", "{script}");
+        }
+    }
+
+    #[test]
+    fn handle_own_keys_are_listed_once() {
+        // A second listing throws, which would answer `script-error` instead.
+        const TRAP: &str = "var n = 0; const once = { ownKeys(t) { if (++n > 1) throw new Error('listed twice'); return Reflect.ownKeys(t); } };";
+        let ok = format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x' }}, once); }}");
+        assert_eq!(call(HTTP, &ok).unwrap_or_else(|e| panic!("{e:?}")), b"x");
+        let symbol =
+            format!("{TRAP} function handle(i){{ return new Proxy({{ body: 'x', [Symbol('s')]: 1 }}, once); }}");
+        let m = refusal(&symbol);
+        assert!(m.contains("handle returned a symbol key"), "{m}");
     }
 
     #[test]

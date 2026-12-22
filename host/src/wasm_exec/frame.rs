@@ -291,7 +291,7 @@ mod tests {
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
         // By value: the copies can agree on a list that has lost a code, and a lost code turns a
         // runner's own fault into a 422.
-        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"]);
+        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response", "script-error"]);
         let codes = format!(
             "const RUNNER_CODES: &[&str] = &[{}];",
             RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")

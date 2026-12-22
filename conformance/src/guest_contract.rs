@@ -262,7 +262,8 @@ var cases = {
   "status-fraction": function(){ return {status: 200.5}; },
   "status-null": function(){ return {status: null}; },
   "headers-null": function(){ return {headers: null}; },
-  "header-number": function(){ return {headers: {"Content-Language": 1}}; }
+  "header-number": function(){ return {headers: {"Content-Language": 1}}; },
+  symbol: function(){ var o = {status: 200}; o[Symbol("extra")] = 1; return o; }
 };
 function handle(i){ return cases[i](); }
 "#;
@@ -433,6 +434,13 @@ function invoke(i){ return v[i]; }"#;
             refused_returns(c, "gcjs-refused:go", &cases)
         });
     }
+    // Apart from the rest: a symbol is a property key too.
+    if ready(r, "OPT/JSG-HANDLE-SYMBOL-KEY", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-HANDLE-SYMBOL-KEY", opt, |c| {
+            deploy_http(c, JS, "gcjs-symbol:go", JS_HANDLE)?;
+            refused_returns(c, "gcjs-symbol:go", &["symbol"])
+        });
+    }
 
     if ready(r, "OPT/JSG-ASYNC-VALUE", has_js, None) {
         r.run("OPT/JSG-ASYNC-VALUE", opt, |c| {
@@ -551,6 +559,12 @@ function invoke(i){{ return v[i](); }}"#
         r.run("OPT/JSG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, JS, "gcjs-malformed:go", &js_tagged(), "")?;
             malformed_codes(c, "gcjs-malformed:go")
+        });
+    }
+    if ready(r, "OPT/JSG-ERR-SCRIPT-ERROR-CODE", has_js, None) {
+        r.run("OPT/JSG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
+            deploy(c, JS, "gcjs-forged:go", &js_tagged(), "")?;
+            server_codes(c, "gcjs-forged:go", &["script-error"])
         });
     }
     if ready(r, "OPT/JSG-ERR-SERVER-CODE", has_js, None) {
@@ -816,6 +830,12 @@ fn python(r: &mut Runner, has_py: bool) {
         r.run("OPT/PYG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, PY, "gcpy-malformed:go", &py_tagged(), "")?;
             malformed_codes(c, "gcpy-malformed:go")
+        });
+    }
+    if ready(r, "OPT/PYG-ERR-SCRIPT-ERROR-CODE", has_py, None) {
+        r.run("OPT/PYG-ERR-SCRIPT-ERROR-CODE", opt, |c| {
+            deploy(c, PY, "gcpy-forged:go", &py_tagged(), "")?;
+            server_codes(c, "gcpy-forged:go", &["script-error"])
         });
     }
     if ready(r, "OPT/PYG-ERR-SERVER-CODE", has_py, None) {
