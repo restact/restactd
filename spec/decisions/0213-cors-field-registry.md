@@ -20,7 +20,8 @@ x-restact schema, draft or registry change.
 The draft's "Cross-origin scripts" section asks a server that lets another origin's script call it to allow and expose
 the fields of the CORS Header Fields registry. restactd kept two hand-written lists that had fallen behind it, so a
 page could not read `Retry-After`, `Link`, `Allow` or `WWW-Authenticate`, `HEAD` was not an allowed method, and the
-slot `429`, the `504` and a `408` sent after the request deadline had also passed reached a page as a network error.
+slot `429`, the request-deadline `504` and a `408` sent after that deadline had also passed reached a page as a
+network error.
 
 ## Decisions
 
