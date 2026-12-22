@@ -11,6 +11,9 @@ use crate::sync::LockExt as _;
 use axum::http::HeaderName;
 
 use crate::claim_limiter::Admission;
+use crate::delegation::Delegation;
+use crate::http_util::failed_verb_problem;
+use crate::management::may_replace_code;
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
@@ -205,6 +208,49 @@ where
     .await
 }
 
+/// The delegation a verb is run under, and whether its surface may show the caller a failed verb's text
+/// (ADR-0214).
+pub(crate) enum Credential {
+    /// The request's own credential, tested with [`may_replace_code`] when the run fails.
+    Tested(Option<Delegation>),
+    /// A surface that shows no failure text.
+    Withheld(Option<Delegation>),
+}
+
+impl Credential {
+    fn actor(&self) -> Option<String> {
+        let (Credential::Tested(delegation) | Credential::Withheld(delegation)) = self;
+        delegation.as_ref().map(|d| d.actor.clone())
+    }
+}
+
+/// A failed run, with the `restact_failure` member its caller may read.
+struct Failed {
+    error: InvokeError,
+    member: Option<serde_json::Value>,
+}
+
+impl Failed {
+    /// The authority test reads the store, so this runs in the run's own blocking closure.
+    fn tested(state: &AppState, principal: &Principal, credential: &Credential, error: InvokeError) -> Self {
+        let member = match (&error, credential) {
+            (InvokeError::VerbFailed(failure), Credential::Tested(delegation)) => failure.member().filter(|_| {
+                let (route, code_sha, lent) = failure.placed();
+                may_replace_code(state, principal, delegation, route, code_sha, lent)
+            }),
+            _ => None,
+        };
+        Self { error, member }
+    }
+
+    fn into_problem(self, route: &str) -> Response {
+        match (self.error, self.member) {
+            (InvokeError::VerbFailed(failure), Some(member)) => failed_verb_problem(route, &failure, member),
+            (error, _) => invoke_error_to_problem(route, error),
+        }
+    }
+}
+
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
 #[allow(clippy::too_many_arguments)]
@@ -218,8 +264,8 @@ pub(crate) async fn invoke_op(
     // handed any (the handler refuses them first).
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    // ADR-0109 D6 a: the writes of the call tree are stamped with the delegation's actor.
+    credential: Credential,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -246,7 +292,8 @@ pub(crate) async fn invoke_op(
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
-        crate::request::with_request(reqctx2, || {
+        let actor = credential.actor();
+        let res = crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
                     crate::write_scope::with_invoke_write_scope(write_scope, || {
@@ -256,7 +303,8 @@ pub(crate) async fn invoke_op(
                     })
                 })
             })
-        })
+        });
+        res.map_err(|error| Failed::tested(&st, &principal, &credential, error))
     })
     .await;
     #[cfg(test)]
@@ -316,7 +364,7 @@ pub(crate) async fn invoke_op(
             }
             produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal)))
         }
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
@@ -632,8 +680,7 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
-    actor: Option<String>,
+    credential: Credential,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     deadline: Option<std::time::Instant>,
@@ -651,7 +698,7 @@ pub(crate) async fn invoke_action(
             body,
             Preconditions::default(),
             headers,
-            actor,
+            credential,
             write_scope,
             deadline,
         )
@@ -677,6 +724,7 @@ pub(crate) async fn invoke_action(
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        let actor = credential.actor();
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -707,7 +755,7 @@ pub(crate) async fn invoke_action(
             }
             Err(_) => claim.release_inline(),
         }
-        res
+        res.map_err(|error| Failed::tested(&claim.state, &principal, &credential, error))
     })
     .await;
     #[cfg(test)]
@@ -715,7 +763,7 @@ pub(crate) async fn invoke_action(
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => produced_response_with_read_set(state, bytes, chosen, Some((&reqctx, &requesting_principal))),
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             // The panic text can carry store detail, so the client gets a fixed one.
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
@@ -918,7 +966,7 @@ fn http_verb_response(
 }
 
 /// What the blocking closure of an HTTP verb's run returns to the request future.
-type HttpRun = Result<Result<crate::http_verb::frame::HttpOutcome, InvokeError>, tokio::task::JoinError>;
+type HttpRun = Result<Result<crate::http_verb::frame::HttpOutcome, Failed>, tokio::task::JoinError>;
 
 /// Run an HTTP verb on the blocking pool under the in-flight slot and the wasm permit, with the
 /// idempotency claim (an action under a key) inside the closure beside them: a dropped request leaves it
@@ -932,7 +980,7 @@ async fn run_http_verb(
     principal: Principal,
     body: Bytes,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    credential: Credential,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     mut claim: Option<IdemClaim>,
@@ -969,10 +1017,12 @@ async fn run_http_verb(
                 other => {
                     w.guard.settled = true;
                     *lost2.lock_safe() = Some(other);
-                    return Err(InvokeError::Unavailable("the delivery is no longer ours to run".to_string()));
+                    let error = InvokeError::Unavailable("the delivery is no longer ours to run".to_string());
+                    return Err(Failed { error, member: None });
                 }
             }
         }
+        let actor = credential.actor();
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -1034,7 +1084,7 @@ async fn run_http_verb(
                 _ => claim.release_inline(),
             }
         }
-        res
+        res.map_err(|error| Failed::tested(&st, &principal, &credential, error))
     })
     .await;
     #[cfg(test)]
@@ -1074,7 +1124,7 @@ fn http_run_response(
             let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
             http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, Some((reqctx, principal)), pre, route)
         }
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Ok(Err(failed)) => failed.into_problem(route),
         Err(join) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, route, "execution task failed: {join}");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the execution task failed".to_string(), route)
@@ -1092,7 +1142,7 @@ pub(crate) async fn invoke_http_function(
     body: Bytes,
     pre: Preconditions,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    credential: Credential,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
@@ -1106,7 +1156,7 @@ pub(crate) async fn invoke_http_function(
         principal,
         body,
         headers,
-        actor,
+        credential,
         write_scope,
         None,
         None,
@@ -1131,13 +1181,13 @@ pub(crate) async fn invoke_http_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    actor: Option<String>,
+    credential: Credential,
     // ADR-0187: the request's write scope, if it carried one; it bounds every write of the call tree.
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
     // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
     deadline: Option<std::time::Instant>,
 ) -> Response {
-    let (mut entry, mut principal, mut idem, mut actor) = (entry, principal, idem, actor);
+    let (mut entry, mut principal, mut idem, mut credential) = (entry, principal, idem, credential);
     let mut webhook = None;
     if let Some((decl, owner)) = verify_gate(state, route) {
         match webhook_pipeline(state, route, &decl, &owner, &entry, &principal, &body).await {
@@ -1146,7 +1196,7 @@ pub(crate) async fn invoke_http_action(
                 // idempotency entry; the replay guard is its only record.
                 entry = entry.with_account(run.account.clone()).with_verified();
                 principal = Principal::anonymous();
-                (idem, actor) = (None, None);
+                (idem, credential) = (None, Credential::Tested(None));
                 webhook = Some(run);
             }
             Err(resp) => return *resp,
@@ -1167,7 +1217,7 @@ pub(crate) async fn invoke_http_action(
         principal,
         body,
         headers,
-        actor,
+        credential,
         write_scope,
         claim,
         webhook,

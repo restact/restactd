@@ -1039,8 +1039,9 @@ impl RestactMcpServer {
         // `deleg` withholds the raw delegated bearer from a native verb's header fields.
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
+        // A tool result carries no failure text.
+        let credential = crate::invoke::Credential::Withheld(deleg.clone());
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
-            let actor = deleg.as_ref().map(|d| d.actor.clone());
             if tool_kind == VerbKind::Function {
                 crate::invoke::invoke_http_function(
                     &self.state,
@@ -1050,7 +1051,7 @@ impl RestactMcpServer {
                     body,
                     crate::Preconditions::default(),
                     Vec::new(),
-                    actor,
+                    credential,
                     write_scope,
                     deadline,
                 )
@@ -1064,7 +1065,7 @@ impl RestactMcpServer {
                     None,
                     body,
                     Vec::new(),
-                    actor,
+                    credential,
                     write_scope,
                     deadline,
                 )
@@ -1079,7 +1080,7 @@ impl RestactMcpServer {
                 body,
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
-                deleg.as_ref().map(|d| d.actor.clone()),
+                credential,
                 write_scope,
                 deadline,
             )
@@ -1092,7 +1093,7 @@ impl RestactMcpServer {
                 None,
                 body,
                 crate::collect_request_headers(&headers, &deleg),
-                deleg.as_ref().map(|d| d.actor.clone()),
+                credential,
                 write_scope,
                 deadline,
             )

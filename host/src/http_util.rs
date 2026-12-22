@@ -389,8 +389,26 @@ pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb
 
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = problem_value(status, code, detail, verb);
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    problem_response(status, &problem_value(status, code, detail, verb))
+}
+
+/// The problem for a failed verb, carrying its `restact_failure` member. No cache keeps it: the member is
+/// for this caller alone (ADR-0214).
+pub(crate) fn failed_verb_problem(
+    verb: &str,
+    failure: &crate::failure::Failure,
+    member: serde_json::Value,
+) -> Response {
+    let status = restact_status(failure.code());
+    let mut body = problem_value(status, failure.code(), failure.detail().into(), verb);
+    body["restact_failure"] = member;
+    let mut resp = problem_response(status, &body);
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn problem_response(status: StatusCode, body: &serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(body).unwrap_or_default()));
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
     // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC

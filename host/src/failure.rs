@@ -368,6 +368,41 @@ impl Failure {
     pub(crate) fn log_text(&self) -> &str {
         &self.log_text
     }
+
+    /// The failed frame's route, code hash and whether it ran on lent authority: what decides who reads
+    /// [`Self::member`].
+    pub(crate) fn placed(&self) -> (&str, &str, bool) {
+        (&self.route, &self.code_sha, self.lent)
+    }
+
+    /// The problem's `restact_failure` member (the draft's "Failure detail"), or `None` when the runtime gave
+    /// no message. For a caller who passed the authority test on [`Self::placed`] only.
+    pub(crate) fn member(&self) -> Option<serde_json::Value> {
+        if self.message.is_empty() {
+            return None;
+        }
+        let source = serde_json::json!({ "name": self.route });
+        let at = |line: u32, column: Option<u32>| {
+            let mut at = serde_json::Map::from_iter([("source".into(), source.clone()), ("line".into(), line.into())]);
+            if let Some(column) = column {
+                at.insert("column".into(), column.into());
+            }
+            at
+        };
+        let mut member = self.position.map(|(line, column)| at(line, column)).unwrap_or_default();
+        member.insert("message".into(), self.message.clone().into());
+        if !self.frames.is_empty() {
+            let frames = self.frames.iter().map(|f| {
+                let mut frame = at(f.line, f.column);
+                if let Some(name) = &f.name {
+                    frame.insert("name".into(), name.clone().into());
+                }
+                serde_json::Value::Object(frame)
+            });
+            member.insert("stackFrames".into(), frames.collect());
+        }
+        Some(member.into())
+    }
 }
 
 impl std::fmt::Display for Failure {

@@ -647,12 +647,7 @@ pub(crate) fn object_binding_gate(
     route: &str,
     enforce_ancestor_ownership: bool,
 ) -> GateDecision {
-    if !binding.is_coupled() {
-        return GateDecision::Proceed;
-    }
-    let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    if object_path.is_empty() {
-        // Unbound service-root verb: binds to root, no user object to own — exempt.
+    if !binding_gate_governs(binding, route) {
         return GateDecision::Proceed;
     }
     // ADR-0100 D4: past this point the gate is actually GOVERNING this
@@ -683,6 +678,11 @@ pub(crate) fn object_binding_gate(
         }
     }
     decision
+}
+
+/// Whether the binding gate decides a write at `route`. A verb on the service root has no object to own.
+fn binding_gate_governs(binding: crate::policy::ObjectBinding, route: &str) -> bool {
+    binding.is_coupled() && !crate::wasm_exec::split_route(route).0.is_empty()
 }
 
 /// What `strict` answers for a verb on an absent object.
@@ -2004,8 +2004,8 @@ pub(crate) fn native_property_refusal(
 }
 
 /// Whether the server would accept a replacement of `route`'s code from this credential, where the code
-/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214).
-#[allow(dead_code)]
+/// that failed had hash `code_sha` and ran on `lent` authority or not (ADR-0214). Every doubt answers no.
+/// Reads the store, so it runs on a blocking thread.
 pub(crate) fn may_replace_code(
     state: &AppState,
     principal: &Principal,
@@ -2014,8 +2014,46 @@ pub(crate) fn may_replace_code(
     code_sha: &str,
     lent: bool,
 ) -> bool {
-    let _ = (state, principal, delegation, route, code_sha, lent);
-    false
+    // A longer route does not cross from a worker, so it is withheld in-process too.
+    if route.is_empty() || route.len() > crate::failure::ROUTE_MAX_BYTES || code_sha.is_empty() {
+        return false;
+    }
+    // What a `PUT :verb/code` from this credential meets before it reaches the verb.
+    let delegated = delegation.is_some();
+    if crate::sub_tokens::deny_unscoped(principal, route).is_some()
+        || crate::delegation::deny_change(delegation, &Method::PUT, route).is_some()
+        || state.is_anonymous_under_auth(principal)
+        || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
+        || root_scope_gate(state, principal, delegated, route).is_some()
+    {
+        return false;
+    }
+    let admitted = || {
+        let Some(policy) = state.exec.verb_policy(route) else { return false };
+        // Lent authority read what its owner may read, which a `write` grant does not give (ADR-0196).
+        if lent && (delegated || !crate::policy::Subject::Owner.matches(principal, &policy.owner)) {
+            return false;
+        }
+        state.exec.verb_info(route).is_some()
+            && code_write_refusal(state, &policy, principal, route, "replace its code").is_none()
+            && (!binding_gate_governs(state.object_binding, route)
+                || matches!(
+                    object_binding_gate_decide(state.exec.as_ref(), principal, route, true),
+                    GateDecision::Proceed
+                ))
+    };
+    if !admitted() {
+        return false;
+    }
+    // Another node may have narrowed the policy; only an admitted caller costs that read.
+    if state.coordinator.spans_nodes() && (state.exec.refresh_definitions(route).is_err() || !admitted()) {
+        return false;
+    }
+    // Replaced code may have another writer.
+    matches!(
+        state.store.deployment(route),
+        Ok(Some(record)) if record.source_sha256.as_deref().unwrap_or(&record.sha256) == code_sha
+    )
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
@@ -2560,59 +2598,8 @@ fn property_op_locked(
             resp
         }
         ("code", &Method::PUT) => {
-            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+            if let Some(r) = code_write_refusal(state, &policy, principal, route, "replace its code") {
                 return r;
-            }
-            // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
-            // lending the owner's execution authority to code the owner never
-            // saw — a `write`-grantee may not do that even though `write` covers
-            // ordinary code replacement. `verb_info` is the same ancestor-resolved
-            // lookup `policy` above came from, so an inherited route's own
-            // override (not some ancestor's) governs, exactly as `write` already does.
-            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
-            if route_is_lifecycle_hook(route) && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is a lifecycle hook; only the owner may replace its code"),
-                    route,
-                );
-            }
-            let resolved_info = state.exec.verb_info(route);
-            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
-            if resolved_runs_as_owner && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' runs as its owner; only the owner may replace its code"),
-                    route,
-                );
-            }
-            // Only the owner changes a verify-gated receiver's code (ADR-0161 D22).
-            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
-                && !crate::policy::Subject::Owner.matches(principal, &policy.owner)
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is verify-gated; only the owner may replace its code"),
-                    route,
-                );
-            }
-            // D3, mirrored for the invoker grant (ADR-0084): `PUT :verb/code`
-            // takes no query params, so it can only PRESERVE an existing grant
-            // (`replace_code`/`replace_source` in manage.rs copy `dv.invoker_grant`
-            // forward) — but a write-grantee replacing the code under a preserved
-            // grant would let their own (unreviewed by the owner) code read the
-            // frame originator, same hazard as runs-as-owner code replacement.
-            let resolved_invoker_grant = resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
-            if resolved_invoker_grant && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is granted invoker; only the owner may replace its code"),
-                    route,
-                );
             }
             // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
             // component, replaced directly; any other media type is SOURCE for a
@@ -2922,46 +2909,8 @@ fn property_op_locked(
         // (D5 mirrors ADR-0060 D1+D2 in full) — never changes owner or policy,
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
-            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
+            if let Some(r) = code_write_refusal(state, &policy, principal, route, "roll back its code") {
                 return r;
-            }
-            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
-            if route_is_lifecycle_hook(route) && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is a lifecycle hook; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            let resolved_info = state.exec.verb_info(route);
-            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
-            if resolved_runs_as_owner && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' runs as its owner; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
-                && !Subject::Owner.matches(principal, &policy.owner)
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is verify-gated; only the owner may roll back its code"),
-                    route,
-                );
-            }
-            let resolved_invoker_grant = resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
-            if resolved_invoker_grant && !Subject::Owner.matches(principal, &policy.owner) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{route}' is granted invoker; only the owner may roll back its code"),
-                    route,
-                );
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.
@@ -3096,13 +3045,7 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
 
 /// Policy gate: None to proceed, or a ready 401/403 response.
 #[allow(clippy::result_large_err)]
-fn deny(
-    state: &Arc<AppState>,
-    policy: &Policy,
-    action: policy::Action,
-    p: &Principal,
-    route: &str,
-) -> Option<Response> {
+fn deny(state: &AppState, policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
     if policy.allows(action, p, &readers_resolver) {
         return None;
@@ -3112,6 +3055,45 @@ fn deny(
     } else {
         problem(StatusCode::FORBIDDEN, "forbidden", format!("may not access '{route}'"), route)
     })
+}
+
+/// Why `route`'s code is its owner's alone to change, or `None` when a `write` grantee may change it too: a
+/// lifecycle hook (ADR-0109 D6 c), `runs_as=owner` (ADR-0060 D3), a verify-gated receiver (ADR-0161 D22) or an
+/// invoker grant (ADR-0084).
+fn owner_only_code(exec: &dyn crate::executors::Executor, route: &str) -> Option<&'static str> {
+    if route_is_lifecycle_hook(route) {
+        return Some("is a lifecycle hook");
+    }
+    let info = exec.verb_info(route)?;
+    if info.runs_as_owner {
+        Some("runs as its owner")
+    } else if info.http.as_ref().is_some_and(|h| h.verify.is_some()) {
+        Some("is verify-gated")
+    } else if info.invoker_grant {
+        Some("is granted invoker")
+    } else {
+        None
+    }
+}
+
+/// Why `principal` may not replace or roll back `route`'s code: its `write` policy, then the owner-only rules.
+/// `act` names the change in the refusal. [`may_replace_code`] answers from this too, so the two cannot drift.
+#[allow(clippy::result_large_err)]
+fn code_write_refusal(
+    state: &AppState,
+    policy: &Policy,
+    principal: &Principal,
+    route: &str,
+    act: &str,
+) -> Option<Response> {
+    if let Some(r) = deny(state, policy, policy::Action::Write, principal, route) {
+        return Some(r);
+    }
+    if crate::policy::Subject::Owner.matches(principal, &policy.owner) {
+        return None;
+    }
+    let why = owner_only_code(state.exec.as_ref(), route)?;
+    Some(problem(StatusCode::FORBIDDEN, "forbidden", format!("'{route}' {why}; only the owner may {act}"), route))
 }
 
 /// OPTIONS: report the methods supported at a verb or verb-property path.
