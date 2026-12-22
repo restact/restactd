@@ -19,7 +19,7 @@ use crate::tests::failure_detail_tests::{
 };
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
-use crate::tests::grants_tests::{call, create, token, Resp, SECRET};
+use crate::tests::grants_tests::{call, create, token, token_with, Resp, SECRET};
 use crate::tests::sec_principal_tests::stock;
 use crate::tests::webhook_verify_tests::{self as webhook, Be, Counting, Opts, Rig, KEY};
 use crate::wasm_exec::{NativeVerbSpec, VerbKind, WasmtimeExecutor};
@@ -316,7 +316,9 @@ async fn the_authority_test_agrees_with_replacing_the_code() {
 async fn deploy_verify_gated(st: &Arc<AppState>, owner: &str, route: &str) {
     let path = format!("ws/1/secrets/{}", ns());
     let verifiers = format!(r#"[{{"route":"{route}","owner":"{owner}"}}]"#);
-    put_object(st, &token(owner), &path, json!({"value": KEY, "verifiers": verifiers})).await;
+    put_object(st, &token(owner), &path, json!({"verifiers": verifiers})).await;
+    let (status, text) = crate::tests::test_support::seal(st, Some(&token(owner)), &path, KEY).await;
+    assert!(status.is_success(), "setup: the value is sealed: {status} {text}");
     let extra = format!("&http=true&request_headers=x-github-event&verify=github&verify_secret={path}&llm=deny");
     deploy_js(st, &token(owner), route, &extra, "function handle(i){ return {status: 200}; }").await;
     let info = st.exec.verb_info(route).expect("deployed");
@@ -1126,4 +1128,231 @@ async fn a_workers_claim_of_what_failed_is_checked_by_the_parent() {
     // Control: the same reply with a claim the registry agrees with is shown.
     let r = forged(&st, dir.path(), &alice, &called, &called, &sha).await;
     assert_script_member("a true claim", &r, Failing::Js, &called, MARK);
+}
+
+// ---- credentials and shapes the matrix does not hold ------------------------------------------
+
+/// `PUT :verb/code` with whatever credential the header fields carry.
+async fn put_code(st: &Arc<AppState>, headers: &HeaderMap, route: &str) -> (bool, String) {
+    let mut b = Request::builder()
+        .method("PUT")
+        .uri(format!("/act/{}/code", enc(route)))
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "text/javascript");
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    let req = b.body(Body::from("function invoke(i){ return 'replaced'; }")).unwrap();
+    let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    (status.is_success(), format!("{status} {}", String::from_utf8_lossy(&body)))
+}
+
+/// Records a disagreement between `may_replace_code` and the replacement, and returns the replacement's answer.
+async fn agree(
+    st: &Arc<AppState>,
+    headers: HeaderMap,
+    route: &str,
+    cell: &str,
+    wrong: &mut Vec<String>,
+) -> bool {
+    let auth = crate::edge_auth::authenticate_request_inner(st, &headers);
+    let (p, _, d) = crate::server::middleware::with_delegation_recognised(true, auth).await.expect("a credential");
+    let sha = st.store.deployment(route).expect("read").map(|r| r.source_sha256.unwrap_or(r.sha256));
+    let now = crate::management::may_replace_code(st, &p, &d, route, &sha.unwrap_or_else(|| "0".repeat(64)), false);
+    let (put, answer) = put_code(st, &headers, route).await;
+    if now != put {
+        wrong.push(format!("{cell}: may_replace_code={now}, PUT code answered {answer}"));
+    }
+    put
+}
+
+fn bearer(t: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+    h
+}
+
+/// Role, group and claim matchers, and a `prop:` matcher on the anchor object's `$policy`.
+#[tokio::test]
+async fn the_authority_test_agrees_for_attribute_matchers() {
+    if js_runner().is_none() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for (matcher, claims) in [
+        ("role:editor", json!({"roles": ["editor"]})),
+        ("group:eds", json!({"groups": ["eds"]})),
+        ("claim:team=red", json!({"team": "red"})),
+    ] {
+        let st = bound_state(ObjectBinding::Implicit, None, false, |_| {});
+        let alice = token(OWNER);
+        let route = format!("{}:run", ns());
+        deploy_js(&st, &alice, &route, "", "function invoke(i){ return 'first'; }").await;
+        set_policy(&st, &alice, &route, json!({"write": [matcher], "execute": ["public"]})).await;
+        let plain = agree(&st, bearer(&token("carol")), &route, &format!("{matcher} without"), &mut wrong).await;
+        let with = agree(&st, bearer(&token_with("carol", claims)), &route, &format!("{matcher} with"), &mut wrong).await;
+        assert!(with && !plain, "setup: {matcher} admits only the holder");
+    }
+
+    let st = bound_state(ObjectBinding::Strict, None, false, |_| {});
+    let alice = token(OWNER);
+    let n = ns();
+    let route = format!("{n}:run");
+    put_object(&st, &alice, &n, json!({"k": 1})).await;
+    deploy_js(&st, &alice, &route, "", "function invoke(i){ return 'first'; }").await;
+    set_policy(&st, &alice, &route, json!({"write": ["public"], "execute": ["public"]})).await;
+    // Strict binding also needs the verb's owner to write the object, here as far as `prop:editor` names her.
+    let gated = |editor: &str| json!({"editor": editor, "$policy": {"read": ["public"], "write": ["prop:editor"]}});
+    put_object(&st, &alice, &n, gated(OWNER)).await;
+    let named = agree(&st, bearer(&alice), &route, "prop: names the owner", &mut wrong).await;
+    put_object(&st, &alice, &n, gated("carol")).await;
+    let other = agree(&st, bearer(&alice), &route, "prop: names another", &mut wrong).await;
+    assert!(named && !other, "setup: prop: decides the object write");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An identity from trusted headers is judged as a bearer is.
+#[tokio::test]
+async fn the_authority_test_agrees_for_a_trusted_header_identity() {
+    let Some(js) = js_runner() else { return };
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let trusted = crate::auth::TrustedHeaders { subject_header: Some("x-test-user".into()), ..Default::default() };
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), trusted);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    let st = Arc::new(st);
+    crate::bootstrap::bootstrap_js_runner(&st, &js);
+    let route = format!("{}:run", ns());
+    deploy_js(&st, &token(OWNER), &route, "", "function invoke(i){ return 'first'; }").await;
+    let user = |name: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("x-test-user", name.parse().unwrap());
+        h
+    };
+    let mut wrong = Vec::new();
+    let owner = agree(&st, user(OWNER), &route, "header owner", &mut wrong).await;
+    let carol = agree(&st, user("carol"), &route, "header stranger", &mut wrong).await;
+    assert!(owner && !carol, "setup: the header names the owner");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A verb under the secrets mount and a seeded verb answer as their replacement does.
+#[tokio::test]
+async fn the_authority_test_agrees_under_the_secrets_mount_and_for_seeded_verbs() {
+    if js_runner().is_none() || !py() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    let st = bound_state(ObjectBinding::Implicit, None, true, |_| {});
+    let alice = token(OWNER);
+    let route = format!("ws/1/secrets/{}:run", ns());
+    let uri = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&exec=public");
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from("function invoke(i){ return 'first'; }"))
+        .unwrap();
+    let deployed = crate::grants::test_router(&st).oneshot(req).await.expect("response").status();
+    for who in [OWNER, "carol"] {
+        let cell = format!("secrets mount (deploy {deployed}) {who}");
+        agree(&st, bearer(&token(who)), &route, &cell, &mut wrong).await;
+    }
+
+    let st = bound_state(ObjectBinding::Implicit, None, false, |_| {});
+    crate::tests::test_support::seed_playground_scripts(&st);
+    let records = st.store.deployments().expect("records");
+    let seeded = records.iter().find(|r| r.source_sha256.is_some()).expect("a seeded script");
+    let route = seeded.route.clone();
+    for who in ["carol", seeded.owner.as_str()] {
+        if who != "anonymous" {
+            agree(&st, bearer(&token(who)), &route, &format!("seeded {route} {who}"), &mut wrong).await;
+        }
+    }
+    agree(&st, HeaderMap::new(), &route, &format!("seeded {route} no credential"), &mut wrong).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `HEAD` carries the same cache rule as the `GET` it stands for, and no body.
+#[tokio::test]
+async fn a_head_of_a_failed_function_is_not_stored_for_the_permitted_caller_alone() {
+    if js_runner().is_none() {
+        return;
+    }
+    let st = state(Arc::new(MemStore::new()));
+    let alice = token(OWNER);
+    let route = format!("{}:run", ns());
+    deploy_kind(&st, &alice, &route, "function", "", &throwing(MARK)).await;
+    let head = |who: String| {
+        let (st, uri) = (st.clone(), format!("/act/{route}"));
+        async move { stock(&st, "HEAD", &uri, Some(&who), &[], None).await }
+    };
+    let (own, other) = (head(alice.clone()).await, head(token("carol")).await);
+    assert_eq!(own.status, other.status, "{}", own.text);
+    assert!(own.status.is_client_error() || own.status.is_server_error(), "{}", own.status);
+    assert!(own.text.is_empty() && other.text.is_empty(), "HEAD has no body");
+    assert!(no_store(&own), "{:?}", own.headers);
+    assert!(!no_store(&other), "{:?}", other.headers);
+}
+
+// ---- the upload path holds its own copy of the owner-only rules -------------------------------
+
+/// A redeploy by upload admits a caller exactly when `may_replace_code` does. Mutant: drop one owner-only
+/// refusal from either side.
+#[tokio::test]
+async fn the_authority_test_agrees_with_redeploying_by_upload() {
+    if js_runner().is_none() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for shape in ["plain", "write-carol", "runs-as-owner", "invoker", "hook", "verify-gated"] {
+        let st = bound_state(ObjectBinding::Implicit, None, shape == "verify-gated", |_| {});
+        let n = ns();
+        let owner = format!("own-{n}");
+        let alice = token(&owner);
+        let route = if shape == "hook" { format!("{n}/{{id}}:onCreate") } else { format!("{n}:run") };
+        let extra = match shape {
+            "runs-as-owner" => "&runs_as=owner",
+            "invoker" => "&invoker=1&object=allow",
+            "hook" => "&object=allow",
+            _ => "",
+        };
+        if shape == "verify-gated" {
+            deploy_verify_gated(&st, &owner, &route).await;
+        } else {
+            if shape == "hook" {
+                put_object(&st, &alice, &n, json!({"k": 1})).await;
+            }
+            deploy_js(&st, &alice, &route, extra, "function invoke(i){ return 'first'; }").await;
+        }
+        if shape != "plain" {
+            admit_carol(&st, &owner, &route).await;
+        }
+        let carol = token("carol");
+        let (principal, delegation) = authenticated(&st, Some(&carol)).await;
+        let sha = code_sha(&st, &route);
+        let allowed = crate::management::may_replace_code(&st, &principal, &delegation, &route, &sha, false);
+        let entry = if shape == "verify-gated" { "handle" } else { "invoke" };
+        let uri = format!("/act/modules?verb={}&kind=action&lang=text/javascript", enc(&route));
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {carol}"))
+            .header(header::CONTENT_TYPE, "text/javascript")
+            .body(Body::from(format!("function {entry}(i){{ return 'uploaded'; }}")))
+            .unwrap();
+        let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        if status.is_success() != allowed {
+            wrong.push(format!("{shape}: may_replace_code={allowed}, the upload answered {status}"));
+        }
+        assert_eq!(allowed, shape == "write-carol", "setup: {shape}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
