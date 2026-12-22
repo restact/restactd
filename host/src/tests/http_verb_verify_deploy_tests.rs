@@ -25,6 +25,7 @@ use crate::app_state::AppState;
 use crate::http_verb::HttpVerbsConfig;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::Store;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::test_support::seal;
 
@@ -521,6 +522,32 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
     }
 }
 
+/// A store fault on the reference read is `503 unavailable`, not the refusal an absent one gets, and
+/// nothing is stored.
+async fn a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing() {
+    for be in backends() {
+        let fault = FaultStore::new(be.store.clone());
+        let st = host(fault.clone(), true);
+        let r = route("flt");
+        let reference = bound_ref(&st, "alice", &r).await;
+        fault.fail_get_attrs(&reference);
+        let refused = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert!(fault.injected() >= 1, "[{}] the fault fired", be.name);
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            "[{}] {}",
+            be.name,
+            refused.text
+        );
+        assert!(!refused.text.contains("injected"), "[{}] no store error text: {}", be.name, refused.text);
+        assert!(record_json(&st, &r).is_none(), "[{}] nothing was stored", be.name);
+        fault.heal();
+        let healed = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert_eq!(healed.status, StatusCode::CREATED, "[{}] control: {}", be.name, healed.text);
+    }
+}
+
 async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -600,6 +627,7 @@ async fn the_secret_checks_answer_the_first_that_applies() {
 async fn an_absent_unreadable_route_secret_checks_cases() {
     crate::tests::test_support::run_async_cases!(
         an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
+        a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing,
         an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
         a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
         the_secret_checks_answer_the_first_that_applies,

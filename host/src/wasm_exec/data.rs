@@ -88,8 +88,9 @@ impl WasmtimeExecutor {
     /// stored data, or its path is not client-addressable. `shared`-scoped
     /// declared properties live under a separate `@shared/<def>` key and are NOT
     /// part of a concrete object's representation, so they are excluded here.
+    #[cfg(test)]
     pub fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
-        // The public accessor has no error channel, so a store fault reads as absent here.
+        // A store fault reads as absent, which only a test may accept.
         self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
@@ -340,7 +341,7 @@ impl WasmtimeExecutor {
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
     /// host-internal and deliberately does NOT resolve an inherited policy.
-    pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    pub fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.ctx.object_own_policy_raw(object_path)
     }
 

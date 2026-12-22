@@ -325,6 +325,13 @@ impl Executor for SpyExec {
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(p, who)
     }
+    fn object_get_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
+        self.inner.object_get_checked(p, who)
+    }
     fn object_put(
         &self,
         p: &str,
@@ -416,7 +423,7 @@ impl Executor for SpyExec {
     ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)
     }
     fn accessor_read_advisory(

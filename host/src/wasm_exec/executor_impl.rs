@@ -283,8 +283,17 @@ impl Executor for WasmtimeExecutor {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
         WasmtimeExecutor::checkpoint(self, dest)
     }
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         WasmtimeExecutor::object_get(self, object_path, principal)
+    }
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.refuse_unknown_registry()?;
+        self.ctx.read_object_checked(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         if self.restore_refusal().is_some() {
@@ -379,7 +388,7 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         WasmtimeExecutor::quota_debit_egress(self, tenant, bytes, wall_ms)
     }
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
