@@ -195,7 +195,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   that the caller could read on that ancestor directly, else the declared default. This applies
   only to an object that exists, meaning one holding stored data of its own: on an absent object
   `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
-  own `set` on the object in the same invocation, the object counts as existing. `get` sees the call's
+  own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
   still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
   value, which replaces an earlier `set` or `remove` of that name by this call.
