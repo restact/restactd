@@ -252,9 +252,11 @@ cell!(a_global_call_in_a_non_http_verb_traps, |st, tok, be| {
             let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
             assert_trap(&o, &format!("[{be}] {call} ({label}, action)"));
             let name = call.split('(').next().unwrap_or(call);
+            let body: serde_json::Value = serde_json::from_str(&o.text).expect("problem body");
+            let message = body["restact_failure"]["message"].as_str().unwrap_or_default();
             assert!(
-                o.text.contains(name) && o.text.contains("http=true") && !o.text.contains("backtrace"),
-                "[{be}] {call}: the detail names the call and http=true: {}",
+                message.contains(name) && message.contains("http=true") && !message.contains("backtrace"),
+                "[{be}] {call}: the message names the call and http=true: {}",
                 o.text
             );
             let route = deploy(&st, &tok, "function", "", &src, "t12s").await;

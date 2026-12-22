@@ -587,7 +587,54 @@ att_host_env_cap_cell() {
   case "$body" in *499999500000*) ok "[$p] ...with its value" ;; *) bad "[$p] busy lost its value ($body)" ;; esac
 }
 
+# ---- who is shown restact_failure (ADR-0214) -------------------------------------------------------
+# fd_answer <route> [curl args...]: status, header fields (less Date) and body of one POST.
+fd_answer() { local route="$1"; shift; curl -gs -i -X POST "$@" -H 'Content-Type: text/plain' --data-binary x "$B/act/$route" | tr -d '\r' | grep -vi '^date:'; }
+# fd_refused <label> <route> <twin-route> [curl args...]: nothing of the failure, and the answer of a verb that failed with other text.
+fd_refused() { local label="$1" a b; a="$(fd_answer "$2" "${@:4}")"; b="$(fd_answer "$3" "${@:4}")"
+  case "$a" in *"$FD_MARK"*|*restact_failure*) bad "$label: shows the failure: $a" ;; *'"restact_code":'*) ok "$label: shows nothing of the failure" ;; *) bad "$label: no failure answer: $a" ;; esac
+  [ "$a" = "$b" ] && ok "$label: the same bytes for a verb with other text" || bad "$label: answers differ: [$a] [$b]"
+}
+# fd_member <label> <route> <failed-route> [curl args...]: the member names the failed verb and holds the text.
+fd_member() { local label="$1" got; req -X POST "${@:4}" -H 'Content-Type: text/plain' --data-binary x "$B/act/$2"
+  got="$(printf '%s' "$BODY" | python3 -c 'import json,sys
+m = json.load(sys.stdin).get("restact_failure") or {}
+print((m.get("source") or {}).get("name"), m.get("message"))' 2>/dev/null)"
+  case "$got" in "$3 "*"$FD_MARK"*) ok "$label: the member names $3 and holds the text" ;; *) bad "$label: wanted the member of $3, got $ST $BODY" ;; esac
+  case "$(tr -d '\r' <"$HDR" | grep -i '^cache-control:')" in *no-store*) ok "$label: the answer is not stored" ;; *) bad "$label: no Cache-Control: no-store" ;; esac
+}
+FD_MARK=fd-matrix-runtime-text
+fd_throw() { printf 'function invoke(i){ throw new Error("%s"); }' "$1"; }
+fd_matrix() {
+  local p="fd$1" x
+  if [ ! -f "$JS_RUNNER" ]; then [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && bad "[$p] $JS_RUNNER missing but the js tier is required"; return; fi
+  command -v python3 >/dev/null 2>&1 || { echo "  (skip) [$p] needs python3"; return; }
+  say "[$p] who is shown a failed verb's message"
+  for x in a b; do
+    local text="$FD_MARK"; [ "$x" = b ] && text="$FD_MARK-and-other-text"
+    dep js "$AH" "$p-$x:run" action "$(fd_throw "$text")"
+    dep js "$BH" "$p-c$x:run" action "$(fd_throw "$text")"
+    dep js "$AH" "$p-r$x:run" action "function invoke(i){ return compose(\"$p-c$x:run\"); }" "&calls=$p-c$x:run"
+    put_obj "$AH" "$p-o$x" "{\"secret\":\"$text\"}"
+    dep js "$AH" "$p-o$x:peek" action 'function invoke(i){ throw new Error(obj.get("secret")); }'
+    req -H "$AH" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"],"execute":["public"]}' "$B/act/$p-o$x:peek/policy"; want_2xx "[$p] bob may write $p-o$x:peek"
+    dep js "$AH" "$p-l$x:run" action "function invoke(i){ return compose(\"$p-o$x:peek\"); }" "&runs_as=owner&calls=$p-o$x:peek"
+  done
+  fd_refused "[$p] bob on alice's verb" "$p-a:run" "$p-b:run" -H "$BH"
+  fd_refused "[$p] anonymous on alice's verb" "$p-a:run" "$p-b:run"
+  fd_member  "[$p] alice on her verb" "$p-a:run" "$p-a:run" -H "$AH"
+  # The verb that failed decides, not the one the request named.
+  fd_refused "[$p] alice, whose verb composes bob's" "$p-ra:run" "$p-rb:run" -H "$AH"
+  fd_refused "[$p] anonymous on the composing verb" "$p-ra:run" "$p-rb:run"
+  fd_member  "[$p] bob, who owns the callee" "$p-ra:run" "$p-ca:run" -H "$BH"
+  # On lent authority the callee read alice's private value, so bob's write grant on it is not enough.
+  fd_refused "[$p] bob, a writer of a callee run on lent authority" "$p-la:run" "$p-lb:run" -H "$BH"
+  fd_member  "[$p] alice, who owns the lent callee" "$p-la:run" "$p-oa:peek" -H "$AH"
+}
+
+
 att_matrix() {
+  fd_matrix "$1"
   att_wasm_cells "$1"; att_runner_cells "$1" js; att_runner_cells "$1" py
   att_own_refusals "$1/wasm"
   att_host_env_cap_cell "$1"
