@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
+mod guest_contract;
 mod write_scope;
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
@@ -6143,6 +6144,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     owned_by_caller_checks(r, anon);
 
     vnd_checks(r, has_py, r.features.contains("source-languages"));
+    guest_contract::checks(r, disc);
     http_verb_checks(r, disc);
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
