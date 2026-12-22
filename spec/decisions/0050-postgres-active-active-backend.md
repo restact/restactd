@@ -332,14 +332,18 @@ fresh holder token, any pending row the statement left: best effort, and it can 
 A pending idempotency row has no lease, and no request holds one left by a node that stopped, a failed
 commit or release, or a claim whose reply was lost after it committed. So a pending row older than any
 live request can hold it is an unknown outcome: `409` `conflict` with no `Retry-After`, and the claim
-is still never granted again. The bound is the webhook lease (95 s at the defaults), plus
+does not grant the key again. Its detail says that no outcome was recorded and that the first request may
+still be running, not that it was lost, which the reading node cannot know. The bound is the webhook lease (95 s at the defaults), plus
 `RESTACT_REQUEST_TIMEOUT_MS` rounded up to a second for the wait for a wasm permit (the default 60 s
 stands in when the timeout is off), plus 30 s: 185 s at the defaults. The database clock stamps the row
 and measures its age. A `respond-async` start commits its key once the run is spawned, so a long run
 holds no pending row. The bound is an estimate: a request queued longer on a host with no timeout, or a
 run that outlasts it, reads as unknown, which runs nothing twice, and its late commit still stores the
 result for later repeats. The node that reads the row applies its own settings, so nodes should share
-them. The prune still removes the row after `RESTACT_PG_RETENTION_SECS`, and the key is then new.
+them. The prune removes a pending row only once it is older than both `RESTACT_PG_RETENTION_SECS` and this
+bound (the pruning node's), so a retention shorter than a run does not free the key of a run inside the bound. A
+settled row goes on retention alone. Once a row is gone the key is new. Commit and release therefore need
+no holder token: a live request's row is not pruned.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

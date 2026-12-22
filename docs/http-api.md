@@ -1127,8 +1127,9 @@ request with the same key, no sooner than `Retry-After`. A `409` `conflict` for 
 another condition: do not simply repeat the request, but first find out what happened to the earlier one. On PostgreSQL a
 key whose first request recorded no outcome (the node stopped, a database write that settles or releases the key failed,
 or the reply to the claim was lost) answers `request-in-flight` only while a live request could still hold it. After
-that, about three minutes at the default settings, it answers `409` `conflict` with no `Retry-After` and the action is
-not run again under that key, until the entry ages out (`RESTACT_PG_RETENTION_SECS`) and the key is new again. If the store cannot be asked about a key (PostgreSQL), the answer is `503` `unavailable` with `Retry-After: 1` and nothing runs. The key is scoped to the caller and the route, so the same key on another route
+that, about three minutes at the default settings, it answers `409` `conflict` with no `Retry-After`, saying that the
+first request recorded no outcome and may still be running, and the action is not run again under that key until
+the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and that limit. The key is then new again. If the store cannot be asked about a key (PostgreSQL), the answer is `503` `unavailable` with `Retry-After: 1` and nothing runs. The key is scoped to the caller and the route, so the same key on another route
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
