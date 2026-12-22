@@ -136,6 +136,11 @@ switch: with `RESTACT_MCP` off there is no route and no layer.
   old as the body deadline allows (`RESTACT_REQUEST_TIMEOUT_MS`, 60 s by default), so a grant revoked in that time
   still completes the request. ADR-0109 already lets a request in flight complete. On `/act` the body is read first,
   so the window there is shorter.
+- **A client can miss the `401` when its body is large.** The refusal comes before the body is read, and the connection
+  is then closed without draining it (ADR-0165 D11). A client that sends its whole body before it reads can get a
+  connection error instead. Measured over loopback: Python's `http.client` got every `401` with bodies up to 60 KB
+  and none from 200 KB; Node's `fetch` missed one in 60 over 200 KB to 3 MB. `initialize` is small, so a client that
+  connects with a dead credential still sees the `401`.
 - **A client that only knows OAuth discovery cannot renew by itself,** because the host publishes no
   protected-resource metadata.
 - **Uploaded code cannot use this answer.** The `401` is decided before any verb runs, and a verb's own `401` stays
