@@ -7,6 +7,8 @@ summary: >-
 
 Amended by [ADR-0211](0211-mcp-facet-six-tools.md): D4's list is six tools, with `call_function` and `call_action` in place of `invoke_verb` and with `get_operation` added (amended 2026-12-21).
 
+Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): under D3 every `POST /mcp` is authenticated before its message is read, and under D6 item 3 a refusal of the `/mcp` request itself is an HTTP response, not a tool error (amended 2026-12-22).
+
 - Feature token: `mcp-facet` (Specification Required registry addition)
 
 ## Context

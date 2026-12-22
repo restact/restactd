@@ -3,7 +3,7 @@
 //! the delegation attributes.
 //!
 //! The facet authenticates through `authenticate_in_span`, so one `restact.auth` span is a
-//! child of `restact.mcp.call_tool` and records `enduser.id`, the mechanism and, for a
+//! child of `http.server` and records `enduser.id`, the mechanism and, for a
 //! delegated token, `restact.caller.kind=delegated`, `restact.auth.actor` and
 //! `restact.auth.grant_id`. The first test requires SOME exported span of an authenticated call's
 //! trace to carry `enduser.id` = subject and every exported LOG record in that trace to carry it
@@ -216,7 +216,7 @@ fn c8_custom_route_authenticated_request_exports_enduser_id() {
 }
 
 /// ADR-0188 D8: a delegated token's facet call exports the same identity attributes as the
-/// same token's `/act` call. Exactly one `restact.auth` span sits under `restact.mcp.call_tool`,
+/// same token's `/act` call. Exactly one `restact.auth` span sits under `http.server`,
 /// carrying `enduser.id` = the subject, `restact.caller.kind=delegated`, the actor and the grant
 /// id; its attributes equal the `/act` call's, and the facet's exported log records carry
 /// `enduser.id` too. Kills: a facet that authenticates off the span (no id, no actor).
@@ -297,7 +297,9 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     let facet_auth: Vec<_> = all.iter().filter(|s| trace_id(s) == tid && span_name(s) == "restact.auth").collect();
     assert_eq!(facet_auth.len(), 1, "exactly one restact.auth span in the facet call's trace:\n{}", dump(&all));
     let fa = facet_auth[0];
-    assert_eq!(parent_span_id(fa), span_id(calls[0]), "restact.auth is a child of restact.mcp.call_tool");
+    let server: Vec<_> = all.iter().filter(|s| trace_id(s) == tid && span_name(s) == "http.server").collect();
+    assert_eq!(server.len(), 1, "harness: the facet request's http.server span:\n{}", dump(&all));
+    assert_eq!(parent_span_id(fa), span_id(server[0]), "restact.auth is a child of http.server");
     for key in
         ["enduser.id", "restact.auth.mechanism", "restact.caller.kind", "restact.auth.actor", "restact.auth.grant_id"]
     {

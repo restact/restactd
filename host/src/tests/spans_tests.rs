@@ -1657,15 +1657,11 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
     );
 }
 
-/// A source-shape pin, alongside the literal scan
-/// above, for the "by construction" claim — `authenticate_in_span`'s own
-/// doc comment used to say a new call site gets a `restact.auth` span "by
-/// construction", which was false (`crate::authenticate_request` is still
-/// callable directly, and MCP does exactly that). This is what actually
-/// makes that claim true going forward: the allowlist below is the CLOSED
-/// set of enclosing functions a direct `authenticate_request(` call may
-/// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
-/// that predate the helper and mint their own `restact.auth` span by hand
+/// A source-shape pin, alongside the literal scan above: `crate::authenticate_request` is
+/// callable directly, so nothing but this gives every call site a `restact.auth` span.
+/// The allowlist below is the CLOSED set of enclosing functions a direct
+/// `authenticate_request(` call may appear in — the helper's own body and the six
+/// ad-hoc wrappers that mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_act_inner`, `upload_module`,
 /// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
 /// The MCP facet authenticates through the helper like every other surface
@@ -3153,7 +3149,8 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
 }
 
 /// `restact.mcp.call_tool` is a child of `http.server`, and the facet's one
-/// `restact.auth` span (ADR-0188 D8) is a child of `restact.mcp.call_tool`.
+/// `restact.auth` span is a child of `http.server` too: the credential is checked before the
+/// message is read.
 async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     require_js_runner!();
     let st = crate::tests::http_tests::with_mcp_enabled(js_state());
@@ -3196,8 +3193,8 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     assert_eq!(auths.len(), 1, "one restact.auth span on the MCP path; captured: {:?}", layer.spans());
     assert_eq!(
         auths[0].parent,
-        Some(calls[0].id),
-        "restact.auth must be a child of restact.mcp.call_tool; captured: {:?}",
+        Some(servers[0].id),
+        "restact.auth must be a child of http.server; captured: {:?}",
         layer.spans()
     );
 }
