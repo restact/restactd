@@ -54,6 +54,9 @@ pub(crate) mod idem_lost_worker_tests;
 pub(crate) mod inflight_share_tests;
 #[cfg(test)]
 pub(crate) mod install_layout_tests;
+/// restactd#2117: a guest verb's late error is a timeout.
+#[cfg(test)]
+pub(crate) mod late_guest_error_tests;
 #[cfg(test)]
 pub(crate) mod limit_env_tests;
 /// hyper's request-target cap, which the head limit derives from; runs without the owned loop.

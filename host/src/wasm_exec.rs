@@ -6288,15 +6288,13 @@ fn trap_on_own_wall_refusal(
 }
 
 /// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
-/// without reaching a guest epoch check, so a success returned past the armed deadline is a timeout; an
-/// error keeps its own code, except a guest error after the frame was refused a call for starting past the
-/// wall, which is the guest reporting that refusal.
+/// without reaching a guest epoch check, so a success or a guest error returned past the armed deadline is a
+/// timeout; a host limit or a trap keeps its own code (ADR-0052).
 fn settle_at_wall(
     r: std::result::Result<Vec<u8>, InvokeError>,
     wall: &WallGuard,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let ended_by_wall = r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })));
-    if wall.expired() && ended_by_wall {
+    if wall.expired() && matches!(r, Ok(_) | Err(InvokeError::Guest { .. })) {
         Err(InvokeError::Timeout)
     } else {
         r
@@ -6353,10 +6351,11 @@ fn instantiate_and_call(
         }
     })();
     let ran = started.elapsed().saturating_sub(clock.excluded());
-    let r = settle_at_wall(r, &store.data().wall);
-    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9). A script frame's
-    // limit is still a code here: `frame_outcome` types it afterwards.
+    // A script frame's limit is still a code here (`frame_outcome` types it afterwards), and it keeps that code
+    // past the wall unless a call was already refused for the wall.
     let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
+    let r = if limited && !store.data().wall.refused() { r } else { settle_at_wall(r, &store.data().wall) };
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
@@ -6376,8 +6375,8 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
-/// past the deadline is a timeout.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success or a guest
+/// error returned past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
@@ -7653,7 +7652,7 @@ fn invoke_native(
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
-        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
+        // holds, and commits nothing (ADR-0052).
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
@@ -9880,6 +9879,9 @@ mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod runner_limit_tests;
+
+#[cfg(test)]
+mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;
