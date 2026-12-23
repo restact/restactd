@@ -55,7 +55,7 @@ S
   mkdir -p "$d/sdk/js" "$d/sdk/python"; echo 'declare const obj: unknown;' > "$d/sdk/js/restact.d.ts"; echo 'declare function atob(s: string): string;' > "$d/sdk/js/restact-web.d.ts"; echo 'obj: object' > "$d/sdk/python/restact.pyi"; echo 'from restact import obj' > "$d/sdk/python/__builtins__.pyi"
   printf 'readme\n' > "$d/README.md"; printf '# Changelog\n' > "$d/CHANGELOG.md"; printf 'licence\n' > "$d/LICENSE"
   printf 'js\n' > "$d/runners/js_runner.wasm"; printf 'py\n' > "$d/runners/py_runner.wasm"; printf 'aa  js_runner.wasm\nbb  py_runner.wasm\n' > "$d/runners/SHA256SUMS"
-  for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
+  for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do echo "$f" > "$d/fixtures/$f"; done
   mkdir -p "$d/release/notices"
   for n in restactd restactd-full restact restact-conformance; do printf 'notices %s\n' "$n" > "$d/release/notices/$n-$HOST.txt"; done
   (cd "$d" && git init -q . && git -c user.email=a@b -c user.name=n add -A && git -c user.email=a@b -c user.name=n commit -qm x)
@@ -81,7 +81,7 @@ FIXTURES_DIR="$TMP/nofix" bt "$S1" "$HOST" "$V"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$TMP/nofix" && [ ! -s "$TMP/log" ]; then ok "missing fixtures are refused, naming the directory, before any build"; else bad "missing fixtures are refused" "rc=$RC err=[$ERR]"; fi
 
 # Each fixture the conformance tarball carries is required, so a missing one is refused before any build.
-for fx in obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm; do
+for fx in http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm; do
   SF="$TMP/sf-$fx"; setup "$SF"; rm "$SF/fixtures/$fx"
   bt "$SF" "$HOST" "$V"
   if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q "$fx" && [ ! -s "$TMP/log" ]; then ok "a missing $fx fixture is refused, naming it, before any build"; else bad "a missing $fx fixture is refused before any build" "rc=$RC err=[$ERR] log=[$(head -2 "$TMP/log")]"; fi

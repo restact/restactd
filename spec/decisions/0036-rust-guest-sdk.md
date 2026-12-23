@@ -118,7 +118,9 @@ gone. The generated code still emits `#[macro_export] macro_rules! __export_worl
 `pub use` of it, which collide (E0255) if included at the crate root, so the `include!` inside `pub mod bindings`
 is load-bearing, as the `generate!` wrapper was. `restact_sdk::bindings` is also the path `export_verb!` and the
 `object`/`caller` wrappers name. `rust-version` is 1.88, set by the wasm-tools 0.262 build dependencies. The generated components import and export exactly what they did on 0.44
-(`make sdk-abi-check`, goldens in `sdk/rust/abi-golden/`).
+(`make sdk-abi-check`, goldens in `sdk/rust/abi-golden/`). The goldens leave out `wasi:clocks`: std and the
+wasip1 adapter import the clocks and the functions change with the toolchain, so no golden records them, even for a
+verb that reads a clock itself.
 
 The cargo-component examples still depend on `wit-bindgen-rt` 0.44, the last release of that crate: cargo-component
 0.21.1 emits `wit_bindgen_rt::` calls, and wit-bindgen 0.64 keeps its runtime at `wit_bindgen::rt`.

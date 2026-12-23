@@ -1064,6 +1064,42 @@ S((info[4][0], port), H).serve_forever()
 }
 
 
+# ---- policy write over a call edge that has become invalid -----------------------------------------
+# The write re-validates the stored code, so a callee since redeployed as an action refuses it as a deploy would.
+pg_dep() { # route kind query source
+  curl -gs -w '\n%{http_code}' -X POST -H "$JSCT" --data-binary "$4" "$B/act/modules?verb=$1&kind=$2&lang=text/javascript&exec=public&$WALL$3"
+}
+policy_graph_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  [ "$HAVE_JS" = 1 ] || { echo "  (skip) [$p] the policy-write cells need the JS runner"; return 0; }
+  say "[$p] a policy write over a call edge that became invalid"
+  boot RESTACT_VERB_HTTP_HANDLERS=1 "$@" || return 1
+  local shape kind q src method n got detail t="pg$p$$" fn='function invoke(i){ return "answer"; }'
+  for shape in function:function http-action:action http-function:function; do
+    n="$t${shape%%:*}"; n="${n//-/}"; kind="${shape#*:}"; q=; src="$fn"; method=GET
+    case "$shape" in http-*) q='&http=true'; src='function handle(i){ return {status: 200, body: "answer"}; }';; esac
+    [ "$kind" = action ] && method=POST
+    got="$(pg_dep "$n:callee" function '' "$fn")"; want "[$p] $shape: deploy the callee" 201 "${got##*$'\n'}"
+    got="$(pg_dep "$n:caller" "$kind" "$q&calls=$n:callee" "$src")"; want "[$p] $shape: deploy the caller" 201 "${got##*$'\n'}"
+    code "[$p] $shape: the policy write over a sound edge" 204 -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/$n:caller/policy"
+    got="$(pg_dep "$n:callee" action '' "$fn")"; want "[$p] $shape: the callee becomes an action" 201 "${got##*$'\n'}"
+    got="$(pg_dep "$n:other" "$kind" "$q&calls=$n:callee" "$src")"; want "[$p] $shape: a deploy with that edge is 400" 400 "${got##*$'\n'}"
+    detail="$(printf '%s' "${got%$'\n'*}" | sed -n 's/.*"detail":"\([^"]*\)".*/\1/p')"
+    [ -n "$detail" ] && ok "[$p] $shape: the deploy names a detail" || bad "[$p] $shape: no detail in $got"
+    req -X PUT -H "$JA" -d '{"execute":["sub:carol"]}' "$B/act/$n:caller/policy"
+    want_status "[$p] $shape: the policy write is refused as that deploy is" 400
+    want "[$p] $shape: the code is invalid-call-graph" '"restact_code":"invalid-call-graph"' "$BODY"
+    want "[$p] $shape: the detail is the deploy's" "\"detail\":\"${detail:-no-detail}\"" "$BODY"
+    want "[$p] $shape: the detail names the callee" "$n:callee" "$BODY"
+    hdr_has retry-after && bad "[$p] $shape: a retry cannot succeed, yet Retry-After was sent" || ok "[$p] $shape: no Retry-After"
+    nbody "[$p] $shape: the stored policy is unchanged" carol "$B/act/$n:caller/policy"
+    body "[$p] $shape: the verb still answers" answer -X "$method" "$B/act/$n:caller"
+    got="$(pg_dep "$n:callee" function '' "$fn")"; want "[$p] $shape: the callee is a function again" 201 "${got##*$'\n'}"
+    code "[$p] $shape: the same write succeeds" 204 -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/act/$n:caller/policy"
+  done
+  stop_host
+}
+
 # ---- real quota 429 keeps Retry-After --------------------------------------------------------------
 quota_429() { # <label> [KEY=VAL...]
   local iso="$1"; shift
@@ -1401,6 +1437,9 @@ secret_seal_cells isolation RESTACT_ISOLATION=process
 say "Composed seal is refused"
 seal_cells inproc
 seal_cells isolation RESTACT_ISOLATION=process
+
+policy_graph_cells inproc
+policy_graph_cells isolation RESTACT_ISOLATION=process
 
 quota_429 inproc
 quota_429 process RESTACT_ISOLATION=process

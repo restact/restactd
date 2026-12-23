@@ -170,9 +170,11 @@ verb-management writes, `management::verb_section`, restact#204). Snapshot reads
 
 With policy inheritance on, a write that makes an object newly governed by a marked anchor also holds that anchor
 through `Coordinator::with_locks_shared`, in the same sorted acquisition as the object's key, taken on a second pass
-once the first has found the anchor (`wasm_exec/governor_hold.rs`, ADR-0209). PostgreSQL holds the anchor with
-`pg_advisory_lock_shared`, so creations below one anchor do not wait for each other; the other coordinators keep the
-default and take it exclusively.
+once the first has found the anchor (`wasm_exec/governor_hold.rs`, ADR-0209). With the ancestor-creation guard also on,
+a creation holds its missing parents the same way, up to that anchor; past 4 segments they fold into the path's 4-segment
+prefix, which a creation with a marked `$policy` that deep holds exclusively. PostgreSQL holds shared keys with
+`pg_advisory_lock_shared`, so creations below one anchor or missing parent do not wait for each other; the other
+coordinators keep the default and take them exclusively.
 
 Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
 (no reconcile mutex, no floor), and resolves wildcard definitions before the section with
@@ -240,7 +242,8 @@ beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an 
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
+native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
 
 ## The webhook replay guard (ADR-0161 D21)
 

@@ -139,7 +139,7 @@ the feature enum, `httpVerb.requestQuery` (an array of at most 17 strings, 16 na
 - The `wit/` change is additive (ADR-0116): `wit/http.wit`, `host/wit`, `sdk/rust/wit`, both runners, the harness doubles, the
   examples and conformance move together. `wit/README.md` still says `request` reads "the method and the declared request headers";
   its wording is restactd#2276, which needs a maintainer's OK.
-- Release packaging does not ship `http_probe_query.wasm` (restactd#2275); a packaged runner skips the three read checks.
+- The conformance archive ships `http_probe_query.wasm` beside `http_probe.wasm`, so a packaged runner runs the three read checks.
 
 ## Channel reach
 
