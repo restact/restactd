@@ -236,9 +236,10 @@ pub(crate) trait Executor: Send + Sync {
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
 
     /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
-    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy does not
-    /// admit, a differing kind, or `account` over its quota. Required of every executor so a wrapper cannot skip
-    /// it. Reads the policy, so call it off the reactor.
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy refuses, a
+    /// differing kind, or `account` over its quota. A policy that could not be decided is a refusal here, the `503`
+    /// (ADR-0108 D7). Required of every executor so a wrapper cannot skip it. Reads the policy, so call it off the
+    /// reactor.
     fn query_refusal(
         &self,
         route: &str,

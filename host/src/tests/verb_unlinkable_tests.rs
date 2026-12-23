@@ -589,6 +589,46 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
     assert_eq!(s, 405, "the wrong method, after the hash is known: {b}");
 }
 
+/// While a `readers:` rule cannot be checked, the parent does not name the link failure: the answer is the undecided
+/// `503` (ADR-0108 D7), and the `500` is back once the store reads again.
+fn a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_process_isolation() {
+    const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
+    let exp = crate::store::now_unix() + 86_400;
+    let bearer =
+        |sub: &str| format!("Bearer {}", crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes()));
+    let (alice, bob) = (bearer("alice"), bearer("bob"));
+    let case = &cases()[0];
+    let (route, acl) = (format!("{}:probe", tag()), format!("{}acl", tag()));
+    let dir = seeded_dir(|fs| {
+        seed_with(
+            fs,
+            &route,
+            case,
+            json!({"owner": "alice", "execute": [format!("readers:{acl}")], "read": ["public"]}),
+        )
+    });
+    let host = Host::start(dir.path(), true, Some(SECRET));
+    let path = format!("/act/{route}");
+    let call = || host.request("GET", &path, &[("Authorization", &bob)], "");
+    let object = json!({"$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    let fields = [("Authorization", alice.as_str()), ("Content-Type", "application/json")];
+    let (s, b) = host.request("PUT", &format!("/act/{acl}"), &fields, &object);
+    assert!(s == 200 || s == 201, "setup: the named object: {s} {b}");
+    let (s, b) = call();
+    assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "control: {b}");
+
+    let record =
+        crate::store::fs_store_root(dir.path()).join("state").join(format!("{}.json", sha256_hex(acl.as_bytes())));
+    let saved = std::fs::read(&record).expect("the named object's record");
+    std::fs::write(&record, b"{").expect("inject the fault");
+    let (s, b) = call();
+    std::fs::write(&record, saved).expect("restore");
+    assert_eq!((s, code_of(&b).as_str()), (503, "unavailable"), "while the rule cannot be checked: {b}");
+    assert!(b.contains(crate::wasm_exec::UNDECIDED_DETAIL), "the undecided answer: {b}");
+    let (s, b) = call();
+    assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "after the store reads again: {b}");
+}
+
 /// A `runs_as=owner` verb is never answered from the parent's map: the worker decides, since it
 /// applies the delegation checks first.
 fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
@@ -715,6 +755,7 @@ fn verb_unlinkable_process_isolation_and_policy_checks() {
         process_isolation_answers_the_same_500_verb_unlinkable,
         a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls,
         a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation,
+        a_known_unlinkable_verb_whose_readers_rule_cannot_be_checked_is_503_under_process_isolation,
         a_runs_as_owner_unlinkable_verb_is_left_to_the_worker,
         a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation,
     );
