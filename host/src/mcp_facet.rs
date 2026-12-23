@@ -165,7 +165,8 @@ async fn authenticate_post(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if req.method() == Method::POST {
+    let post = req.method() == Method::POST;
+    if post {
         match crate::authenticate_in_span(&state, req.headers()).await {
             Ok((principal, deleg)) => {
                 req.extensions_mut().insert(FacetIdentity { principal, deleg });
@@ -173,7 +174,14 @@ async fn authenticate_post(
             Err(refusal) => return refusal,
         }
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    // A tool answer may be for this caller alone (ADR-0214). Every `POST` says so, so the header tells nothing
+    // about one answer.
+    if post {
+        let no_store = axum::http::HeaderValue::from_static("no-store");
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, no_store);
+    }
+    resp
 }
 
 /// The identity [`authenticate_post`] left on the request head. Its absence is a wiring fault, so
@@ -920,7 +928,8 @@ impl RestactMcpServer {
                 .await
             }
             (ToolClass::Read, GET_OPERATION_TOOL) => {
-                Ok(self.get_operation(args, &principal, version.as_ref(), &request_origin(&self.state, &headers)).await)
+                let origin = request_origin(&self.state, &headers);
+                Ok(self.get_operation(args, &principal, deleg, version.as_ref(), &origin).await)
             }
             (ToolClass::Read, LIST_VERBS_TOOL) => {
                 Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&self.state, &headers), ct).await)
@@ -1049,8 +1058,6 @@ impl RestactMcpServer {
         // `deleg` withholds the raw delegated bearer from a native verb's header fields.
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
-        // A tool result carries no failure text.
-        let credential = crate::invoke::Credential::Withheld(deleg.clone());
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
             if tool_kind == VerbKind::Function {
                 crate::invoke::invoke_http_function(
@@ -1061,7 +1068,7 @@ impl RestactMcpServer {
                     body,
                     crate::Preconditions::default(),
                     Vec::new(),
-                    credential,
+                    deleg,
                     write_scope,
                     deadline,
                 )
@@ -1075,7 +1082,7 @@ impl RestactMcpServer {
                     None,
                     body,
                     Vec::new(),
-                    credential,
+                    deleg,
                     write_scope,
                     deadline,
                 )
@@ -1090,7 +1097,7 @@ impl RestactMcpServer {
                 body,
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
-                credential,
+                deleg.clone(),
                 write_scope,
                 deadline,
                 Arc::default(),
@@ -1104,7 +1111,7 @@ impl RestactMcpServer {
                 None,
                 body,
                 crate::collect_request_headers(&headers, &deleg),
-                credential,
+                deleg.clone(),
                 write_scope,
                 deadline,
                 Arc::default(),
@@ -1159,6 +1166,7 @@ impl RestactMcpServer {
         &self,
         args: JsonObject,
         principal: &Principal,
+        deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
     ) -> CallToolResult {
@@ -1175,9 +1183,7 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        // The facet shows no failure text.
-        let withheld = crate::invoke::Credential::Withheld(None);
-        let resp = crate::invoke::read_operation(&self.state, principal, withheld, id).await;
+        let resp = crate::invoke::read_operation(&self.state, principal, deleg, id).await;
         response_to_tool_result(resp, version, &format!("{origin}/operations/{}", encode_path(id))).await
     }
 
