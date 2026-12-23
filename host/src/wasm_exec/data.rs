@@ -6259,6 +6259,9 @@ mod long_key_tests;
 mod page_end_tests;
 
 #[cfg(test)]
+mod page_limit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page_token::{QueryIdentity, TokenPlane};
@@ -8809,6 +8812,7 @@ mod tests {
                         token.as_deref(),
                         &bob(),
                         10_000,
+                        &ReadLimits::default(),
                         50,
                         None,
                     )

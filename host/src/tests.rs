@@ -82,6 +82,8 @@ pub(crate) mod object_read_shares_tests;
 #[cfg(test)]
 pub(crate) mod oidc_refresh_tests;
 #[cfg(test)]
+pub(crate) mod page_store_tests;
+#[cfg(test)]
 pub(crate) mod page_token_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
