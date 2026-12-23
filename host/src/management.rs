@@ -1202,6 +1202,18 @@ pub(crate) async fn upload_module(
     .await
 }
 
+/// The size ceiling on uploaded verb code, for a deploy and a code replacement alike.
+fn module_size_refusal(len: usize, route: &str) -> Option<Response> {
+    (len > MAX_MODULE_BYTES).then(|| {
+        problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            format!("module is {len} bytes; limit is {MAX_MODULE_BYTES}"),
+            route,
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_module_inner(
     State(state): State<Arc<AppState>>,
@@ -1280,13 +1292,8 @@ async fn upload_module_inner(
     if let Err(r) = check_produces_len(p.produces.as_deref(), &p.verb) {
         return r.into_response();
     }
-    if body.len() > MAX_MODULE_BYTES {
-        return problem(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload-too-large",
-            format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
-            &p.verb,
-        );
+    if let Some(r) = module_size_refusal(body.len(), &p.verb) {
+        return r;
     }
     let bytes = body.to_vec();
     let source_len = bytes.len();
@@ -2400,6 +2407,7 @@ fn plan_gates(
     if non_canonical_object_path(route)
         || ((put_code || policy_write) && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
+        || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
         || state
@@ -2446,8 +2454,8 @@ fn plan_gates(
 }
 
 /// The lock-free half of a code replacement (`PUT :verb/code`, `POST :verb/rollback`): compile
-/// the new code before the caller's locks are taken. Computed only for a caller who clears the
-/// cheap gates (root scope, write authority, quota), so a refused caller cannot make the host
+/// the new code before the caller's locks are taken. Computed only for a request that clears the
+/// cheap gates (size, root scope, write authority, quota), so a refused one cannot make the host
 /// compile; the locked half runs every gate again and uses the result only if the verb's
 /// registration still matches.
 #[allow(clippy::too_many_arguments)]
@@ -2468,6 +2476,7 @@ fn replace_hint(
     if non_canonical_object_path(route)
         || (put_code && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
+        || (put_code && body.len() > MAX_MODULE_BYTES)
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
         || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
@@ -2690,6 +2699,9 @@ fn property_op_locked(
             if let Some(r) = code_write_refusal(state, &policy, principal, route, "replace its code") {
                 return r;
             }
+            if let Some(r) = module_size_refusal(body.len(), route) {
+                return r;
+            }
             // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
             // component, replaced directly; any other media type is SOURCE for a
             // host runtime (ADR-0024) — `replace_source`, which 415s if the
@@ -2706,19 +2718,14 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            // Optimistic concurrency (F-2): If-Match compares the representation
-            // being replaced — the source hash for a source verb, else the wasm.
+            // Optimistic concurrency (F-2): If-Match compares the tag `GET …/code` serves
+            // for the stored code, whatever kind is being uploaded over it.
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let sha = if is_wasm {
-                    state.exec.try_verb_code(route).map(|c| c.map(|(_, sha)| sha))
-                } else {
-                    state.exec.try_verb_source(route).map(|s| s.map(|(_, sha, _)| sha))
-                };
-                let cur = match sha {
-                    Ok(sha) => sha.map(|sha| format!("\"{sha}\"")).unwrap_or_default(),
+                let cur = match current_code_etag(state, route) {
+                    Ok(cur) => cur.unwrap_or_default(),
                     Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
                 };
                 if !if_match_admits(im, &cur) {
