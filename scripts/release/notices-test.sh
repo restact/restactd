@@ -137,6 +137,7 @@ want_calls "the threshold is deny.toml's confidence-threshold" '^about generate 
 for t in $TARGETS; do want_calls "host graph runs for $t" "^about generate .*host/Cargo.toml.*--target $t|^about generate .*--target $t.*host/Cargo.toml"; done
 want_calls "the js-runner graph runs for wasm32-wasip2" '^about generate .*js-runner/Cargo.toml.*wasm32-wasip2|^about generate .*wasm32-wasip2.*js-runner/Cargo.toml'
 want_calls "a fixture graph runs for wasm32-wasip1" 'wasm32-wasip1'
+want_calls "the query probe's graph runs for wasm32-wasip1" 'http-probe-query/Cargo.toml.*wasm32-wasip1|wasm32-wasip1.*http-probe-query/Cargo.toml'
 want_calls "the write-scope probe's graph runs for wasm32-wasip2" 'obj-probe-wscope-sdk/Cargo.toml.*wasm32-wasip2|wasm32-wasip2.*obj-probe-wscope-sdk/Cargo.toml'
 want_calls "the full flavour passes openbao, otel and postgres" '^about generate .*openbao.*otel.*postgres'
 want_calls "wasm-runner also runs without default features" '^about generate .*wasm-runner/Cargo.toml.*--no-default-features|^about generate .*--no-default-features.*wasm-runner/Cargo.toml'
