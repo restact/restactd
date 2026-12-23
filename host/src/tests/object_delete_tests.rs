@@ -2338,8 +2338,9 @@ fn unique_owner(tag: &str) -> String {
     format!("alice{}", uniq(tag).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())
 }
 
+/// 70 bytes no other test or run stores: a blob is content-addressed across the whole store.
 fn blob70(c: char) -> String {
-    format!("{}{}", c, "z".repeat(69))
+    format!("{:z<70}", uniq(&c.to_string()))
 }
 
 /// Deploy the probe at route with a declared call list.

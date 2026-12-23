@@ -270,12 +270,8 @@ impl ClosedPort {
     }
 }
 
-/// One listening socket, so a check after it closes can tell it from any other holder of its port. On Linux the
-/// socket's inode names it, and `/proc/net/tcp` says whether that inode still listens. The lib tests run in one
-/// process, so after a `Drop` two others can hold the port for a while: a child another test is starting has a copy
-/// of every descriptor until its `exec` (restactd#2326), and another test's socket may have taken the freed port
-/// (restact#1093). No connection is ever opened there, so another test's one-shot listener is not used up
-/// (restact#1033). Without `/proc` the check falls back to rebinding the port, or one refused connect.
+/// One listening socket, followed by its inode: once it closes, its port may still be held by a child process's copy
+/// until its `exec` (restactd#2326) or by another test's socket (restact#1093), so the port alone says too little.
 pub(crate) struct ListeningSocket {
     addr: SocketAddr,
     inode: Option<String>,
@@ -286,8 +282,8 @@ impl ListeningSocket {
         Self { addr: listener.local_addr().expect("addr"), inode: socket_inode(listener) }
     }
 
-    /// Has the socket stopped listening, within `within`? A forked child's copy closes at its `exec`, so a copy
-    /// still open is waited for, while a copy that stays open fails the check.
+    /// Has the socket stopped listening, within `within`? With an inode nothing is dialled, so another test's one-shot
+    /// listener is not used up (restact#1033); without `/proc` one refused connect counts as released.
     pub(crate) fn released(&self, within: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + within;
         let mut absent = 0;
@@ -336,13 +332,14 @@ fn socket_inode(listener: &std::net::TcpListener) -> Option<String> {
     Some(link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.to_string())
 }
 
-/// Does a socket with this inode listen, by the kernel's table (state `0A` in field 3, the inode in field 9)?
+/// Does a socket with this inode listen, by the kernel's table (state `0A` in field 3, the inode in field 9)? An
+/// unreadable IPv4 table counts as listening, so it can't hide a leak; the IPv6 one is missing where IPv6 is off.
 fn inode_listens(inode: &str) -> bool {
-    ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|t| std::fs::read_to_string(t).ok()).any(|table| {
-        table.lines().skip(1).any(|row| {
-            let fields: Vec<&str> = row.split_whitespace().collect();
-            fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
-        })
+    let Ok(v4) = std::fs::read_to_string("/proc/net/tcp") else { return true };
+    let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    v4.lines().chain(v6.lines()).any(|row| {
+        let fields: Vec<&str> = row.split_whitespace().collect();
+        fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
     })
 }
 
@@ -754,17 +751,28 @@ mod tests {
         }
     }
 
-    /// A loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed,
-    /// no other test's `:0` bind or outgoing connect can be handed it, so a post-Drop check on it
-    /// can't be fooled by a parallel test (restact#1093).
-    fn non_ephemeral_spec() -> String {
+    /// A listener on a loopback port below every common ephemeral range (Linux 32768+, macOS 49152+). Once freed, no
+    /// other test's `:0` bind or outgoing connect can be handed the port (restact#1093).
+    fn non_ephemeral_listener() -> std::net::TcpListener {
         let seed = std::process::id()
             ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
         (0..200)
             .map(|i| 20_000 + (seed % 10_000 + i) % 10_000)
-            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())
-            .map(|p| format!("127.0.0.1:{p}"))
+            .find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).ok())
             .expect("a free port in 20000..30000")
+    }
+
+    /// Retries `bind` for up to 5 s: a freed port stays held while a child another test is starting has a copy of
+    /// its socket (restactd#2326).
+    fn bind_freed<T>(mut bind: impl FnMut() -> std::io::Result<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match bind() {
+                Ok(bound) => return bound,
+                Err(e) if std::time::Instant::now() >= deadline => panic!("the freed port cannot be bound: {e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
     }
 
     /// The pair helper moves to a fresh port when the first candidate's port is taken on 127.0.0.1.
@@ -787,7 +795,7 @@ mod tests {
     #[test]
     fn a_served_server_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
-        let s = LoopbackServer::start(&non_ephemeral_spec(), |incoming| {
+        let s = LoopbackServer::from_listener(non_ephemeral_listener(), |incoming| {
             if let Some(mut sock) = incoming.next() {
                 let mut buf = [0u8; 256];
                 let _ = sock.read(&mut buf);
@@ -816,12 +824,12 @@ mod tests {
     #[test]
     fn a_port_held_by_a_socket_that_does_not_listen_counts_as_released() {
         use socket2::{Domain, Protocol, Socket, Type};
-        let l = std::net::TcpListener::bind(non_ephemeral_spec()).expect("bind");
+        let l = non_ephemeral_listener();
         let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
         drop(l);
         socket.assert_released();
         let holder = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
-        holder.bind(&addr.into()).expect("hold the freed port");
+        bind_freed(|| holder.bind(&addr.into()));
         let err = std::net::TcpListener::bind(addr).expect_err("the holder keeps the port bound");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         assert!(socket.released(std::time::Duration::from_secs(5)), "no listener holds the port");
@@ -858,11 +866,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_unrelated_listener_on_the_freed_port_counts_as_released_and_is_not_dialled() {
-        let l = std::net::TcpListener::bind(non_ephemeral_spec()).expect("bind");
+        let l = non_ephemeral_listener();
         let (socket, addr) = (ListeningSocket::of(&l), l.local_addr().expect("addr"));
         drop(l);
         socket.assert_released();
-        let other = std::net::TcpListener::bind(addr).expect("an unrelated listener takes the freed port");
+        let other = bind_freed(|| std::net::TcpListener::bind(addr));
         assert!(socket.released(std::time::Duration::from_secs(5)), "the listener there is another one");
         other.set_nonblocking(true).expect("nonblocking");
         let err = other.accept().expect_err("the check dialled the unrelated listener");
