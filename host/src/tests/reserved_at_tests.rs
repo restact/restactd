@@ -375,10 +375,11 @@ async fn object_get_hides_an_at_attribute() {
             be.name,
             r.body
         );
-        // The same holds for a read mask naming it.
+        // A read mask is a listing name, so an object read refuses it without echoing a value.
         let masked = fx.get(&format!("/act/{path}?read_mask=a,@x")).await;
-        assert_eq!(masked.status, StatusCode::OK, "[{}] {}", be.name, masked.body);
-        assert!(!masked.body.contains(AT_SECRET), "[{}] read_mask exposed an @ attribute: {}", be.name, masked.body);
+        assert_eq!(masked.status, StatusCode::BAD_REQUEST, "[{}] {}", be.name, masked.body);
+        assert!(masked.body.contains("'read_mask'"), "[{}] {}", be.name, masked.body);
+        assert!(!masked.body.contains(AT_SECRET), "[{}] the refusal exposed an @ attribute: {}", be.name, masked.body);
     }
 }
 

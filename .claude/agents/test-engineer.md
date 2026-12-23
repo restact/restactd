@@ -59,10 +59,7 @@ make tests pass.
 
 - New tests exist, run, and fail for the expected reason (paste the failure output in your report).
 - Tests are runnable via the canonical commands (`cargo test -p <pkg> <filter>`, `make <suite>`).
-- Note: the tests you deliver are *expected* to fail — that failure output is the proof they
-  exercise the right gap, not a problem to fix. "Failing tests" in the closing line below refers to
-  tests that fail for the *wrong* reason (a bad fixture, a broken harness), not the intentional
-  red-before-green failures that are your deliverable.
+- That failure output is the proof the tests exercise the right gap; leave them red.
 
 ## Context hygiene
 
@@ -82,7 +79,6 @@ make tests pass.
   is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
   native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
-  `DEFERRED.md` is a frozen stub.
 
-Report: summarize what you did, test commands run and their results, and any concerns. Never claim
-done with failing tests.
+Report: summarize what you did, test commands run and their results, and any concerns. Never report
+a test that fails for the wrong reason (a bad fixture, a broken harness) as done.

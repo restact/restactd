@@ -354,7 +354,7 @@ the token or a request body elsewhere. `call_function`, `call_action` and the to
 `HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
-error naming the status and `Location`. Only requests that
+error naming the status and the target, without userinfo, query or fragment. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
 With a bearer, a discovery `3xx` is a failure naming the status and the `Location`, which is shown
 without userinfo, query or fragment. A relative `Location` is resolved against the URL of the
@@ -370,9 +370,13 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   URL it names), an HTTP status, an invalid discovery document, or an unreachable server (which includes a redirect target that did
   not answer). The bridge
   keeps running and tries again on the next `tools/list`.
-- **A tool or `resources/list` says the answer is not JSON.** Something answered `2xx` in the
+- **A tool or `resources/list` fails because the answer is not JSON.** Something answered `2xx` in the
   server's place, such as a proxy's sign-in page. After a write, check what changed before sending
   it again.
+- **A write succeeds with a note that the answer is not JSON.** `put_object`, `delete_object` and
+  `put_blob` report any `2xx` as success, and add the note, with the media type, when its body is
+  neither empty nor JSON. An accessor verb of the object may have served the write and answered in text of its own,
+  or something in between, such as a proxy, may have answered. Read the object to see what changed.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.

@@ -1235,6 +1235,16 @@ delete of each verb needs, and refuses while one of them runs as its owner or ha
 close the rest itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete, so
 only the host can decide it (restactd#2336).
 
+A data write (`put_object`, `delete_object`, `put_blob`) treats any 2xx as success, because an object's accessor verb may
+serve it and answer in plain text or HTML. When that body is not empty and not JSON, the result carries one more text
+block naming the content type and saying that an accessor verb, or something in between such as a proxy, may have
+answered. The bridge cannot tell the two apart, so the note reports no error and advises no retry. It repeats nothing
+else from the answer.
+
+Of the content type, only the media type without its parameters is shown, because the server's text is not to be
+trusted: it must be two RFC 9110 tokens of at most 100 characters in all, and anything else is called unreadable. The
+note and the "body that is not JSON" errors of D31 both do this.
+
 ### D16 — `list_objects`'s `prefix`: head server-side, tail bridge-side (SPEC-GAPS j)
 
 `GET /act` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument
@@ -1888,11 +1898,12 @@ redirect, because a verb can choose a `3xx` and its `Location`, and following wo
 bearer and, on 307/308, the body. The other keeps the https-to-http refusal and the hop cap for
 a discovery request that carries no bearer. A discovery request that does carry one, the route
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
-failure naming the status and `Location`, with the "configure the https URL" advice when an
+failure naming the status and the target, without userinfo, query or fragment, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
 `call_function`, `call_action` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
 contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/act/` target, no
-`resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
+`resource_link`); any other `3xx` is a tool error naming the status and the target, without userinfo, query or
+fragment. The hint is
 given only for a `Location` on the host's own origin under `<base path>/act/` that `get_object`
 accepts.
 
@@ -1941,7 +1952,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   it. A same-origin `/act/` `Location` adds the `get_object` hint of D30. The status, `Location` and
   content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
 - **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
-  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and the stripped target, as D30 describes for a plain verb.
 - **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
   envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
   and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
