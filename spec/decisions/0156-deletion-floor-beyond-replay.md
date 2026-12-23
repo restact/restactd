@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the worker's own post-delete `onCreate` is kept, which refines D8.
+
 Amended by [ADR-0169](0169-response-byte-budget.md): no gap carries `missed`, the replay gap included (accepted 2026-11-18 by Chris Byrd), so D5's gap count and D6's `Lagged` count are not sent on any backend.
 
 **Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.

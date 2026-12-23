@@ -23,10 +23,11 @@
 //! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
-//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, `obj.delete()`/`obj.deleteAt(path)`,
+//! `obj.removeBytes()`/`obj.removeBytesAt(path)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
-//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! frame, `request.method()`/`request.apiRoot()`/`request.header(name)`/`request.query(name)`/`request.queryAll(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
 //! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
@@ -637,7 +638,7 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 }
 
 /// One completion (ADR-0095 D3) crossing into JS as
-/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// `{ text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
 /// `undefined`, when the connector's meter tier reports none
@@ -658,6 +659,7 @@ impl<'js> IntoJs<'js> for JsCompletion {
         usage.set("meterTier", self.0.usage.meter_tier)?;
         let o = Object::new(ctx.clone())?;
         o.set("text", self.0.text)?;
+        o.set("droppedContent", self.0.dropped_content)?;
         o.set("stopReason", self.0.stop_reason)?;
         o.set("model", self.0.model)?;
         o.set("usage", usage)?;
@@ -796,6 +798,15 @@ fn push_bounded(line: &mut String, i: usize, text: &str) {
             fits -= 1;
         }
         line.push_str(&text[..fits]);
+    }
+}
+
+/// Refuse any argument to a no-argument destructive method: a path meant for the `At` form must never act on the bound object.
+fn no_args(ctx: &Ctx, args: &Rest<Value>, message: &str) -> rquickjs::Result<()> {
+    if args.0.is_empty() {
+        Ok(())
+    } else {
+        Err(throw(ctx, "invalid-input", message))
     }
 }
 
@@ -967,6 +978,39 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.delete / obj.deleteAt → the object-delete feature: delete the bound object / another object
+    // (a data-plane DELETE's authority), and obj.removeBytes / obj.removeBytesAt remove its binary
+    // value only. Same errors as remove.
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.delete takes no arguments; use obj.deleteAt(path)")?;
+            object::delete().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "deleteAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::delete_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytes",
+        Function::new(ctx.clone(), |ctx: Ctx, args: Rest<Value>| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            no_args(&ctx, &args, "obj.removeBytes takes no arguments; use obj.removeBytesAt(path)")?;
+            object::remove_bytes().map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
+            object::remove_bytes_at(&path).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setSubject / obj.setSubjectAt → object-set-subject: write the caller's real subject
     // to a property, returning nothing (ADR-0173 D7).
     obj.set(
@@ -1061,7 +1105,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // llm.complete(req) → { text, droppedContent, stopReason, model, usage } (ADR-0095 D3):
     // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
     // runner build from the `llm` import on (the runner's world is the SUPERSET
@@ -1147,6 +1191,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // in a verb deployed without `http=true` any call, `method()` and `header()` included, ends 500 `trap`.
     let request_obj = Object::new(ctx.clone())?;
     request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
+    request_obj.set("apiRoot", Function::new(ctx.clone(), request::api_root)?)?;
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
@@ -1154,6 +1199,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             match request::header(&name) {
                 Ok(Some(v)) => v.into_js(&ctx),
                 Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "query",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query(&name) {
+                Ok(Some(v)) => v.into_js(&ctx),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    request_obj.set(
+        "queryAll",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            match request::query_all(&name) {
+                Ok(v) => v.into_js(&ctx),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
             }
         })?,
@@ -2556,9 +2622,9 @@ mod http_mode_tests {
         );
 
         let probe =
-            "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+            "function invoke(i){ return [typeof request.method, typeof request.apiRoot, typeof request.header, typeof response.setStatus, \
                      typeof response.setHeader, typeof response.setContentType].join(','); }";
-        let want = b"function,function,function,function,function";
+        let want = b"function,function,function,function,function,function";
         assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
         assert_eq!(call(HTTP, probe).unwrap(), want);
 

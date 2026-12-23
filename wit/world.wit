@@ -1,4 +1,5 @@
-// REST:ACT plugin contract — versioned 0.1.0; frozen: this file is not edited (see wit/README.md).
+// REST:ACT plugin contract, package 0.1.0.
+// From the freeze (wit/README.md §Versioning) this file is not edited.
 //
 // Every ACT verb is a WebAssembly component that targets a world. This file
 // holds the two base worlds (wit/README.md lists the rest of the package's worlds):

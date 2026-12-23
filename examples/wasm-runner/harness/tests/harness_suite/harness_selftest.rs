@@ -146,7 +146,9 @@ fn direct_parity_inputs_and_probe_interface_values() {
     assert_eq!(run("obj-get-bytes").ok(), b"application/x-probe:000102feff");
     assert_eq!(run("obj-shape-at /x").ok(), br#"["p1", "p2"]|["c1"]|["v1", "v2"]"#);
     assert_eq!(run("obj-query /q 10").ok(), b"/q/a[kind=text:doc]@json:3;/q/b[kind=text:doc]@json:2|json:2:/q/b");
-    assert_eq!(run("llm c1 hello").ok(), b"double completion:hello|end|double|1/2/0/Some(7)/2");
+    assert_eq!(run("llm c1 hello").ok(), b"double completion:hello|end|false|double|1/2/0/Some(7)/2");
+    let dropped = d.run(&p, b"llm c1 hello", FUEL, MEM, Doubles { dropped_content: true, ..Doubles::default() });
+    assert_eq!(dropped.ok(), b"double completion:hello|end|true|double|1/2/0/Some(7)/2");
     assert_eq!(run("random 40").ok().len(), 80);
     let set = run("obj-set-bytes text/plain some data");
     assert_eq!(set.ok(), b"ok");
@@ -217,6 +219,10 @@ fn direct_denying_double_and_clock_wait_clamping() {
         ("obj-set-at-if /p k - v", "object.set-at-if("),
         ("obj-remove k", "object.remove("),
         ("obj-remove-at /p k", "object.remove-at("),
+        ("obj-delete", "object.delete("),
+        ("obj-delete-at /p", "object.delete-at("),
+        ("obj-remove-bytes", "object.remove-bytes("),
+        ("obj-remove-bytes-at /p", "object.remove-bytes-at("),
         ("obj-set-bytes text/plain b", "object.set-bytes("),
         ("obj-set-bytes-at /p text/plain b", "object.set-bytes-at("),
         ("llm conn prompt", "llm.complete("),
