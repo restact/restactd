@@ -52,6 +52,8 @@ fn rig() -> WasmtimeExecutor {
 
 fn decl(produces: &[&str], redirects: Redirects) -> HttpDecl {
     HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
         request_headers: Vec::new(),
         produces: produces.iter().map(|s| s.to_string()).collect(),
         redirects,

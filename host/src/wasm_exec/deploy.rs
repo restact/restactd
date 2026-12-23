@@ -620,6 +620,14 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
+        // `object.delete` and `object.delete-at` belong to feature `object-delete`: a component importing either is
+        // refused on a host without it, by the same capability flag discovery's token reads. The interface is
+        // always linked, so only the function names tell. Wasm components only, as for `llm` above.
+        if !self.ctx.object_delete_supported {
+            if let Some(bad) = self.object_delete_import(&component) {
+                return Err(DeployError::DisallowedImport(bad));
+            }
+        }
         // ADR-0161 D2/D6: `request` and `response` are granted only while this host advertises
         // `verb-http-handler`. Wasm components only: a script verb's declared imports are the
         // shared runner's superset world.
@@ -641,6 +649,20 @@ impl WasmtimeExecutor {
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports, charge }))
+    }
+
+    /// The first of `object.delete` and `object.delete-at` that `component` imports, named as a link failure names it.
+    fn object_delete_import(&self, component: &Component) -> Option<String> {
+        use wasmtime::component::types::ComponentItem;
+        let engine = &self.ctx.engine;
+        component.component_type().imports(engine).find_map(|(name, item)| {
+            if name.split('@').next() != Some("rest-act:plugin/object") {
+                return None;
+            }
+            let ComponentItem::ComponentInstance(inst) = item.ty else { return None };
+            let found = inst.exports(engine).map(|(n, _)| n.to_string()).find(|n| n == "delete" || n == "delete-at");
+            found.map(|f| format!("{name} (function '{f}')"))
+        })
     }
 
     /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a

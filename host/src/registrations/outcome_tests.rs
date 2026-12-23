@@ -805,6 +805,9 @@ impl Store for CountingStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
     fn recount_owner_objects(&self) -> std::io::Result<()> {
         self.inner.recount_owner_objects()
     }

@@ -152,6 +152,8 @@ The `obj` object has these methods:
 |---|---|
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
+| `obj.delete()`, `obj.deleteAt(path)` | Delete the bound object or another object (feature `object-delete`), checked as a data-plane `DELETE` by the principal the verb runs as. `delete` takes no arguments. Throws `not-found`, `forbidden`, `governing-anchor`, or `object-binding` when strict binding would cascade to a verb; a later write to the path throws `conflict`. See [Authoring verbs](../authoring-verbs.md). |
+| `obj.removeBytes()`, `obj.removeBytesAt(path)` | Remove the binary value of the bound object or of another object (feature `object-binary-write`), authorized as `set-bytes` is. Succeeds where there is no binary value. |
 | `obj.remove(name)`, `obj.removeAt(path, name)` | Remove a property of the bound object or of another object, checked against the caller's permissions like a write. Removing an unset property succeeds. `remove` throws `not-found` when the bound object holds no data, and `removeAt` throws `not-found` when no object is stored at `path`. |
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise, always and without comparing for a caller who may write but not read the property, so bound a retry loop. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. At most the first 10,000 direct children in path order are examined, readable or not, so the bound counts children the caller cannot read. Use `obj.query` to see them all. |
@@ -171,9 +173,9 @@ function invoke(input) {
 
 ### What a read sees after a write
 
-`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, and an object your write would create has no row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
+`obj.get` and `obj.getAt` see what this call has already written. `obj.query`, `obj.shape` and `obj.shapeAt` read committed state only, so a row for an object you wrote still carries, and is matched and ordered on, the stored value, an object your write would create has no row, and an object whose delete is still held keeps its row. A page is ordered and its cursor carries that order to a later call, so it cannot mix in writes that have not committed. To read your own write back, use `get`.
 
-On the bound object, `set` and `remove` are held until the call succeeds. `setAt` and `removeAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
+On the bound object, `set`, `remove`, `delete` and `removeBytes` are held until the call succeeds. `setAt`, `removeAt`, `deleteAt` and `removeBytesAt` on another object commit at the call, so a later `query` does see them, unless the host runs `atomic-invocation` or the verb is an HTTP verb, which hold them too.
 
 ```js
 function invoke(input) {
@@ -273,7 +275,7 @@ function invoke(i) { throw new Error("nope: " + i); }
 {"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"column":49,"line":1,"message":"Error: nope: x","source":{"name":"js:boom"},"stackFrames":[{"column":49,"line":1,"name":"invoke","source":{"name":"js:boom"}}]},"restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
-Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. The host's log records the text too, so keep secrets out of error messages.
+Columns count UTF-8 bytes from 1. A caller who may not replace the verb gets no `restact_failure`; [Errors](../reference/errors.md#a-failed-verbs-runtime-message) has the rule. A failed lifecycle hook, schedule or subscription firing also writes the text to the host's log. Keep secrets out of error messages.
 
 A failure inside a host capability (a denied write, a failed `setAtIf`, an undeclared `compose`) is also a catchable exception, but it has no `.code` property. The code travels inside the message, between SOH characters (`\u0001`). Use this helper to read it, and rethrow what you do not handle:
 

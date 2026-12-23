@@ -223,6 +223,13 @@ impl Store for CountingStore {
         }
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        self.run_row_write_hooks();
+        for (p, _) in w {
+            self.bump(p);
+        }
+        self.inner.put_delete_batch(w, d)
+    }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         self.inner.delete_attrs(p)
     }

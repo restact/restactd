@@ -40,8 +40,8 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "wasm_exec/anchor_delete.rs",
         "",
         "let who = crate::egress::escape_field(principal.label());",
-        1,
-        "operator warn line (tracing) only, never returned",
+        2,
+        "operator warn lines (tracing) only, never returned: a stored descendant and a same-frame create",
     ),
     (
         "wasm_exec/governor_hold.rs",

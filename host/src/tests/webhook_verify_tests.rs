@@ -1130,7 +1130,39 @@ async fn a_delivery_flight_commits_fault_action_cases() {
         a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing,
         an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing,
         a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted,
+        a_store_fault_reading_the_reference_is_audited_secret_unavailable,
     );
+}
+
+/// A store fault on the reference read is audited `secret-unavailable`, not `secret-denied`; the delivery is the
+/// same `503`, takes no claim and runs nothing.
+async fn a_store_fault_reading_the_reference_is_audited_secret_unavailable() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let fault = rig.fault.clone().expect("the rig wraps its store");
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        // The deploy check resolved the key once.
+        let before = rig.resolves();
+        fault.fail_get_attrs(&g.reference);
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(fault.injected() >= 1, "[{be:?}] the fault fired");
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        let lines: Vec<String> = audit_lines(&layer).into_iter().filter(|l| l.contains(&g.route)).collect();
+        let want = format!("webhook-audit: reason=secret-unavailable scheme=github route={}", g.route);
+        assert_eq!(lines, vec![want], "[{be:?}]");
+        assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim was taken");
+        assert_eq!(rig.resolves(), before, "[{be:?}] no key lookup");
+        fault.heal();
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verb did not run");
+        let healed = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(healed.status, StatusCode::OK, "[{be:?}] control: {}", healed.text);
+    }
 }
 
 /// D17: step 5 (the reference read, before any MAC) is reachable by an anonymous sender holding only a

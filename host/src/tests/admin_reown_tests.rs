@@ -1285,6 +1285,9 @@ impl Store for FailStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
     fn recount_owner_objects(&self) -> std::io::Result<()> {
         self.inner.recount_owner_objects()
     }
@@ -1735,6 +1738,9 @@ impl Store for ProbeStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> std::io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
     fn recount_owner_objects(&self) -> std::io::Result<()> {
         self.inner.recount_owner_objects()
     }
@@ -1989,6 +1995,16 @@ impl Executor for ConflictExec {
     fn resolve_defining_route(&self, route: &str) -> Option<String> {
         self.inner.resolve_defining_route(route)
     }
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: crate::wasm_exec::VerbKind,
+        principal: &crate::auth::Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<crate::wasm_exec::InvokeError> {
+        self.inner.query_refusal(route, required, principal, account, q)
+    }
     fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
         self.inner.verb_policy(route)
     }
@@ -2121,6 +2137,13 @@ impl Executor for ConflictExec {
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(p, who)
     }
+    fn object_get_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
+        self.inner.object_get_checked(p, who)
+    }
     fn object_put(
         &self,
         p: &str,
@@ -2211,7 +2234,7 @@ impl Executor for ConflictExec {
     ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)
     }
     fn accessor_read_advisory(
@@ -2229,7 +2252,7 @@ impl Executor for ConflictExec {
         cascade: bool,
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, pre)
+        self.inner.object_delete(p, who, crate::wasm_exec::CascadeMode::of_coupled(cascade), pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)

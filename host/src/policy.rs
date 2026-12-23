@@ -55,6 +55,16 @@ impl ObjectBinding {
             _ => ObjectBinding::Implicit,
         }
     }
+    /// Parse the mode a parent resolved and handed a worker: only `implicit` and `strict`, never
+    /// re-resolved by authentication posture, so an absent or unknown value is refused.
+    pub fn for_worker(s: Option<&str>) -> Result<Self, String> {
+        match s {
+            Some("implicit") => Ok(ObjectBinding::Implicit),
+            Some("strict") => Ok(ObjectBinding::Strict),
+            Some(_) => Err("worker refused to start: RESTACT_OBJECT_BINDING is not `implicit` or `strict` (the parent hands the resolved mode to every isolation worker)".to_string()),
+            None => Err("worker refused to start: RESTACT_OBJECT_BINDING is not set (the parent hands the resolved mode to every isolation worker)".to_string()),
+        }
+    }
     /// The discovery / wire token.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -791,7 +801,6 @@ impl PreDeleteRead {
         })
     }
     /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
-    #[cfg(any(feature = "postgres", test))]
     pub(crate) fn decode(s: &str) -> Option<Self> {
         let stored: Vec<StoredAtom> = serde_json::from_str(s).ok()?;
         Some(Self::from_atoms(stored.into_iter().map(ReadAtom::from).collect()))
