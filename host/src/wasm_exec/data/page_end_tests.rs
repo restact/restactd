@@ -159,13 +159,13 @@ fn hidden_row(exec: &WasmtimeExecutor, root: &str, pad: usize) {
     put(exec, &format!("{root}/g09x/x"), &row("alice", &[("k", "019"), ("pad", &pad), ("$policy", OWNER_ONLY)]));
 }
 
-/// A marked anchor only alice reads, over two rows.
+/// A marked anchor only alice reads, over several rows, so a page meets the anchor again and again.
 fn hidden_ancestor(exec: &WasmtimeExecutor, root: &str, pad: usize) {
     let anchor = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
     let pad = "p".repeat(pad);
     put(exec, &format!("{root}/g09x"), &row("alice", &[("pad", &pad), ("$policy", anchor)]));
-    for (leaf, k) in [("x", "019"), ("y", "019")] {
-        put(exec, &format!("{root}/g09x/{leaf}"), &row("alice", &[("k", k)]));
+    for leaf in 0..8 {
+        put(exec, &format!("{root}/g09x/{leaf}"), &row("alice", &[("k", "019")]));
     }
 }
 
