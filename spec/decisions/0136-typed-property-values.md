@@ -394,6 +394,6 @@ The byte cap and the count ceilings do not bound what a document takes in memory
 
 The estimate is not a measurement. The allocator can keep the buffers an array outgrows while it is parsed, so a process can hold more than the estimate.
 
-The `413` is the check at the write. A verb's write is checked again at commit, and one that is over only then, because another write grew the object, follows the rule for policy discards at commit: it is not stored, the host logs it, and the call answers as it would without it (under atomic invocation the whole set is discarded). This is how the 1 MiB cap already behaves.
+The `413` is the check at the write. A verb's write is checked again at commit, and one that is over only then, because another write grew the object, follows the rule for policy discards at commit: it is not stored, the host logs it, and the call answers as it would without it (under atomic invocation the whole set is discarded). This is how the 1 MiB cap already behaves. A removal that a verb holds until commit is likewise checked only there, and a binary `PUT`, or a `set-bytes-at` that writes another object at the call, is not checked at all, as for that cap.
 
 One verb's declarations (the `dataProperties` array of `PUT …/props`) have a limit of 2 MiB parsed by the same estimate: `400` `invalid-input`, and the old declarations stay. A stored set over it still loads. Readers of a declaration share one copy of it, and a `default` is copied only where it is returned. Both limits are constants, not configuration.
