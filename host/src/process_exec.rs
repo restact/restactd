@@ -822,14 +822,24 @@ pub struct ProcessExecutor {
     engine_fp_hex: String,
     /// The fingerprint-mismatch warning is logged once per executor.
     warned_fp_mismatch: std::sync::atomic::AtomicBool,
-    /// What this executor's workers are handed as `RESTACT_EVENT_TOTAL_MAX_BYTES`, so a test sets it for one
-    /// executor and not for the test process.
+    /// Variables this executor's workers are handed, so a test sets them for one executor and not for the test
+    /// process.
     #[cfg(test)]
-    worker_event_total: Option<usize>,
+    worker_env: Vec<(&'static str, usize)>,
     /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
     /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
     #[cfg(test)]
     spawned_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+/// [`worker_stdout_limit`] at this process's settings. A worker reads the same three variables as its parent, all on
+/// its allowlist, so both get the same number.
+pub(crate) fn reply_limit() -> usize {
+    worker_stdout_limit(
+        crate::wasm_exec::max_verb_memory_bytes(),
+        crate::events::ring_max_bytes(),
+        crate::events::total_max_bytes(),
+    )
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -841,12 +851,25 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, l
         .saturating_add(1)
         .saturating_mul(4)
         .saturating_add(event_total_bytes.saturating_mul(6))
-        // Encoded bytes already ([`bound_lifecycle_events`]), then a comma per event, each over 28 bytes long.
+        // The parent's lifecycle budget as encoded bytes, plus a comma per event, each over 28 bytes long, so the
+        // largest output still leaves a worker room for it.
         .saturating_add(lifecycle_bytes)
         .saturating_add(lifecycle_bytes / 28)
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
         .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
         .saturating_add(1024 * 1024)
+}
+
+/// Reduces the host's lifecycle events in `reply` only when it is over `limit` bytes, and then only by the excess
+/// (ADR-0208). A reply that fits goes whole, so the parent applies its own budget to every read set. One that
+/// cannot fit even with every boundary bare stays over the limit.
+pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<()> {
+    let over = json_len(reply)?.saturating_sub(limit);
+    if over > 0 {
+        let held = reply.events.iter().filter(|e| !e.3).try_fold(0, |n, e| json_len(e).map(|len| n + len))?;
+        reply.events = bound_lifecycle_events(std::mem::take(&mut reply.events), held.saturating_sub(over));
+    }
+    Ok(())
 }
 
 /// The length of `v` as JSON, counted without building it.
@@ -867,8 +890,9 @@ fn json_len(v: &impl serde::Serialize) -> serde_json::Result<usize> {
 
 /// Holds the host's lifecycle events in a worker's reply to `budget` bytes of JSON, taken in capture order; the
 /// guest's events have their own bound. A deletion boundary is never left out: past the budget it loses its
-/// body and read set, so the parent tells no one and signals a gap (ADR-0159). An `onCreate` or `onChange`
-/// that does not fit is left out, as the parent does past its own budget.
+/// body and read set. The gap for a boundary the parent narrows but holds a read set for goes to the delete's
+/// readers; the gap for one reduced here carries no set and reaches no stream while the object is gone
+/// (ADR-0159). An `onCreate` or `onChange` that does not fit is left out.
 pub(crate) fn bound_lifecycle_events(
     mut events: Vec<crate::events::CapturedEvent>,
     budget: usize,
@@ -903,7 +927,7 @@ pub(crate) fn bound_lifecycle_events(
     if reduced > 0 || left_out > 0 {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_EVENTS,
-            "warning: a worker reply's lifecycle events passed its budget: {reduced} deletions lost their read set, {left_out} other events were left out"
+            "warning: a worker reply was over its limit: {reduced} deletions lost their read set, {left_out} other events were left out"
         );
     }
     events
@@ -936,12 +960,7 @@ impl ProcessExecutor {
         inner.set_warm_on_deploy(false);
         let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
-        let lifecycle_limit = crate::events::total_max_bytes();
-        let stdout_limit = worker_stdout_limit(
-            crate::wasm_exec::max_verb_memory_bytes(),
-            crate::events::ring_max_bytes(),
-            lifecycle_limit,
-        );
+        let stdout_limit = reply_limit();
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
         // here. Production never seeds here: `open_server` creates the seed at boot and workers only load it.
         #[cfg(test)]
@@ -955,14 +974,14 @@ impl ProcessExecutor {
             _instance: instance,
             worker_timeout_ms,
             stdout_limit,
-            lifecycle_limit,
+            lifecycle_limit: crate::events::total_max_bytes(),
             loaded_bound,
             confinement: crate::confine::WireConfinement::Undecided,
             artifact,
             engine_fp_hex,
             warned_fp_mismatch: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            worker_event_total: None,
+            worker_env: Vec::new(),
             #[cfg(test)]
             spawned_pids: std::sync::Arc::default(),
         })
@@ -1047,8 +1066,8 @@ impl ProcessExecutor {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_worker_event_total(&mut self, bytes: usize) {
-        self.worker_event_total = Some(bytes);
+    pub(crate) fn set_worker_env(&mut self, name: &'static str, value: usize) {
+        self.worker_env.push((name, value));
     }
 
     /// Override the worker kill deadline (test-only), so a timeout can be forced.
@@ -1145,8 +1164,8 @@ impl ProcessExecutor {
             cmd.env("RESTACT_CONSISTENCY", "atomic-invocation");
         }
         #[cfg(test)]
-        if let Some(n) = self.worker_event_total {
-            cmd.env("RESTACT_EVENT_TOTAL_MAX_BYTES", n.to_string());
+        for (name, value) in &self.worker_env {
+            cmd.env(name, value.to_string());
         }
         cmd.env("RESTACT_WORKER", "1")
             // ADR-0109 D12: the worker cannot see the signing secret, so it is told the parent's computed
@@ -7501,6 +7520,64 @@ mod tests {
         );
     }
 
+    fn a_reply(output: usize, events: Vec<crate::events::CapturedEvent>) -> WireResponse {
+        WireResponse {
+            ok: true,
+            output_b64: Some(b64(&vec![0u8; output])),
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: u64::MAX,
+            events,
+            pending_marks: (0..50).map(|i| format!("marked/{i}")).collect(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn the_reply_fitting_cases() {
+        fn a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget() {
+            let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
+            let events = vec![one; lifecycle_budget() / 60_000 + 10];
+            assert!(encoded_total(&events) > lifecycle_budget(), "control: past the parent's budget");
+            let mut reply = a_reply(16, events.clone());
+            let len = serde_json::to_vec(&reply).unwrap().len();
+            fit_reply(&mut reply, len).unwrap();
+            assert!(reply.events == events, "a reply at the limit keeps every read set");
+        }
+        fn a_reply_over_the_limit_is_reduced_just_enough_to_fit() {
+            let guest = crate::events::CapturedEvent("g".into(), "say".into(), "v".repeat(4000), true, None);
+            let mut events = vec![guest.clone(), lifecycle("a/new", "onCreate", "{}", None)];
+            events.extend(
+                (0..40).map(|i| lifecycle(&format!("a/{i}"), "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(5000)))),
+            );
+            let full = events.last().map(encoded).unwrap();
+            let mut reply = a_reply(3000, events.clone());
+            let limit = serde_json::to_vec(&reply).unwrap().len() / 2;
+            fit_reply(&mut reply, limit).unwrap();
+            let len = serde_json::to_vec(&reply).unwrap().len();
+            assert!(len <= limit, "{len} bytes against {limit}");
+            assert!(len + full + 100 > limit, "no more is given up than it takes: {len} bytes against {limit}");
+            assert_eq!(reply.events[0], guest);
+            let boundaries = |e: &[crate::events::CapturedEvent]| -> Vec<String> {
+                e.iter().filter(|e| e.1 == "onDelete").map(|e| e.0.clone()).collect()
+            };
+            assert_eq!(boundaries(&reply.events), boundaries(&events), "every boundary is kept");
+        }
+        crate::tests::test_support::run_cases!(
+            a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget,
+            a_reply_over_the_limit_is_reduced_just_enough_to_fit,
+        );
+    }
+
     /// A boundary the worker reduced reaches subscribers with the usual body, to no reader, with one gap.
     #[cfg(unix)]
     #[test]
@@ -7519,8 +7596,8 @@ mod tests {
         assert!(!set.admits(&Principal::anonymous()), "a reduced boundary admits no one");
     }
 
-    /// A real worker deletes objects whose read policies make a large reply. The parent reads only what it would
-    /// for a verb with no output and no published events, and past a small budget every boundary still arrives.
+    /// A real worker deletes objects whose read policies make a large reply: every boundary arrives, and the
+    /// deleted object's readers hear of it unless the reply itself could not carry their read set.
     #[cfg(unix)]
     #[test]
     fn a_worker_that_deletes_many_objects_with_large_read_policies_answers_like_in_process() {
@@ -7552,8 +7629,12 @@ mod tests {
             }
         }
         const N: usize = 300;
-        // The budget of the second isolated host, which the deletes pass.
+        // The lifecycle budget of the second isolated host: the deletes pass it, and the reply still fits its limit.
         const SMALL: usize = 16 * 1024 * 1024;
+        // The third host's limit is low enough that the reply cannot carry every read set.
+        const LOW_MEMORY_MB: usize = 4;
+        const LOW_RING: usize = 256 * 1024;
+        const LOW_TOTAL: usize = 4 * 1024 * 1024;
         let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -7574,13 +7655,18 @@ mod tests {
             assert!(N * 62_000 > SMALL, "control: the deletes pass the small budget");
             assert!(N * 63_000 < crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES, "control: and not the default");
         };
+        let stranger = Principal { subject: Some("mallory".into()), ..Default::default() };
         let policy = format!(r#"{{"read":["owner","sub:{reader}"],"write":["owner"],"delete":["owner"]}}"#);
+        // Each delete's event is its read set, over 62,000 bytes, and a little more: the whole run is at least
+        // `N * 62_000` bytes of reply.
+        let low_limit = worker_stdout_limit(LOW_MEMORY_MB * 1024 * 1024, LOW_RING, LOW_TOTAL);
+        assert!(N * 62_000 > low_limit + low_limit / 4, "control: the reply passes {low_limit} by a quarter");
 
-        let dirs: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let dirs: [_; 4] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
         let open = |d: &tempfile::TempDir| Arc::new(FsStore::open(crate::store::fs_store_root(d.path())).unwrap());
         let mut inproc = WasmtimeExecutor::new(open(&dirs[0])).unwrap();
         inproc.set_events_enabled(true);
-        let isolated = |dir: &tempfile::TempDir, budget: usize| {
+        let isolated = |dir: &tempfile::TempDir| {
             let mut inner = WasmtimeExecutor::new(open(dir)).unwrap();
             inner.set_events_enabled(true);
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
@@ -7589,19 +7675,30 @@ mod tests {
             pe.with_test_compile_child();
             pe.set_exe(bin.clone());
             pe.set_worker_timeout_ms(120_000);
-            pe.set_lifecycle_limit(budget);
-            pe.set_worker_event_total(budget);
-            pe.set_stdout_limit(worker_stdout_limit(0, 0, budget));
             pe
         };
-        let pe = isolated(&dirs[1], lifecycle_budget());
-        let small = isolated(&dirs[2], SMALL);
+        let pe = isolated(&dirs[1]);
+        let mut past_budget = isolated(&dirs[2]);
+        past_budget.set_lifecycle_limit(SMALL);
+        past_budget.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", SMALL);
+        past_budget.set_stdout_limit(worker_stdout_limit(
+            crate::wasm_exec::max_verb_memory_bytes(),
+            crate::events::ring_max_bytes(),
+            SMALL,
+        ));
+        // The parent keeps its default budget here, so only the worker's reduction narrows anything.
+        let mut past_limit = isolated(&dirs[3]);
+        past_limit.set_worker_env("RESTACT_MAX_VERB_MEMORY_MB", LOW_MEMORY_MB);
+        past_limit.set_worker_env("RESTACT_EVENT_RING_MAX_BYTES", LOW_RING);
+        past_limit.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", LOW_TOTAL);
+        past_limit.set_stdout_limit(low_limit);
 
         let mut answers = Vec::new();
         for (backend, exec, bus, dir) in [
             ("in-process", &inproc as &dyn Executor, inproc.event_bus(), &dirs[0]),
             ("process-isolation", &pe as &dyn Executor, pe.inner.event_bus(), &dirs[1]),
-            ("process-isolation, small budget", &small as &dyn Executor, small.inner.event_bus(), &dirs[2]),
+            ("past the budget", &past_budget as &dyn Executor, past_budget.inner.event_bus(), &dirs[2]),
+            ("past the reply limit", &past_limit as &dyn Executor, past_limit.inner.event_bus(), &dirs[3]),
         ] {
             let store = open(dir);
             let log: Arc<std::sync::Mutex<Vec<Published>>> = Arc::default();
@@ -7644,21 +7741,33 @@ mod tests {
                     .collect();
                 let missing = paths.iter().filter(|p| !deletes.contains_key(p.as_str())).count();
                 assert_eq!(missing, 0, "{backend}/{batch}: onDelete events lost; answer: {answer}");
-                let mut admitted = 0;
+                // `told` counts the gaps the deleted object's reader may see.
+                let (mut admitted, mut told) = (0, 0);
                 for (p, rx) in paths.iter().zip(&mut rxs) {
                     let (data, admits) = deletes[p.as_str()];
                     let body: serde_json::Value = serde_json::from_str(data).expect("a JSON body");
                     assert_eq!((&body["event"], &body["object"]), (&"onDelete".into(), &p.as_str().into()));
                     let admits = admits.expect("a read set");
                     admitted += usize::from(admits);
-                    let gaps = std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| e.floor_gap).count();
-                    assert_eq!(gaps, usize::from(!admits), "{backend}/{batch}: {p}: one gap iff narrowed");
+                    let gaps: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| e.floor_gap).collect();
+                    assert_eq!(gaps.len(), usize::from(!admits), "{backend}/{batch}: {p}: one gap iff narrowed");
+                    for gap in &gaps {
+                        let gate = |who| crate::registrations::event_read_gate(exec, gap, who);
+                        told += usize::from(gate(&may_read).is_ok());
+                        assert!(gate(&stranger).is_err(), "{backend}/{batch}: {p}: a stranger is told");
+                    }
                 }
-                if backend == "process-isolation, small budget" {
-                    // Read sets are kept while they fit the reply, and given up after.
-                    assert!(admitted > N / 2 && admitted < N, "{batch}: {admitted} of {N} kept their read set");
-                } else {
-                    assert_eq!(admitted, N, "{backend}/{batch}: within the budget every reader is told");
+                let counts = format!("{backend}/{batch}: {admitted} admitted and {told} told of {N}");
+                match backend {
+                    "past the budget" => {
+                        assert!(admitted > N / 2 && admitted < N, "{counts}");
+                        assert_eq!(told, N - admitted, "{counts}: every former reader hears of the gap");
+                    }
+                    "past the reply limit" => {
+                        assert!(admitted < N && admitted * 63_000 > low_limit * 3 / 4, "{counts}");
+                        assert_eq!(told, 0, "{counts}: a read set the reply could not carry tells no one");
+                    }
+                    _ => assert_eq!(admitted, N, "{counts}"),
                 }
                 answers.push((batch, answer));
             }

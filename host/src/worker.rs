@@ -505,8 +505,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         } else {
             marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
         };
-        // The parent reads a bounded reply, and allows this much for the host's own events.
-        let events = process_exec::bound_lifecycle_events(bus.drain_captured(), crate::events::total_max_bytes());
+        let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
@@ -520,7 +519,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        let resp = match result {
+        let mut resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -576,6 +575,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
+        process_exec::fit_reply(&mut resp, process_exec::reply_limit())?;
         let json = serde_json::to_vec(&resp)?;
         frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
