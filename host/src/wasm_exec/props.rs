@@ -7,6 +7,7 @@
 //! must not hold a store lock across a guest run, to avoid deadlock — see
 //! `ObjData` / `persist_object_data` in the parent module).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use crate::auth::Principal;
@@ -46,8 +47,8 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// its own value — the MOO "$thing has a default, a specific thing overrides it"
 /// idea. The fallback applies only to such properties (an undeclared property
 /// has no declaration to carry a default).
-pub(crate) fn prop_read(
-    props: &HashMap<String, PropertyDef>,
+pub(crate) fn prop_read<P: Borrow<PropertyDef>>(
+    props: &HashMap<String, P>,
     principal: &Principal,
     owner: &str,
     instance: &crate::store::Attrs,
@@ -59,6 +60,7 @@ pub(crate) fn prop_read(
     }
     match props.get(name) {
         Some(p) => {
+            let p: &PropertyDef = p.borrow();
             // A `prop:` matcher in the ACL resolves against the concrete
             // object's INSTANCE attrs — even for a shared-scoped property,
             // whose value lives elsewhere (ADR-0042).
@@ -79,8 +81,8 @@ pub(crate) fn prop_read(
 /// whether the property is `shared`-scoped (so the caller routes the value to
 /// the right map); on refusal returns the `Deny`. Undeclared properties default
 /// to instance-scoped, mutable, write-allowed.
-pub(crate) fn prop_write_check(
-    props: &HashMap<String, PropertyDef>,
+pub(crate) fn prop_write_check<P: Borrow<PropertyDef>>(
+    props: &HashMap<String, P>,
     principal: &Principal,
     owner: &str,
     instance: &crate::store::Attrs,
@@ -92,6 +94,7 @@ pub(crate) fn prop_write_check(
     }
     match props.get(name) {
         Some(p) => {
+            let p: &PropertyDef = p.borrow();
             if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
                 return Err(Deny::Forbidden(format!("may not write property '{name}'")));
             }

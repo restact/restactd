@@ -17,6 +17,7 @@ use crate::strict_json::{
     MAX_JSON_VALUES,
 };
 use crate::tests::grants_tests::{backends, state_on, token, uniq};
+use crate::tests::object_parsed_cap_tests::{assert_cap_detail, HALF, OVER, UNDER};
 use crate::wasm_exec::{InvokeError, MAX_OBJECT_BYTES};
 
 // ---- fixtures ----------------------------------------------------------------------------------
@@ -190,58 +191,52 @@ fn attrs_of(parts: &[(&str, usize)]) -> crate::store::Attrs {
         .collect()
 }
 
-/// An embedder's `object_put` reaches no body parse, so the merged-object check is what bounds it: each
-/// property is under the ceiling, the properties together are not.
+/// An embedder's `object_put` reaches no body parse, so the merged-object check is what bounds it. Past the
+/// count ceiling it is still refused by name; under it, the parsed-size cap refuses first (restactd#2360).
 async fn json_ceiling_the_write_core_counts_all_property_values_together() {
     use crate::tests::nul_refusal_tests::{principal, Fx};
     for b in backends() {
         let n = b.name;
         let f = Fx::new(b.store.clone(), false);
         let alice = principal("alice");
-        let size_refusal = |r: Result<_, InvokeError>, what: &str| match r {
-            Err(InvokeError::TooLarge(m)) | Err(InvokeError::Refused { detail: m, .. }) => {
-                assert!(
-                    m.contains("more than") && m.contains("non-empty objects"),
-                    "[{n}] {what}: the refusal names the limit: {m:?}"
-                );
-            }
+        let refusal = |r: Result<_, InvokeError>, what: &str| match r {
+            Err(InvokeError::TooLarge(m)) | Err(InvokeError::Refused { detail: m, .. }) => m,
             other => panic!("[{n}] {what}: expected a ceiling refusal, got {other:?}"),
         };
+        let count = |r: Result<_, InvokeError>, what: &str| {
+            let m = refusal(r, what);
+            assert!(
+                m.contains("more than") && m.contains("non-empty objects"),
+                "[{n}] {what}: the refusal names the limit: {m:?}"
+            );
+        };
+        let size =
+            |r: Result<_, InvokeError>, what: &str| assert_cap_detail(&refusal(r, what), &format!("[{n}] {what}"));
 
         // The property map is one of the counted objects, so the largest single value holds one fewer than the ceiling.
         let one = f.path("one");
-        size_refusal(
-            f.exec.object_put(&one, &alice, attrs_of(&[("a", MAX_JSON_OBJECTS + 1)]), None),
-            "one property over",
-        );
-        size_refusal(
+        count(f.exec.object_put(&one, &alice, attrs_of(&[("a", MAX_JSON_OBJECTS + 1)]), None), "one property over");
+        count(
             f.exec.object_put(&f.path("wrapper"), &alice, attrs_of(&[("a", MAX_JSON_OBJECTS)]), None),
             "one property at the ceiling, with the property map one over",
         );
+        size(f.exec.object_put(&one, &alice, attrs_of(&[("a", OVER)]), None), "one property over the cap");
         assert!(f.store.get_attrs(&one).map(|m| m.is_empty()).unwrap_or(true), "[{n}] a refused put stored something");
 
         let two = f.path("two");
-        size_refusal(
-            f.exec.object_put(&two, &alice, attrs_of(&[("a", 40_000), ("b", 40_000)]), None),
-            "two properties in one put",
-        );
+        size(f.exec.object_put(&two, &alice, attrs_of(&[("a", HALF), ("b", HALF)]), None), "two properties in one put");
 
         let merge = f.path("merge");
-        f.exec.object_put(&merge, &alice, attrs_of(&[("a", 40_000)]), None).expect("first half");
-        size_refusal(f.exec.object_put(&merge, &alice, attrs_of(&[("b", 40_000)]), None), "second half merged");
+        f.exec.object_put(&merge, &alice, attrs_of(&[("a", HALF)]), None).expect("first half");
+        size(f.exec.object_put(&merge, &alice, attrs_of(&[("b", HALF)]), None), "second half merged");
         let stored = f.attrs(&merge);
-        assert!(
-            stored.get("a").is_some() && stored.get("b").is_none(),
-            "[{n}] the refused put changed the object: {stored}"
-        );
+        assert!(stored.get("a").is_some() && stored.get("b").is_none(), "[{n}] the refused put changed the object");
 
-        // Controls (the route is live): one property exactly at the ceiling, and two that stay under it together.
-        f.exec
-            .object_put(&f.path("at"), &alice, attrs_of(&[("a", MAX_JSON_OBJECTS - 1)]), None)
-            .expect("at the ceiling");
+        // Controls (the route is live): one property under the cap, and two that stay under it together.
+        f.exec.object_put(&f.path("at"), &alice, attrs_of(&[("a", UNDER)]), None).expect("under the cap");
         let under = f.path("under");
-        f.exec.object_put(&under, &alice, attrs_of(&[("a", 40_000)]), None).expect("first");
-        f.exec.object_put(&under, &alice, attrs_of(&[("b", 20_000)]), None).expect("together under the ceiling");
+        f.exec.object_put(&under, &alice, attrs_of(&[("a", UNDER / 2)]), None).expect("first");
+        f.exec.object_put(&under, &alice, attrs_of(&[("b", UNDER / 2)]), None).expect("together under the cap");
     }
 }
 
@@ -285,10 +280,18 @@ async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing(
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let t = tag();
-        // Control first (the route is live, and a body at the ceiling is stored); the body's own object is one of the counted objects.
+        // Control first (the route is live); a body at the count ceiling parses and meets the parsed-size cap.
         let at = format!("{t}/at");
-        let r = rq(&st, "PUT", &format!("/act/{at}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{n}] a body at the ceiling: {}", r.text);
+        let r = rq(&st, "PUT", &format!("/act/{at}"), &alice, member("k", UNDER)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] a body under the cap: {}", r.text);
+
+        let capped = format!("{t}/capped");
+        let r = rq(&st, "PUT", &format!("/act/{capped}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] {}", r.text);
+        assert_eq!(r.json["restact_code"], "object-too-large", "[{n}] {}", r.text);
+        assert_cap_detail(r.json["detail"].as_str().unwrap_or(""), &format!("[{n}] PUT at the count ceiling"));
+        let g = rq(&st, "GET", &format!("/act/{capped}"), &alice, vec![]).await;
+        assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] a refused PUT stores nothing: {}", g.text);
 
         let over = format!("{t}/over");
         let r = rq(&st, "PUT", &format!("/act/{over}"), &alice, member("k", MAX_JSON_OBJECTS + 1)).await;
@@ -306,13 +309,14 @@ async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing(
 }
 
 /// A stored object's own body is a document the parsers admit: what the write core accepts reads back and writes back.
+/// The parsed-size cap, not the count ceiling, sets the largest such object.
 async fn json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back() {
     for b in backends() {
         let n = b.name;
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let path = format!("{}/full", tag());
-        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("k", MAX_JSON_OBJECTS - 1)).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("k", HALF)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         let g = rq(&st, "GET", &format!("/act/{path}"), &alice, vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}]");
@@ -327,15 +331,12 @@ async fn json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling() {
         let st = state_on(b.store.clone());
         let alice = token(&uniq("alice"));
         let path = format!("{}/merge", tag());
-        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("a", 40_000)).await;
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("a", HALF)).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] first half: {}", r.text);
-        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("b", 40_000)).await;
-        assert!(
-            r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::PAYLOAD_TOO_LARGE,
-            "[{n}] second half must be refused, got {}: {}",
-            r.status,
-            r.text
-        );
+        let r = rq(&st, "PUT", &format!("/act/{path}"), &alice, member("b", HALF)).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] second half must be refused: {}", r.text);
+        assert_eq!(r.json["restact_code"], "object-too-large", "[{n}] {}", r.text);
+        assert_cap_detail(r.json["detail"].as_str().unwrap_or(""), &format!("[{n}] second half"));
         let g = rq(&st, "GET", &format!("/act/{path}"), &alice, vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text);
         assert!(
@@ -355,9 +356,9 @@ async fn json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_
             f.seed("o1").await;
             f.seed("o2").await;
             f.seed("o3").await;
-            // Control: a value at the ceiling is stored (the command is live and the object is writable).
-            let out = f.run("o1", &format!("setbig okb {}", MAX_JSON_OBJECTS - 1));
-            assert_eq!(out, vec!["ok"], "[{n}] control at the ceiling");
+            // Control: a value under the cap is stored (the command is live and the object is writable).
+            let out = f.run("o1", &format!("setbig okb {UNDER}"));
+            assert_eq!(out, vec!["ok"], "[{n}] control under the cap");
             let over = MAX_JSON_OBJECTS;
             let size_line = |l: &str| {
                 l.starts_with("ERR:invalid-input:")
@@ -376,11 +377,31 @@ async fn json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_
                 "[{n}] a refused write stored its value"
             );
 
-            // Two values under the ceiling each, over it together (and far under the byte limit).
-            let out = f.run("o2", "setbig ta 40000\nsetbig tb 40000");
+            // Under the count ceiling and over the parsed-size cap.
+            for (what, script) in
+                [("set", format!("setbig kc {OVER}")), ("set-at", format!("setatbig {third} kc {OVER}"))]
+            {
+                let out = f.run("o2", &script);
+                assert!(
+                    out.len() == 1 && out[0].starts_with("ERR:object-too-large:"),
+                    "[{n}] {what} over the cap: {out:?}"
+                );
+                assert_cap_detail(&out[0], &format!("[{n}] {what}"));
+            }
+            assert!(
+                f.attrs(&other).get("kc").is_none() && f.attrs(&third).get("kc").is_none(),
+                "[{n}] a refused write stored its value"
+            );
+
+            // Two values under the cap each, over it together (and far under the byte limit).
+            let out = f.run("o2", &format!("setbig ta {HALF}\nsetbig tb {HALF}"));
             assert_eq!(out.len(), 2, "[{n}] {out:?}");
             assert_eq!(out[0], "ok", "[{n}] the first half fits");
-            assert!(size_line(&out[1]), "[{n}] the second half must be refused, got {:?}", out[1]);
+            assert!(
+                out[1].starts_with("ERR:object-too-large:"),
+                "[{n}] the second half must be refused, got {:?}",
+                out[1]
+            );
             assert!(f.attrs(&other).get("tb").is_none(), "[{n}] the refused half was stored");
             assert!(f.attrs(&this).get("okb").is_some(), "[{n}] control value stays stored");
         }

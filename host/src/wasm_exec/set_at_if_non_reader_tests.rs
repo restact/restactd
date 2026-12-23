@@ -78,7 +78,8 @@ fn declare_with(
             default: None,
             inherit,
             acl: PropAcl { read: vec![read], write: vec![write] },
-        }],
+        }
+        .into()],
         runs_as_owner: false,
         invoker_grant: false,
         elevated: None,

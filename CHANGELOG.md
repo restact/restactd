@@ -9,6 +9,8 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Changed
 
+- **Breaking:** one object may take at most 24 MiB once parsed, by the host's estimate, on top of the 1024-property and 1 MiB caps: a JSON write that would leave it over is refused `413` `object-too-large`. A stored object already over stays readable and accepts a write that brings it under. A seed over the limit refuses boot.
+- **Breaking:** one verb's `dataProperties` may take at most 2 MiB once parsed, by the same estimate: a `PUT …/props` over it is refused `400` `invalid-input` and the old declarations stay.
 - **Breaking:** under strict object binding, a `DELETE` of an object no longer removes a verb that runs as its owner (`runs_as=owner`) or has the invoker grant. It is refused `409` `object-binding`, removes nothing, and lists those verbs in `restact_blocking_verbs` (sorted, at most 16; an array of 16 may be incomplete). Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs still go with the object. `restact rm` prints the list.
 - **Breaking:** under strict object binding, deleting an object that carries stored verbs needs for each of them what deleting that verb directly needs: `manage` on the verb, ownership of the object and write access to it. A refusal names a verb only if the caller's discovery shows it.
 - **Breaking:** `object-binding` answers `409` everywhere. From a verb, whose own delete was refused, it used to answer `422`.
@@ -35,6 +37,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 ### Added
 
 - Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation is throttled.
+- A deploy refused because of one query parameter names it in `errors[0].source.parameter` (`POST /act/modules`, and an unknown parameter of `PUT …:verb/code`), as a refused verb call does. The status, `restact_code` and `detail` are unchanged.
 - Conformance checks for the JavaScript and Python guest contracts (`OPT/JSG-*`, `OPT/PYG-*`): entry points, input, return mapping, coroutines and errors, each run only where discovery lists the language.
 - The conformance archive carries `http_probe_query.wasm`, so a packaged runner runs `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` without `RESTACT_FIX_HTTP_QUERY`.
 - The `/mcp` facet has a `get_operation` tool, which reads an asynchronous operation the caller started, named `operations/<id>`, as `GET /operations/<id>` does. Its six tools are annotated: all but `call_action` carry `readOnlyHint: true`. On a host with a secrets mount the facet neither lists nor calls a `seal` verb at the mount's own depth; a call of a deployed one is `403` `forbidden`.
@@ -135,6 +138,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
+- After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
+- `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.
 - The conformance runner skips, with a reason that names what is missing, instead of failing where a server does not offer what a check needs: a `PUT` on a verb's `props`, or `runs-as-owner` or `composition` beside the check's own feature. Without `composition` its setup leaves `calls=` out. `OPT/WSCOPE-400-ADDRESSABLE` also covers percent-encoded members, and the delegated-schedule checks remove what they registered.
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
@@ -146,6 +152,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
 - Under `RESTACT_ISOLATION=process`, a call refused because the host is busy (a stored component's first use that finds no compile slot in time, for example) answers its `503` `unavailable` with `Retry-After`, as it does in-process.
 - A component that imports an interface whose name only begins like a host interface, such as `rest-act:plugin/requests` or `rest-act:plugin/llms`, is refused `403` `disallowed-import` like any unknown interface, not with that interface's own refusal.
+- Under `RESTACT_ISOLATION=process`, a verb that deletes many objects with large read policies no longer ends in a `500` after the deletes happened because its events made the worker's reply too large. The reply limit now has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of those events, and past the limit the worker leaves out event content before any deletion. Only a run whose deletions alone do not fit still fails.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
 - With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
