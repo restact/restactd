@@ -94,7 +94,7 @@ pub use native::{NativeCtx, SubjectForm};
 pub use native::{NativeVerbSpec, Shadow};
 pub use types::*;
 // ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
-// CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
+// CAS discipline directly over `ExecCtx::write_host_row` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 use data::store_fault;
@@ -522,7 +522,7 @@ pub(crate) struct ExecCtx {
     /// prefix, or `None` when the mediated-egress feature does not exist — which
     /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
     /// the rule inert with no extra store read anywhere. Enforced INSIDE the
-    /// object write lock (`write_object_props_pre` / `object_put_blob`), after
+    /// object write lock (`write_object_props_held` / `object_put_blob`), after
     /// the write-authorization gate, so an unauthorized writer never learns
     /// whether the object existed, and the create/update classification is the
     /// one the write itself makes rather than a racy pre-read. Read from the
@@ -1936,7 +1936,10 @@ struct ObjData {
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
     /// A write this frame makes to another object forgets them all (`forget_inherited`).
+    /// Together at most one read's bound, parsed (`keep_inherited`).
     inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// The parsed size of `inherited`.
+    inherited_bytes: usize,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
     /// This frame deleted the bound object: its view is absent, and the commit runs the shared delete body in
@@ -2264,10 +2267,21 @@ fn persist_object_data_tracked(
                     if !d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n)) {
                         return Ok(());
                     }
+                    // Refused at the call, so only an object deleted since the call gets here.
+                    if created && past_new_object_depth(&d.object_path) {
+                        let object_path_esc = crate::egress::escape_field(&d.object_path);
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' ({})",
+                            object_path_esc,
+                            new_object_depth_detail()
+                        );
+                        return Ok(());
+                    }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the 'seal' verb or a stamped, manage-gated write
-                    // (`write_object_props_pre`); this path carries no birth
+                    // (the data plane's); this path carries no birth
                     // `$policy` (it does stamp `$owner` on a create, but an owned,
                     // policy-less slot would still inherit the workspace grant), so
                     // a create here would be born with no secret-grade policy. Drop the write, best-effort like the other commit-time
@@ -2853,6 +2867,17 @@ fn persist_atomic(
                 )
                 .collect();
             if let Some(op) = p.object_path {
+                // Refused at the call, so only an object deleted since the call gets here.
+                if created && past_new_object_depth(op) {
+                    let key_esc = crate::egress::escape_field(&p.key);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: atomic-invocation commit DISCARDED (creating '{}': {})",
+                        key_esc,
+                        new_object_depth_detail()
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                }
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
                 // secrets-mount object (bound `set` or foreign `set-at`): it can
                 // neither stamp the birth policy nor clear the manage gate, so the
@@ -3047,7 +3072,7 @@ fn persist_atomic(
             .collect();
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
-        // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
+        // (ADR-0046), distinct from `write_object_props_held`'s single-object write
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
         // An isolation worker asks its parent first, so the kill deadline cannot land inside the write within the
@@ -3712,17 +3737,22 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
+        // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    match found.and_then(|hv| d.keep_inherited(name.clone(), hv).err()) {
+                        Some(hv) => {
+                            unkept.insert(name.clone(), hv);
+                        }
+                        None => {
+                            d.inherit_checked.insert(name.clone());
+                        }
                     }
                 }
             }
@@ -3732,7 +3762,7 @@ impl HostState {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            if unkept.is_empty() { &d.inherited } else { &unkept },
             &d.def_path,
             &self.principal,
             &name,
@@ -3885,8 +3915,7 @@ impl HostState {
     /// changed which holder supplies a value, or who may read it (a `prop:` matcher names another member).
     fn forget_inherited(&mut self) {
         if let Some(d) = self.data.as_mut() {
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
     }
 
@@ -4356,6 +4385,9 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
+        if buf.stored.is_empty() {
+            refuse_new_object_depth(&path).map_err(invoke_error_to_ie)?;
+        }
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
@@ -4370,6 +4402,7 @@ impl HostState {
             let checked = ctx
                 .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
                 .and_then(|()| {
                     ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
                         .and_then(|()| {
@@ -4531,29 +4564,19 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
-                        .and_then(|()| {
-                            data::check_object_write(
-                                &ctx.registry,
-                                &path,
-                                &self.principal,
-                                &buf.stored,
-                                &incoming,
-                                &effective,
-                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                            )
-                        })
-                        .map_err(|e| {
-                            if matches!(e, InvokeError::Forbidden(_))
-                                && !buf.stored.is_empty()
-                                && !effective.allows_read(&self.principal)
-                            {
-                                InvokeError::NotFound
-                            } else {
-                                e
-                            }
-                        })
-                });
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal).and_then(|()| {
+                        data::check_object_write(
+                            &ctx.registry,
+                            &path,
+                            &self.principal,
+                            &buf.stored,
+                            &incoming,
+                            &effective,
+                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                        )
+                    })
+                })
+                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, true, e));
             if let Err(e) = checked {
                 return Err(object_write_error_to_ie(e));
             }
@@ -4699,8 +4722,7 @@ impl HostState {
             d.closed_paths.insert(path);
             d.instance_attrs.clear();
             d.wrote_instance.clear();
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
         Ok(())
     }
@@ -5084,7 +5106,7 @@ impl rest_act::plugin::object::Host for HostState {
             // authority decision itself, which is the same at both paths.
             let hidden_existing = !own_shared
                 && !d.pending_create
-                && d.stored_instance.contains_key("$owner")
+                && !d.stored_instance.is_empty()
                 && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
             if hidden_existing {
                 self.ctx
@@ -7466,13 +7488,11 @@ fn try_load_object_snapshot(
     // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
     // declares that this concrete object lacks locally, and whose declaration in
     // effect at the object is `inherit`, keep the nearest ancestor value the caller
-    // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
-    // DIFFERENT keys; no lock is held across the guest run.
-    let mut inherited = BTreeMap::new();
+    // could read on that ancestor; past the bound, none, and each `get` resolves its
+    // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
+    // held across the guest run.
+    let mut wanted = Vec::new();
     let mut inherit_checked = HashSet::new();
-    // One memo for the loop, opened after the object's own read, so every memoised ancestor was read
-    // after it; within the loop a memo hit must be newer than the record it judges. Closes before return.
-    let _memo = data::AncestorMemoScope::open();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
@@ -7480,16 +7500,17 @@ fn try_load_object_snapshot(
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
-            if resolved.inherit && resolved.scope != PropScope::Shared {
-                inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
-                    inherited.insert(p.name.clone(), (hv.0, hv.1));
-                }
+            if resolved.inherit && resolved.scope != PropScope::Shared && inherit_checked.insert(p.name.clone()) {
+                wanted.push(resolved);
             }
         }
     }
+    let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
-    Ok(ObjData {
+    if seeded.is_none() {
+        inherit_checked.clear();
+    }
+    let mut data = ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -7501,11 +7522,17 @@ fn try_load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         ancestry_checked: None,
-        inherited,
+        inherited: BTreeMap::new(),
+        inherited_bytes: 0,
         inherit_checked,
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
-    })
+    };
+    for (name, found) in seeded.into_iter().flatten() {
+        // Together within the bound, so each is kept.
+        let _ = data.keep_inherited(name, found);
+    }
+    Ok(data)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -9500,6 +9527,7 @@ mod script_blob_read_tests {
                 pending_create: false,
                 ancestry_checked: None,
                 inherited: BTreeMap::new(),
+                inherited_bytes: 0,
                 stored_instance: BTreeMap::new(),
                 inherit_checked: HashSet::new(),
                 deleted: false,

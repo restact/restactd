@@ -6,7 +6,8 @@
 # configuration is the same. Each group is independent: a host that fails to boot fails its group and the run
 # goes on to the summary.
 #   unauthenticated hosts (in-process, process isolation, atomic-invocation), sharing one boot per backend:
-#     object path cap (1024 bytes, data plane and verb tier, events at the cap), the playground CORS preset
+#     object path cap (1024 bytes, data plane and verb tier, events at the cap), the depth limit on a new object's
+#     path (32 segments), the playground CORS preset
 #     (ADR-0194), queued promise work in a JS verb (ADR-0024)
 #   HS256 hosts (in-process, process isolation, atomic-invocation, both): only the host attests host codes
 #     (ADR-0147), and the invocation write scope (ADR-0187): the direct cells on every backend and consistency
@@ -191,6 +192,69 @@ setbytesat $at text/plain x")"
   want "[$p] control: set-bytes-at at the cap works"      'ok' "$(printf '%s\n' "$g" | sed -n 6p)"
 }
 
+
+# ---- object path depth (restactd#2334) ----------------------------------------------------------------
+# deep_of ROOT N: a path of exactly N segments under ROOT.
+deep_of() { local p="$1" i; for ((i = 1; i < $2; i++)); do p="$p/s"; done; printf '%s' "$p"; }
+# too_deep DESC CURL-ARGS...: 400 invalid-input, the detail names the limit of 32 and not the path.
+too_deep() {
+  local d="$1"; shift; local out c g
+  out="$(curl -gs -w '\n%{http_code}' "$@")"; c="${out##*$'\n'}"; g="${out%$'\n'*}"
+  if [ "$c" = 400 ] && case "$g" in *invalid-input*) true;; *) false;; esac \
+    && printf '%s' "$g" | grep -Eq '(^|[^0-9a-z])32([^0-9a-z]|$)' && case "$g" in */s/s/*) false;; *) true;; esac; then
+    ok "$d (400 invalid-input naming 32)"
+  else bad "$d - wanted 400 invalid-input naming 32 and no path, got $c: ${g:0:200}"; fi
+}
+# line_too_deep DESC LINE: the same for one line of the probe's answer.
+line_too_deep() {
+  case "$2" in
+    ERR:invalid-input:*32*) case "$2" in */s/s/*) bad "$1 - the refusal echoes the path";; *) ok "$1";; esac;;
+    *) bad "$1 - wanted ERR:invalid-input naming 32, got '${2:0:200}'";;
+  esac
+}
+dp_deploy() { code "$1" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$PC_PROBE" "$B/act/modules?verb=$2/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"; }
+
+depth_cells() {
+  local p="$1" t at over bin g route
+  t="dp$p$$"; at="$(deep_of "$t-at" 32)"; over="$(deep_of "$t-over" 33)"; bin="$(deep_of "$t-bin" 33)"
+
+  say "[$p] a new object deeper than 32 segments is refused on the data plane"
+  too_deep "[$p] PUT of 33 segments" -X PUT -H "$JA" -d '{"k":"v"}' "$B/act/$over"
+  too_deep "[$p] binary PUT of 33 segments" -X PUT -H 'Content-Type: image/png' --data-binary 'bytes' "$B/act/$bin"
+  code "[$p] the refused object was not stored" 404 "$B/act/$over"
+  code "[$p] the refused binary object was not stored" 404 "$B/act/$bin"
+  code "[$p] control: PUT of 32 segments creates" 201 -X PUT -H "$JA" -d '{"k":"1"}' "$B/act/$at"
+  code "[$p] control: and changes" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/act/$at"
+  code "[$p] control: and deletes" 204 -X DELETE "$B/act/$at"
+
+  say "[$p] a verb creating another object deeper than 32 segments is refused"
+  dp_deploy "[$p] deploy the probe as $t/{id}:wrun" "$t"
+  code "[$p] seed $t/home" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/act/$t/home"
+  g="$(run_probe "$t/home" "multi
+setat $over k v
+setbytesat $bin text/plain x
+setat $at k v
+setat /$over k v")"
+  line_too_deep "[$p] set-at of 33 segments" "$(printf '%s\n' "$g" | sed -n 1p)"
+  line_too_deep "[$p] set-bytes-at of 33 segments" "$(printf '%s\n' "$g" | sed -n 2p)"
+  want "[$p] control: set-at of 32 segments" 'ok' "$(printf '%s\n' "$g" | sed -n 3p)"
+  line_too_deep "[$p] set-at of 33 segments behind a leading slash" "$(printf '%s\n' "$g" | sed -n 4p)"
+  code "[$p] set-at stored nothing" 404 "$B/act/$over"
+  code "[$p] set-bytes-at stored nothing" 404 "$B/act/$bin"
+
+  say "[$p] a verb creating the object it is bound to, deeper than 32 segments, is refused"
+  route="$(deep_of "$t-bound" 32)"
+  dp_deploy "[$p] deploy the probe on a 33-segment route" "$route"
+  g="$(run_probe "$route/x" "multi
+set k v")"
+  line_too_deep "[$p] set on the bound object of 33 segments" "$(printf '%s\n' "$g" | sed -n 1p)"
+  code "[$p] the bound write stored nothing" 404 "$B/act/$route/x"
+  route="$(deep_of "$t-boundat" 31)"
+  dp_deploy "[$p] control: deploy the probe on a 32-segment route" "$route"
+  want "[$p] control: set on the bound object of 32 segments" 'ok' "$(run_probe "$route/x" "multi
+set k v")"
+  body "[$p] control: it is stored" '"k":"v"' "$B/act/$route/x"
+}
 
 # ---- playground CORS preset ------------------------------------------------------------------------
 # hdrs <curl args>: the response head with header names lower-cased and CR stripped.
@@ -1444,7 +1508,7 @@ cp_cells() { # <label> [the host's boot variables, for the restart]
 js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; depth_cells "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
   if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; wg_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }

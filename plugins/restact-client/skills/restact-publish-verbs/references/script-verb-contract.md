@@ -79,7 +79,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
@@ -115,9 +115,9 @@ without roles, scopes, groups or claims.
 |---|---|---|---|
 | `log(...)` / `console.log`/`info`/`debug`/`warn`/`error` | `log(msg)` | `host.log` | JS: any values, joined with a space (objects as JSON), at the method's level; the host drops a line over 4096 bytes |
 | `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=`. An undeployed target throws code `verb-not-deployed` (read it with `hostCode(e)`/`host_code(e)`); only that code means absent, every other failure is a refusal |
-| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does, including an inherited value after a write to or delete of its holder, and a successful `setAtIf` on `path()` |
+| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied; sees this call's own writes, as `getAt` does, including an inherited value after a write to or delete of its holder, and a successful `setAtIf` on `path()`; past 32 MiB parsed of inherited values the verb still runs, each get resolves its value when asked and repeated gets may see a concurrent write |
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
-| `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
+| `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case); an inherited value over the one-read bound ends the call with `507` `memory-limit` |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
 | `obj.delete()` / `obj.deleteAt(path)` | `obj.delete()` / `obj.delete_at(path)` | `object.delete` / `delete-at` | delete an object (feature `object-delete`), authorized as a data-plane `DELETE` by the runs-as principal; `delete` takes no arguments; `not-found`, `forbidden`, `governing-anchor`; under strict binding `object-binding` when a verb is anchored there (a verb never removes a verb); a later write to the path throws `conflict`; a discarded atomic set holding a delete answers `409` |
 | `obj.removeBytes()` / `obj.removeBytesAt(path)` | `obj.remove_bytes()` / `obj.remove_bytes_at(path)` | `object.remove-bytes` / `remove-bytes-at` | remove the binary value only (feature `object-binary-write`); succeeds where none is stored |

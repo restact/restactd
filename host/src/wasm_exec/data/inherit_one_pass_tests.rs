@@ -1,0 +1,1753 @@
+//! Reading an object holds at most one ancestor record at a time, reads each ancestor once, and refuses
+//! (`507` `memory-limit`) a read whose inherited values are too large to return together, without the
+//! refusal ever depending on a value the caller may not read.
+//!
+//! The `pg_sf_` tests run the same cells over PostgreSQL.
+
+use super::inherit_test_hooks::{self as hooks, LimitOverride};
+use super::*;
+use crate::policy::{PropAcl, Subject};
+use crate::store::{MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::wasm_exec::http_isolation_tests::served;
+use axum::body::Body;
+use axum::http::{header, Request};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use tower::ServiceExt;
+
+/// The real bound on the parsed size of the values one read inherits.
+const BOUND: usize = 32 << 20;
+const DETAIL: &str = "the values this object inherits are too large to return together";
+const SECRET: &[u8] = b"one-pass-secret";
+/// The overridden bound, and a value of which two fit under it and three do not.
+const SMALL_BOUND: usize = 10_000;
+const PART: usize = 4_000;
+const NAMES: [&str; 3] = ["p", "q", "r"];
+
+fn who(sub: &str) -> Principal {
+    Principal { subject: Some(sub.into()), ..Default::default() }
+}
+
+fn bob() -> Principal {
+    who("bob")
+}
+
+fn prop(name: &str, read: Subject, default: Option<Value>) -> PropertyDef {
+    PropertyDef {
+        name: name.to_string(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default,
+        inherit: true,
+        acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
+    }
+}
+
+fn declaring_verb(props: &[PropertyDef]) -> DeployedVerb {
+    DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
+        http: None,
+        sha256: "deadbeef".into(),
+        kind: VerbKind::Function,
+        limits: Limits::default(),
+        imports: vec![],
+        allowed_calls: HashSet::new(),
+        action_calls: Default::default(),
+        policy: Policy::default_for("alice"),
+        granted_compose: false,
+        granted_data: true,
+        granted_event: false,
+        granted_llm: false,
+        source_media_type: "application/wasm".into(),
+        source_sha256: None,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        data_properties: props.iter().cloned().map(Into::into).collect(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: None,
+    }
+}
+
+struct Rig {
+    exec: Arc<WasmtimeExecutor>,
+    fs: Arc<FaultStore>,
+    root: String,
+    props: Vec<PropertyDef>,
+}
+
+fn rig_with(store: Arc<dyn Store>, props: Vec<PropertyDef>, mount: bool) -> Rig {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos();
+    // Unique per rig: the PostgreSQL cells share one database.
+    let root = format!("iop{nanos:x}x{}", N.fetch_add(1, SeqCst));
+    let fs = FaultStore::new(store);
+    let dynamic: Arc<dyn Store> = fs.clone();
+    let mut exec = WasmtimeExecutor::new(dynamic).expect("executor");
+    exec.set_policy_inheritance(true);
+    if mount {
+        exec.set_secrets_mount_pattern(Some(format!("{root}/{{id}}")));
+    }
+    exec.ctx.registry.insert(&format!("{root}/"), "decl", declaring_verb(&props));
+    Rig { exec: Arc::new(exec), fs, root, props }
+}
+
+fn rig(store: Arc<dyn Store>, read: Subject) -> Rig {
+    rig_with(store, NAMES.iter().map(|n| prop(n, read.clone(), None)).collect(), false)
+}
+
+fn policy_json(marked: bool, read: &str) -> String {
+    let mut rec = json!({ "read": [read], "write": ["owner"], "delete": ["owner"] });
+    if marked {
+        rec["inherit"] = Value::Bool(true);
+    }
+    rec.to_string()
+}
+
+fn record(extra: &[(&str, &str)]) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    attrs.extend(extra.iter().map(|(k, v)| (k.to_string(), Value::from(*v))));
+    attrs
+}
+
+/// A string whose parsed size is about `bytes`.
+fn part(bytes: usize) -> String {
+    "x".repeat(bytes)
+}
+
+impl Rig {
+    /// The path of `segments` segments under this rig's root (1 is the root itself).
+    fn at(&self, segments: usize) -> String {
+        format!("{}{}", self.root, "/s".repeat(segments - 1))
+    }
+
+    fn put(&self, path: &str, extra: &[(&str, &str)]) {
+        self.exec.ctx.store.put_attrs(path, &record(extra)).expect("seed");
+    }
+
+    fn attrs(&self, path: &str) -> crate::store::Attrs {
+        self.exec.ctx.store.get_attrs(path).expect("record")
+    }
+
+    fn read(&self, path: &str, principal: &Principal) -> Result<Option<crate::store::Attrs>, InvokeError> {
+        self.exec.ctx.read_object_checked(path, principal)
+    }
+
+    fn get_at(&self, path: &str, name: &str, held: Held<'_>) -> Result<Option<Value>, InvokeError> {
+        self.exec.ctx.object_get_at_checked(path, name, &bob(), held)
+    }
+
+    fn snapshot(&self, path: &str, principal: &Principal) -> Result<super::super::ObjData, InvokeError> {
+        let dv = declaring_verb(&self.props);
+        super::super::try_load_object_snapshot(&self.exec.ctx, path, path, &dv, principal)
+    }
+
+    /// `If-Match` against a tag that never matches: computing the current tag is what is under test.
+    fn if_match(&self, path: &str, principal: &Principal) -> Result<(), InvokeError> {
+        let pre = WritePrecondition::IfMatch("\"none\"".to_string());
+        self.exec.ctx.check_write_precondition(path, principal, &self.attrs(path), &pre)
+    }
+
+    fn reads_of(&self, from: usize, path: &str) -> usize {
+        self.fs.get_attrs_log()[from..].iter().filter(|p| *p == path).count()
+    }
+}
+
+/// `at(1)`..`at(depth - 1)` each hold every property; `at(depth)` is the leaf.
+fn holding_chain(store: Arc<dyn Store>, read: Subject, depth: usize) -> (Rig, String) {
+    let r = rig(store, read);
+    for i in 1..depth {
+        r.put(&r.at(i), &[("p", "held"), ("q", "held"), ("r", "held")]);
+    }
+    let leaf = r.at(depth);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn mem() -> Arc<dyn Store> {
+    Arc::new(MemStore::new())
+}
+
+type Call = fn(&Rig, &str);
+
+fn call_repr(r: &Rig, leaf: &str) {
+    let got = r.exec.ctx.object_get_repr(leaf, &bob());
+    assert!(matches!(got, crate::executors::ObjectRepr::Json(..)), "the leaf is readable");
+}
+
+fn call_read(r: &Rig, leaf: &str) {
+    assert!(r.read(leaf, &bob()).expect("no fault").is_some());
+}
+
+fn call_if_match(r: &Rig, leaf: &str) {
+    let got = r.if_match(leaf, &bob());
+    assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "got {got:?}");
+}
+
+fn call_snapshot(r: &Rig, leaf: &str) {
+    r.snapshot(leaf, &bob()).expect("snapshot");
+}
+
+fn call_get_at(r: &Rig, leaf: &str) {
+    r.get_at(leaf, "p", Held::NOTHING).expect("get-at");
+}
+
+fn call_access(r: &Rig, leaf: &str) {
+    assert!(r.exec.ctx.object_access(leaf, &bob()).expect("no fault").is_some());
+}
+
+/// Ancestor records held by the memo now.
+fn memo_records() -> usize {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let mut seen = HashSet::new();
+        for (_, entry) in m.iter().flat_map(|m| m.entries.values()) {
+            if let Some(record) = &entry.record {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+            if let Governance::Anchor(record) = &entry.governance {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+        }
+        seen.len()
+    })
+}
+
+/// The most records live at any store read of `call`, by the memo and the gauge, and the reads sampled.
+fn peak_live(r: &Rig, leaf: &str, call: Call) -> (usize, usize) {
+    let (peak, sampled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (p, n) = (peak.clone(), sampled.clone());
+    hooks::reset();
+    r.fs.on_each_get_attrs(Some(Arc::new(move || {
+        p.fetch_max(memo_records().max(hooks::live()), SeqCst);
+        n.fetch_add(1, SeqCst);
+    })));
+    call(r, leaf);
+    r.fs.on_each_get_attrs(None);
+    (peak.load(SeqCst).max(hooks::loaded_and_peak().1), sampled.load(SeqCst))
+}
+
+/// `loads` says the call returns inherited values, so the pass must have reported what it loaded.
+fn assert_one_live(what: &str, store: &dyn Fn() -> Arc<dyn Store>, call: Call, loads: bool) {
+    for depth in [16, 64] {
+        let (r, leaf) = holding_chain(store(), Subject::Owner, depth);
+        let (peak, sampled) = peak_live(&r, &leaf, call);
+        assert!(sampled >= depth - 1, "{what}: only {sampled} reads sampled at depth {depth}");
+        assert!(peak <= 1, "{what}: {peak} ancestor records live at depth {depth}");
+        if loads {
+            let (loaded, _) = hooks::loaded_and_peak();
+            assert!(loaded >= depth - 1, "{what}: the pass reported {loaded} records at depth {depth}");
+        }
+    }
+}
+
+#[test]
+fn a_get_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("GET and HEAD", &mem, call_repr, true);
+}
+
+#[test]
+fn an_if_match_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("If-Match", &mem, call_if_match, true);
+}
+
+#[test]
+fn a_bound_snapshot_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("bound snapshot", &mem, call_snapshot, true);
+}
+
+#[test]
+fn a_facet_read_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("object read", &mem, call_read, true);
+}
+
+#[test]
+fn an_access_report_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("?meta=access", &mem, call_access, false);
+}
+
+#[test]
+fn a_get_at_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("get-at", &mem, call_get_at, true);
+}
+
+// ---- reads and parses ----
+
+/// Every ancestor stores a `$policy` and every property, which refuses bob; `denied` closes the leaf too.
+fn policied_chain(store: Arc<dyn Store>, depth: usize, denied: bool) -> (Rig, String) {
+    let r = rig(store, Subject::Owner);
+    for i in 1..depth {
+        let policy = policy_json(false, "public");
+        r.put(&r.at(i), &[("$policy", &policy), ("p", "held"), ("q", "held"), ("r", "held")]);
+    }
+    if denied {
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+    }
+    let leaf = r.at(depth);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn one_read_and_parse_per_ancestor(store: &dyn Fn() -> Arc<dyn Store>) {
+    const DEPTH: usize = 16;
+    let calls: [(&str, Call); 4] = [
+        ("read", |r, l| drop(r.read(l, &bob()))),
+        ("repr", |r, l| drop(r.exec.ctx.object_get_repr(l, &bob()))),
+        ("snapshot", call_snapshot),
+        ("get-at", |r, l| drop(r.get_at(l, "p", Held::NOTHING))),
+    ];
+    let mut over = Vec::new();
+    for denied in [false, true] {
+        for (what, call) in calls {
+            let (r, leaf) = policied_chain(store(), DEPTH, denied);
+            let from = r.fs.get_attrs_log().len();
+            let parses = crate::store::policy_parses::count();
+            call(&r, &leaf);
+            let parses = crate::store::policy_parses::count() - parses;
+            let most = (1..DEPTH).map(|i| r.reads_of(from, &r.at(i))).max().unwrap_or(0);
+            assert!(most >= 1 && parses >= 1, "{what}: the counters never fired");
+            // The leaf has no `$policy`, so every parse is an ancestor's.
+            if most > 1 || parses >= DEPTH {
+                over.push(format!("{what} (denied: {denied}): {most} reads of one ancestor, {parses} parses"));
+            }
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("; "));
+}
+
+#[test]
+fn each_ancestor_is_read_and_parsed_once() {
+    one_read_and_parse_per_ancestor(&mem);
+}
+
+// ---- the bound ----
+
+/// Three properties of `bytes` each, on three ancestors, all readable by everyone.
+fn three_holders(store: Arc<dyn Store>, bytes: usize) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    let v = part(bytes);
+    for (i, name) in NAMES.iter().enumerate() {
+        r.put(&r.at(i + 1), &[(name, &v)]);
+    }
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn assert_too_large<T>(what: &str, got: Result<T, InvokeError>) {
+    let Err(e) = got else { panic!("{what}: served values past the bound") };
+    let (status, code, _, retry) = served(e);
+    assert_eq!((status, code.as_str(), retry), (507, "memory-limit", None), "{what}");
+}
+
+fn values_over_the_bound_are_refused(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(store(), PART);
+    assert_too_large("GET", r.read(&leaf, &bob()));
+    assert_too_large("If-Match", r.if_match(&leaf, &who("alice")));
+    let loaded = r.snapshot(&leaf, &bob()).expect("a bound load is not refused");
+    assert!(loaded.inherited.is_empty(), "nothing is seeded past the bound");
+    let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+    use crate::executors::ObjectRepr;
+    assert!(
+        !matches!(repr, ObjectRepr::Json(..) | ObjectRepr::Binary { .. } | ObjectRepr::Absent),
+        "GET and HEAD answer the refusal, not the object or its absence"
+    );
+    // A conditional write stores nothing.
+    let pre = crate::Preconditions::if_match_value("*");
+    let before = r.attrs(&leaf);
+    let new = BTreeMap::from([("note".to_string(), Value::from("changed"))]);
+    assert_too_large("PUT with If-Match", r.exec.object_put(&leaf, &who("alice"), new, Some(pre)));
+    assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    // `If-None-Match: *` is decided by existence: no tag is computed, so it stays a 412.
+    let create = Some(crate::Preconditions::create_only());
+    let new = BTreeMap::from([("note".to_string(), Value::from("changed"))]);
+    let got = r.exec.object_put(&leaf, &who("alice"), new, create);
+    assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "create over the bound: {got:?}");
+    assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    // One property alone cannot pass the bound, nor can a report that keeps no value.
+    assert!(r.get_at(&leaf, "p", Held::NOTHING).expect("one value").is_some());
+    assert!(r.exec.ctx.object_access(&leaf, &bob()).expect("access").is_some());
+
+    // Two of the three fit.
+    r.exec.ctx.store.put_attrs(&r.at(3), &record(&[])).expect("drop r");
+    let got = r.read(&leaf, &bob()).expect("under the bound").expect("readable");
+    assert_eq!(got.len(), 3, "note, p and q");
+}
+
+#[test]
+fn inherited_values_over_the_bound_are_refused() {
+    values_over_the_bound_are_refused(&mem);
+}
+
+/// A bound verb runs, and so does a composed child.
+#[test]
+fn a_verb_bound_to_an_object_over_the_bound_runs() {
+    use crate::wasm_exec::NativeVerbSpec;
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(mem(), PART);
+    let ran = Arc::new(AtomicBool::new(false));
+    let public = Policy {
+        owner: "alice".into(),
+        read: vec![Subject::Public],
+        execute: vec![Subject::Public],
+        write: vec![Subject::Owner],
+    };
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, public.clone());
+    spec.granted_data = true;
+    spec.data_properties = r.props.clone();
+    let flag = ran.clone();
+    r.exec.register_native_verb(
+        &format!("{leaf}:child"),
+        spec,
+        Arc::new(move |_| {
+            flag.store(true, SeqCst);
+            Ok(Vec::new())
+        }),
+    );
+    r.exec.invoke(&format!("{leaf}:child"), None, &bob(), Vec::new()).expect("bound verb");
+    assert!(ran.swap(false, SeqCst), "the verb did not run");
+
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, public);
+    // A composed child holds only what its caller holds (E-3).
+    spec.granted_data = true;
+    spec.granted_compose = true;
+    let child = format!("{leaf}:child");
+    spec.allowed_calls = HashSet::from([child.clone()]);
+    let root = format!("{}:root", r.root);
+    r.exec.register_native_verb(
+        &root,
+        spec,
+        Arc::new(move |c| Ok(format!("{:?}", c.compose(&child, Vec::new())).into_bytes())),
+    );
+    let out = String::from_utf8(r.exec.invoke(&root, None, &bob(), Vec::new()).expect("root")).expect("utf8");
+    assert!(out.starts_with("Ok(") && ran.load(SeqCst), "the composed child: {out}");
+}
+
+// ---- controls: the refusal depends only on what the caller may read ----
+
+/// A caller the object refuses sees an absent object, whatever its ancestors hold.
+fn a_denied_caller_sees_absence(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    for bytes in [PART, 10] {
+        let r = rig(store(), Subject::Public);
+        let v = part(bytes);
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+        for (i, name) in NAMES.iter().enumerate() {
+            // Self-governed and public, so the values are admitted before the gate is decided.
+            r.put(&r.at(i + 2), &[("$policy", &policy_json(false, "public")), (name, &v)]);
+        }
+        let leaf = r.at(5);
+        r.put(&leaf, &[("note", "n")]);
+        assert!(r.read(&leaf, &bob()).expect("no error").is_none(), "{bytes}");
+        let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+        assert!(matches!(repr, crate::executors::ObjectRepr::Absent), "{bytes}");
+        let tag = r.if_match(&leaf, &bob());
+        assert!(matches!(tag, Err(InvokeError::PreconditionFailed(_))), "{bytes}: got {tag:?}");
+    }
+}
+
+fn expect_values(r: &Rig, leaf: &str, value: &str, what: &str) {
+    let got = r.read(leaf, &bob()).unwrap_or_else(|e| panic!("{what}: {e}")).expect("readable");
+    for name in NAMES {
+        assert_eq!(got.get(name), Some(&Value::from(value)), "{what}: {name}");
+    }
+}
+
+/// Values on a holder the caller turns out to be refused never cause a refusal or lose a fallback.
+fn hidden_values_over_the_bound_change_nothing(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let big = part(PART);
+    let all = |v: &str, rest: &[(&str, &str)]| -> Vec<(String, String)> {
+        NAMES
+            .iter()
+            .map(|n| (n.to_string(), v.to_string()))
+            .chain(rest.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect()
+    };
+    let put = |r: &Rig, i: usize, f: Vec<(String, String)>| {
+        let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        r.put(&r.at(i), &f);
+    };
+    let own = policy_json(false, "public");
+
+    // The leaf's gate is decided at once; the nearest holder is refused by the anchor above it.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+    put(&r, 2, all("small", &[("$policy", &own)]));
+    put(&r, 3, all(&big, &[]));
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "hidden holder over a fallback");
+
+    // A lower anchor refuses its region; the values of a region above are still read.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    put(&r, 2, all("small", &[]));
+    r.put(&r.at(3), &[("$policy", &policy_json(true, "owner"))]);
+    put(&r, 4, all(&big, &[]));
+    let leaf = r.at(5);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "refused region under a public one");
+
+    // Large fallbacks that the verdict makes irrelevant.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    put(&r, 2, all(&big, &[("$policy", &own)]));
+    put(&r, 3, all("small", &[]));
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "admitted nearer values over large fallbacks");
+}
+
+/// The object's gate and holders are never judged by a policy older than what they are read beside.
+fn a_narrowed_anchor_judges_the_whole_read(store: &dyn Fn() -> Arc<dyn Store>) {
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    r.put(&r.at(3), &[("p", "v"), ("q", "v")]);
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+    let (anchor, inner) = (r.at(1), r.exec.ctx.store.clone());
+    let narrowed = record(&[("$policy", &policy_json(true, "owner"))]);
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    r.fs.after_next_get_attrs(
+        &r.at(3),
+        Box::new(move || {
+            inner.put_attrs(&anchor, &narrowed).expect("narrow");
+            flag.store(true, SeqCst);
+        }),
+    );
+    let got = r.read(&leaf, &bob()).expect("no fault").expect("readable");
+    assert!(fired.load(SeqCst), "the holder was never read");
+    assert_eq!(got.keys().cloned().collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+/// Writes that read nothing back still work, and a local value recovers the object.
+fn an_object_over_the_bound_stays_manageable(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(store(), PART);
+    let alice = who("alice");
+    assert!(r.exec.ctx.object_access(&leaf, &alice).expect("access").is_some());
+    let own = BTreeMap::from([("p".to_string(), Value::from("mine"))]);
+    r.exec.object_put(&leaf, &alice, own, None).expect("PUT without If-Match");
+    let got = r.read(&leaf, &bob()).expect("recovered").expect("readable");
+    assert_eq!(got.get("p"), Some(&Value::from("mine")));
+    let (r, leaf) = three_holders(store(), PART);
+    r.exec.object_delete(&leaf, &alice, CascadeMode::RefuseIfAnchored, None).expect("DELETE");
+}
+
+#[test]
+fn a_denied_caller_sees_absence_over_and_under_the_bound() {
+    a_denied_caller_sees_absence(&mem);
+}
+
+#[test]
+fn hidden_values_over_the_bound_change_nothing_mem() {
+    hidden_values_over_the_bound_change_nothing(&mem);
+}
+
+#[test]
+fn a_narrowed_anchor_judges_the_whole_read_mem() {
+    a_narrowed_anchor_judges_the_whole_read(&mem);
+}
+
+#[test]
+fn an_object_over_the_bound_stays_manageable_mem() {
+    an_object_over_the_bound_stays_manageable(&mem);
+}
+
+// ---- a hidden value of any size changes no answer ----
+
+/// Bytes of each readable value beside the hidden ones: three fit under [`SMALL_BOUND`].
+const READABLE: usize = 2_000;
+
+/// `p` and `q` are public; `r` is read by the subject its object names.
+fn hidden_props() -> Vec<PropertyDef> {
+    vec![
+        prop("p", Subject::Public, None),
+        prop("q", Subject::Public, None),
+        prop("r", Subject::Prop("reader".into()), None),
+    ]
+}
+
+/// Readable values of `readable` bytes on a chain of seven, with room for a value bob cannot read on `at(3)`
+/// (refused by the anchor above it), `at(5)` (by its own `$policy`) and `at(6)` (by the member's ACL).
+struct Hidden {
+    r: Rig,
+    leaf: String,
+    probe: String,
+    marked_holder: bool,
+}
+
+impl Hidden {
+    /// `leaf_policy` none leaves the leaf's gate to an anchor: `at(6)` when `marked_holder`, else `at(1)`.
+    fn new(store: Arc<dyn Store>, readable: usize, leaf_policy: Option<String>, marked_holder: bool) -> Self {
+        use crate::wasm_exec::NativeVerbSpec;
+        let r = rig_with(store, hidden_props(), false);
+        let public = policy_json(false, "public");
+        let value = |name: &str| format!("seen-{name}{}", part(readable));
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+        r.put(&r.at(2), &[("$policy", &public), ("p", &value("p")), ("r", &value("r")), ("reader", "bob")]);
+        r.put(&r.at(4), &[("$policy", &public), ("q", &value("q"))]);
+        let leaf = r.at(7);
+        match &leaf_policy {
+            Some(p) => r.put(&leaf, &[("$policy", p), ("note", "n")]),
+            None => r.put(&leaf, &[("note", "n")]),
+        }
+        let probe = format!("{leaf}:probe");
+        let policy = Policy {
+            owner: "alice".into(),
+            read: vec![Subject::Public],
+            execute: vec![Subject::Public],
+            write: vec![Subject::Owner],
+        };
+        let mut spec = NativeVerbSpec::new(VerbKind::Function, policy);
+        spec.granted_data = true;
+        spec.data_properties = r.props.clone();
+        r.exec.register_native_verb(
+            &probe,
+            spec,
+            Arc::new(|c| Ok(format!("{:?} {:?} {:?}", c.get("p"), c.get("q"), c.get("r")).into_bytes())),
+        );
+        let this = Hidden { r, leaf, probe, marked_holder };
+        this.hide(None);
+        this
+    }
+
+    fn hide(&self, bytes: Option<usize>) {
+        let value = bytes.map(part);
+        let own = |read: &str| policy_json(false, read);
+        let marked = policy_json(true, "public");
+        let at6 = if self.marked_holder { marked } else { own("public") };
+        let rows = [
+            (3, "p", vec![]),
+            (5, "q", vec![("$policy", own("owner"))]),
+            (6, "r", vec![("$policy", at6), ("reader", "nobody".into())]),
+        ];
+        for (at, name, mut fields) in rows {
+            fields.extend(value.clone().map(|v| (name, v)));
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.r.put(&self.r.at(at), &fields);
+        }
+    }
+
+    /// Everything `who` learns from the read surfaces behind GET and HEAD, `?meta=access`, get-at and a bound
+    /// verb.
+    fn answers(&self, who: &Principal) -> Vec<String> {
+        use crate::executors::ObjectRepr;
+        let (ctx, leaf) = (&self.r.exec.ctx, self.leaf.as_str());
+        let repr = match ctx.object_get_repr(leaf, who) {
+            ObjectRepr::Json(attrs, etag) => format!("{etag} {attrs:?}"),
+            ObjectRepr::Absent => "absent".into(),
+            ObjectRepr::Refused(e) => format!("refused {:?}", served(e)),
+            ObjectRepr::Fault => "fault".into(),
+            _ => "unexpected".into(),
+        };
+        let mut out = vec![repr, format!("{:?}", ctx.object_access(leaf, who).map_err(served))];
+        for name in NAMES {
+            out.push(format!("{:?}", ctx.object_get_at_checked(leaf, name, who, Held::NOTHING).map_err(served)));
+        }
+        let ran = self.r.exec.invoke(&self.probe, None, who, Vec::new());
+        out.push(format!("{:?}", ran.map(String::from_utf8).map_err(served)));
+        out
+    }
+}
+
+/// The leaf arrangements: its own `$policy` admits bob only; an anchor above the hidden values refuses him; an
+/// anchor below them admits him. With the callers asked of each, and whether bob sees the object.
+fn hidden_arrangements() -> [(Option<String>, bool, &'static [&'static str], bool); 3] {
+    [
+        (Some(policy_json(false, "sub:bob")), false, &["bob", "carol"], true),
+        (None, false, &["bob"], false),
+        (None, true, &["bob"], true),
+    ]
+}
+
+fn a_hidden_value_of_any_size_changes_no_answer(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // Small, under the bound alone but past it beside the readable values, just under it, and over it.
+    let sizes = [10, PART, SMALL_BOUND - 100, SMALL_BOUND + 100];
+    for (leaf_policy, marked_holder, callers, admitted) in hidden_arrangements() {
+        let h = Hidden::new(store(), READABLE, leaf_policy, marked_holder);
+        for caller in callers {
+            let caller = who(caller);
+            let want = h.answers(&caller);
+            let sees = admitted && caller.label() == "bob";
+            assert_eq!(want[0].contains("seen-p"), sees, "{caller:?}: {}", want[0]);
+            assert_eq!(want[0] == "absent", !sees, "{caller:?}: {}", want[0]);
+            if sees {
+                for (i, name) in [(2, "p"), (3, "q"), (4, "r")] {
+                    assert!(want[i].contains(&format!("seen-{name}")), "get-at {name}: {}", want[i]);
+                }
+            }
+            for bytes in sizes {
+                h.hide(Some(bytes));
+                let got = h.answers(&caller);
+                assert_eq!(got, want, "{caller:?}: hidden values of {bytes} bytes");
+            }
+            h.hide(None);
+        }
+    }
+}
+
+#[test]
+fn a_hidden_value_of_any_size_changes_no_answer_mem() {
+    a_hidden_value_of_any_size_changes_no_answer(&mem);
+}
+
+/// The same at the real bound, over HTTP: status, headers and body.
+#[tokio::test]
+async fn a_hidden_value_of_any_size_changes_no_http_response() {
+    const READ: usize = 4 << 20;
+    const EDGE: usize = 512 << 10;
+    for (leaf_policy, marked_holder, callers, admitted) in hidden_arrangements() {
+        let h = Hidden::new(mem(), READ, leaf_policy, marked_holder);
+        let state = crate::tests::http_tests::mk_state(h.r.exec.clone(), Some(SECRET.to_vec()), Default::default());
+        let uri = format!("/act/{}", h.leaf);
+        let access = format!("{uri}?meta=access");
+        let requests = [("GET", &uri), ("HEAD", &uri), ("GET", &access)];
+        for caller in callers {
+            let mut want = Vec::new();
+            for (method, uri) in requests {
+                want.push(send(&state, method, uri, caller, &[], "").await);
+            }
+            let status = if admitted && *caller == "bob" { 200 } else { 404 };
+            assert_eq!(want.iter().map(|w| w.status).collect::<Vec<_>>(), [status; 3], "{caller}");
+            // Small; under the bound alone but past it beside the readable values; over it.
+            for bytes in [10, BOUND - EDGE, BOUND + EDGE] {
+                h.hide(Some(bytes));
+                for ((method, uri), want) in requests.into_iter().zip(&want) {
+                    let got = send(&state, method, uri, caller, &[], "").await;
+                    let what = format!("{caller} {method} {uri}: hidden values of {bytes} bytes");
+                    assert_eq!((got.status, &got.headers), (want.status, &want.headers), "{what}");
+                    assert!(got.body == want.body, "{what}: the body changed");
+                }
+            }
+            h.hide(None);
+        }
+    }
+}
+
+// ---- telemetry ----
+
+/// One `restact.policy` span per verdict: the leaf's own, a holder's own, and one for all an anchor or the
+/// root's default decides.
+#[test]
+fn each_verdict_records_one_policy_span() {
+    use crate::tests::spans_tests::{policy_decisions, policy_spans};
+    let (layer, _guard) = crate::tests::spans_tests::install_capture();
+    let (public, anchor) = (policy_json(false, "public"), policy_json(true, "public"));
+    let closed = policy_json(true, "owner");
+    // Per case: `$policy` on the root, on both holders and on the leaf; then allows and denies.
+    let cases: [(&str, [Option<&str>; 3], usize, usize); 5] = [
+        ("one anchor for the leaf and both holders", [Some(&anchor), None, None], 1, 0),
+        ("the leaf's own and one anchor", [Some(&anchor), None, Some(&public)], 2, 0),
+        ("the leaf's and each holder's own", [None, Some(&public), Some(&public)], 3, 0),
+        ("the default for all", [None, None, None], 1, 0),
+        ("an anchor that refuses", [Some(&closed), None, None], 0, 1),
+    ];
+    for (case, [root, holders, leaf_policy], allows, denies) in cases {
+        let r = rig(mem(), Subject::Public);
+        let leaf = r.at(4);
+        let rows = [
+            (r.at(1), root, "note"),
+            (r.at(2), holders, "p"),
+            (r.at(3), holders, "q"),
+            (leaf.clone(), leaf_policy, "note"),
+        ];
+        for (path, policy, name) in rows {
+            let mut fields = vec![(name, "v")];
+            fields.extend(policy.map(|p| ("$policy", p)));
+            r.put(&path, &fields);
+        }
+        let before = (policy_spans(&layer).len(), policy_decisions(&layer, "allow"), policy_decisions(&layer, "deny"));
+        r.read(&leaf, &bob()).expect("no fault");
+        let after = (policy_spans(&layer).len(), policy_decisions(&layer, "allow"), policy_decisions(&layer, "deny"));
+        let got = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        assert_eq!(got, (allows + denies, allows, denies), "{case}");
+    }
+}
+
+// ---- used defaults ----
+
+fn used_defaults_count(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let defaults = |read: Subject| -> Vec<PropertyDef> {
+        NAMES.iter().map(|n| prop(n, read.clone(), Some(Value::from(part(PART))))).collect()
+    };
+    let make = |read: Subject, leaf_policy: Option<String>| {
+        let r = rig_with(store(), defaults(read), false);
+        let leaf = r.at(2);
+        match leaf_policy {
+            Some(p) => r.put(&leaf, &[("$policy", &p)]),
+            None => r.put(&leaf, &[("note", "n")]),
+        }
+        (r, leaf)
+    };
+    let (r, leaf) = make(Subject::Public, None);
+    assert_too_large("used defaults", r.read(&leaf, &bob()));
+    let (r, leaf) = make(Subject::Owner, None);
+    let got = r.read(&leaf, &bob()).expect("denied defaults are not counted").expect("readable");
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["note"]);
+    let (r, leaf) = make(Subject::Public, Some(policy_json(false, "owner")));
+    assert!(r.read(&leaf, &bob()).expect("a denied object is absent").is_none());
+
+    // An admitted ancestor value takes the default's place; a refused holder falls back to it.
+    let r = rig_with(store(), vec![prop("p", Subject::Prop("reader".into()), Some(Value::from("default")))], false);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n"), ("reader", "bob")]);
+    for (reader, want) in [("bob", "held"), ("nobody", "default")] {
+        r.put(&r.at(1), &[("p", "held"), ("reader", reader)]);
+        let got = r.read(&leaf, &bob()).expect("no fault").expect("readable");
+        assert_eq!(got.get("p"), Some(&Value::from(want)), "{reader}");
+    }
+
+    // A leaf with no `reader` refuses the default there: it is neither returned nor counted.
+    let large = Value::from(part(SMALL_BOUND));
+    let r = rig_with(store(), vec![prop("p", Subject::Prop("reader".into()), Some(large))], false);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n")]);
+    for (reader, want) in [("bob", Some("held")), ("nobody", None)] {
+        r.put(&r.at(1), &[("p", "held"), ("reader", reader)]);
+        let got = r.read(&leaf, &bob()).expect("a refused default is not counted").expect("readable");
+        assert_eq!(got.get("p"), want.map(Value::from).as_ref(), "{reader}");
+    }
+}
+
+#[test]
+fn used_defaults_count_toward_the_bound() {
+    used_defaults_count(&mem);
+}
+
+// ---- the real bound, over HTTP ----
+
+struct Wire {
+    status: u16,
+    headers: Vec<(String, String)>,
+    retry_after: Option<String>,
+    body: String,
+}
+
+async fn send(
+    state: &Arc<crate::app_state::AppState>,
+    method: &str,
+    uri: &str,
+    sub: &str,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> Wire {
+    let tok = crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    let req = req.body(Body::from(body.to_string())).expect("request");
+    let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let status = resp.status().as_u16();
+    let retry_after = resp.headers().get("retry-after").map(|v| v.to_str().unwrap_or("?").to_string());
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    Wire { status, headers, retry_after, body: String::from_utf8_lossy(&body).into_owned() }
+}
+
+#[tokio::test]
+async fn the_bound_is_32_mib_and_the_refusal_names_no_object() {
+    const NEAR: usize = 512 << 10;
+    for (total, over) in [(BOUND - NEAR, false), (BOUND + NEAR, true)] {
+        let (r, leaf) = three_holders(mem(), total / 3);
+        let state = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::mk_state(
+            r.exec.clone(),
+            Some(SECRET.to_vec()),
+            Default::default(),
+        ));
+        let uri = format!("/act/{leaf}");
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_object", "arguments": {"path": leaf}}});
+        let mcp = [
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-protocol-version", "2025-11-25"),
+        ];
+        let got = send(&state, "GET", &uri, "bob", &[], "").await;
+        let facet = send(&state, "POST", "/mcp", "bob", &mcp, &call.to_string()).await;
+        let head = |w: &Wire| w.body[..w.body.len().min(300)].to_string();
+        if !over {
+            assert_eq!(got.status, 200, "{total} bytes fit: {}", head(&got));
+            assert!(facet.body.contains("\"isError\":false"), "facet under the bound: {}", head(&facet));
+            continue;
+        }
+        let refused = |what: &str, w: &Wire| {
+            assert_eq!(w.status, 507, "{what}: {}", head(w));
+            assert_eq!(w.retry_after, None, "{what}");
+        };
+        refused("GET", &got);
+        let problem: Value = serde_json::from_str(&got.body).expect("problem");
+        assert_eq!((&problem["restact_code"], &problem["detail"]), (&json!("memory-limit"), &json!(DETAIL)));
+        assert!(facet.body.contains("memory-limit") && facet.body.contains(DETAIL), "facet: {}", head(&facet));
+        refused("HEAD", &send(&state, "HEAD", &uri, "bob", &[], "").await);
+        let before = r.attrs(&leaf);
+        let headers = [("content-type", "application/json"), ("if-match", "*")];
+        refused("PUT", &send(&state, "PUT", &uri, "alice", &headers, r#"{"note":"changed"}"#).await);
+        assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    }
+}
+
+/// Any one ancestor's value fits, however large.
+#[test]
+fn one_large_ancestor_value_is_returned() {
+    let r = rig(mem(), Subject::Public);
+    r.put(&r.at(1), &[("p", &part(20 << 20))]);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n")]);
+    assert!(r.read(&leaf, &bob()).expect("fits").expect("readable").contains_key("p"));
+}
+
+// ---- the totals behind the two verdicts ----
+
+/// The rows are (segments, fields); the last is the leaf.
+fn seeded(store: Arc<dyn Store>, rows: &[&[(&str, &str)]]) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    for (i, fields) in rows.iter().enumerate() {
+        r.put(&r.at(i + 1), fields);
+    }
+    let leaf = r.at(rows.len());
+    (r, leaf)
+}
+
+fn read_values(r: &Rig, leaf: &str) -> crate::store::Attrs {
+    r.read(leaf, &bob()).expect("under the bound").expect("readable")
+}
+
+/// A value the anchor's verdict does not touch counts with the fallbacks that verdict brings in.
+fn a_settled_value_counts_beside_a_fallback(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, closed) = (policy_json(false, "public"), policy_json(true, "owner"));
+    for (size, over) in [(10, false), (6_000, true)] {
+        let v = part(size);
+        let (r, leaf) = seeded(
+            store(),
+            &[
+                &[("$policy", &closed)],
+                &[("$policy", &own), ("q", &v)],
+                &[("q", "u")],
+                &[("$policy", &own), ("p", &v)],
+                &[("$policy", &own)],
+            ],
+        );
+        if over {
+            assert_too_large("settled and fallback", r.read(&leaf, &bob()));
+        } else {
+            let got = read_values(&r, &leaf);
+            assert_eq!(got.get("q"), Some(&Value::from(v.as_str())), "the fallback is used");
+            assert_eq!(got.get("p"), Some(&Value::from(v.as_str())));
+        }
+    }
+}
+
+/// What an admitting anchor settles stays counted when a region above it is refused.
+fn an_admitted_region_counts_under_a_refused_one(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, open, closed) = (policy_json(false, "public"), policy_json(true, "public"), policy_json(true, "owner"));
+    let v = part(6_000);
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("q", &v)],
+            &[("q", "u")],
+            &[("$policy", &open)],
+            &[("p", &v)],
+            &[("$policy", &own)],
+        ],
+    );
+    assert_too_large("admitted then refused", r.read(&leaf, &bob()));
+}
+
+/// A fallback the admitting anchor drops counts for nothing afterwards.
+fn a_dropped_fallback_is_not_counted(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, open, closed) = (policy_json(false, "public"), policy_json(true, "public"), policy_json(true, "owner"));
+    let v = part(6_000);
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("r", &v)],
+            &[("q", "u")],
+            &[("$policy", &open)],
+            &[("$policy", &own), ("p", &v)],
+            &[("p", "near")],
+            &[("$policy", &own)],
+        ],
+    );
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("p"), Some(&Value::from("near")));
+    assert_eq!(got.get("r"), Some(&Value::from(v.as_str())));
+    assert!(!got.contains_key("q"), "the refused region supplies nothing");
+}
+
+/// Of two farther holders admitted by their own `$policy`, the nearer one stands in for a refused value.
+fn the_nearer_fallback_wins(store: &dyn Fn() -> Arc<dyn Store>) {
+    let (own, closed) = (policy_json(false, "public"), policy_json(true, "owner"));
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("p", "farther")],
+            &[("$policy", &own), ("p", "nearer")],
+            &[("p", "hidden")],
+            &[("$policy", &own)],
+        ],
+    );
+    assert_eq!(read_values(&r, &leaf).get("p"), Some(&Value::from("nearer")));
+}
+
+fn verdict_totals(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_settled_value_counts_beside_a_fallback(store);
+    an_admitted_region_counts_under_a_refused_one(store);
+    a_dropped_fallback_is_not_counted(store);
+    the_nearer_fallback_wins(store);
+}
+
+// ---- surfaces that are never refused ----
+
+/// A shape names members and a listing returns every value, so neither has a bound.
+fn shape_and_listings_are_never_too_large(store: &dyn Fn() -> Arc<dyn Store>) {
+    use crate::page_token::TokenPlane;
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // `Owner` makes the ordered listing place each row by what the caller reads on it.
+    for read in [Subject::Public, Subject::Owner] {
+        let caller = who(if read == Subject::Public { "bob" } else { "alice" });
+        let r = rig(store(), read);
+        let v = part(PART);
+        for (i, name) in NAMES.iter().enumerate() {
+            r.put(&r.at(i + 1), &[(name, &v)]);
+        }
+        let leaf = r.at(4);
+        r.put(&leaf, &[("note", "n")]);
+        assert_too_large("control: the object itself", r.read(&leaf, &caller));
+
+        let shape = r.exec.ctx.object_shape_checked(&leaf, &caller).expect("shape");
+        assert!(NAMES.iter().all(|n| shape.properties.iter().any(|p| p == n)), "shape names");
+        let parent = r.exec.ctx.object_shape_checked(&r.at(3), &caller).expect("parent shape");
+        assert!(parent.children.contains(&leaf), "the child is listed");
+
+        let prefix = format!("{}/", r.root);
+        for order_by in [None, Some("p")] {
+            let (rows, _) = r
+                .exec
+                .ctx
+                .query_objects(TokenPlane::Listing, &prefix, order_by, false, None, 10, None, &caller)
+                .expect("listing");
+            let row = rows.iter().find(|row| row.path == leaf).expect("the leaf is listed");
+            for name in NAMES {
+                assert_eq!(row.readable.get(name), Some(&Value::from(v.as_str())), "listed {name} by {order_by:?}");
+            }
+        }
+    }
+}
+
+// ---- a bound verb ----
+
+type Answer = Result<String, (u16, String, String, Option<String>)>;
+
+/// Registers a data-granted native verb anyone may execute.
+fn register(
+    r: &Rig,
+    route: &str,
+    kind: VerbKind,
+    runs_as_owner: bool,
+    handler: impl Fn(&mut crate::wasm_exec::NativeCtx) -> String + Send + Sync + 'static,
+) {
+    let policy = Policy {
+        owner: "alice".into(),
+        read: vec![Subject::Public],
+        execute: vec![Subject::Public],
+        write: vec![Subject::Owner],
+    };
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, policy);
+    spec.granted_data = true;
+    spec.data_properties = r.props.clone();
+    spec.runs_as_owner = runs_as_owner;
+    r.exec.register_native_verb(route, spec, Arc::new(move |c| Ok(handler(c).into_bytes())));
+}
+
+fn answer(r: &Rig, route: &str, caller: &str) -> Answer {
+    let got = r.exec.invoke(route, None, &who(caller), Vec::new());
+    got.map(|b| String::from_utf8(b).expect("utf8")).map_err(served)
+}
+
+/// A value's first letter and length, so a failure never prints the value.
+fn summary(v: Option<Value>) -> String {
+    match v.as_ref().and_then(Value::as_str) {
+        Some(s) => format!("{}{}", &s[..1], s.len()),
+        None => "none".into(),
+    }
+}
+
+fn get_all(c: &mut crate::wasm_exec::NativeCtx) -> String {
+    let got = NAMES.map(|n| match c.get_value(n) {
+        Ok(v) => summary(v),
+        Err(e) => e.code,
+    });
+    got.join(" ")
+}
+
+/// A value of `PART` bytes that names its property.
+fn named(name: &str) -> String {
+    format!("{name}{}", part(PART))
+}
+
+/// Three readable values that together pass [`SMALL_BOUND`] on three ancestors of the leaf `at(4)`.
+fn named_holders(store: Arc<dyn Store>) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    for (i, name) in NAMES.iter().enumerate() {
+        r.put(&r.at(i + 1), &[(name, &named(name))]);
+    }
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+/// A caller who may not read the object gets one answer, whether the object exists or what it stores.
+fn a_denied_caller_gets_one_answer_from_a_bound_verb(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // Any two of the values pass the bound.
+    let v = part(6_000);
+    for (gets, want) in [(false, "ran"), (true, "none none none")] {
+        let mut answers = Vec::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        for state in [None, Some(None), Some(Some("p"))] {
+            let r = rig(store(), Subject::Public);
+            for (i, name) in NAMES.iter().enumerate() {
+                r.put(&r.at(i + 1), &[(name, &v)]);
+            }
+            let leaf = r.at(4);
+            if let Some(stored) = state {
+                let closed = policy_json(false, "owner");
+                let mut fields = vec![("$policy", closed.as_str())];
+                fields.extend(stored.map(|n| (n, "stored")));
+                r.put(&leaf, &fields);
+                assert_too_large("control: the owner's read", r.read(&leaf, &who("alice")));
+                assert!(r.read(&leaf, &bob()).expect("a denied object is absent").is_none());
+            }
+            let flag = ran.clone();
+            let route = format!("{leaf}:probe");
+            register(&r, &route, VerbKind::Function, false, move |c| {
+                flag.fetch_add(1, SeqCst);
+                if gets {
+                    get_all(c)
+                } else {
+                    "ran".into()
+                }
+            });
+            answers.push(answer(&r, &route, "bob"));
+        }
+        let want: Answer = Ok(want.into());
+        assert_eq!(answers, vec![want; 3], "absent, unreadable, unreadable and storing a name (gets: {gets})");
+        assert_eq!(ran.load(SeqCst), 3, "the verb ran");
+    }
+}
+
+/// A `runs_as=owner` verb reads the owner's value beside one the caller wrote: the caller's answer is the same
+/// at every size.
+fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    const OTHER: usize = 6_000;
+    // Each value fits alone; the pair crosses the bound near 4000 bytes beside `OTHER`.
+    const SIZES: [usize; 13] = [10, 1_000, 3_800, 3_900, 3_950, 3_980, 4_000, 4_020, 4_050, 4_100, 6_000, 8_000, 9_900];
+    let props = vec![prop("p", Subject::Owner, None), prop("q", Subject::Public, None)];
+    let r = rig_with(store(), props, false);
+    let leaf = r.at(3);
+    r.put(&leaf, &[("note", "n")]);
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = read.clone();
+    let route = format!("{leaf}:probe");
+    register(&r, &route, VerbKind::Function, true, move |c| {
+        let got = ["p", "q"].map(|n| {
+            let v = c.get_value(n).ok().flatten();
+            v.as_ref().and_then(Value::as_str).map(str::len)
+        });
+        seen.lock().expect("lock").push(got);
+        "ran".into()
+    });
+    for size in SIZES {
+        for (owned, written) in [(size, OTHER), (OTHER, size)] {
+            r.put(&r.at(1), &[("p", &part(owned))]);
+            r.put(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
+            let hidden = r.get_at(&r.at(1), "p", Held::NOTHING).expect("no fault");
+            assert!(hidden.is_none(), "control: the caller may not read the owner's value");
+            let got = answer(&r, &route, "bob");
+            assert_eq!(got, Ok("ran".into()), "owner's value {owned} bytes, caller's {written}");
+            let last = read.lock().expect("lock").pop();
+            assert_eq!(last, Some([Some(owned), Some(written)]), "what the verb read");
+        }
+    }
+}
+
+/// A declaring verb over the bound runs, and each `get` returns its value, a repeated one included.
+fn a_declaring_verb_over_the_bound_reads_each_value(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = named_holders(store());
+    let route = format!("{leaf}:probe");
+    register(&r, &route, VerbKind::Function, false, |c| format!("{} {}", get_all(c), get_all(c)));
+    let once = "p4001 q4001 r4001";
+    assert_eq!(answer(&r, &route, "bob"), Ok(format!("{once} {once}")));
+}
+
+/// One inherited value past the bound on its own is still what a bound verb's `get` returns.
+fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let big = part(SMALL_BOUND + 1);
+    for (runs_as_owner, read) in [(false, Subject::Public), (true, Subject::Owner)] {
+        let r = rig(store(), read);
+        r.put(&r.at(1), &[("p", &big)]);
+        let leaf = r.at(3);
+        r.put(&leaf, &[("note", "n")]);
+        let route = format!("{leaf}:probe");
+        register(&r, &route, VerbKind::Function, runs_as_owner, |c| match c.get_value("p") {
+            Ok(v) => summary(v),
+            Err(e) => e.code,
+        });
+        let want = summary(Some(Value::from(big.as_str())));
+        assert_eq!(answer(&r, &route, "bob"), Ok(want), "runs_as_owner: {runs_as_owner}");
+    }
+}
+
+/// A name no ancestor supplies is remembered, so asking again does not walk for it again.
+fn a_missing_name_is_walked_for_once(store: &dyn Fn() -> Arc<dyn Store>) {
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("p", "held")]);
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    let mut st = bound_frame(&r, &leaf, &[]);
+    let [first, second] = [1, 2].map(|round| {
+        let from = r.fs.get_attrs_log().len();
+        let got = st.get_value("q".into()).expect("get");
+        assert_eq!(got, None, "nothing holds q, round {round}");
+        r.fs.get_attrs_log().len() - from
+    });
+    assert!(second < first, "the second get read {second} records, the first {first}");
+}
+
+/// A value too large to keep takes none of the room later values are kept in.
+fn a_value_not_kept_takes_no_room(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (big, small) = (part(SMALL_BOUND + 1), part(PART));
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("p", &big)]);
+    r.put(&r.at(2), &[("q", &small)]);
+    let leaf = r.at(3);
+    r.put(&leaf, &[("note", "n")]);
+    let mut st = bound_frame(&r, &leaf, &[]);
+    for (name, value) in [("p", &big), ("q", &small)] {
+        let got = st.get_value(name.into()).expect("get");
+        assert!(got == Some(Value::from(value.as_str())), "get {name}: {}", summary(got));
+    }
+    assert_eq!(kept(&st).0, ["q"], "the small value is kept");
+}
+
+/// A frame of bob's bound to `leaf`, loaded for a verb declaring `declared`.
+fn bound_frame(r: &Rig, leaf: &str, declared: &[PropertyDef]) -> super::super::HostState {
+    let mut st = super::super::store_read_fault_tests::frame(&r.exec, "bob");
+    let dv = declaring_verb(declared);
+    let data = super::super::try_load_object_snapshot(&r.exec.ctx, leaf, leaf, &dv, &bob()).expect("a bound load");
+    st.data = Some(data);
+    st
+}
+
+/// The inherited values a frame keeps: their names and parsed size.
+fn kept(st: &super::super::HostState) -> (Vec<String>, usize) {
+    let inherited = &st.data.as_ref().expect("bound").inherited;
+    let bytes = inherited.values().map(|(_, v)| crate::strict_json::parsed_size(v)).sum();
+    (inherited.keys().cloned().collect(), bytes)
+}
+
+/// Gets every name twice, checking the value and that the frame never keeps more than `bound`.
+fn get_twice_within(st: &mut super::super::HostState, bound: usize, what: &str) {
+    for round in 0..2 {
+        for name in NAMES {
+            let got = st.get_value(name.into()).expect("get");
+            assert!(got == Some(Value::from(named(name))), "{what}: get {name}, round {round}: {}", summary(got));
+            let (names, bytes) = kept(st);
+            assert!(bytes <= bound, "{what}: {names:?} kept, {bytes} of {bound} bytes, after get {name}");
+        }
+    }
+}
+
+/// Values kept for repeated gets stop at the bound per frame, declared or not; one past it is still returned.
+fn kept_values_stop_at_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let size = crate::strict_json::parsed_size(&Value::from(named("p")));
+    for (bound, fit) in [(2 * size, 2), (2 * size - 1, 1)] {
+        let _bound = LimitOverride::set(bound);
+        for declared in [false, true] {
+            let what = format!("bound {bound}, declared: {declared}");
+            let (r, leaf) = named_holders(store());
+            let mut st = bound_frame(&r, &leaf, if declared { &r.props } else { &[] });
+            assert_eq!(kept(&st).0, Vec::<String>::new(), "{what}: nothing is seeded past the bound");
+            get_twice_within(&mut st, bound, &what);
+            assert_eq!(kept(&st).0.len(), fit, "{what}: what fits is kept, a value just at the bound included");
+        }
+    }
+
+    // Values seeded at the load count toward what later gets may keep.
+    let bound = 2 * size;
+    let _bound = LimitOverride::set(bound);
+    let (r, leaf) = named_holders(store());
+    let mut st = bound_frame(&r, &leaf, &r.props[..2]);
+    assert_eq!(kept(&st), (vec!["p".to_string(), "q".to_string()], bound), "the declared pair is seeded");
+    get_twice_within(&mut st, bound, "beside seeded values");
+}
+
+/// What a write to another object forgets no longer counts against what a frame keeps.
+#[test]
+fn forgotten_values_free_their_room() {
+    let size = crate::strict_json::parsed_size(&Value::from(named("p")));
+    let _bound = LimitOverride::set(2 * size);
+    let (r, leaf) = named_holders(mem());
+    let mut st = bound_frame(&r, &leaf, &[]);
+    get_twice_within(&mut st, 2 * size, "before");
+    st.forget_inherited();
+    get_twice_within(&mut st, 2 * size, "after");
+    assert_eq!(kept(&st).0.len(), 2, "kept again");
+}
+
+/// After the verb's own write, removal or delete, `get` answers as it does under the bound.
+fn writes_and_delete_read_alike_over_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let run = |bound: Option<usize>| -> Answer {
+        let _bound = bound.map(LimitOverride::set);
+        let (r, leaf) = named_holders(store());
+        register(&r, &format!("{}/{{id}}/{{id}}/{{id}}:w", r.root), VerbKind::Action, false, |c| {
+            let done = |r: Result<(), InvocationError>| r.err().map_or_else(|| "ok".to_string(), |e| e.code);
+            let mut out = vec![get_all(c)];
+            out.push(format!("set {}: {}", done(c.set("p", "own")), get_all(c)));
+            out.push(format!("remove {}: {}", done(c.remove("p")), get_all(c)));
+            out.push(format!("remove unset {}: {}", done(c.remove("q")), get_all(c)));
+            out.push(format!("delete {}: {}", done(c.delete()), get_all(c)));
+            out.join("; ")
+        });
+        answer(&r, &format!("{leaf}:w"), "alice")
+    };
+    let under = run(None);
+    let text = under.as_ref().expect("the verb runs under the bound");
+    assert!(text.starts_with("p4001 q4001 r4001; set ok: o3 ") && text.contains("delete ok"), "{text}");
+    assert_eq!(run(Some(SMALL_BOUND)), under);
+}
+
+fn bound_verb_cells(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_denied_caller_gets_one_answer_from_a_bound_verb(store);
+    an_owner_switched_verb_answers_alike_at_any_size(store);
+    a_declaring_verb_over_the_bound_reads_each_value(store);
+    kept_values_stop_at_the_bound(store);
+    writes_and_delete_read_alike_over_the_bound(store);
+    a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store);
+    a_missing_name_is_walked_for_once(store);
+    a_value_not_kept_takes_no_room(store);
+}
+
+#[test]
+fn a_denied_caller_gets_one_answer_from_a_bound_verb_mem() {
+    a_denied_caller_gets_one_answer_from_a_bound_verb(&mem);
+}
+
+#[test]
+fn an_owner_switched_verb_answers_alike_at_any_size_mem() {
+    an_owner_switched_verb_answers_alike_at_any_size(&mem);
+}
+
+#[test]
+fn a_declaring_verb_over_the_bound_reads_each_value_mem() {
+    a_declaring_verb_over_the_bound_reads_each_value(&mem);
+}
+
+#[test]
+fn kept_values_stop_at_the_bound_mem() {
+    kept_values_stop_at_the_bound(&mem);
+}
+
+#[test]
+fn writes_and_delete_read_alike_over_the_bound_mem() {
+    writes_and_delete_read_alike_over_the_bound(&mem);
+}
+
+#[test]
+fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb_mem() {
+    a_value_past_the_bound_alone_is_returned_to_a_bound_verb(&mem);
+}
+
+#[test]
+fn a_missing_name_is_walked_for_once_mem() {
+    a_missing_name_is_walked_for_once(&mem);
+}
+
+#[test]
+fn a_value_not_kept_takes_no_room_mem() {
+    a_value_not_kept_takes_no_room(&mem);
+}
+
+#[test]
+fn the_totals_behind_the_two_verdicts_mem() {
+    verdict_totals(&mem);
+}
+
+#[test]
+fn shape_and_listings_are_never_too_large_mem() {
+    shape_and_listings_are_never_too_large(&mem);
+}
+
+#[test]
+fn the_pass_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store = move || fs.clone();
+    values_over_the_bound_are_refused(&store);
+    used_defaults_count(&store);
+    guards(&store);
+}
+
+#[test]
+fn bound_verbs_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    bound_verb_cells(&move || fs.clone());
+}
+
+/// The cells that hold before the pass and must keep holding.
+fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_denied_caller_sees_absence(store);
+    hidden_values_over_the_bound_change_nothing(store);
+    a_narrowed_anchor_judges_the_whole_read(store);
+    an_object_over_the_bound_stays_manageable(store);
+    a_hidden_value_of_any_size_changes_no_answer(store);
+    verdict_totals(store);
+    shape_and_listings_are_never_too_large(store);
+}
+
+// ---- differential against the per-property walk ----
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<T: Clone>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u64) as usize].clone()
+    }
+}
+
+const DIFF_NAMES: [&str; 4] = ["p", "q", "r", "value"];
+
+fn diff_props() -> Vec<PropertyDef> {
+    vec![
+        prop("p", Subject::Prop("reader".into()), None),
+        prop("q", Subject::Public, Some(Value::from("dq"))),
+        prop("r", Subject::Owner, None),
+        // The member name a secret mount withholds on its slots.
+        prop("value", Subject::Public, None),
+    ]
+}
+
+fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::new();
+    let owner = match rng.below(12) {
+        0 => Value::from(7),
+        1 | 2 => Value::from("bob"),
+        _ => Value::from("alice"),
+    };
+    attrs.insert("$owner".to_string(), owner);
+    let policy = match rng.below(10) {
+        0 => Some(Value::from("{not json")),
+        1 => Some(Value::from(policy_json(true, "public"))),
+        2 => Some(Value::from(policy_json(true, "owner"))),
+        3 => Some(Value::from(policy_json(false, "public"))),
+        4 => Some(Value::from(policy_json(false, "owner"))),
+        _ => None,
+    };
+    if let Some(p) = policy {
+        attrs.insert("$policy".to_string(), p);
+    }
+    attrs.insert("reader".to_string(), Value::from(rng.pick(&["bob", "bob", "nobody"])));
+    for name in DIFF_NAMES {
+        if rng.below(if leaf { 6 } else { 2 }) == 0 {
+            attrs.insert(name.to_string(), Value::from(format!("{name}{level}")));
+        }
+    }
+    attrs
+}
+
+/// Chains made mostly of holders, several of them admitted by their own `$policy` below an anchor, which
+/// [`random_record`] almost never produces: the answer then turns on which of them is nearest.
+fn layered_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    let policy = match rng.below(12) {
+        _ if leaf => Some(policy_json(false, "public")),
+        0 => Some(policy_json(true, "owner")),
+        1 => Some(policy_json(true, "public")),
+        2..=6 => Some(policy_json(false, "public")),
+        _ => None,
+    };
+    if let Some(p) = policy {
+        attrs.insert("$policy".to_string(), Value::from(p));
+    }
+    attrs.insert("reader".to_string(), Value::from("bob"));
+    for name in DIFF_NAMES {
+        if !leaf && rng.below(4) != 0 {
+            attrs.insert(name.to_string(), Value::from(format!("{name}{level}")));
+        }
+    }
+    attrs
+}
+
+type Inherited = BTreeMap<String, (Option<String>, Value)>;
+
+/// The nearest-holder walk of each property on its own, the reference for the pass.
+fn reference(r: &Rig, path: &str, principal: &Principal, held: Held<'_>) -> Result<Inherited, InvokeError> {
+    let attrs = r.attrs(path);
+    let mut out = Inherited::new();
+    for p in r.props.iter().filter(|p| !attrs.contains_key(&p.name)) {
+        match r.exec.ctx.inherited_holder_value_over(path, p, principal, held)? {
+            Some((holder, v)) => drop(out.insert(p.name.clone(), (Some(holder), v))),
+            None => {
+                let owner = acl_owner_of(&attrs, None);
+                if let Some(d) = p.default.as_ref().filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(&attrs))) {
+                    out.insert(p.name.clone(), (None, d.clone()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default, Debug)]
+struct Seen {
+    inherited: usize,
+    refused_object: usize,
+    defaulted: usize,
+    faulted: usize,
+}
+
+fn class(e: InvokeError) -> (u16, String) {
+    let (status, code, ..) = served(e);
+    (status, code)
+}
+
+/// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
+fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool) {
+    let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let r = rig_with(store, diff_props(), true);
+    let depth = if layered { 6 } else { 2 + rng.below(5) as usize };
+    let random_record = if layered { layered_record } else { random_record };
+    for i in 1..depth {
+        if rng.below(8) != 0 {
+            r.exec.ctx.store.put_attrs(&r.at(i), &random_record(rng, i, false)).expect("seed");
+        }
+    }
+    let leaf = r.at(depth);
+    r.exec.ctx.store.put_attrs(&leaf, &random_record(rng, depth, true)).expect("seed");
+    let principal = who(rng.pick(&["bob", "bob", "alice"]));
+
+    let buffer_at = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    let stored = r.attrs(&buffer_at);
+    let deleted = rng.below(3) == 0;
+    let attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
+    let buffered = if rng.below(2) == 0 {
+        let wrote = attrs.keys().cloned().collect();
+        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_admitted: false, deleted };
+        ForeignBufs::from([(buffer_at, buf)])
+    } else {
+        ForeignBufs::new()
+    };
+    let bound = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    let empty = ForeignBufs::new();
+    let held = Held { foreign: &buffered, deleted_bound: (rng.below(4) == 0).then_some(bound.as_str()) };
+
+    if rng.below(3) == 0 {
+        r.fs.fail_get_attrs(&r.at(1 + rng.below(depth as u64 - 1) as usize));
+    }
+    let ctx = &r.exec.ctx;
+    let own = r.attrs(&leaf);
+    let gate = ctx.object_read_allowed_checked(&leaf, &own, &principal);
+
+    // The whole GET: values, holders and error class.
+    let want = match &gate {
+        Ok(false) => Ok(None),
+        Ok(true) => reference(&r, &leaf, &principal, Held { foreign: &empty, deleted_bound: None }).map(Some),
+        Err(_) => Err(InvokeError::Unavailable(String::new())),
+    };
+    let got = ctx.read_object_from_attrs_held(&leaf, &own, &principal);
+    match (want, got) {
+        (Ok(None), Ok(None)) => seen.refused_object += 1,
+        (Ok(Some(want)), Ok(Some((map, holders)))) => {
+            for name in DIFF_NAMES.iter().filter(|n| !own.contains_key(**n)) {
+                assert_eq!(map.get(*name), want.get(*name).map(|w| &w.1), "seed {seed}: GET value of {name}");
+            }
+            let want_holders: std::collections::BTreeSet<_> = want.values().filter_map(|w| w.0.clone()).collect();
+            let got_holders: std::collections::BTreeSet<_> = holders.into_iter().collect();
+            assert_eq!(got_holders, want_holders, "seed {seed}: GET holders");
+            seen.inherited += want.values().filter(|w| w.0.is_some()).count();
+            seen.defaulted += want.values().filter(|w| w.0.is_none()).count();
+        }
+        (Err(want), Err(got)) => {
+            assert_eq!(class(got), class(want), "seed {seed}: GET error");
+            seen.faulted += 1;
+        }
+        (want, got) => panic!("seed {seed}: GET {got:?}, the walk says {want:?}"),
+    }
+
+    // The bound snapshot keeps, per property, the holder and value the walk picks.
+    if matches!(gate, Ok(true)) {
+        let want = reference(&r, &leaf, &principal, Held { foreign: &empty, deleted_bound: None });
+        match (want, r.snapshot(&leaf, &principal)) {
+            (Ok(want), Ok(data)) => {
+                let want: BTreeMap<_, _> = want.into_iter().filter_map(|(n, (h, v))| Some((n, (h?, v)))).collect();
+                assert_eq!(data.inherited, want, "seed {seed}: snapshot");
+            }
+            (Err(want), Err(got)) => assert_eq!(class(got), class(want), "seed {seed}: snapshot error"),
+            (want, got) => panic!("seed {seed}: snapshot {:?}, the walk says {want:?}", got.map(|d| d.inherited)),
+        }
+    }
+
+    // `get-at` through the frame's buffers and a deleted bound object.
+    for name in DIFF_NAMES.iter().filter(|n| !own.contains_key(**n)) {
+        if !matches!(gate, Ok(true)) {
+            break;
+        }
+        // A mount slot's own secret member is never read through `get-at`.
+        let slot = crate::secrets::is_mount_value_member(Some(&format!("{}/{{id}}", r.root)), &leaf, name);
+        let want = reference(&r, &leaf, &bob(), held).map(|m| m.get(*name).filter(|_| !slot).map(|w| w.1.clone()));
+        let bob_reads = ctx.object_read_allowed_checked(&leaf, &own, &bob());
+        let got = r.get_at(&leaf, name, held);
+        match (bob_reads, want, got) {
+            (Ok(true), Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}: get-at {name}"),
+            (Ok(false), _, Ok(got)) => assert_eq!(got, None, "seed {seed}: get-at {name} of a refused object"),
+            // The reference reads every property, so it can meet the fault where one property does not.
+            (Ok(true), Err(_), Ok(_)) => {}
+            (_, _, Err(got)) => assert_eq!(class(got).0, 503, "seed {seed}: get-at {name} error"),
+            (gate, want, got) => panic!("seed {seed}: get-at {name} {got:?}, walk {want:?}, gate {gate:?}"),
+        }
+    }
+}
+
+fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>) {
+    let mut seen = Seen::default();
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        compare(store(), seed, &mut seen, false);
+    }
+    // The generator must keep reaching every outcome, or the comparison is vacuous.
+    assert!(
+        seen.inherited > n / 4 && seen.refused_object > n / 20 && seen.defaulted > n / 10 && seen.faulted > n / 40,
+        "{seen:?} over {n} chains"
+    );
+}
+
+#[test]
+fn the_pass_answers_as_the_per_property_walk_does() {
+    differential(&mem, 0..3000);
+}
+
+fn layered_differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>) {
+    let mut seen = Seen::default();
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        compare(store(), seed, &mut seen, true);
+    }
+    assert!(seen.inherited > n / 2, "{seen:?} over {n} chains");
+}
+
+#[test]
+fn the_pass_answers_as_the_per_property_walk_does_on_layered_chains() {
+    layered_differential(&mem, 0..3000);
+}
+
+#[cfg(feature = "postgres")]
+mod pg {
+    use super::*;
+
+    /// A store per call over `RESTACT_DATABASE_URL`, or `None` (skip) when it is unset.
+    fn pg_stores() -> Option<impl Fn() -> Arc<dyn Store>> {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP postgres leg of inherit_one_pass_tests: RESTACT_DATABASE_URL unset");
+            return None;
+        };
+        let backend = crate::pg::test_support::backend(&url).expect("connect the PostgreSQL test backend");
+        Some(move || {
+            Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn Store>
+        })
+    }
+
+    fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+        crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn pg_sf_one_pass_holds_one_record_and_reads_once() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        let calls: [(&str, Call, bool); 6] = [
+            ("GET", call_repr, true),
+            ("If-Match", call_if_match, true),
+            ("bound snapshot", call_snapshot, true),
+            ("object read", call_read, true),
+            ("?meta=access", call_access, false),
+            ("get-at", call_get_at, true),
+        ];
+        for (what, call, loads) in calls {
+            assert_one_live(what, &store, call, loads);
+        }
+        one_read_and_parse_per_ancestor(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_bound() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        values_over_the_bound_are_refused(&store);
+        used_defaults_count(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_bound_verbs() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        bound_verb_cells(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_guards() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        guards(&store);
+        differential(&store, 0..300);
+        layered_differential(&store, 0..100);
+    }
+}

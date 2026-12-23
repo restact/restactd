@@ -196,6 +196,7 @@ pub(crate) fn data_plane_op(
                     object_path,
                 ),
                 // restact#205: a store fault fails closed with a 5xx, never a 404.
+                ObjectRepr::Refused(e) => invoke_error_to_problem(object_path, e),
                 ObjectRepr::Fault => store_fault_problem(object_path),
                 ObjectRepr::Integrity => blob_integrity_problem(object_path),
             }

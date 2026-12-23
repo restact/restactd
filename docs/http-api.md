@@ -212,6 +212,7 @@ Boundaries:
   properties follow the effective object policy. A declared property's ACL can further restrict access,
   and `final` makes it write-once. Without authentication everyone shares the `anonymous` identity,
   including ownership of objects it creates. See [Configuration](configuration.md#security).
+- **Inherited values are bounded.** When the inherited values and declared defaults the caller may read take more than 32 MiB once parsed, `GET`, `HEAD` and a write that sends `If-Match` (or an `If-None-Match` other than `*`) answer `507` `memory-limit`. A verb bound to the object is not refused: past the bound, each `get` resolves its value when asked, and repeated gets may then see a concurrent write ([Inherited values](guides/object-data.md#inherited-values)).
 - **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /act` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
@@ -286,6 +287,13 @@ Boundaries:
   object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
   cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
   longer be read or deleted over HTTP.
+- **A new object's path has at most 32 segments.** A `PUT`, a verb's write, a `seal` or a seed that
+  would create a deeper object is refused `400 invalid-input` (a seed refuses startup), and nothing is
+  stored or published. The detail names the limit, never the path, and a caller who may neither read
+  nor write an object stored there is refused a write as at an absent path. A verb's write is refused at the call;
+  if the object it writes is deleted before the commit, the commit does not create it again. An object
+  already stored deeper stays readable, writable and deletable. A `shared` property's value is not an
+  object and has no such limit.
 - **Per-object caps:** at most 1024 properties, 1 MiB of data and 24 MiB once parsed per object
   (`413` `object-too-large` beyond), and data-plane writes are metered against the per-tenant quota
   (`RESTACT_QUOTA_CALLS`). The parsed size is the host's estimate of the memory the object takes; a
@@ -1124,7 +1132,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
 | `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a result or an error that a verb returns after the deadline is a `504` too, except that a script stopped by its memory or compute limit keeps that limit's answer; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
-| `507` | memory limit exceeded (including the wasm stack) |
+| `507` | memory limit exceeded (including the wasm stack), or the values an object [inherits](guides/object-data.md#inherited-values) are over the bound for one read |
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; the detail says how long it lasts, and [Lent authority](#lent-authority) says how to find the verb and what to do.

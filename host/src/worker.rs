@@ -2,6 +2,26 @@
 
 use crate::*;
 
+/// Where the parent's store is, as handed over to the worker.
+enum WorkerStore {
+    #[cfg(feature = "postgres")]
+    Postgres(String),
+    Fs(String),
+}
+
+/// A worker handed no usable store location is a broken spawn and gives no reply, so this is checked apart from
+/// opening the store, whose failures are answered unless the write locks cannot be set up.
+fn worker_store_location() -> anyhow::Result<WorkerStore> {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        pg::check_url(&url)?;
+        return Ok(WorkerStore::Postgres(url));
+    }
+    std::env::var("RESTACT_DATA_DIR")
+        .map(WorkerStore::Fs)
+        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))
+}
+
 /// Build the executor a worker subprocess runs the verb tree on, over the SAME durable
 /// backend the parent uses (ADR-0019 / ADR-0050 Phase 8). When `RESTACT_DATABASE_URL`
 /// is set and this binary was built with the `postgres` feature, the worker shares the
@@ -19,6 +39,7 @@ use crate::*;
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
+    location: WorkerStore,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
@@ -26,13 +47,15 @@ fn build_worker_executor(
     identity: crate::identity::IdentityConfig,
     loaded_bound: u64,
 ) -> anyhow::Result<WasmtimeExecutor> {
-    let mut exec = open_worker_executor(hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
+    let mut exec =
+        open_worker_executor(location, hook_allowance, object_cap, storage_cap, wasi_limits, identity, loaded_bound)?;
     // A worker holds no cache key and compiles nothing; without a channel its loads answer `internal` (ADR-0180 D5).
     exec.require_artifact_channel();
     Ok(exec)
 }
 
 fn open_worker_executor(
+    location: WorkerStore,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
@@ -42,27 +65,29 @@ fn open_worker_executor(
 ) -> anyhow::Result<WasmtimeExecutor> {
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     let store_open = phase_timing::worker("store_open");
-    #[cfg(feature = "postgres")]
-    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
-        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
-        let quotas = Arc::new(Quotas::for_worker(hook_allowance));
-        // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
-        let key = page_token::worker_key(store.as_ref())?;
-        drop(store_open);
-        return WasmtimeExecutor::with_backends_and_cache(
-            store,
-            coordinator,
-            quotas,
-            wasm_exec::StoreRole::IsolationWorker,
-            None,
-            key,
-            identity,
-            wasi_limits,
-            loaded_bound,
-        );
-    }
-    let dir = std::env::var("RESTACT_DATA_DIR")
-        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    #[cfg_attr(not(feature = "postgres"), allow(clippy::infallible_destructuring_match))]
+    let dir = match location {
+        #[cfg(feature = "postgres")]
+        WorkerStore::Postgres(url) => {
+            let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
+            let quotas = Arc::new(Quotas::for_worker(hook_allowance));
+            // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
+            let key = page_token::worker_key(store.as_ref())?;
+            drop(store_open);
+            return WasmtimeExecutor::with_backends_and_cache(
+                store,
+                coordinator,
+                quotas,
+                wasm_exec::StoreRole::IsolationWorker,
+                None,
+                key,
+                identity,
+                wasi_limits,
+                loaded_bound,
+            );
+        }
+        WorkerStore::Fs(dir) => dir,
+    };
     let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(
         crate::store::fs_store_root(std::path::Path::new(&dir)),
         object_cap,
@@ -232,6 +257,11 @@ fn print_test_probe() {
     }
 }
 
+/// Writes the worker's one reply.
+fn send_reply(json: &[u8]) -> anyhow::Result<()> {
+    frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
+}
+
 /// Worker process (ADR-0019): read one request frame from stdin, run it in this
 /// process against the shared durable store, write the response as one reply frame
 /// to stdout (stdout carries ONLY frames, and the one reply — all diagnostics go to stderr). `builder`
@@ -313,6 +343,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
     }
+    let store_location = worker_store_location()?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
     // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
@@ -347,15 +378,31 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             claims: req.identity_claims.clone(),
         };
         let executor_build = phase_timing::worker("executor_build");
-        let mut exec = build_worker_executor(
+        let built = build_worker_executor(
+            store_location,
             req.hook_allowance.clone(),
             object_cap,
             storage_cap,
             wasi_limits,
             identity,
             req.loaded_components_max_bytes,
-        )?;
+        );
         drop(executor_build);
+        let mut exec = match built {
+            Ok(exec) => exec,
+            // Without the cross-process write locks a worker refuses to start (ADR-0072 D-2); the refusal is logged.
+            Err(e) if e.is::<BootError>() => return Err(e),
+            // No guest code has run, so the parent is told to have the call retried and nothing is left unknown.
+            Err(e) => {
+                let why = failure::log_safe(&format!("{e:#}"));
+                tracing::error!(
+                    target: telemetry::facade::TARGET_WORKER,
+                    "the worker could not open the store or build its executor: {why}"
+                );
+                let refusal = process_exec::WireResponse::store_fault(process_exec::StoreFaultKind::ReadError);
+                return send_reply(&serde_json::to_vec(&refusal)?);
+            }
+        };
         // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
         // after the request is read and the confinement applied. A key without a cap, or a cap without a key, is a
         // broken request: refusing it here ends the worker without a reply, where skipping it would run the verb
@@ -578,9 +625,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
-        let json = process_exec::fit_reply(&mut resp, process_exec::reply_limit())?;
-        frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
-        Ok(())
+        send_reply(&process_exec::fit_reply(&mut resp, process_exec::reply_limit())?)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;

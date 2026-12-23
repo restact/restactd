@@ -39,7 +39,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 |---|---|---|
 | `RESTACT_BASE_URL` | `http://127.0.0.1:8080` | The server under test; the base URL may carry a path prefix. Paths the runner writes are joined to the base as text; `Location` and `service.openapi` are resolved as RFC 3986 references against the request that returned them, so a server behind a prefix must write them with the prefix. When the base has a path, four more core checks run: `CORE/BASE-01` (discovery answers at the base), `CORE/BASE-02` (the `Location` of an async 202, `service.openapi`, and the `$links` and `$verbs` of an object the run writes each resolve, per RFC 3986, to a URL with the base's origin and path prefix), `CORE/BASE-03` (no discovery `route` carries the prefix) and `CORE/BASE-04` (verb output carries a strict Content-Security-Policy). At a root base URL they are not recorded. |
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. Without it, `OPT/ASYNC-01..03` SKIP when the server declines `Prefer: respond-async` for the anonymous principal. |
-| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
+| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". A grant creation or change refused `429` is sent again after its `Retry-After` (at most 75 s, three times). |
 | `RESTACT_CONFORMANCE_CORS_ORIGIN` | *(unset)* | An origin the server is configured to allow. `CORE/CORS-01` checks the preflight answers and the allowed and exposed header fields for it; a missing `Access-Control-Allow-Origin` fails. Unset, the check SKIPs. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`). |
@@ -115,6 +115,22 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
   refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP; with no `RESTACT_CONFORMANCE_TOKEN` it skips if the repeat re-executes, because a server may ignore an anonymous caller's key.
+- **Keyed asynchronous repeats** (`OPT/IDEM-ASYNC`): a `Prefer: respond-async` repeat under the same key
+  returns the original result without running the action again, under the same operation name or another one;
+  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN`, when the
+  server answers synchronously, and when it cannot tell: a `429`, `503` or `504`, an operation still running
+  after 30 s or ended in one of those errors, an operation evicted before its result could be compared, or a
+  direct `200` that differs from the operation's result, since the draft fixes no common form. A second run
+  fails in every case.
+- **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
+  missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
+  (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
+  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
+  after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
+  binding an object `DELETE` needs the authority a direct delete of each bound verb needs
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when
+  `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
+  `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
@@ -153,7 +169,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 - **Exit 0, a mix of PASS + SKIP** — conformant. The SKIPs are features this server doesn't
   advertise; they are not gaps.
 - **Any FAIL** — a real violation (a MUST, or an advertised feature that misbehaves). Fix it.
-- **A WARN** — a `SHOULD` not met; review, but the run still passes.
+- **A WARN** — a `SHOULD` not met, whole check or one part of it; review, but the run still passes.
 - **All-SKIP for a feature you expected** — the server isn't advertising it. Check
   `service.features` in discovery and the host's config/build (an env kill-switch, a missing Cargo
   feature). To get a feature *tested*, advertise it — then it must actually work.
