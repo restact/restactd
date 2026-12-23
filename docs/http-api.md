@@ -882,7 +882,7 @@ code is lost; a props write on a component, and a policy write on a source verb,
 reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `PUT …/props` and
 `POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
-nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
+nothing changes. The tag names the stored code, so a guarded `PUT …/code` may upload another language. Successful `PUT`s return the new tag. Preconditions are checked only after
 authorization: a caller without the right gets its `401`/`403`, never a `412`. The reference host runs every
 write to a verb, and every `POST /act/modules` to the same exact path pattern and verb name (a write to an instance
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
