@@ -2219,6 +2219,8 @@ impl Fx {
     }
     fn deploy_probe_at(&self, route: &str, wasm: &[u8]) {
         let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+        // No case tests the wall, and the default 2 s has run out in a full run on PostgreSQL.
+        o.limits.wall_clock_ms = 30_000;
         o.policy = crate::policy::Policy::default_for("alice");
         o.deployed_by = Some("alice".to_string());
         self.exec
@@ -2346,6 +2348,7 @@ fn blob70(c: char) -> String {
 /// Deploy the probe at route with a declared call list.
 fn deploy_probe_calling(fx: &Fx, route: &str, wasm: &[u8], calls: &[&str]) {
     let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+    o.limits.wall_clock_ms = 30_000;
     o.policy = crate::policy::Policy::default_for("alice");
     o.deployed_by = Some("alice".to_string());
     o.allowed_calls = calls.iter().map(|c| c.to_string()).collect();

@@ -5,7 +5,7 @@ auth-test.sh 333 4
 binary-test.sh 476 13
 body-budget-test.sh 170 3
 body-deadline-test.sh 29 1
-cas-test.sh 840 9
+cas-test.sh 844 9
 check-verb-types-test.sh 113 0
 checkpoint-test.sh 152 4
 cli-test.sh 1369 1
@@ -18,6 +18,7 @@ http-verbs-test.sh 438 14
 isolation-test.sh 131 5
 lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6
+llm-test.sh 23 0
 native-test.sh 100 2
 object-binding-test.sh 437 7
 object-delete-test.sh 95 4
@@ -40,4 +41,4 @@ transport-test.sh 106 3
 verb-contract-test.sh 754 10
 webhook-test.sh 222 1
 worker-env-test.sh 19 1
-spike-smoke.sh 827 0
+spike-smoke.sh 837 0

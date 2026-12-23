@@ -209,6 +209,10 @@ fx_stage="$(awk '/^FROM runners AS fixtures[[:space:]]*$/{p=1;next} /^FROM /{p=0
 for need in 'COPY sdk/rust ./sdk/rust' 'COPY examples/obj-probe-wscope-sdk ./examples/obj-probe-wscope-sdk' 'COPY examples/obj-probe-sdk ./examples/obj-probe-sdk' 'COPY examples/bytes-sdk ./examples/bytes-sdk'; do
   chk "the fixtures stage has '$need' (the SDK examples depend on sdk/rust by path)" sh -c 'printf "%s\n" "$1" | grep -qxF "$2"' _ "$fx_stage" "$need"
 done
+chk "the fixtures stage copies examples/http-probe-query beside examples/http-probe (it includes http-probe's ops.rs by path)" \
+  sh -c 'printf "%s\n" "$1" | grep -qxF "COPY examples/http-probe ./examples/http-probe" && printf "%s\n" "$1" | grep -qxF "COPY examples/http-probe-query ./examples/http-probe-query"' _ "$fx_stage"
+chk "fixtures-inner.sh builds examples/http-probe-query" grep -qE '^[^#]*cd examples/http-probe-query && cargo component build --locked' "$R/scripts/release/fixtures-inner.sh"
+chk "fixtures-inner.sh copies examples/http-probe-query's http_probe_query.wasm" grep -qE '^[^#]*examples/http-probe-query/target/wasm32-wasip1/release/http_probe_query.wasm' "$R/scripts/release/fixtures-inner.sh"
 for pair in obj-probe-wscope-sdk:obj_probe_wscope_sdk.wasm obj-probe-sdk:obj_probe_sdk.wasm bytes-sdk:bytes_sdk.wasm; do
   ex="${pair%%:*}"; out="${pair##*:}"
   # Code lines only: a comment naming the file must not satisfy either check.

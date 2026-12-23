@@ -2291,10 +2291,10 @@ fn persist_object_data_tracked(
                     // restact#375: an EXISTING ownerless object (legacy data, no
                     // `$owner`) is held to the same anchor admission, as on the data
                     // plane; a no-op without a governing anchor.
-                    let mut anchor = None;
+                    let (mut anchor, mut missing) = (None, Vec::new());
                     if !fresh.contains_key("$owner") {
                         let gate = ctx.creation_gate_anchor(&d.object_path, &fresh, principal, false);
-                        if let Err(e) = gate.map(|a| anchor = a) {
+                        if let Err(e) = gate.map(|g| (anchor, missing) = g) {
                             // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
@@ -2355,7 +2355,7 @@ fn persist_object_data_tracked(
                         }
                         // A verb writes no `$policy`, so every create is newly governed (ADR-0209).
                         if ctx.newly_governed(true, None, None)
-                            && !hold.admit(&d.object_path, anchor.as_deref(), principal)?
+                            && !hold.admit(&d.object_path, anchor.as_deref(), &missing, false, principal)?
                         {
                             return Ok(());
                         }
@@ -2657,7 +2657,7 @@ fn commit_held(
     keys: &[&str],
     body: &mut dyn FnMut(&mut GovernorHold<'_>) -> std::result::Result<(), InvokeError>,
 ) -> std::result::Result<(), InvokeError> {
-    with_governor_hold(keys, &mut |shared, locked| commit_locked(ctx, keys, shared, locked), body)
+    with_governor_hold(keys, &mut |keys, shared, locked| commit_locked(ctx, keys, shared, locked), body)
 }
 
 /// The operator log line of a commit the object-count cap discarded.
@@ -2783,8 +2783,8 @@ fn persist_atomic(
         staged.clear();
         checked.clear();
         delete_failed.set(false);
-        // Each object this set creates, with the anchor its creation gate resolved.
-        let mut born: Vec<(&str, Option<String>)> = Vec::new();
+        // Each object this set creates, with what its creation gate resolved.
+        let mut born: Vec<(&str, Option<String>, Vec<String>)> = Vec::new();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
         // failure returns Err → the locks release and NOTHING is written (Phase B has
         // not run yet): the whole set is discarded (all-or-nothing). Every delete is
@@ -2875,11 +2875,11 @@ fn persist_atomic(
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                let mut anchor = None;
+                let (mut anchor, mut missing) = (None, Vec::new());
                 if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
                     .and_then(|()| {
                         ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
-                            .map(|a| anchor = a)
+                            .map(|g| (anchor, missing) = g)
                     })
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
@@ -2963,7 +2963,7 @@ fn persist_atomic(
                 }
                 if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string().into());
-                    born.push((op, anchor));
+                    born.push((op, anchor, missing));
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
@@ -3007,13 +3007,13 @@ fn persist_atomic(
                 return Err(e);
             }
         }
-        // Every anchor is asked for at once, so one second pass holds them all (ADR-0209). A verb
-        // writes no `$policy`, so every create is newly governed. A pass that stops here has recorded no
-        // boundary or tombstone, removed no verb and stored nothing.
+        // Every key is asked for at once, so one second pass holds them all (ADR-0209). A verb writes no
+        // `$policy`, so every create is newly governed and none is a marked birth. A pass that stops here has
+        // recorded no boundary or tombstone, removed no verb and stored nothing.
         let mut held = true;
-        for (op, anchor) in &born {
+        for (op, anchor, missing) in &born {
             if ctx.newly_governed(true, None, None) {
-                held &= hold.admit(op, anchor.as_deref(), principal)?;
+                held &= hold.admit(op, anchor.as_deref(), missing, false, principal)?;
             }
         }
         if !held {
@@ -3143,7 +3143,7 @@ fn persist_atomic(
     }
     match committed {
         Err(e) if delete_failed.get() => Err(e),
-        // The ancestor claim and the lost anchor (ADR-0209); a delete's own refusals are the arm above.
+        // The ancestor claim and a lost anchor or parent (ADR-0209); a delete's own refusals are the arm above.
         Err(e @ InvokeError::Refused { .. }) => Err(e),
         Err(e @ InvokeError::Quota(_)) => Err(e),
         Err(e @ InvokeError::Unavailable(_)) => Err(e),
@@ -6288,15 +6288,13 @@ fn trap_on_own_wall_refusal(
 }
 
 /// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
-/// without reaching a guest epoch check, so a success returned past the armed deadline is a timeout; an
-/// error keeps its own code, except a guest error after the frame was refused a call for starting past the
-/// wall, which is the guest reporting that refusal.
+/// without reaching a guest epoch check, so a success or a guest error returned past the armed deadline is a
+/// timeout; a host limit or a trap keeps its own code (ADR-0052).
 fn settle_at_wall(
     r: std::result::Result<Vec<u8>, InvokeError>,
     wall: &WallGuard,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let ended_by_wall = r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })));
-    if wall.expired() && ended_by_wall {
+    if wall.expired() && matches!(r, Ok(_) | Err(InvokeError::Guest { .. })) {
         Err(InvokeError::Timeout)
     } else {
         r
@@ -6353,10 +6351,11 @@ fn instantiate_and_call(
         }
     })();
     let ran = started.elapsed().saturating_sub(clock.excluded());
-    let r = settle_at_wall(r, &store.data().wall);
-    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9). A script frame's
-    // limit is still a code here: `frame_outcome` types it afterwards.
+    // A script frame's limit is still a code here (`frame_outcome` types it afterwards), and it keeps that code
+    // past the wall unless a call was already refused for the wall.
     let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
+    let r = if limited && !store.data().wall.refused() { r } else { settle_at_wall(r, &store.data().wall) };
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
@@ -6376,8 +6375,8 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
-/// past the deadline is a timeout.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success or a guest
+/// error returned past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
@@ -7653,7 +7652,7 @@ fn invoke_native(
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
-        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
+        // holds, and commits nothing (ADR-0052).
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
@@ -9880,6 +9879,9 @@ mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod runner_limit_tests;
+
+#[cfg(test)]
+mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;

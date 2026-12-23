@@ -54,6 +54,9 @@ pub(crate) mod idem_lost_worker_tests;
 pub(crate) mod inflight_share_tests;
 #[cfg(test)]
 pub(crate) mod install_layout_tests;
+/// restactd#2117: a guest verb's late error is a timeout.
+#[cfg(test)]
+pub(crate) mod late_guest_error_tests;
 #[cfg(test)]
 pub(crate) mod limit_env_tests;
 /// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
@@ -289,6 +292,9 @@ pub(crate) mod anchor_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
+// restactd#2329: a creation holds its missing parents against their creation.
+#[cfg(test)]
+pub(crate) mod creation_parent_lock_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]
