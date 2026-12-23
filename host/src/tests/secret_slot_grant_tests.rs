@@ -377,13 +377,13 @@ async fn a_verb_tier_write_meets_the_same_slot_grant() {
                     set.is_ok() && attrs(&r, &slot).get("tag") == Some(&json!(who_)),
                     format!("{at} set-at: {set:?}"),
                 );
-                let wrong = ctx.object_set_at_if(&slot, "tag", json!("new"), Some(json!("nobody")), &p);
+                let wrong = ctx.object_set_at_if(&slot, "tag", json!("new"), Some(json!("nobody")), &p, 0);
                 check(
                     &mut bad,
                     matches!(wrong, Err(InvokeError::PreconditionFailed(_))),
                     format!("{at} set-at-if wrong: {wrong:?}"),
                 );
-                let right = ctx.object_set_at_if(&slot, "tag", json!("new"), Some(json!(who_)), &p);
+                let right = ctx.object_set_at_if(&slot, "tag", json!("new"), Some(json!(who_)), &p, 0);
                 if reads {
                     check(
                         &mut bad,
@@ -413,7 +413,7 @@ async fn a_verb_tier_write_meets_the_same_slot_grant() {
                 let calls = |path: &str| {
                     [
                         format!("{:?}", ctx.object_set_at(path, "tag", json!("x"), &p, 0)),
-                        format!("{:?}", ctx.object_set_at_if(path, "tag", json!("x"), None, &p).map(|_| ())),
+                        format!("{:?}", ctx.object_set_at_if(path, "tag", json!("x"), None, &p, 0).map(|_| ())),
                         format!("{:?}", ctx.object_remove_at(path, "tag", &p)),
                     ]
                 };
