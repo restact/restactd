@@ -27,7 +27,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `ExecCtx`/`data.rs` cores (`read_object`, `write_object_props`, `check_object_write`,
   `object_read_allowed`) — never a parallel path that skips the `$policy` gate or resolves a
   property ACL differently from the data plane. A `function` never mutates (`forbidden-side-effect`).
-- **Any change under `wit/`, comments included, needs a maintainer's approval** (ADR-0116); without it, stop and escalate. New capabilities are additive in the same package;
+- **Any change under `wit/`, comments included, needs a maintainer's approval** (ADR-0116); without it, stop and escalate. An edit to an existing declaration is a breaking change and lands as one coordinated set with every consumer. New capabilities are additive in the same package;
   the host binds the superset world. Regenerate committed bindings when the WIT changes
   (`make check-bindings`, `make check-sdk-wit`).
 - **Worker stdout is sacred.** On the `RESTACT_WORKER` subprocess path only the response goes to
