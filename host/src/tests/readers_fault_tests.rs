@@ -773,6 +773,39 @@ async fn a_call_whose_parent_read_alone_failed_is_503_and_runs_nothing() {
     }
 }
 
+/// The query is admitted before the key is looked up, so a re-send with a query waits for the store. The key stays
+/// claimed and replays once the store answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_resend_with_a_query_is_503_while_the_read_fails_and_replays_after() {
+    for be in BOTH {
+        let fx = Fx::new(be);
+        let (acl, v) = (acl_name(), uniq("t2352v"));
+        fx.acl(&acl, &["public"]).await;
+        let (log, route) = (format!("{v}/log"), format!("{v}:h"));
+        fx.run_log(&log).await;
+        let src = format!(
+            r#"function handle(i){{ obj.setAt("{log}", "ran", "yes"); return {{body: "q=" + request.query("tag")}}; }}"#
+        );
+        fx.deploy_js(&route, "&http=true&request_query=tag", &src).await;
+        fx.set_policy(&route, only(&[format!("readers:{acl}")])).await;
+        let (uri, key) = (format!("/act/{route}?tag=blue"), uniq("key"));
+        let keyed = [("idempotency-key", key.as_str())];
+        let first = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
+        assert_eq!(first.status, StatusCode::OK, "[{be:?}] {}", first.text);
+        assert!(!first.replay && fx.ran(&log).await, "[{be:?}] control: the first call runs");
+
+        fx.run_log(&log).await;
+        let broken = fx.break_record(&acl);
+        let r = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
+        fx.heal(broken);
+        assert_undecided(&r, &format!("[{be:?}] a keyed re-send with a query"));
+        let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
+        assert_eq!((again.status, again.replay), (StatusCode::OK, true), "[{be:?}] {}", again.text);
+        assert_eq!(again.text, first.text, "[{be:?}] the stored answer");
+        assert!(!fx.ran(&log).await, "[{be:?}] the verb ran again");
+    }
+}
+
 /// A JavaScript action that marks `{v}/log`, runnable by whoever may read a fresh public object.
 async fn guarded_marker(fx: &Fx) -> (String, String, String) {
     let (acl, v) = (acl_name(), uniq("t2352v"));
