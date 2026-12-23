@@ -144,6 +144,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - An embedder's `RouteExecutor::object_put` refuses an invalid `$policy` `invalid-input` and stores nothing, as a data-plane `PUT` does, and stores a valid one in canonical form. It used to store any string, and one with an unknown member or a bad shape left the object answering `503` to everyone.
 - A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 - A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that is safe to repeat and that a retry can clear now sends `Retry-After: 1`.
+- A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 
 ### Compatibility
 
