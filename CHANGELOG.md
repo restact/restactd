@@ -168,6 +168,10 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 - With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb. Before, the tree could write that many bytes again, past the cap.
 - A compile-cache write is no longer skipped because a child process that was just starting still held a copy of the released lock. A compile slot is freed at once for the same reason.
+- `restact mcp` reports a successful answer that is not JSON from the object listing, a verb management call, a registration or a deploy as an error, in tools and in `resources/list`, and says when a write may have been applied.
+- `restact mcp` resolves a relative `Location` against the URL of the request that returned it, so its `get_object` hint names the right object under a path prefix.
+- The resource URIs of `restact mcp` are percent-encoded, so a listed object whose name holds a space, `%`, `?`, `#` or a non-ASCII character reads back.
+- When discovery fails at startup, `restact mcp` logs why (a redirect, an HTTP status or an invalid document) and says `unreachable` only for a connection failure or a timeout. A discovery redirect's `Location` is shown without userinfo, query or fragment, in the log and in every error.
 
 ### Compatibility
 

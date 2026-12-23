@@ -356,7 +356,9 @@ An HTTP verb's tool reports a `302` from a function or a `303` from an action it
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
 error naming the status and `Location`. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
-With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
+With a bearer, a discovery `3xx` is a failure naming the status and the `Location`, which is shown
+without userinfo, query or fragment. A relative `Location` is resolved against the URL of the
+request that returned it.
 
 ## Troubleshooting
 
@@ -364,6 +366,13 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
 `--verbose` line `* target …` is the exception). stdout is the MCP connection.
 
 - **It exits 2 at startup.** A setting is invalid. The message names the variable.
+- **The log says discovery failed at startup.** The line names the cause: a redirect (configure the
+  URL it names), an HTTP status, an invalid discovery document, or an unreachable server (which includes a redirect target that did
+  not answer). The bridge
+  keeps running and tries again on the next `tools/list`.
+- **A tool or `resources/list` says the answer is not JSON.** Something answered `2xx` in the
+  server's place, such as a proxy's sign-in page. After a write, check what changed before sending
+  it again.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.
