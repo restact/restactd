@@ -295,6 +295,9 @@ the deploy class, as one ring item shared by every key that waits on it:
   held it got its answer without spending a turn.
 - A waiter that gives up by ADR-0164's wait rule leaves the item, except that one waiting on a compile already running
   waits up to its deadline. A key whose last waiter left drops it from its FIFO.
+- *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716):* ADR-0164's amended wait rule applies to reloads,
+  which wait until the deadline less the CPU limit or for half of the time left, whichever is longer; a reload still
+  holds its component's bytes while it waits.
 
 Five rules settle the pick and the failures:
 

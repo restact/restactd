@@ -3438,6 +3438,7 @@ mod tests {
         std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", reply.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let bus = inner.event_bus();
         bus.set_transport(pg.event_transport.clone());
         let mut pe = crate::process_exec::ProcessExecutor::new(inner, None).unwrap();

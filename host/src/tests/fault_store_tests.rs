@@ -75,6 +75,7 @@ pub(crate) struct FaultStore {
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     corrupt_blob: Mutex<HashSet<String>>,
+    replaced_blob: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     fail_routes: std::sync::atomic::AtomicBool,
     fail_deployments: std::sync::atomic::AtomicBool,
     fail_wipe: std::sync::atomic::AtomicBool,
@@ -134,6 +135,7 @@ impl FaultStore {
             fail_blob: Mutex::new(HashSet::new()),
             hide_blob: Mutex::new(HashSet::new()),
             corrupt_blob: Mutex::new(HashSet::new()),
+            replaced_blob: Mutex::new(Default::default()),
             fail_routes: std::sync::atomic::AtomicBool::new(false),
             fail_deployments: std::sync::atomic::AtomicBool::new(false),
             fail_wipe: std::sync::atomic::AtomicBool::new(false),
@@ -229,6 +231,10 @@ impl FaultStore {
     pub(crate) fn corrupt_get_blob(&self, sha: &str) {
         self.corrupt_blob.lock().unwrap().insert(sha.to_string());
     }
+    /// Arm: `get_blob(sha)` now returns `bytes`, as a store that does not check the content address would.
+    pub(crate) fn replace_blob(&self, sha: &str, bytes: Vec<u8>) {
+        self.replaced_blob.lock().unwrap().insert(sha.to_string(), bytes);
+    }
     /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
         self.fail_list.store(true, Ordering::SeqCst);
@@ -315,6 +321,7 @@ impl FaultStore {
         self.fail_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
         self.corrupt_blob.lock().unwrap().clear();
+        self.replaced_blob.lock().unwrap().clear();
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -511,6 +518,10 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
             return Ok(crate::store::BlobRead::Missing);
+        }
+        if let Some(b) = self.replaced_blob.lock().unwrap().get(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Ok(crate::store::BlobRead::Found(b.clone()));
         }
         let r = self.inner.get_blob_bounded(a, max);
         let hook = self.after_blob.lock().unwrap().take();
