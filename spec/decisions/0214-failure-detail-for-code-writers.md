@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [146, 147, 150, 161]
+amends: [100, 146, 147, 150, 161]
 summary: >-
   A failed verb's runtime message and source position leave detail for every caller. They go out as
   restact_failure, only to a caller who may replace the code of the verb that failed. script-error and trap are
@@ -9,8 +9,9 @@ summary: >-
 # ADR-0214 — A failed verb's runtime text goes only to a caller who may replace its code (restactd#2235)
 
 **Status.** Accepted 2026-12-22. Chris Byrd ruled on 2026-12-22 that `restact_failure` is withheld for an
-owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the four decisions
-below. · **Amends:** ADR-0146 (D3: a script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
+owner-only verb, on lent authority and for replaced code (D6, D7), and that this ADR amends the decisions
+below. · **Amends:** ADR-0100 (D3: the stderr filter drops `rmcp`'s `trace` lines; accepted by Christopher Byrd,
+2026-12-22), ADR-0146 (D3: a script runtime error is recorded as `script-error`), ADR-0147 (`trap` and
 `script-error` are attested by how the frame ended), ADR-0150 (D3: `script-error` is a server code, not the
 verb's own), ADR-0161 (D6: the trap message that names the missing declaration is in `restact_failure.message`) ·
 **Feature token:** none; this brings an existing surface to a MUST of the core · **Driven by:** restactd#2235,
@@ -112,8 +113,19 @@ operation never needs the test.
 
 ## Channel reach (consumer ADR-0052)
 
-HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line shows the message. MCP facet
-(`/mcp`): a separate change; until then it sends the fixed sentence only. `plugins/`: cheat-sheets updated.
+HTTP API: yes. `restact mcp` bridge: forwards the member, and its text line shows the message. `plugins/`:
+cheat-sheets updated.
+
+MCP facet (`/mcp`): yes. A tool error is the HTTP problem object, in the structured content and repeated in the text
+item (the MCP draft, "Parity"), so D6 to D9 apply unchanged to the credential that authenticated the `POST`,
+delegation included. Every answer the endpoint writes to a `POST` that authentication admits is `no-store`, member or
+not. The refusals made before the endpoint has the body (a full request slot or body budget, `429` or `503`;
+the body deadline, `408`) and the request-deadline `504` are written outside it: they lack `no-store` and never
+carry the member. The response budget does not refuse a `POST`; a wait for it
+that outlasts the request ends in that `504`. A tool error has no place for `Retry-After`, so the `503` of D9 arrives
+without it. The MCP library (`rmcp`) prints each message at `trace`, answers included, so the host's stderr layer
+drops its `trace` lines whatever `RESTACT_LOG` says: a narrower rule than ADR-0100 D3's verbatim filter, for this one
+dependency. An embedder that installs its own subscriber filters those lines itself.
 
 ## Residual risk
 

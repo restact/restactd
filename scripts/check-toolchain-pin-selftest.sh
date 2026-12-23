@@ -5,7 +5,7 @@
 # next to synthetic mise.toml / rust-toolchain.toml / Cargo.toml / Dockerfile files.
 # New rule under test: the Dockerfile builder stage `FROM rust:<X.Y.Z>-... AS builder` must carry
 # exactly mise.toml's Rust version (a floating `rust:1-bookworm` or any other version is drift), and the
-# Dockerfile's cargo-component version must equal every cargo-component install in ci.yml.
+# Dockerfile's cargo-component version must equal every cargo-component install in the workflows and actions.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 real="$(cd "$here/.." && pwd)"
@@ -73,6 +73,115 @@ CC_DF=0.21.0 cc_case fail "cargo-component: Dockerfile 0.21.0 vs ci.yml 0.21.1"
 CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml 0.21.2 vs Dockerfile 0.21.1"
 CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
+
+# ---- restactd#711 hardening: cargo-component installs in every YAML spelling and in workflows other than ci.yml. ----
+# extra_cc <relative-path> <file-body>: a consistent tree (Dockerfile cargo-component 0.21.1) plus one more
+# workflow/action file carrying the given body.
+extra_cc() { # want label path body
+  tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$D/$(dirname "$3")"; printf '%s\n' "$4" > "$D/$3"; run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qi 'cargo-component'; then ok "$2: refused, names cargo-component"
+    else bad "$2: wanted non-zero naming cargo-component; rc=$RC out: $OUT"; fi
+  fi
+}
+wfbody() { printf 'jobs:\n  a:\n    steps:\n%s\n' "$1"; }
+# list-item form
+extra_cc pass "ci.yml-style '- tool:' item, matching"      .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component@0.21.1')"
+extra_cc fail "'- tool:' item (step starts with tool:), drifted" .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component@0.21.0')"
+extra_cc fail "'- tool:' item, floating"                    .github/workflows/ci.yml "$(wfbody '      - tool: cargo-component')"
+# quoted values
+extra_cc pass "quoted tool value, matching"                 .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-component@0.21.1"')"
+extra_cc fail "double-quoted tool value, drifted"           .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-component@0.21.0"')"
+extra_cc fail "single-quoted tool value, drifted"           .github/workflows/ci.yml "$(wfbody "      - with:
+          tool: 'cargo-component@0.21.0'")"
+extra_cc fail "quoted comma list, cargo-component drifted"  .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-nextest@0.9.100,cargo-component@0.21.0"')"
+extra_cc pass "quoted comma list, cargo-component matching" .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: "cargo-nextest@0.9.100,cargo-component@0.21.1"')"
+# flow mapping
+extra_cc pass "flow with: { tool: }, matching"              .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.1 }')"
+extra_cc fail "flow with: { tool: }, drifted"               .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.0 }')"
+extra_cc fail "flow with: { tool: }, floating"              .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component }')"
+extra_cc fail "flow with: { tool: \"...\" }, drifted"        .github/workflows/ci.yml "$(wfbody '      - with: { tool: "cargo-component@0.21.0" }')"
+extra_cc pass "flow with: { tool: , other key }, matching"  .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.1, fallback: none }')"
+extra_cc fail "flow with: { tool: , other key }, drifted"   .github/workflows/ci.yml "$(wfbody '      - with: { tool: cargo-component@0.21.0, fallback: none }')"
+# other workflows, .yaml, and composite actions
+extra_cc pass "release.yml install, matching"               .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component@0.21.1')"
+extra_cc fail "release.yml install, drifted"                .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component@0.21.0')"
+extra_cc fail "release.yml install, floating"               .github/workflows/release.yml "$(wfbody '      - with:
+          tool: cargo-component')"
+extra_cc fail "nightly.yaml (.yaml extension) install, drifted" .github/workflows/nightly.yaml "$(wfbody '      - with:
+          tool: cargo-component@0.21.0')"
+extra_cc fail "composite action install, drifted"           .github/actions/x/action.yml "$(printf 'runs:\n  using: composite\n  steps:\n    - uses: taiki-e/install-action@%s # v2\n      with:\n        tool: cargo-component@0.21.0\n' "$(printf 'd%.0s' $(seq 40))")"
+extra_cc pass "another workflow with no cargo-component"    .github/workflows/other.yml "$(wfbody '      - with:
+          tool: cargo-nextest@0.9.100')"
+
+# install-action's own list syntax ("whitespace or comma separated"), block scalars, a value on the next line,
+# and a space before the colon: the tool values are read from the PARSED YAML.
+extra_cc fail "whitespace-separated list, cargo-component drifted"   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: shellcheck cargo-component@0.21.0')"
+extra_cc pass "whitespace-separated list, cargo-component matching"  .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: shellcheck cargo-component@0.21.1')"
+extra_cc fail "literal block scalar (|), drifted"                    .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            shellcheck
+            cargo-component@0.21.0')"
+extra_cc pass "literal block scalar (|), matching"                   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            shellcheck
+            cargo-component@0.21.1')"
+extra_cc fail "folded block scalar (>-) with commas, drifted"        .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: >-
+            shellcheck,
+            cargo-component@0.21.0')"
+extra_cc fail "block scalar, floating cargo-component"               .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: |
+            cargo-component')"
+extra_cc fail "value on the next line, drifted"                      .github/workflows/ci.yml "$(wfbody '      - with:
+          tool:
+            cargo-component@0.21.0')"
+extra_cc fail "space before the colon (tool : x), drifted"           .github/workflows/ci.yml "$(wfbody '      - with:
+          tool : cargo-component@0.21.0')"
+extra_cc fail "tool given as a YAML list, drifted"                   .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: [shellcheck, cargo-component@0.21.0]')"
+extra_cc fail "anchor and alias, drifted"                            .github/workflows/ci.yml "$(wfbody '      - with:
+          tool: &t cargo-component@0.21.0
+      - with:
+          tool: *t')"
+extra_cc fail "a workflow that does not parse is refused"            .github/workflows/ci.yml "$(wfbody '      - with: [unclosed
+          tool: cargo-component@0.21.1')"
+
+# PyYAML from the user site (`pip install --user`, bootstrap's default) must be found: the guard runs
+# `python3 -E -P`, not `-I`. The shadow yaml in a throwaway HOME's user site records that it was imported, then
+# hands over to the real PyYAML (found through REAL_USERSITE when that is where it lives).
+has_user_site() { python3 -E -P -c "import site,sys; sys.exit(not site.ENABLE_USER_SITE)" 2>/dev/null; }  # false in a venv
+if ! has_user_site; then if [ -n "${CI:-}" ]; then bad "user-site PyYAML: CI is set but this python3 has no user site (CI is not a venv)"; else echo "skip - PyYAML from the user site: this python3 has no user site (a venv)"; fi
+else
+tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$tmp/home$n"
+real_us="$(python3 -E -c 'import site; print(site.getusersitepackages())')"
+us="$(HOME="$tmp/home$n" python3 -E -c 'import site; print(site.getusersitepackages())')"
+mkdir -p "$us/yaml"
+cat > "$us/yaml/__init__.py" <<'PYEOF'
+import os, sys
+open(os.environ["YAMLMARK"], "a").write(" ".join(sys.argv) + "\n")
+_d = os.path.realpath(os.path.dirname(os.path.dirname(__file__)))
+sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != _d]
+if os.environ.get("REAL_USERSITE"):
+    sys.path.append(os.environ["REAL_USERSITE"])
+del sys.modules[__name__]
+import yaml as _real
+sys.modules[__name__] = _real
+PYEOF
+OUT="$(HOME="$tmp/home$n" YAMLMARK="$tmp/mark$n" REAL_USERSITE="$real_us" "$D/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
+if [ "$RC" -eq 0 ] && grep -q "^- " "$tmp/mark$n" 2>/dev/null; then ok "PyYAML from the user site is found (python3 -E -P, not -I)"
+else bad "user-site PyYAML: wanted exit 0 with the user-site yaml imported; rc=$RC marker=$([ -e "$tmp/mark$n" ] && echo yes || echo no) out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+fi
 
 # Builder/runtime release pairing: the builder's Debian release (`rust:X-<codename>`) must be the release the
 # distroless runtime (`cc-debian<N>`) is built from (trixie = 13, bookworm = 12, bullseye = 11), so the

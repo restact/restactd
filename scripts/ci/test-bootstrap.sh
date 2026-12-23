@@ -39,12 +39,21 @@ for t in $want; do
   grep -qE "^\"?([a-z]+:[A-Za-z0-9_./-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates: every real pip install line installs the pinned requirements file, which names both packages.
+# Python gates: PyYAML and jsonschema come from the hashed lock. Every real pip install line, here and in ci.yml,
+# is hashed (--require-hashes) and installs that lock.
 R=scripts/ci/requirements.txt
-pipn=$(code "$B" | grep -c 'pip install')
-pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirements.txt')
-{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
-  && ok "bootstrap.sh pip-installs the pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh has no real 'pip install -r $R' (or the file lacks a pin)"
+pip_rules() { # file -> prints the problems
+  local f="$1" lines
+  lines=$(code "$f" | grep 'pip install')
+  [ -n "$lines" ] || { echo "no pip install line"; return; }
+  printf '%s\n' "$lines" | grep -vq -e '--require-hashes' && echo "a pip install line without --require-hashes"
+  printf '%s\n' "$lines" | grep -v -e "-r $R" | grep -q . && echo "a pip install line that does not install the lock"
+}
+pp=$(pip_rules "$B" | head -3 | tr '\n' '|')
+{ [ -z "$pp" ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
+  && ok "bootstrap.sh pip-installs the hashed, pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh pip install lines: ${pp:-the lock lacks a pin}"
+pp=$(pip_rules "$CI" | head -3 | tr '\n' '|')
+[ -z "$pp" ] && ok "every pip install in ci.yml is hashed and installs requirements.txt" || bad "ci.yml pip install lines: $pp"
 
 # The script must not need root. Only lines that start with echo are ignored.
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi

@@ -460,41 +460,6 @@ async fn a_reowned_verb_does_not_open_an_earlier_failure_to_the_new_owner() {
     }
 }
 
-/// The facet reads operations through `invoke::read_operation` and shows no member there. The HTTP
-/// poll of the same operation shows there was one to withhold.
-#[tokio::test]
-async fn the_mcp_facet_reads_an_operation_without_the_member() {
-    if js_runner().is_none() {
-        return;
-    }
-    let st = state(Arc::new(MemStore::new()));
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.mcp_enabled = true;
-    let st = Arc::new(st);
-    let route = format!("{}:run", ns());
-    let alice = token(OWNER);
-    deploy_js(&st, &alice, &route, "", &throwing(MARK)).await;
-    let id = run_async(&st, &alice, &route).await;
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "get_operation", "arguments": {"name": format!("operations/{id}")}}});
-    let req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", "2025-11-25")
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.contains("script-error") && text.contains(&id), "the facet read the failed operation: {text}");
-    assert!(!text.contains(MARK) && !text.contains("restact_failure"), "{text}");
-    assert_op_member("the HTTP poll", &poll(&st, Some(&alice), &id).await.json, Failing::Js, &route, MARK);
-}
-
 // ---- the read permit ---------------------------------------------------------------------------
 
 /// A poll or listing that needs the authority test and gets no read permit is refused; one that does not
