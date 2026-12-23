@@ -1,9 +1,11 @@
 //! The checks a write shares across its doors (ADR-0193 D15): `POST /act/modules`, the data-plane
 //! `PUT` and startup seeding all refuse the same input for the same reason, so one rule has one body.
+//! The write core shares the `$policy` rule, so every writer through it meets it.
 //!
 //! What stays in each handler is what only that door has: the caller's authority, M3, raw-query decoding,
 //! quotas, preconditions and the binding gate's HTTP mapping. The constructor reads the environment (the
-//! per-verb ceilings), so this file is server-only (`SERVER_ONLY_SOURCES`).
+//! per-verb ceilings), so this file is in `SERVER_ONLY_SOURCES`: a worker reaches only the `$policy` text
+//! check, through its write core, and that reads no variable.
 
 use crate::*;
 
@@ -254,6 +256,34 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
     }
 }
 
+fn policy_shape_refusal(e: impl std::fmt::Display) -> String {
+    format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}")
+}
+
+/// The `$policy` rule every writer meets (ADR-0031): known members, the record's shape and recognised subject
+/// matchers. `Ok` is the canonical text to store, `Err` the refusal detail.
+fn canonical_policy(v: &serde_json::Value) -> Result<String, String> {
+    if let Some(m) = store::policy_unknown_member(v) {
+        return Err(format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"));
+    }
+    let rec: store::ObjectPolicyRecord = serde_json::from_value(v.clone()).map_err(policy_shape_refusal)?;
+    // serde also reads a struct from an array, by position.
+    if !v.is_object() {
+        return Err(policy_shape_refusal("an array is not a policy"));
+    }
+    if !rec.all_tokens_valid() {
+        return Err("'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)"
+            .to_string());
+    }
+    Ok(serde_json::to_string(&rec).unwrap_or_default())
+}
+
+/// [`canonical_policy`] for the write core, which is handed JSON text. It is read as a request body is, so a
+/// repeated member or a U+0000 is refused as on the data plane.
+pub(crate) fn canonical_policy_text(text: &str) -> Result<String, String> {
+    canonical_policy(&crate::strict_json::from_slice(text.as_bytes()).map_err(policy_shape_refusal)?)
+}
+
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
 /// (ADR-0031), `$owner` a restatement (ADR-0111 D1, decided in `check_object_write`), every other `$`/`@` name refused
 /// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6). A removal needs the authority that
@@ -270,28 +300,8 @@ pub(crate) fn check_members(
             continue;
         }
         if k == "$policy" {
-            if let Some(m) = store::policy_unknown_member(v) {
-                return Err(Refusal::invalid(
-                    format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
-                    object_path,
-                ));
-            }
-            let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(Refusal::invalid(
-                        format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
-                        object_path,
-                    ))
-                }
-            };
-            if !rec.all_tokens_valid() {
-                return Err(Refusal::invalid(
-                    "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)",
-                    object_path,
-                ));
-            }
-            incoming.insert(k.clone(), serde_json::Value::from(serde_json::to_string(&rec).unwrap_or_default()));
+            let stored = canonical_policy(v).map_err(|detail| Refusal::invalid(detail, object_path))?;
+            incoming.insert(k.clone(), stored.into());
             continue;
         }
         if k == "$owner" {

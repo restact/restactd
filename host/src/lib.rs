@@ -87,6 +87,7 @@ mod events;
 mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
 mod executors;
+mod failure;
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
 mod keyfile;

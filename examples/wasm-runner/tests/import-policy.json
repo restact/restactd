@@ -45,6 +45,10 @@
       "host_rule": "http"
     },
     {
+      "import": "rest-act:plugin/requests@0.1.0",
+      "runner": "disallowed-import"
+    },
+    {
       "import": "rest-act:plugin/host",
       "runner": "accept"
     },

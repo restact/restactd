@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::app_state::BoundedMap;
+use crate::failure::Failure;
 use crate::sync::LockExt;
 use crate::webhook_replay::{
     HolderToken, OwnerTag, ReplayClock, ReplayConfig, ReplayFill, ReplayId, Retention, WebhookClaim, WebhookStart,
@@ -86,7 +87,18 @@ pub(crate) struct OperationView {
     pub(crate) done: bool,
     pub(crate) result: Option<Vec<u8>>,
     pub(crate) error: Option<serde_json::Value>,
+    /// The failed verb's text. No read shows it before testing the reader (ADR-0214).
+    pub(crate) failure: Option<Box<Failure>>,
 }
+
+/// What a failed operation records: the problem every read shows, and the typed failure of the verb that failed.
+pub(crate) struct OpError {
+    pub(crate) problem: serde_json::Value,
+    pub(crate) failure: Option<Box<Failure>>,
+}
+
+/// How an operation ended.
+pub(crate) type OpOutcome = Result<Vec<u8>, OpError>;
 
 /// Cross-node (or, by default, in-process) HTTP-layer shared state: idempotency
 /// single-flight + async operations. See ADR-0050.
@@ -118,11 +130,10 @@ pub(crate) trait SharedState: Send + Sync {
     /// `None`, so a sequential id is not a cross-tenant handle — absent and
     /// not-owner are indistinguishable).
     fn op_get(&self, id: &str, owner: &str) -> Option<OperationView>;
-    /// Settle a running operation with its `outcome` (`Ok(result)` / `Err(problem
-    /// JSON)`). A no-op if the operation was cancelled while running (the result is
+    /// Settle a running operation with its `outcome`. A no-op if the operation was cancelled while running (the result is
     /// discarded) or no longer present. Called by the background task that ran it,
     /// so no owner check is needed.
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>);
+    fn op_settle(&self, id: &str, outcome: OpOutcome);
     /// Best-effort cancel of operation `id` owned by `owner`: marks it cancelled +
     /// done (if not already done) and returns the post-cancel view; `None` if absent
     /// or not owned.
@@ -166,6 +177,7 @@ struct Operation {
     done: bool,
     result: Option<Vec<u8>>,
     error: Option<serde_json::Value>,
+    failure: Option<Box<Failure>>,
     cancelled: bool,
     /// The principal that started it (its `label()`); poll/cancel are owner-scoped.
     owner: String,
@@ -173,7 +185,12 @@ struct Operation {
 
 impl Operation {
     fn view(&self) -> OperationView {
-        OperationView { done: self.done, result: self.result.clone(), error: self.error.clone() }
+        OperationView {
+            done: self.done,
+            result: self.result.clone(),
+            error: self.error.clone(),
+            failure: self.failure.clone(),
+        }
     }
 }
 
@@ -329,7 +346,7 @@ impl SharedState for InProcessSharedState {
         self.operations.lock_safe().get(id).filter(|op| op.owner == owner).map(Operation::view)
     }
 
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: OpOutcome) {
         let mut ops = self.operations.lock_safe();
         if let Some(op) = ops.get_mut(id) {
             if op.cancelled {
@@ -338,7 +355,10 @@ impl SharedState for InProcessSharedState {
             op.done = true;
             match outcome {
                 Ok(bytes) => op.result = Some(bytes),
-                Err(problem) => op.error = Some(problem),
+                Err(OpError { problem, failure }) => {
+                    op.error = Some(problem);
+                    op.failure = failure;
+                }
             }
         }
     }

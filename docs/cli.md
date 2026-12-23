@@ -131,6 +131,15 @@ A `201`, or a `302` from a function or a `303` from an action whose discovery en
 
 Whose error a failed call is: the verb's own only when discovery gives the verb an `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422, and the response's media type is in `httpVerb.produces`. Then stderr reads `the verb answered NNN: <body>`, with the body cut at 1024 characters and marked `(truncated)`; in `--json` the same text is the error's `message` and there is no `problem` member. Any other failure, such as a proxy's `502` or the host's own `401`, keeps its `HTTP NNN` text.
 
+A verb that trapped or raised an error it did not catch prints its `restact_code` and fixed `detail`, and, when the host sends [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) to your token, a second line with the verb, line, column and message:
+
+```text
+restact: script-error (HTTP 422): a script raised an error that it did not handle
+  js:boom:1:49: Error: nope: x
+```
+
+With `--json` the member is in the error's `problem`. `restact mcp` passes it on in the tool error's structured content and text.
+
 When the server answers a `get` or `list` accessor deploy with a `Restact-Warning` header (its `execute` policy is narrower than the read it fronts, which does not make it a read boundary), the command prints a `warning:` line on stderr; stdout and the exit status are unchanged. With `--json`, the document gains a `warnings` array of `{"code": "accessor-read-boundary", "verb": "get"|"list", "target": "object"|"instance"}`. The redeploy warning (see `deploy`) is a second kind of object in the same array, where `verb` is the route and not an accessor name; tell them apart by `code`. Only members the client knows are kept, rebuilt from fixed text. `restact put` prints the same line for a verb policy write, such as `restact put 'notes/{id}:get/policy'`. See [HTTP API](http-api.md#deploy-a-verb).
 
 When stdout is piped or redirected, the response body goes out byte for byte, with no newline added. On a terminal, control characters are replaced, a newline is added if the body lacks one, and a binary body is refused unless you give `-o`.

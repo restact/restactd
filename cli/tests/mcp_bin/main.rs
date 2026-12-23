@@ -7,6 +7,7 @@ mod grant_support;
 
 mod mcp_bearer_per_host;
 mod mcp_debug_log_leak;
+mod mcp_failure_member;
 mod mcp_grant;
 mod mcp_http_to_https_redirect;
 mod mcp_list_cache_fields;

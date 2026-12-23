@@ -67,7 +67,7 @@ impl Bridge {
         b
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
         writeln!(self.stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
@@ -111,7 +111,7 @@ async fn host(verbs: Vec<Value>) -> MockHost {
         }
         if req.method == "OPTIONS" {
             let allow = match path {
-                "/act/demo:hidden-fn" => "GET, OPTIONS",
+                "/act/demo:hidden-fn" => "GET, HEAD, OPTIONS",
                 "/act/demo:hidden-act" => "POST, OPTIONS",
                 _ => return problem_reply(404, "not deployed"),
             };

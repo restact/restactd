@@ -66,6 +66,9 @@ in one table in `docs/reference/errors.md`, with a plain name: no prefix (RFC 66
 block, so a later registration needs no rename. `script-error`, the runners' code for an uncaught
 exception, is a verb's own code and answers `422`.
 
+*Amended 2026-12-22 ([ADR-0214](0214-failure-detail-for-code-writers.md)):* `script-error` is a registered server code with a fixed
+`detail`, not a verb's own. It still answers `422`.
+
 **D4. Metering does not read the code.** The process-isolation charge for a worker reply the parent refused to
 read in full keyed on the string `host-error` plus a detail prefix, so a rename would have let a flooding worker
 escape it. `InvokeError::Remote` carries a typed `over_limit` marker, set only where the parent builds that

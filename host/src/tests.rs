@@ -163,6 +163,16 @@ pub(crate) mod delegation_stamp_tests;
 /// The egress and llm refusals carry registered codes.
 #[cfg(test)]
 pub(crate) mod egress_codes_tests;
+#[cfg(test)]
+pub(crate) mod failure_authority_tests;
+#[cfg(test)]
+pub(crate) mod failure_detail_tests;
+#[cfg(test)]
+pub(crate) mod failure_operation_tests;
+#[cfg(test)]
+pub(crate) mod failure_parse_tests;
+#[cfg(test)]
+pub(crate) mod failure_refresh_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -282,6 +292,8 @@ pub(crate) mod secret_seal_authz_tests;
 pub(crate) mod secret_seal_registry_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_tests;
+#[cfg(test)]
+pub(crate) mod secret_slot_grant_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_path_tests;
 // ADR-0149: a deploy under an accessor name carries the accessor-name notice.
@@ -552,6 +564,13 @@ impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;
+// The write core's `$policy` rule, as an embedder's route meets it.
+#[cfg(test)]
+pub(crate) mod policy_core_tests;
 // The seed apply's order, ownership, hashing and log targets (ADR-0193 D3, D7, D12).
 #[cfg(test)]
 pub(crate) mod seed_apply_tests;
+
+/// `Allow` on a verb path names the methods the path serves.
+#[cfg(test)]
+mod allow_head_tests;

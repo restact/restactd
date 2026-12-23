@@ -6,6 +6,13 @@
 
 use serde_json::{json, Value};
 
+use crate::output::{sanitize_line, sanitize_text};
+
+/// What of a `restact_failure` is shown as text. The host keeps 4096 bytes of a message, so its
+/// own fit whole; a route is at most 1024 bytes.
+const FAILURE_MESSAGE_LIMIT: usize = 4096;
+const FAILURE_NAME_LIMIT: usize = 1024;
+
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
 /// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
 /// caller. `host::discover`'s failure message and the command line's own-verb error
@@ -148,6 +155,30 @@ impl Problem {
         p
     }
 
+    /// The `restact_failure` member (ADR-0214) as `name:line:column: message`, or `None` without a
+    /// usable message. The verb's author writes it, so it is bounded, and cleaned so that no line
+    /// but the first starts at column 0.
+    pub fn failure_text(&self) -> Option<String> {
+        let member = self.raw.get("restact_failure")?;
+        let message = member.get("message")?.as_str()?.trim_end();
+        if message.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        if let Some(name) = member.pointer("/source/name").and_then(Value::as_str) {
+            text = sanitize_line(&cut(name, FAILURE_NAME_LIMIT));
+            if let Some(line) = member.get("line").and_then(Value::as_u64) {
+                text.push_str(&format!(":{line}"));
+                if let Some(column) = member.get("column").and_then(Value::as_u64) {
+                    text.push_str(&format!(":{column}"));
+                }
+            }
+            text.push_str(": ");
+        }
+        text.push_str(&sanitize_text(&cut(message, FAILURE_MESSAGE_LIMIT)));
+        Some(text)
+    }
+
     /// The `{code_or_title} (HTTP {status}): {detail}` core of a human-readable problem
     /// summary — no `Some(...)` Debug artifacts, since every field here is unwrapped
     /// with a sensible fallback. Every caller that renders a problem as one line shares
@@ -157,6 +188,14 @@ impl Problem {
         let status = self.status.unwrap_or(0);
         let detail = self.detail.as_deref().unwrap_or("");
         format!("{code_or_title} (HTTP {status}): {detail}")
+    }
+}
+
+/// The first `limit` characters of `s`, marked when something was left out.
+fn cut(s: &str, limit: usize) -> String {
+    match s.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", &s[..end]),
+        None => s.to_string(),
     }
 }
 

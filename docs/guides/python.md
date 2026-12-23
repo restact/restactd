@@ -295,7 +295,7 @@ This assumes a `util:shout` verb exists, such as the one in [Write verbs in Java
 
 ## Handle errors
 
-An uncaught exception becomes a `422` with `restact_code: script-error`, and the traceback goes into `detail`. Callers see that text, so keep secrets out of messages.
+An uncaught exception becomes a `422` with `restact_code: script-error` and a fixed `detail`. The exception and the line it came from are in `restact_failure`, sent only to a caller who may replace the verb's code; see [Errors](../reference/errors.md#a-failed-verbs-runtime-message). A failed lifecycle hook, schedule or subscription firing also writes the traceback to the host's log. Keep secrets out of messages.
 
 A failure in a host capability, such as a denied write or an undeclared `compose`, raises `RuntimeError`. The structured code is inside the message, between `\u0001` characters:
 
@@ -323,7 +323,7 @@ Rethrow what you do not handle: an uncaught host error reaches the caller with i
 Each invocation runs under per-request limits that discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB by default. The runner caps its own heap at 24 MiB.
 
 - A loop that never ends, or a very large comprehension, stops with `429` and `restact_code: cpu-budget`.
-- Unbounded recursion stops with a Python `RecursionError` traceback in a `script-error`.
+- Unbounded recursion stops with a Python `RecursionError` in a `script-error`.
 - Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (a deploy over 65,536 bytes without one warns; see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)).
 
 ## Editor completion and type checks

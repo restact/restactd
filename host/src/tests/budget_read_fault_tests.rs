@@ -190,10 +190,8 @@ fn release_with_a_genuinely_absent_row_is_ok_and_returns_the_reservation() {
 
 // ---- the other read sites ----
 
-/// `resolve_budget` reads `state` several times (owner, own policy, the config read). Each read's
-/// fault is a 503 or, for the policy lookup that has no error channel, a fail-closed
-/// `budget-ungoverned`; never `budget-unconfigured`, and at least the owner read and the config
-/// read must come back `unavailable`.
+/// `resolve_budget` reads `state` several times (owner, own policy, the config read). A fault on any
+/// of them is `unavailable`, never `budget-unconfigured` or `budget-ungoverned`.
 #[test]
 fn resolve_budget_under_a_one_shot_state_read_fault_is_unavailable_never_unconfigured() {
     let f = fixture();
@@ -208,12 +206,11 @@ fn resolve_budget_under_a_one_shot_state_read_fault_is_unavailable_never_unconfi
             match &e {
                 InvokeError::Unavailable(_) => unavailable += 1,
                 InvokeError::Refused { code, .. } if code == "unavailable" => unavailable += 1,
-                InvokeError::Refused { code, .. } if code == "budget-ungoverned" => {}
                 other => panic!("read {n}: {other:?}"),
             }
         }
     }
-    assert!(unavailable >= 2, "expected the owner read and the config read to answer unavailable, got {unavailable}");
+    assert!(unavailable >= 3, "the owner, own-policy and config reads are each faulted, got {unavailable}");
 }
 
 /// The fold's row consultation: a fault must refuse the reserve, not bill the estimate over a

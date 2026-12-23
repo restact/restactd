@@ -9,6 +9,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Changed
 
+- **Breaking:** a verb that traps or raises an error it does not catch answers a fixed `detail`. The runtime's message and source position are in a new `restact_failure` member, sent only to a caller who may replace the code of the verb that failed, and never to a calling verb. The `restact` client and the `restact mcp` bridge print it. A verb that returns `script-error` or `trap` itself is answered `422` `invalid-input`, and a failed script firing is recorded as `script-error`.
 - **Breaking:** a secret value is written by `seal`, a verb the server provides on the secrets mount (`POST /act/<path>:seal` with `{"value": …, "ifVersion": …}`, answering `{"version": …}`), and no longer by `PUT`: a `PUT` with a `value` member on a mount path is `400`. The reference's other members are still written with `PUT`. A deployment that would take the place of `seal` on a mount path is `403`, and a stored one is shadowed and named in a boot warning. `restact mcp` offers no tool for `seal` and refuses a call to it before sending anything. Before sending a secret, check in discovery that the route's `sourceMediaType` is `application/x-native`. A create-only write sends `"ifVersion": "0"` in place of `If-None-Match: *`. `docs/configuration.md` says how to remove a shadowed `seal`.
 - **Breaking:** a credential that fails verification at `/mcp` is an HTTP `401` with `WWW-Authenticate`, no longer a tool error in an HTTP `200`, and a host that cannot check the credential right now answers an HTTP `503` or `500`. Every `POST /mcp` is authenticated, `initialize`, `tools/list` and notifications included, so a client with a token the server cannot verify no longer connects. A client that read the `401` from a tool result must read the HTTP status. A request without a credential stays anonymous, and a refusal by policy stays a tool error.
 - **Breaking:** an MCP `tools/call` with `"arguments": null` is refused with JSON-RPC error `-32602`, at `/mcp` and by `restact mcp`. A client with no arguments to pass leaves the member out or sends `{}`.
@@ -128,6 +129,23 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
+- `OPTIONS` and a `405` on a function's path list `HEAD` in `Allow` beside `GET`. The path already served it.
+- The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
+- A component that imports an interface whose name only begins like `request` or `response`, such as `rest-act:plugin/requests`, is refused `403` `disallowed-import` like any unknown interface, not with the HTTP-handler refusal.
+- A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.
+- **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
+- With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
+- When the bound object a call is about to create takes the last slot under the object cap, `set-at` and `set-at-if` on an object the caller may not read answer `quota`, as they do on an empty path. `set-at` at the default consistency level used to answer `not-found` there, which showed that the object exists.
+- On a secrets mount, a caller whom a reference's own `$policy` admits in `write` can `seal` it and set its members
+  without being able to read it, including under a policy anchor that does not admit the caller. Before, such a call was
+  refused as if it created the reference. A grant on a reference therefore reaches past the anchor. Setting `$policy`
+  under an anchor stays the anchor owner's act. A verb's held writes (bound `set` and `remove`; `set-at` and `remove-at`
+  under atomic invocation) follow the same rule, so an inherited `write` no longer changes a reference its caller
+  cannot read.
+- An embedder's `RouteExecutor::object_put` refuses an invalid `$policy` `invalid-input` and stores nothing, as a data-plane `PUT` does, and stores a valid one in canonical form. It used to store any string, and one with an unknown member or a bad shape left the object answering `503` to everyone.
+- A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
+- A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that is safe to repeat and that a retry can clear now sends `Retry-After: 1`.
+- A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
 
 ### Compatibility
 

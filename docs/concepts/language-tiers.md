@@ -34,7 +34,7 @@ What runs, checked against the pinned runner:
 - Rejected at upload with `422 invalid-source`: generator functions (`yield`) and other unsupported statements such as `del`, class inheritance and `async for`/`async with`. `match` statements and dataclass `field` work.
 - Imports: `json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime`, `time` (the host's wall clock), `random` (seeded from host entropy unless the script seeds it), `hashlib` (digests, not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path` work. Sleep (`time.sleep`), `os.urandom`, `open`, directory listing, `os.path` existence and stat checks, path resolution (`os.path.realpath`) and environment reads fail with `script-error: unsupported operation (os/filesystem)`. Other modules, for example `socket` and `subprocess`, fail with a catchable `ModuleNotFoundError`. There are no third-party packages.
 - `eval()` and `exec()` run inside the same sandbox, with the script's own names and limits. Never pass caller input to them: the code would run with the verb's authority, including `runs_as=owner`.
-- Exceptions: you can catch builtin exceptions, including `RecursionError`. An uncaught one returns `422 script-error` with the traceback.
+- Exceptions: you can catch builtin exceptions, including `RecursionError`. An uncaught one returns `422 script-error`.
 - Limits: recursion is capped at 1000 frames and the heap at 24 MiB. Exceeding the heap raises `MemoryError`, which an uncaught script returns as `422 script-error`; a verb deployed with a lower `mem_mb` gets `507` first.
 
 A source that does not parse is rejected at upload with `422`. See [Write verbs in Python](../guides/python.md).
@@ -42,7 +42,7 @@ A source that does not parse is rejected at upload with `422`. See [Write verbs 
 ## Shared properties of the script tiers
 
 - Input arrives as text. A string output passes through, an object or list is serialised as JSON, and a JavaScript `Uint8Array` or `ArrayBuffer` or a Python `bytes` is sent as raw bytes. A script can read a stored binary value up to 6 MiB with `obj.getBytes()` (JavaScript) or `obj.get_bytes()` (Python). For anything larger, or for heavy transforms of the bytes, use a compiled verb.
-- An uncaught error becomes a `script-error` whose message is returned to the caller. Do not put secrets in error messages.
+- An uncaught error becomes a `script-error`. Its message and position go only to a caller who may replace the verb's code ([Errors](../reference/errors.md#a-failed-verbs-runtime-message)). A failed lifecycle hook, schedule or subscription firing also writes them to the host's log. Do not put secrets in error messages.
 - The script is parsed on each invocation. Keep scripts small.
 - Both runners are part of the trusted computing base. Every script verb shares one runner, so capability checks happen in the host at run time, not through a per-verb import list. See the [Security model](../architecture/security-model.md).
 - A runner is optional. A server started without one omits that language from discovery.

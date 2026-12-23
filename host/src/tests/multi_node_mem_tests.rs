@@ -84,9 +84,14 @@ fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
 
 fn pair() -> (Node, Node) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    pair_on(store.clone(), store)
+}
+
+/// As [`pair`], with node B reading through `b`, a view of node A's store.
+fn pair_on(a: Arc<dyn Store>, b: Arc<dyn Store>) -> (Node, Node) {
     let coord: Arc<dyn Coordinator> =
-        Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
-    (node(&store, &coord), node(&store, &coord))
+        Arc::new(SpanningCoord(InProcessCoordinator::new(a.clone()).expect("coordinator")));
+    (node(&a, &coord), node(&b, &coord))
 }
 
 type Reply = (StatusCode, String);
@@ -326,14 +331,20 @@ fn mn_exact_key_deleted_during_wait_is_503() {
     });
     held_rx.recv_timeout(Duration::from_secs(5)).expect("the cluster lock verb:mnw:go was taken (intercept fired)");
     let read = fs.signal_on_deployment_read("mnw:go");
-    let rx = send_bg(&b.st, "PUT", policy_uri("mnw:go"), "application/json", PUBLIC.into());
+    let (tx, rx) = channel();
+    let st = b.st.clone();
+    std::thread::spawn(move || {
+        let ct = Some("application/json");
+        let _ = tx.send(send_full(&st, "alice", "PUT", &policy_uri("mnw:go"), ct, &[], PUBLIC.into()));
+    });
     read.recv_timeout(Duration::from_secs(10))
         .expect("B read the exact key from the store before the row is deleted (intercept did not fire)");
     assert!(rx.try_recv().is_err(), "B's write answered although the cluster lock is held (intercept did not fire)");
     a.st.store.delete_deployment("mnw:go").expect("a peer deletes the row");
     drop(release);
-    let (s, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
+    let (s, h, body) = rx.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the lock is released");
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the verb changed while the write waited: {body}");
+    assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
     assert!(a.st.store.deployment("mnw:go").expect("store read").is_none(), "nothing was written");
 }
 
@@ -1126,7 +1137,8 @@ fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let injected = fs.injected();
     fs.heal();
     assert!(injected > 0, "the read fault never fired (intercept did not fire)");
-    for (what, (s, _, body)) in &cases {
+    for (what, (s, h, body)) in &cases {
+        assert_eq!(h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{what}: {body}");
         assert_eq!(
             *s,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1234,11 +1246,19 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     make_unloadable(&a, route);
     let before = row_json(&a, route);
 
-    let (s, _, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
+    let (s, h, body) = put_policy_as(&b, "bob", route, json!({"execute": "public"}));
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's write against a row that cannot load: {body}");
     assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
     assert_eq!(row_json(&a, route), before, "the refused write changed the row");
     assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
+
+    // A redeploy takes the same section: the same lasting refusal.
+    let uri = format!("/act/modules?verb={route}");
+    let (s, h, body) = send_full(&b.st, "bob", "POST", &uri, Some("application/wasm"), &[], comp(2));
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's redeploy against a row that cannot load: {body}");
+    assert!(body.contains("an operator must repair it"), "{body}");
+    assert!(h.get(header::RETRY_AFTER).is_none(), "a retry cannot clear it: {body}");
 }
 
 /// Capture every tracing event on this thread until the guard drops.
@@ -1280,4 +1300,63 @@ fn single_node_verb_unloadable_logs_cases() {
         stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry,
         listener_reload_of_an_unloadable_row_logs_one_skip_warning,
     );
+}
+
+// ---- the failure-detail test reads another node's change (ADR-0214) ----------------------------
+
+const CAROL_WRITES: &str = r#"{"write":["owner","sub:carol"],"execute":["public"]}"#;
+const OWNER_WRITES: &str = r#"{"write":["owner"],"execute":["public"]}"#;
+
+/// A failing JavaScript verb on node A in which carol holds `write`, loaded on node B, where carol's
+/// failed call shows the member.
+fn carol_reads_on_b(a: &Node, b: &Node, js: &str, route: &str) {
+    crate::bootstrap::bootstrap_js_runner(&a.st, js);
+    crate::bootstrap::bootstrap_js_runner(&b.st, js);
+    let uri = format!("/act/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
+    let src = b"function invoke(i){ throw new Error('leak-7f3a'); }".to_vec();
+    let (s, body) = send(&a.st, "POST", &uri, "text/javascript", src);
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {body}");
+    let (s, body) = send(&a.st, "PUT", &policy_uri(route), "application/json", CAROL_WRITES.into());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    b.exec.reload_route(route);
+    let body = carol_runs(b, route);
+    assert!(body.contains("restact_failure") && body.contains("leak-7f3a"), "setup: carol reads it on B: {body}");
+}
+
+fn carol_runs(n: &Node, route: &str) -> String {
+    let (_, body) = send_as(&n.st, "carol", "POST", &format!("/act/{route}"), "application/json", b"{}".to_vec());
+    assert!(body.contains("script-error"), "the verb ran and failed: {body}");
+    body
+}
+
+#[track_caller]
+fn assert_no_member(what: &str, body: &str) {
+    assert!(!body.contains("restact_failure") && !body.contains("leak-7f3a"), "{what}: {body}");
+}
+
+/// Mutant: drop the refresh in `may_replace_code`.
+#[test]
+fn a_write_removed_on_another_node_is_withheld_before_this_node_reloads() {
+    let Some(js) = crate::tests::failure_detail_tests::js_runner() else { return };
+    let (a, b) = pair();
+    carol_reads_on_b(&a, &b, &js, "mnf:run");
+    let (s, body) = send(&a.st, "PUT", &policy_uri("mnf:run"), "application/json", OWNER_WRITES.into());
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let writes = b.exec.verb_registration_at("mnf:run").expect("loaded on B").policy.write.len();
+    assert_eq!(writes, 2, "setup: node B still holds carol's write");
+    assert_no_member("after node A removed the write", &carol_runs(&b, "mnf:run"));
+}
+
+/// A definition this node cannot re-read is not trusted. Mutant: drop the refresh, or ignore its error.
+#[test]
+fn a_failed_reread_of_the_definition_withholds() {
+    let Some(js) = crate::tests::failure_detail_tests::js_runner() else { return };
+    let base: Arc<dyn Store> = Arc::new(MemStore::new());
+    let fault = crate::tests::fault_store_tests::FaultStore::new(base.clone());
+    let (a, b) = pair_on(base, fault.clone());
+    carol_reads_on_b(&a, &b, &js, "mne:run");
+    fault.fail_deployment_routes();
+    let body = carol_runs(&b, "mne:run");
+    assert!(fault.injected() > 0, "the definition was never re-read");
+    assert_no_member("the re-read failed", &body);
 }

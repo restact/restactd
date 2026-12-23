@@ -133,12 +133,13 @@ type Listed = Vec<(String, String)>;
 /// Step 5 up to the key: the owner is still who accepted the deliveries, the reference is a canonical
 /// path under the mount, the owner may read it and its `verifiers` member lists this route and owner.
 /// `read` is the owner's own read of the reference, so a reference it cannot read answers as an absent one.
-pub(crate) fn check_reference(
+/// Its `Err` is a store fault.
+pub(crate) fn check_reference<E>(
     mount: Option<&str>,
     decl: &crate::http_verb::VerifyDecl,
     route: &str,
     owner: &str,
-    read: impl FnOnce(&str) -> Option<crate::store::Attrs>,
+    read: impl FnOnce(&str) -> Result<Option<crate::store::Attrs>, E>,
 ) -> Result<(), Refused> {
     if decl.accepted_by != owner {
         return Err(unavailable("owner-changed"));
@@ -148,7 +149,8 @@ pub(crate) fn check_reference(
     if !canonical || !mount.is_some_and(|m| crate::secrets::mount_matches(m, reference)) {
         return Err(unavailable("not-bound"));
     }
-    let Some(record) = read(reference) else { return Err(unavailable("secret-denied")) };
+    let read = read(reference).map_err(|_| unavailable("secret-unavailable"))?;
+    let Some(record) = read else { return Err(unavailable("secret-denied")) };
     let listed: Listed = crate::http_verb::verify_deploy::listed(&record).unwrap_or_default();
     let route = crate::registry::canonical_route(route);
     if !listed.iter().any(|(r, o)| crate::registry::canonical_route(r) == route && o == owner) {

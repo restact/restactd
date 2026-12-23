@@ -118,7 +118,9 @@ applies only to the table.
   name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
   `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
   `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
-  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id and `conformance/src/checkdocs.rs` maps it to its document, and a run prints each check it
+  gate (`OPT/HOOK-READ-GATE`). Failure detail (`OPT/FAILDETAIL-*`, with the two-subject tokens): the runtime's
+  message and position reach only a caller who may replace the failed verb's code, for script errors,
+  traps, composed callees and asynchronous operations. `conformance/src/main.rs` names every check id and `conformance/src/checkdocs.rs` maps it to its document, and a run prints each check it
   runs or skips with its outcome.
 
 ## Run

@@ -19,6 +19,7 @@ use bound_port::wait_for_bound_port;
 /// Compile-time pin: each fallible method's error type is exactly `InvocationError`.
 #[allow(dead_code)]
 fn signatures(e: &RouteExecutor, p: &Principal) {
+    let _: Result<Option<_>, InvocationError> = e.object_get("/a", p);
     let _: Result<bool, InvocationError> = e.object_put("/a", p, Default::default());
     let _: Result<bool, InvocationError> = e.object_put_blob("/a", p, "text/plain", Vec::new());
     let _: Result<Vec<u8>, InvocationError> = e.invoke("/a:f", None, p, Vec::new());

@@ -359,6 +359,7 @@ pub(crate) fn resolve_budget(
     // `delete` each literally `["owner"]` (D6's write-authority rule).
     let policy_raw = exec
         .object_own_policy_raw(&state_path)
+        .map_err(read_fault)?
         .ok_or_else(|| ungoverned(format!("the budget at {state_path:?} carries no `$policy` of its own")))?;
     let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw)
         .map_err(|_| ungoverned(format!("the budget at {state_path:?} carries an unparseable `$policy`")))?;
@@ -598,7 +599,14 @@ pub(crate) fn reserve(
                             principal: req.principal,
                         });
                     }
-                    Err(_row_refused) => {
+                    Err(row_refused) => {
+                        // The code only: a refusal's detail can name a subject or a stored value.
+                        let code = crate::http_util::invoke_error_parts(row_refused).1;
+                        log_budget_refusal(
+                            &budget.state_path,
+                            "the ledger row's write was refused",
+                            &[("code", &code)],
+                        );
                         // The ledger's own governance excludes the owner — the
                         // budget's ledger is part of its governance (§8). Release
                         // the reservation before refusing, so a misgoverned
@@ -1950,7 +1958,8 @@ mod tests {
             let owner = e.ctx().object_owner("ws/b/ledger/1").unwrap().expect("the row has an $owner");
             assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
 
-            let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");
+            let policy_raw =
+                e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has its own $policy");
             let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw).expect("the row's $policy parses");
             assert_eq!(
                 policy.read,

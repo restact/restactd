@@ -418,7 +418,9 @@ async fn a_global_call_in_a_non_http_verb_traps() {
         for (label, src) in [("plain", plain), ("caught", caught)] {
             each_backend!(&format!("t13s{n}{}", &label[..1]), "kind=action", &src, |st, route, be| {
                 match st.exec.invoke(&route, None, &alice(), Vec::new()) {
-                    Err(InvokeError::Trap(m)) => {
+                    // The text is the operator's and the writer's; the answer's own detail is fixed (ADR-0214).
+                    Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {
+                        let m = f.log_text();
                         let name = call.split('(').next().unwrap_or(call);
                         assert!(!m.contains("RAN_OK"), "[{be}] {call} ({label}): {m}");
                         assert!(
@@ -665,10 +667,9 @@ async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
         let src = format!("def handle(i):\n    return {{'body': 'c=' + compose('{plain}', '')}}\n");
         deploy(&st, &root, &format!("{HTTP_ACTION}&calls={plain}"), &src).await;
         match run(&st, &root, "POST", "") {
-            // The callee's trap reaches the root's runner as a guest-visible error with code `trap`.
-            Err(InvokeError::Trap(m)) => assert!(m.contains("request.method") && m.contains("http=true"), "[{be}] {m}"),
-            Err(InvokeError::Guest { code, message: m }) => {
-                assert_eq!(code, "trap", "[{be}] {m}");
+            // The root passes the callee's failure on, so the tree ends with that failure and its text.
+            Err(InvokeError::VerbFailed(f)) if f.code() == "trap" => {
+                let m = f.log_text();
                 assert!(m.contains("request.method") && m.contains("http=true"), "[{be}] {m}")
             }
             other => panic!("[{be}] a plain callee's method() must trap the tree, got {other:?}"),
