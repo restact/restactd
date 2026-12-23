@@ -90,6 +90,8 @@ pub(crate) struct Opts {
     pub(crate) governed: bool,
     pub(crate) quota_fuel: Option<u64>,
     pub(crate) store: Option<Arc<dyn Store>>,
+    /// The `atomic-invocation` consistency level.
+    pub(crate) atomic: bool,
 }
 
 pub(crate) struct Rig {
@@ -110,6 +112,7 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     if let Some(fuel) = opts.quota_fuel {
         exec.set_quotas(Some(fuel), None);
     }
+    exec.set_atomic_invocation(opts.atomic);
     setup(&exec);
     exec.pin_secret_seal(MOUNT);
     let exec = Arc::new(exec);

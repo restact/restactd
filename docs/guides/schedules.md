@@ -74,6 +74,7 @@ Registration is validated up front:
 | a `target` that is not a deployed verb | `400`, `target 'nope:x' does not resolve to a deployed verb` |
 | a `target` that is a function | `400`; only actions can be scheduled |
 | any create while the host is busy with reads | `503` with `Retry-After: 1`; nothing was registered, so retry it |
+| any create whose store write fails | `503` with no `Retry-After`; the outcome is unknown, so list your registrations before repeating it (with PostgreSQL, wait a minute first: the list can lag by `RESTACT_PG_RESYNC_INTERVAL_SECS`) |
 
 ## 3. Register a subscription
 
@@ -98,7 +99,7 @@ curl -X PUT -H 'Content-Type: application/json' -d '{"color":"teal"}' http://loc
 curl http://localhost:8080/act/heartbeat
 ```
 
-The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it.
+The count goes up by one. The topic must exist and be readable by the person registering. Registering on a missing or unreadable object answers `404`, with the same answer in both cases. A host that is busy with reads can answer the create `503` with `Retry-After: 1`; nothing was registered, so retry it. A `503` with no `Retry-After` leaves the outcome unknown: list your subscriptions before repeating it, after the same wait with PostgreSQL.
 
 ## What the action receives
 

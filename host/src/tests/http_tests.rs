@@ -19591,8 +19591,8 @@ async fn readers_in_write_policy_cases() {
         // ws/b is world-readable: if `readers:rdn/b` WERE evaluated for ws/a, bob would read ws/a.
         rd_put_object(&st, "rdn/b", &alice, &["public"]).await;
         rd_put_object(&st, "rdn/a", &alice, &["owner", "sub:carol"]).await;
-        // Overwrite ws/a's policy out of band (the HTTP path refuses `readers:`).
-        let mut attrs = std::collections::BTreeMap::new();
+        // Overwrite ws/a's policy behind the write core, which refuses `readers:`.
+        let mut attrs = st.store.get_attrs("rdn/a").expect("stored attributes");
         attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
         attrs.insert(
             "$policy".to_string(),
@@ -19600,10 +19600,7 @@ async fn readers_in_write_policy_cases() {
                 r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
             ),
         );
-        let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
-        st.exec
-            .object_put("rdn/a", &alice_p, attrs, None)
-            .expect("out-of-band store of a readers: token in object $policy");
+        st.store.put_attrs("rdn/a", &attrs).expect("out-of-band store of a readers: token in object $policy");
         rd_deploy_with_policy(
             &st,
             &demo,
@@ -31747,5 +31744,482 @@ async fn adr0194_unsafe_and_head_cases() {
     crate::tests::test_support::run_async_cases!(
         adr0194_unsafe_and_head_requests_on_a_former_path_are_404_too,
         adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic,
+    );
+}
+
+// ---- a store fault on the management plane is a retryable 503; lost bytes are not -------------------
+
+type Faulty = (Arc<crate::tests::fault_store_tests::FaultStore>, Arc<WasmtimeExecutor>, Arc<AppState>, String);
+
+fn faulty_state(binding: crate::policy::ObjectBinding) -> Faulty {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let st = mk_state_bound(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    (fs, exec, st, mint(r#"{"sub":"alice","exp":9999999999}"#))
+}
+
+/// A valid component per `n`, so each version has its own content address. No example build is needed.
+fn version(n: u8) -> Vec<u8> {
+    crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(core module (func (export "v{n}")))"#))
+}
+
+/// A source verb whose "runner" is a stand-in component: these cases only move the stored bytes.
+async fn source_verb(exec: &WasmtimeExecutor, st: &Arc<AppState>, route: &str, token: &str) -> String {
+    let runner = stub_runner(exec);
+    upload_source(st, route, token).await;
+    runner
+}
+
+fn stub_runner(exec: &WasmtimeExecutor) -> String {
+    // `invoke` answers Ok whatever it is given: the input is lowered clear of the zeroed result area.
+    let export = crate::tests::link_at_deploy_tests::INVOKE_EXPORT.replacen("i32.const 0", "i32.const 1024", 1);
+    let stub = wat::parse_str(format!("(component {export})")).expect("stub runner");
+    exec.register_script_runtime("text/javascript", &stub).expect("stand-in runner")
+}
+
+async fn upload_source(st: &Arc<AppState>, route: &str, token: &str) {
+    let q = format!("verb={route}&kind=action&lang=text/javascript");
+    let (s, b) = upload_src_as(st, &q, token, "text/javascript", "// one").await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+async fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, HeaderMap, String) {
+    let mut req = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"));
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    let (s, h, b) = send(st, req.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+fn retry_after(h: &HeaderMap) -> Option<&str> {
+    h.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok())
+}
+
+fn assert_retryable(what: &str, (s, h, b): &(StatusCode, HeaderMap, String)) {
+    assert_eq!(*s, StatusCode::SERVICE_UNAVAILABLE, "{what}: {b}");
+    assert_eq!(retry_after(h), Some("1"), "{what}: {b}");
+    assert!(!b.contains("injected"), "{what}: the store's error text reached the caller: {b}");
+}
+
+/// `status` with no `Retry-After`: a retry cannot clear it.
+fn assert_lasting(what: &str, status: StatusCode, (s, h, b): &(StatusCode, HeaderMap, String)) {
+    assert_eq!(*s, status, "{what}: {b}");
+    assert_eq!(retry_after(h), None, "{what}: {b}");
+}
+
+#[tokio::test]
+async fn management_rollback_read_fault_cases() {
+    async fn a_component_read_fault_is_retryable_and_lost_bytes_are_409() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:roll", &alice, &version(1)).await;
+        assert_eq!(put_code_as(&st, "/act/f:roll/code", &alice, &version(2)).await, StatusCode::NO_CONTENT);
+        let v1 = crate::store::sha256_hex(&version(1));
+        let body = serde_json::json!({ "sha256": v1 }).to_string();
+        let roll = || call(&st, "POST", "/act/f:roll/rollback", &alice, &[], body.as_bytes());
+
+        fs.hide_blob(&v1);
+        let r = roll().await;
+        assert_lasting("missing component", StatusCode::CONFLICT, &r);
+        assert!(r.2.contains("bytes are gone"), "{}", r.2);
+        fs.heal();
+        fs.corrupt_get_blob(&v1);
+        let r = roll().await;
+        assert_lasting("corrupt component", StatusCode::CONFLICT, &r);
+        fs.heal();
+
+        fs.fail_get_blob(&v1);
+        let before = fs.injected();
+        let r = roll().await;
+        assert!(fs.injected() > before, "the component read never failed");
+        assert_retryable("component read fault", &r);
+        fs.heal();
+        let r = roll().await;
+        assert!(r.0.is_success(), "the retry lands: {}", r.2);
+    }
+
+    async fn a_source_read_fault_is_retryable_and_lost_bytes_are_409() {
+        let (fs, exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        let runner = source_verb(&exec, &st, "f:rollsrc", &alice).await;
+        let (s, b) = put_source_code_as(&st, "/act/f:rollsrc/code", &alice, "text/javascript", "// two").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        let v1 = crate::store::sha256_hex(b"// one");
+        let body = serde_json::json!({ "sha256": runner, "sourceSha256": v1, "sourceMediaType": "text/javascript" })
+            .to_string();
+        let roll = || call(&st, "POST", "/act/f:rollsrc/rollback", &alice, &[], body.as_bytes());
+
+        fs.hide_blob(&v1);
+        let r = roll().await;
+        assert_lasting("missing source", StatusCode::CONFLICT, &r);
+        assert!(r.2.contains("bytes are gone"), "{}", r.2);
+        fs.heal();
+        fs.corrupt_get_blob(&v1);
+        let r = roll().await;
+        assert_lasting("corrupt source", StatusCode::CONFLICT, &r);
+        fs.heal();
+
+        fs.fail_get_blob(&v1);
+        let before = fs.injected();
+        let r = roll().await;
+        assert!(fs.injected() > before, "the source read never failed");
+        assert_retryable("source read fault", &r);
+        fs.heal();
+        let r = roll().await;
+        assert!(r.0.is_success(), "the retry lands: {}", r.2);
+    }
+    crate::tests::test_support::run_async_cases!(
+        a_component_read_fault_is_retryable_and_lost_bytes_are_409,
+        a_source_read_fault_is_retryable_and_lost_bytes_are_409,
+    );
+}
+
+#[tokio::test]
+async fn management_get_read_fault_cases() {
+    async fn get_code_read_fault_is_503_not_404() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:fetch", &alice, &version(1)).await;
+        let v1 = crate::store::sha256_hex(&version(1));
+        let get = |m: &'static str| call(&st, m, "/act/f:fetch/code", &alice, &[], b"");
+        assert_eq!(get("GET").await.0, StatusCode::OK, "healthy control");
+
+        fs.fail_get_blob(&v1);
+        for m in ["GET", "HEAD"] {
+            let before = fs.injected();
+            let r = get(m).await;
+            assert!(fs.injected() > before, "{m}: the component read never failed");
+            assert_retryable(m, &r);
+        }
+        fs.heal();
+        fs.hide_blob(&v1);
+        assert_lasting("missing component", StatusCode::NOT_FOUND, &get("GET").await);
+        fs.heal();
+        fs.corrupt_get_blob(&v1);
+        assert_lasting("corrupt component", StatusCode::NOT_FOUND, &get("GET").await);
+    }
+
+    async fn get_source_read_fault_is_503_and_never_the_runner() {
+        let (fs, exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        let runner = source_verb(&exec, &st, "f:getsrc", &alice).await;
+        let source = crate::store::sha256_hex(b"// one");
+        let (st_ref, alice_ref) = (&st, alice.as_str());
+        let get = |m: &'static str, accept: &'static str| async move {
+            call(st_ref, m, "/act/f:getsrc/code", alice_ref, &[("accept", accept)], b"").await
+        };
+        let r = get("GET", "*/*").await;
+        assert_eq!((r.0, r.2.as_str()), (StatusCode::OK, "// one"), "healthy control");
+
+        fs.fail_get_blob(&source);
+        for m in ["GET", "HEAD"] {
+            let before = fs.injected();
+            let r = get(m, "*/*").await;
+            assert!(fs.injected() > before, "{m}: the source read never failed");
+            assert_retryable(m, &r);
+        }
+        assert_eq!(get("GET", "application/wasm").await.0, StatusCode::OK, "the component does not need the source");
+        fs.heal();
+        fs.fail_get_blob(&runner);
+        assert_retryable("runner read fault", &get("GET", "application/wasm").await);
+        fs.heal();
+        // Lost source bytes: the component is served, as for any verb with nothing else to show.
+        fs.hide_blob(&source);
+        let (s, h, _) = get("GET", "*/*").await;
+        assert_eq!((s, h[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "application/wasm"));
+        fs.heal();
+        fs.corrupt_get_blob(&source);
+        assert_eq!(get("GET", "*/*").await.0, StatusCode::OK);
+    }
+
+    async fn a_refused_reader_is_answered_before_any_blob_read() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:private", &alice, &version(1)).await;
+        let (s, _, b) =
+            call(&st, "PUT", "/act/f:private/policy", &alice, &[], br#"{"read":"owner","execute":"owner"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let healthy = call(&st, "GET", "/act/f:private/code", &bob, &[], b"").await;
+        assert!(!healthy.0.is_success(), "control: bob may not read: {}", healthy.2);
+        fs.fail_get_blob(&crate::store::sha256_hex(&version(1)));
+        let reads = fs.blob_reads();
+        let r = call(&st, "GET", "/act/f:private/code", &bob, &[], b"").await;
+        assert_eq!((r.0, fs.blob_reads() - reads), (healthy.0, 0), "{}", r.2);
+    }
+
+    async fn history_record_read_fault_is_503_not_404() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:hist", &alice, &version(1)).await;
+        let get = |m: &'static str| call(&st, m, "/act/f:hist/history", &alice, &[], b"");
+        assert_eq!(get("GET").await.0, StatusCode::OK, "healthy control");
+        fs.fail_deployment_read("f:hist");
+        for m in ["GET", "HEAD"] {
+            let before = fs.injected();
+            let r = get(m).await;
+            assert!(fs.injected() > before, "{m}: the record read never failed");
+            assert_retryable(m, &r);
+        }
+        let v1 = crate::store::sha256_hex(&version(1));
+        let body = serde_json::json!({ "sha256": v1 }).to_string();
+        assert_retryable(
+            "rollback record read",
+            &call(&st, "POST", "/act/f:hist/rollback", &alice, &[], body.as_bytes()).await,
+        );
+    }
+
+    async fn an_if_match_read_fault_is_503_not_412() {
+        let (fs, exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:cas", &alice, &version(1)).await;
+        let v1 = crate::store::sha256_hex(&version(1));
+        let tag = format!("\"{v1}\"");
+        let im: [(&str, &str); 2] = [("if-match", tag.as_str()), ("content-type", "application/wasm")];
+        fs.fail_get_blob(&v1);
+        let body = serde_json::json!({ "sha256": v1 }).to_string();
+        for (what, method, uri, payload) in [
+            ("PUT code", "PUT", "/act/f:cas/code", version(2)),
+            ("DELETE code", "DELETE", "/act/f:cas/code", Vec::new()),
+            ("rollback", "POST", "/act/f:cas/rollback", body.into_bytes()),
+        ] {
+            let before = fs.injected();
+            let r = call(&st, method, uri, &alice, &im, &payload).await;
+            assert!(fs.injected() > before, "{what}: the read never failed");
+            assert_retryable(what, &r);
+        }
+        fs.heal();
+        assert_eq!(call(&st, "PUT", "/act/f:cas/code", &alice, &im, &version(2)).await.0, StatusCode::NO_CONTENT);
+
+        source_verb(&exec, &st, "f:cassrc", &alice).await;
+        let source = crate::store::sha256_hex(b"// one");
+        let tag = format!("\"{source}\"");
+        fs.fail_get_blob(&source);
+        let im: [(&str, &str); 2] = [("if-match", tag.as_str()), ("content-type", "text/javascript")];
+        assert_retryable("PUT source", &call(&st, "PUT", "/act/f:cassrc/code", &alice, &im, b"// two").await);
+    }
+    async fn the_isolating_backend_answers_the_same() {
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let inner = WasmtimeExecutor::new(store).expect("exec");
+        stub_runner(&inner);
+        let pe = crate::process_exec::ProcessExecutor::new(inner, None).expect("process executor");
+        let st = mk_state(Arc::new(pe), Some(TEST_SECRET.to_vec()), Default::default());
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        deploy_demo_as(&st, "verb=f:iso", &alice, &version(1)).await;
+        let get = |uri: &'static str| call(&st, "GET", uri, &alice, &[], b"");
+        fs.fail_get_blob(&crate::store::sha256_hex(&version(1)));
+        assert_retryable("code", &get("/act/f:iso/code").await);
+        fs.heal();
+        upload_source(&st, "f:isosrc", &alice).await;
+        fs.fail_get_blob(&crate::store::sha256_hex(b"// one"));
+        assert_retryable("source", &get("/act/f:isosrc/code").await);
+        fs.heal();
+        fs.fail_deployment_read("f:iso");
+        assert_retryable("history", &get("/act/f:iso/history").await);
+    }
+    crate::tests::test_support::run_async_cases!(
+        the_isolating_backend_answers_the_same,
+        get_code_read_fault_is_503_not_404,
+        get_source_read_fault_is_503_and_never_the_runner,
+        a_refused_reader_is_answered_before_any_blob_read,
+        history_record_read_fault_is_503_not_404,
+        an_if_match_read_fault_is_503_not_412,
+    );
+}
+
+#[tokio::test]
+async fn management_write_retry_after_cases() {
+    async fn a_policy_write_tells_a_read_fault_from_lost_source() {
+        let (fs, exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        source_verb(&exec, &st, "f:pol", &alice).await;
+        let source = crate::store::sha256_hex(b"// one");
+        let put = || call(&st, "PUT", "/act/f:pol/policy", &alice, &[], br#"{"execute":"public"}"#);
+        fs.fail_get_blob(&source);
+        let r = put().await;
+        assert_retryable("source read fault", &r);
+        assert!(r.2.contains("stored code could not be read"), "{}", r.2);
+        fs.heal();
+        fs.hide_blob(&source);
+        assert_lasting("missing source", StatusCode::SERVICE_UNAVAILABLE, &put().await);
+        fs.heal();
+        fs.corrupt_get_blob(&source);
+        assert_lasting("corrupt source", StatusCode::SERVICE_UNAVAILABLE, &put().await);
+    }
+
+    async fn a_props_write_tells_a_read_fault_from_lost_code() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f/o:props", &alice, &version(1)).await;
+        let v1 = crate::store::sha256_hex(&version(1));
+        let put = || call(&st, "PUT", "/act/f/o:props/props", &alice, &[], br#"{"dataProperties":[]}"#);
+        let r = put().await;
+        assert!(r.0.is_success(), "healthy control: {}", r.2);
+        fs.fail_get_blob(&v1);
+        assert_retryable("props read fault", &put().await);
+        fs.heal();
+        fs.hide_blob(&v1);
+        assert_lasting("missing code", StatusCode::SERVICE_UNAVAILABLE, &put().await);
+    }
+
+    async fn a_refused_store_write_says_retry() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f:write", &alice, &version(1)).await;
+        fs.fail_put_deployment();
+        let put = call(&st, "PUT", "/act/f:write/policy", &alice, &[], br#"{"execute":"public"}"#).await;
+        assert_retryable("policy write", &put);
+        let wasm = [("content-type", "application/wasm")];
+        assert_retryable("upload", &call(&st, "POST", "/act/modules?verb=f:new", &alice, &wasm, &version(2)).await);
+        assert_retryable("code replace", &call(&st, "PUT", "/act/f:write/code", &alice, &wasm, &version(2)).await);
+    }
+
+    async fn a_binding_gate_read_fault_says_retry() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Strict);
+        let (s, _, b) = call(&st, "PUT", "/act/f/gate", &alice, &[("content-type", "application/json")], b"{}").await;
+        assert!(s.is_success(), "{b}");
+        deploy_demo_as(&st, "verb=f/gate:v", &alice, &version(1)).await;
+        fs.fail_get_attrs("f/gate");
+        let wasm = [("content-type", "application/wasm")];
+        for (what, method, uri) in
+            [("upload", "POST", "/act/modules?verb=f/gate:w"), ("code replace", "PUT", "/act/f/gate:v/code")]
+        {
+            let before = fs.injected();
+            let r = call(&st, method, uri, &alice, &wasm, &version(2)).await;
+            assert!(fs.injected() > before, "{what}: the object read never failed");
+            assert_retryable(what, &r);
+        }
+    }
+    async fn a_record_read_fault_on_a_write_says_retry() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f/o:rec", &alice, &version(1)).await;
+        fs.fail_deployment_read("f/o:rec");
+        let upload = call(&st, "POST", "/act/modules?verb=f/o:rec", &alice, &[], &version(2)).await;
+        assert_retryable("upload", &upload);
+        let ct = [("content-type", "application/wasm")];
+        let replace = call(&st, "PUT", "/act/f/o:rec/code", &alice, &ct, &version(2)).await;
+        assert_retryable("code replace", &replace);
+        let props = call(&st, "PUT", "/act/f/o:rec/props", &alice, &[], br#"{"dataProperties":[]}"#).await;
+        assert_retryable("props write", &props);
+        assert!(fs.injected() >= 3, "the fault did not fire");
+    }
+
+    async fn a_lock_that_cannot_be_taken_says_retry() {
+        let (_fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let inner = InProcessCoordinator::new(st.store.clone()).expect("coordinator");
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.coordinator = Arc::new(crate::tests::dropped_write_tests::LockFailCoordinator(inner, mode.clone()));
+        let st = Arc::new(st);
+        deploy_demo_as(&st, "verb=f/o:lock", &alice, &version(1)).await;
+        let put = || call(&st, "PUT", "/act/f/o:lock/props", &alice, &[], br#"{"dataProperties":[]}"#);
+        assert!(put().await.0.is_success(), "healthy control");
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_retryable("props lock", &put().await);
+    }
+
+    async fn an_upload_whose_anchor_lock_cannot_be_taken_says_retry() {
+        let (_fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Strict);
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let inner = InProcessCoordinator::new(st.store.clone()).expect("coordinator");
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.coordinator = Arc::new(crate::tests::dropped_write_tests::LockFailCoordinator(inner, mode.clone()));
+        let st = Arc::new(st);
+        let (s, _, b) = call(&st, "PUT", "/act/f/up", &alice, &[("content-type", "application/json")], b"{}").await;
+        assert!(s.is_success(), "{b}");
+        let ct = [("content-type", "application/wasm")];
+        let (wasm_1, wasm_2) = (version(1), version(2));
+        let upload = |v| call(&st, "POST", "/act/modules?verb=f/up:v", &alice, &ct, v);
+        assert_eq!(upload(&wasm_1).await.0, StatusCode::CREATED, "healthy control");
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_retryable("upload lock", &upload(&wasm_2).await);
+    }
+
+    async fn a_policy_write_refused_for_the_stored_code_says_no_retry() {
+        let (_fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        // The function's declared callee becomes an action afterwards, so rebuilding the function is refused.
+        deploy_demo_as(&st, "verb=f/a:fn&kind=function&calls=f/b:x", &alice, &version(1)).await;
+        deploy_demo_as(&st, "verb=f/b:x&kind=action", &alice, &version(2)).await;
+        let r = call(&st, "PUT", "/act/f/a:fn/policy", &alice, &[], br#"{"execute":"public"}"#).await;
+        assert_lasting("call graph", StatusCode::SERVICE_UNAVAILABLE, &r);
+    }
+
+    async fn a_props_write_over_code_that_cannot_be_indexed_says_no_retry() {
+        let (fs, _exec, st, alice) = faulty_state(crate::policy::ObjectBinding::Implicit);
+        deploy_demo_as(&st, "verb=f/o:core", &alice, &version(1)).await;
+        let put = || call(&st, "PUT", "/act/f/o:core/props", &alice, &[], br#"{"dataProperties":[]}"#);
+        let r = put().await;
+        assert!(r.0.is_success(), "healthy control: {}", r.2);
+        fs.fail_put_deployment();
+        assert_retryable("props store write", &put().await);
+        fs.heal();
+        // The record now names a retired core module: it reads back and can never be indexed.
+        let core = b"\0asm\x01\0\0\0".to_vec();
+        let sha = crate::store::sha256_hex(&core);
+        fs.put_blob(&sha, &core).expect("put blob");
+        let mut rec = fs.deployment("f/o:core").expect("read").expect("stored");
+        rec.sha256 = sha;
+        fs.put_deployment(&rec).expect("put record");
+        assert_lasting("unindexable code", StatusCode::SERVICE_UNAVAILABLE, &put().await);
+    }
+
+    async fn a_write_refused_for_a_damaged_manifest_says_no_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+        let st = mk_state(exec.clone(), Some(TEST_SECRET.to_vec()), Default::default());
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        stub_runner(&exec);
+        deploy_demo_as(&st, "verb=f/o:dmg", &alice, &version(1)).await;
+        assert_eq!(put_code_as(&st, "/act/f/o:dmg/code", &alice, &version(2)).await, StatusCode::NO_CONTENT);
+        let back = serde_json::json!({ "sha256": crate::store::sha256_hex(&version(1)) }).to_string();
+        let wasm: &[(&str, &str)] = &[("content-type", "application/wasm")];
+        let js: &[(&str, &str)] = &[("content-type", "text/javascript")];
+        let (v2, v3) = (version(2), version(3));
+        type Write<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
+        let writes: [Write; 7] = [
+            ("upload", "POST", "/act/modules?verb=f:dmgnew", wasm, &v3),
+            ("source upload", "POST", "/act/modules?verb=f:dmgjs&kind=action&lang=text/javascript", js, b"// one"),
+            ("code replace", "PUT", "/act/f/o:dmg/code", wasm, &v3),
+            ("policy write", "PUT", "/act/f/o:dmg/policy", &[], br#"{"execute":"public"}"#),
+            ("rollback", "POST", "/act/f/o:dmg/rollback", &[], back.as_bytes()),
+            ("props write", "PUT", "/act/f/o:dmg/props", &[], br#"{"dataProperties":[]}"#),
+            ("delete", "DELETE", "/act/f/o:dmg/code", &[], &v2),
+        ];
+        let manifest = dir.path().join("deployments.json");
+        let healthy = std::fs::read(&manifest).expect("manifest");
+        std::fs::write(&manifest, b"not json at all").expect("damage the manifest");
+        let mut wrong = Vec::new();
+        for (what, method, uri, headers, body) in writes {
+            let (s, h, detail) = call(&st, method, uri, &alice, headers, body).await;
+            let retry = h.get("retry-after");
+            if s != StatusCode::SERVICE_UNAVAILABLE
+                || retry.is_some()
+                || !detail.contains("the durable store refused the write")
+            {
+                wrong.push(format!("{what}: {s} {retry:?} {detail}"));
+            }
+        }
+        assert!(wrong.is_empty(), "every write is a lasting 503: {wrong:#?}");
+        assert_eq!(std::fs::read(&manifest).expect("manifest"), b"not json at all", "nothing was overwritten");
+        // Control: the same writes land once the manifest is restored.
+        std::fs::write(&manifest, healthy).expect("restore the manifest");
+        for (what, method, uri, headers, body) in writes {
+            let r = call(&st, method, uri, &alice, headers, body).await;
+            assert!(r.0.is_success(), "{what} on the restored manifest: {} {}", r.0, r.2);
+        }
+    }
+
+    crate::tests::test_support::run_async_cases!(
+        a_props_write_over_code_that_cannot_be_indexed_says_no_retry,
+        a_write_refused_for_a_damaged_manifest_says_no_retry,
+        a_lock_that_cannot_be_taken_says_retry,
+        an_upload_whose_anchor_lock_cannot_be_taken_says_retry,
+        a_policy_write_refused_for_the_stored_code_says_no_retry,
+        a_record_read_fault_on_a_write_says_retry,
+        a_policy_write_tells_a_read_fault_from_lost_source,
+        a_props_write_tells_a_read_fault_from_lost_code,
+        a_refused_store_write_says_retry,
+        a_binding_gate_read_fault_says_retry,
     );
 }

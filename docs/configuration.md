@@ -360,6 +360,10 @@ On a host with a secrets mount the server provides one verb, [`seal`](http-api.m
 the mount's own depth. It is the only way to write a value. It has no fuel or memory limit; the request deadline alone
 bounds it.
 
+**Who may write a reference.** A `write` grant in a reference's own `$policy` is enough to seal it and set its members,
+without `read`, and also for a caller whom the policy anchor above it does not admit:
+[see `seal`](http-api.md#the-secrets-mounts-seal-verb).
+
 **Without authentication** every caller is anonymous, so discovery and `/openapi.json` list `seal` to nobody, yet the
 host answers it for any request that reaches it. A reference it creates is owned by `anonymous`, so anyone who can
 reach the host can replace the value. [Configure authentication](#authentication--authorization) before you put a real

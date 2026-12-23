@@ -1321,7 +1321,7 @@ mod tests {
         {
             let (url, h) = mock_sequence(vec![
                 (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
-                (200, "allow: GET, OPTIONS\r\n".into(), b""),
+                (200, "allow: GET, HEAD, OPTIONS\r\n".into(), b""),
                 (200, "content-type: application/json\r\n".into(), b"{}"),
             ])
             .await;
@@ -1372,7 +1372,7 @@ mod tests {
                     );
                 }
                 if req.method == "OPTIONS" {
-                    return (200, "allow: GET, OPTIONS\r\n".into(), Vec::new());
+                    return (200, "allow: GET, HEAD, OPTIONS\r\n".into(), Vec::new());
                 }
                 (200, "content-type: application/json\r\n".into(), b"{}".to_vec())
             })

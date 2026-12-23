@@ -132,11 +132,14 @@ impl Executor for RecordExec {
     ) -> Option<crate::registry::NativeConflict> {
         self.inner.native_write_conflict(route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        self.inner.verb_code(route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        self.inner.verb_source(route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
     }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> {
         self.inner.verb_info(route)
@@ -208,9 +211,6 @@ impl Executor for RecordExec {
     }
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
         self.inner.reown(route, from, to)
-    }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        self.inner.verb_history(route)
     }
     fn rollback(
         &self,
