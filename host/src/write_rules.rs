@@ -20,6 +20,8 @@ pub(crate) struct Refusal {
     pub(crate) detail: String,
     /// The `instance` of the problem document (the route or object path, or empty).
     pub(crate) instance: String,
+    /// The `POST /act/modules` query parameter at fault, when the rule judges one.
+    parameter: Option<&'static str>,
 }
 
 impl Refusal {
@@ -29,11 +31,24 @@ impl Refusal {
             code: "invalid-input",
             detail: detail.into(),
             instance: instance.to_string(),
+            parameter: None,
         }
     }
 
+    fn about(mut self, parameter: &'static str) -> Self {
+        self.parameter = Some(parameter);
+        self
+    }
+
+    /// The answer to a write that is not an upload. It names no parameter: the rules are shared, the upload's
+    /// query is not.
     pub(crate) fn into_response(self) -> Response {
         problem(self.status, self.code, self.detail, &self.instance)
+    }
+
+    /// The answer to `POST /act/modules`, naming the parameter at fault.
+    pub(crate) fn into_upload_response(self) -> Response {
+        problem_naming(self.status, self.code, self.detail, &self.instance, self.parameter)
     }
 }
 
@@ -133,7 +148,8 @@ pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
         return Err(Refusal::invalid(
             "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'",
             route,
-        ));
+        )
+        .about("verb"));
     }
     Ok(())
 }
@@ -170,7 +186,8 @@ fn has_uri_scheme(s: &str) -> bool {
 pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(), Refusal> {
     match produces {
         Some(pr) if pr.len() > MAX_PRODUCES_BYTES => {
-            Err(Refusal::invalid(format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len()), verb))
+            let detail = format!("produces exceeds {MAX_PRODUCES_BYTES} bytes (got {})", pr.len());
+            Err(Refusal::invalid(detail, verb).about("produces"))
         }
         _ => Ok(()),
     }
@@ -198,11 +215,12 @@ pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Ref
         return Err(Refusal::invalid(
             "produces must be exactly one ASCII media type (type/subtype with optional parameters; no comma list)",
             verb,
-        ));
+        )
+        .about("produces"));
     }
     // A control character in a parameter passes the type test above but is not a header value.
     if HeaderValue::from_str(produces).is_err() {
-        return Err(Refusal::invalid("produces is not a valid media type", verb));
+        return Err(Refusal::invalid("produces is not a valid media type", verb).about("produces"));
     }
     Ok(())
 }
@@ -232,7 +250,8 @@ pub(crate) fn check_presentation_kind(
             crate::discovery::PRESENTATION_MEDIA_TYPE
         ),
         verb,
-    ))
+    )
+    .about(param))
 }
 
 /// Bound a decoded verb description; over the bound is refused, never truncated (the deployer's own text).
@@ -241,7 +260,8 @@ pub(crate) fn check_description_len(description: &str, verb: &str) -> Result<(),
         return Err(Refusal::invalid(
             format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", description.len()),
             verb,
-        ));
+        )
+        .about("description"));
     }
     Ok(())
 }
@@ -252,7 +272,9 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
         None => Ok(None),
         Some("public") => Ok(Some(Subject::Public)),
         Some("owner") => Ok(Some(Subject::Owner)),
-        Some(other) => Err(Refusal::invalid(format!("exec must be 'public' or 'owner' (got '{other}')"), verb)),
+        Some(other) => {
+            Err(Refusal::invalid(format!("exec must be 'public' or 'owner' (got '{other}')"), verb).about("exec"))
+        }
     }
 }
 
@@ -356,11 +378,11 @@ pub(crate) fn check_route_len(max: usize, route: &str) -> Result<(), Refusal> {
     if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len())
         > MAX_OBJECT_PATH_BYTES
     {
-        return Err(Refusal::invalid(path_cap_detail(), ""));
+        return Err(Refusal::invalid(path_cap_detail(), "").about("verb"));
     }
     let n = route_len(route);
     if n > max {
-        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route));
+        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route).about("verb"));
     }
     Ok(())
 }
@@ -468,18 +490,21 @@ impl WriteRules {
             return Err(Refusal::invalid(
                 format!("calls entry '{shown}' begins with a URI scheme; a calls entry names a route on this host"),
                 verb,
-            ));
+            )
+            .about("calls"));
         }
         let max = self.max_route_bytes;
         let mut count = 0usize;
         for e in entries {
             count += 1;
             if e.len() > max {
-                return Err(Refusal::invalid(format!("calls entry exceeds {max} bytes (got {})", e.len()), verb));
+                let detail = format!("calls entry exceeds {max} bytes (got {})", e.len());
+                return Err(Refusal::invalid(detail, verb).about("calls"));
             }
         }
         if count > MAX_DECLARED_CALLS {
-            return Err(Refusal::invalid(format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})"), verb));
+            let detail = format!("calls exceeds {MAX_DECLARED_CALLS} entries (got {count})");
+            return Err(Refusal::invalid(detail, verb).about("calls"));
         }
         Ok(())
     }
@@ -498,7 +523,9 @@ impl WriteRules {
         let memory_bytes = match mem_mb {
             Some(m) => match m.checked_mul(1024 * 1024) {
                 Some(b) => b,
-                None => return Err(Refusal::invalid(format!("mem_mb={m} overflows the byte count"), verb)),
+                None => {
+                    return Err(Refusal::invalid(format!("mem_mb={m} overflows the byte count"), verb).about("mem_mb"))
+                }
             },
             None => d.memory_bytes,
         };
@@ -527,11 +554,12 @@ impl WriteRules {
         for (name, value) in flags {
             if let Some(other) = value.filter(|v| !matches!(*v, "allow" | "deny")) {
                 let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
-                return Err(Refusal::invalid(format!("{name} must be 'allow' or 'deny' (got '{shown}')"), verb));
+                let detail = format!("{name} must be 'allow' or 'deny' (got '{shown}')");
+                return Err(Refusal::invalid(detail, verb).about(name));
             }
         }
         if webhook == Some("allow") {
-            return Err(Refusal::invalid(unimplemented_grant_detail("webhook"), verb));
+            return Err(Refusal::invalid(unimplemented_grant_detail("webhook"), verb).about("webhook"));
         }
         let stated = |v: Option<&str>| v.map(|v| v == "allow");
         Ok(Grants { compose: stated(compose), data: stated(object), event: stated(event), llm: stated(llm) })

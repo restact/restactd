@@ -36,7 +36,7 @@ RESTACT_FIX_BYTES=examples/bytes-sdk/target/wasm32-wasip2/release/bytes_sdk.wasm
 
 The runner calls `GET /.well-known/restact` first and exits with status 2 if it cannot reach the server. Without `RESTACT_BASE_URL` it uses `http://127.0.0.1:8080`. An `https` server needs a certificate from a public CA: the runner trusts the Mozilla root certificates built into it, not the system trust store.
 
-The runner deploys fixture verbs through `POST /act/modules` before it checks anything. A server that deploys verbs some other way can pre-deploy the same verbs, named `conf:*`, and set `RESTACT_CONFORMANCE_NO_SETUP=1`. The `setup` function in [`conformance/src/main.rs`](../../conformance/src/main.rs) lists them. The runner declares a per-verb compute limit (`fuel`) on `conf:slow`; a server that enforces none answers that deploy `501`, and the runner deploys the verb again without the limit.
+The runner deploys fixture verbs through `POST /act/modules` before it checks anything. A server that deploys verbs some other way can pre-deploy the same verbs, named `conf:*`, and set `RESTACT_CONFORMANCE_NO_SETUP=1`. The `setup` function in [`conformance/src/main.rs`](../../conformance/src/main.rs) lists them. The runner declares a per-verb compute limit (`fuel`) on `conf:slow`; a server that enforces none answers that deploy `501`, and the runner deploys the verb again without the limit. A server that does not advertise `composition` gets the same verbs without their `calls` declarations.
 
 | Variable | Purpose |
 |---|---|
@@ -56,6 +56,8 @@ The runner deploys fixture verbs through `POST /act/modules` before it checks an
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
 
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
+
+The delegation checks make many grants as one subject. A grant creation (`POST`) or change (`PATCH`) refused with `429` is sent again after its `Retry-After` when that is at most 75 s (1 s when it has none), up to three times. No other request is retried this way.
 
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
 
@@ -97,7 +99,7 @@ The runner prints the target and the advertised features to stderr, then one lin
 |---|---|
 | `PASS` | The behavior matched. A check may add a note in parentheses: which of several allowed outcomes the server gave, or a leg it did not run. |
 | `FAIL` | A must-level or advertised-feature check did not match. The line gives the status and a body excerpt. |
-| `WARN` | A should-level check did not match. |
+| `WARN` | A should-level check, or a recommendation inside another check, did not match. |
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.

@@ -383,6 +383,12 @@ fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
     verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
 }
 
+/// The object of a route whose verb name is exactly `seal`.
+pub(crate) fn seal_object(route: &str) -> Option<&str> {
+    let (object, verb) = route.rsplit_once(':')?;
+    (verb.split('/').next().map(str::trim) == Some("seal")).then_some(object)
+}
+
 /// The answer to a refused seal. Fixed text: nothing of the call is repeated.
 const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
      not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
@@ -432,8 +438,8 @@ impl Catalog {
     /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
     /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
     pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
-        let (object, verb) = route.rsplit_once(':')?;
-        if verb.split('/').next().map(str::trim) != Some("seal") || !self.secrets_hosts.contains(&host) {
+        let object = seal_object(route)?;
+        if !self.secrets_hosts.contains(&host) {
             return None;
         }
         let route = format!("{}:seal", restact::route::drop_empty_segments(object));
@@ -680,7 +686,6 @@ pub fn build_catalog(docs: &[HostDiscovery], multi_host: bool, allow_deploy: boo
 /// gate. `gates.allow_deploy`/`allow_data_writes` keep their M2/M7 meaning; the rest
 /// are the opt-in flags.
 pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates: &Gates) -> Catalog {
-    let (allow_deploy, allow_data_writes) = (gates.allow_deploy, gates.allow_data_writes);
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
     // many fields to keep straight positionally" is lower than this, and a 6-tuple
@@ -843,25 +848,36 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // are open.
     let host_names: Vec<&str> = docs.iter().map(|hd| hd.name).collect();
 
-    // Not inserted into `by_name`, for every built-in pushed below: `bridge::call_tool`
-    // dispatches all seven by literal name BEFORE ever consulting the catalog (see
-    // `RESERVED_NAMES`'s doc comment) — a `by_name` entry would be dead weight, since a
-    // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
-    // that decides its own host call per-request.
-    if allow_deploy {
+    // Not inserted into `by_name`: `bridge::call_tool` dispatches every built-in by name before it
+    // consults the catalog (see `RESERVED_NAMES`).
+    let has_feature = |token: &str| docs.iter().any(|hd| hd.doc.service.has_feature(token));
+    tools.extend(built_in_tools(gates, &has_feature, multi_host, &host_names));
+
+    let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
+    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+}
+
+/// The bridge's own tools that `gates` open, with what `has_feature` adds to them. The call-time
+/// argument check reads the same schemas with everything on.
+pub(crate) fn built_in_tools(
+    gates: &Gates,
+    has_feature: &dyn Fn(&str) -> bool,
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
+    let mut tools = Vec::new();
+    if gates.allow_deploy {
         // ADR-0108 D12: the conditional-management parameters are listed when any host
         // advertises the token; the per-call check against the CHOSEN host is the bridge's.
-        let verb_conditional =
-            docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS));
-        let verb_http_query = docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY));
+        let verb_conditional = has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
         tools.push(deploy_verb_tool(
             multi_host,
-            &host_names,
+            host_names,
             gates.allow_verb_admin,
             verb_conditional,
-            verb_http_query,
+            has_feature(restact::host::VERB_HTTP_QUERY),
         ));
-        tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
+        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional));
     }
 
     // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
@@ -871,28 +887,24 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // clients the bridge cannot fix from this side: an MCP client that caches
     // `tools/list` at connect time never sees a post-connect dynamic tool, however
     // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
-    let any_query = !query_hosts.is_empty();
-    tools.push(call_verb_tool(VerbKind::Function, multi_host, &host_names, any_query));
-    tools.push(call_verb_tool(VerbKind::Action, multi_host, &host_names, any_query));
+    let any_query = has_feature(restact::host::VERB_HTTP_QUERY);
+    tools.push(call_verb_tool(VerbKind::Function, multi_host, host_names, any_query));
+    tools.push(call_verb_tool(VerbKind::Action, multi_host, host_names, any_query));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
-    // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
-    // `build_catalog`'s own doc comment and `bridge::call_builtin_data_tool_impl`'s call-
-    // time layer two), independent of `allow_deploy` — an operator may want a read/invoke-
-    // only bridge with deploy disabled but data writes on, or vice versa.
-    tools.push(list_objects_tool(multi_host, &host_names));
-    tools.push(get_object_tool(multi_host, &host_names));
-    if allow_data_writes {
-        tools.push(put_object_tool(multi_host, &host_names));
-        tools.push(delete_object_tool(multi_host, &host_names, allow_deploy));
+    // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one;
+    // `bridge::call_builtin_data_tool_impl` is layer two), independent of `allow_deploy`: an
+    // operator may want deploy disabled but data writes on, or vice versa.
+    tools.push(list_objects_tool(multi_host, host_names));
+    tools.push(get_object_tool(multi_host, host_names));
+    if gates.allow_data_writes {
+        tools.push(put_object_tool(multi_host, host_names));
+        tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy));
     }
 
     // M9: the read tools and whichever opt-in tools their flags open.
-    let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
-    tools.extend(crate::mcp::admin_tools::tools_for(gates, &doc_refs, multi_host, &host_names));
-
-    let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+    tools.extend(crate::mcp::admin_tools::tools_for(gates, has_feature, multi_host, host_names));
+    tools
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -1898,7 +1910,11 @@ pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -
 /// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
 /// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
 /// `/act/` target. Any other problem, including the other 3xx, is `None`.
-pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &str) -> Option<CallToolResult> {
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+    route: &str,
+) -> Option<CallToolResult> {
     let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
     let location = problem.location.as_deref()?;
     let mut structured = serde_json::Map::new();
@@ -1906,7 +1922,8 @@ pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &s
     structured.insert("location".into(), Value::from(location));
     structured.insert("contentType".into(), problem.content_type.as_deref().map_or(Value::Null, Value::from));
     let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
-    if let Some(path) = same_origin_object_path(location, base_url) {
+    if let Some(path) = same_origin_object_path(location, base_url, &crate::mcp::resources::build_uri(base_url, route))
+    {
         let path = restact::output::sanitize_line(&path);
         blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
     }
@@ -2008,9 +2025,9 @@ fn http_envelope_result(
     if let Some(location) = a.location {
         envelope.insert("location".into(), Value::from(location));
         lead.push_str(&format!("; Location: {}", restact::output::sanitize_line(location)));
-        if is_cross_origin(location, base_url) {
+        if is_cross_origin(location, uri) {
             lead.push_str(" (cross-origin; not followed)");
-        } else if let Some(path) = same_origin_object_path(location, base_url) {
+        } else if let Some(path) = same_origin_object_path(location, base_url, uri) {
             hint = Some(format!("read it with get_object, path \"{}\"", restact::output::sanitize_line(&path)));
         }
     }
@@ -2064,10 +2081,10 @@ fn http_envelope_result(
     result
 }
 
-/// Whether `location` names another origin than the host's, resolved against the host's URL. An
-/// unparseable one is not claimed to be anything.
-fn is_cross_origin(location: &str, base_url: &str) -> bool {
-    let Some(base) = reqwest::Url::parse(base_url).ok() else { return false };
+/// Whether `location` names another origin than the host's, resolved against the request's URL
+/// (RFC 9110 10.2.2). An unparseable one is not claimed to be anything.
+fn is_cross_origin(location: &str, request_url: &str) -> bool {
+    let Some(base) = reqwest::Url::parse(request_url).ok() else { return false };
     let Some(target) = base.join(location).ok() else { return false };
     target.scheme() != base.scheme()
         || target.host_str() != base.host_str()
@@ -2076,9 +2093,9 @@ fn is_cross_origin(location: &str, base_url: &str) -> bool {
 
 /// The object path a `Location` names, when it is on the host's own origin under `{base path}/act/`
 /// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
-fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
+fn same_origin_object_path(location: &str, base_url: &str, request_url: &str) -> Option<String> {
     let base = reqwest::Url::parse(base_url).ok()?;
-    let target = base.join(location).ok()?;
+    let target = reqwest::Url::parse(request_url).ok()?.join(location).ok()?;
     if target.scheme() != base.scheme()
         || target.host_str() != base.host_str()
         || target.port_or_known_default() != base.port_or_known_default()
@@ -2143,7 +2160,7 @@ pub async fn list_objects_impl(
     let whole = args.prefix.as_deref().unwrap_or("");
     let (head, tail) = split_prefix(whole);
     let sent = (server_prefix && !head.is_empty()).then_some(head);
-    let invocation = match host
+    let reply = host
         .list_objects_query(
             args.page_size,
             args.page_token.as_deref(),
@@ -2151,8 +2168,11 @@ pub async fn list_objects_impl(
             args.read_mask.as_deref(),
             sent,
         )
-        .await
-    {
+        .await;
+    if let Some(result) = not_json_error("GET", "/act", false, &reply) {
+        return Ok(result);
+    }
+    let invocation = match reply {
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
     };
@@ -2182,6 +2202,41 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
+/// Why a management endpoint's 2xx cannot be used: its body is not JSON. `empty_ok` marks a write whose
+/// answer the caller does not need. Verb and object bodies are whatever they are and never come here.
+pub(crate) fn not_json_reason(method: &str, path: &str, empty_ok: bool, invocation: &Invocation) -> Option<String> {
+    let Invocation::Ok { is_json: false, bytes, content_type, .. } = invocation else { return None };
+    if empty_ok && bytes.is_empty() {
+        return None;
+    }
+    let content_type = content_type.as_deref().map_or_else(
+        || "no content type".to_string(),
+        |c| format!("content type {}", restact::output::sanitize_line(c)),
+    );
+    let path = restact::output::sanitize_line(path);
+    let mut why = format!("{method} {path} answered 2xx with a body that is not JSON ({content_type})");
+    if method != "GET" {
+        why.push_str("; the change may have been applied, so check before sending it again");
+    }
+    Some(why)
+}
+
+/// [`not_json_reason`] as the tool error.
+pub(crate) fn not_json_error(
+    method: &str,
+    path: &str,
+    empty_ok: bool,
+    reply: &anyhow::Result<Invocation>,
+) -> Option<CallToolResult> {
+    not_json_reason(method, path, empty_ok, reply.as_ref().ok()?).map(unreadable_answer)
+}
+
+pub(crate) fn unreadable_answer(why: String) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({"title": "unreadable host answer", "detail": why}));
+    result.content = vec![ContentBlock::text(why)];
+    result
+}
+
 /// `get_object`'s host-call logic: one `GET /act/<path>` call, shaped the same way as
 /// `list_objects_impl` — see its doc comment for the error posture.
 pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
@@ -2207,8 +2262,8 @@ pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Resul
 }
 
 /// `put_object`'s host-call logic: one `PUT /act/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
-/// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
+/// body. The host's own answer is an empty 2xx, and an accessor verb serving the write answers as it likes, so any 2xx is a
+/// success that names the path.
 pub async fn put_object_impl(host: &HostCall<'_>, args: PutObjectArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.put_object(&args.path, &args.value).await {
         Ok(invocation) => invocation,
@@ -2637,7 +2692,8 @@ mod tests {
             ("http://h", "http://h/act/", None),
             ("http://h", "http://h/act/x", Some("x")),
         ] {
-            assert_eq!(same_origin_object_path(location, base).as_deref(), want, "{base} {location}");
+            let request = crate::mcp::resources::build_uri(base.trim_end_matches('/'), "demo:go");
+            assert_eq!(same_origin_object_path(location, base, &request).as_deref(), want, "{base} {location}");
         }
     }
 

@@ -650,12 +650,17 @@ impl PropertyDefRecord {
     }
 
     pub fn from_def(d: &PropertyDef) -> Self {
+        Self { default: d.default.clone(), ..Self::without_default(d) }
+    }
+
+    /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
+    pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {
             name: d.name.clone(),
             scope: d.scope.as_str().to_string(),
             final_: d.final_,
             ty: d.ty.clone(),
-            default: d.default.clone(),
+            default: None,
             inherit: d.inherit,
             acl: AclRecord { read: render_subjects(&d.acl.read), write: render_subjects(&d.acl.write) },
         }
@@ -3619,6 +3624,11 @@ pub struct FsStore {
 // read-merge-write that keeps a parent and a worker from clobbering each other's
 // index entries is untouched.
 
+/// Where a parse failed, without serde's own text: a type error there quotes the offending value.
+fn parse_position(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
+}
+
 /// Read the on-disk object-path index (`objects.json`) — an unconditional parse,
 /// never cached. Disk is authoritative (review OPS-1); every write's
 /// read-merge-write comes straight here, and a read reaches it only on a cache
@@ -3634,8 +3644,9 @@ fn read_object_index(path: &Path) -> io::Result<BTreeSet<String>> {
             object_index_error(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{} is corrupt ({e}); the object index cannot be read and the file was left untouched",
-                    path.display()
+                    "{} is corrupt ({}); the object index cannot be read and the file was left untouched",
+                    path.display(),
+                    parse_position(&e)
                 ),
             )
         }),
@@ -3853,13 +3864,11 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{kind} manifest at {} is corrupt ({:?} error at line {} column {}); \
+                    "{kind} manifest at {} is corrupt ({}); \
                      refusing to load — restore {kind} from a backup, or move the file aside \
                      to start with no {kind}",
                     path.display(),
-                    e.classify(),
-                    e.line(),
-                    e.column(),
+                    parse_position(&e),
                 ),
             )
         }),
@@ -6227,7 +6236,8 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
     read_manifest_or_refuse::<GrantRecord>(&dir.join("grants.json"), "grants").map_err(|e| e.to_string())?;
     match fs::read(dir.join("objects.json")) {
         Ok(b) => {
-            serde_json::from_slice::<BTreeSet<String>>(&b).map_err(|e| at("objects.json is corrupt", &e))?;
+            serde_json::from_slice::<BTreeSet<String>>(&b)
+                .map_err(|e| at("objects.json is corrupt", &parse_position(&e)))?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(at("objects.json", &e)),
@@ -8351,6 +8361,12 @@ mod tests {
             let r: PropertyDefRecord = serde_json::from_str(r#"{"name":"x","scope":"instance"}"#).unwrap();
             assert!(!r.inherit);
         }
+        fn a_stored_declaration_loads_leniently() {
+            // The request parser is strict; loading a stored record is not.
+            let r: PropertyDefRecord =
+                serde_json::from_str(r#"{"name":"x","acl":{"read":["owner"]},"later":1}"#).unwrap();
+            assert_eq!((r.scope.as_str(), r.acl.read.len(), r.acl.write.len()), ("instance", 1, 0));
+        }
         fn object_policy_record_parses_and_fails_closed() {
             // A full, valid policy resolves to its matchers.
             let rec: ObjectPolicyRecord =
@@ -8414,6 +8430,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             property_def_record_round_trips_through_def,
             inherit_defaults_false_in_older_manifests,
+            a_stored_declaration_loads_leniently,
             object_policy_record_parses_and_fails_closed,
             inherit_marker_parse_and_round_trip_compat,
         );

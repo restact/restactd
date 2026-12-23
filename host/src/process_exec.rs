@@ -501,6 +501,10 @@ pub struct WireResponse {
     /// ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
+    /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
+    /// worker host's typed error, never from a verb's code or text, so no verb can add the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_retry_after: Option<u64>,
     /// The failed frame, when a verb failed to run. Set by the worker's host code from its typed error,
     /// and checked again by the parent (ADR-0214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -822,23 +826,114 @@ pub struct ProcessExecutor {
     engine_fp_hex: String,
     /// The fingerprint-mismatch warning is logged once per executor.
     warned_fp_mismatch: std::sync::atomic::AtomicBool,
+    /// Variables this executor's workers are handed, so a test sets them for one executor and not for the test
+    /// process.
+    #[cfg(test)]
+    worker_env: Vec<(&'static str, usize)>,
     /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
     /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
     #[cfg(test)]
     spawned_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
+/// [`worker_stdout_limit`] at this process's settings. A worker reads the same three variables as its parent, all on
+/// its allowlist, so both get the same number.
+pub(crate) fn reply_limit() -> usize {
+    worker_stdout_limit(
+        crate::wasm_exec::max_verb_memory_bytes(),
+        crate::events::ring_max_bytes(),
+        crate::events::total_max_bytes(),
+    )
+}
+
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
-/// encoded), the events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
-/// bounded error code, detail and failed frame, and a fixed allowance for the rest of the envelope.
-fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -> usize {
+/// encoded), the guest's events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
+/// host's lifecycle events, the bounded error code, detail and failed frame, and a fixed allowance for the rest
+/// of the envelope.
+fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, lifecycle_bytes: usize) -> usize {
     (max_verb_memory_bytes / 3)
         .saturating_add(1)
         .saturating_mul(4)
         .saturating_add(event_total_bytes.saturating_mul(6))
+        // The parent's lifecycle budget as encoded bytes, plus a comma per event, each over 28 bytes long, so the
+        // largest output still leaves a worker room for it.
+        .saturating_add(lifecycle_bytes)
+        .saturating_add(lifecycle_bytes / 28)
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
         .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
         .saturating_add(1024 * 1024)
+}
+
+/// The reply as sent. Only one over `limit` bytes has its host lifecycle events reduced, by the excess;
+/// one that cannot fit even with every boundary bare stays over the limit.
+pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<Vec<u8>> {
+    let json = serde_json::to_vec(reply)?;
+    let over = json.len().saturating_sub(limit);
+    if over == 0 {
+        return Ok(json);
+    }
+    drop(json);
+    let held = reply.events.iter().filter(|e| !e.3).try_fold(0, |n, e| json_len(e).map(|len| n + len))?;
+    reply.events = bound_lifecycle_events(std::mem::take(&mut reply.events), held.saturating_sub(over));
+    serde_json::to_vec(reply)
+}
+
+/// The length of `v` as JSON, counted without building it.
+fn json_len(v: &impl serde::Serialize) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, v).map(|()| n.0)
+}
+
+/// Holds the host's lifecycle events to `budget` bytes of JSON, in capture order. Every deletion boundary stays, bare
+/// if need be, so the parent can still signal its gap (ADR-0159); other lifecycle events that do not fit are left out.
+pub(crate) fn bound_lifecycle_events(
+    mut events: Vec<crate::events::CapturedEvent>,
+    budget: usize,
+) -> Vec<crate::events::CapturedEvent> {
+    use crate::events::CapturedEvent;
+    let boundary = |e: &CapturedEvent| !e.3 && e.1 == "onDelete";
+    let len = |e: &CapturedEvent| json_len(e).unwrap_or(usize::MAX);
+    let bare_len = |e: &CapturedEvent| json_len(&(&e.0, &e.1, "", e.3, None::<&str>)).unwrap_or(usize::MAX);
+    // Every bare boundary's room is taken first, so an earlier event cannot use a later boundary's.
+    let reserved = events.iter().filter(|e| boundary(e)).map(bare_len).fold(0, usize::saturating_add);
+    let mut spare = budget.saturating_sub(reserved);
+    let (mut reduced, mut left_out) = (0usize, 0usize);
+    events.retain_mut(|e| {
+        if e.3 {
+            return true;
+        }
+        let is_boundary = boundary(e);
+        let cost = len(e).saturating_sub(if is_boundary { bare_len(e) } else { 0 });
+        if cost <= spare {
+            spare -= cost;
+            true
+        } else if is_boundary {
+            e.2 = String::new();
+            e.4 = None;
+            reduced += 1;
+            true
+        } else {
+            left_out += 1;
+            false
+        }
+    });
+    if reduced > 0 || left_out > 0 {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: a worker reply was over its limit: {reduced} deletions lost their read set, {left_out} other events were left out"
+        );
+    }
+    events
 }
 
 impl ProcessExecutor {
@@ -868,8 +963,7 @@ impl ProcessExecutor {
         inner.set_warm_on_deploy(false);
         let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
-        let stdout_limit =
-            worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
+        let stdout_limit = reply_limit();
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
         // here. Production never seeds here: `open_server` creates the seed at boot and workers only load it.
         #[cfg(test)]
@@ -889,6 +983,8 @@ impl ProcessExecutor {
             artifact,
             engine_fp_hex,
             warned_fp_mismatch: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            worker_env: Vec::new(),
             #[cfg(test)]
             spawned_pids: std::sync::Arc::default(),
         })
@@ -970,6 +1066,11 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_lifecycle_limit(&mut self, limit: usize) {
         self.lifecycle_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worker_env(&mut self, name: &'static str, value: usize) {
+        self.worker_env.push((name, value));
     }
 
     /// Override the worker kill deadline (test-only), so a timeout can be forced.
@@ -1064,6 +1165,10 @@ impl ProcessExecutor {
         #[cfg(test)]
         if self.inner.atomic_invocation() {
             cmd.env("RESTACT_CONSISTENCY", "atomic-invocation");
+        }
+        #[cfg(test)]
+        for (name, value) in &self.worker_env {
+            cmd.env(name, value.to_string());
         }
         cmd.env("RESTACT_WORKER", "1")
             // ADR-0109 D12: the worker cannot see the signing secret, so it is told the parent's computed
@@ -1309,19 +1414,8 @@ impl ProcessExecutor {
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
         // unwiped copy of the key behind in a freed buffer.
         let req_json = {
-            struct Count(usize);
-            impl std::io::Write for Count {
-                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                    self.0 += b.len();
-                    Ok(b.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut n = Count(0);
-            let sized = serde_json::to_writer(&mut n, &req).map(|_| {
-                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n.0));
+            let sized = json_len(&req).map(|n| {
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n));
                 (serde_json::to_writer(&mut *buf, &req), buf)
             });
             match sized {
@@ -1717,14 +1811,17 @@ impl ProcessExecutor {
                     Some(d) if !narrowed => d.clone(),
                     _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
                 };
-                let payload = if data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len()) {
+                // An empty body is one the worker left out to fit its reply.
+                let payload = if !data.is_empty()
+                    && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                {
                     data.clone()
                 } else {
                     serde_json::json!({ "event": "onDelete", "object": topic }).to_string()
                 };
                 let seq = bus.publish_worker_delete(topic, &payload, set);
                 own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
-                // The object is gone, so the gap's readers are those the delete's own read set admits.
+                // The object is gone, so the gap's readers are those the delete's own read set admits: with no set, none.
                 if narrowed && delete_gapped.insert(topic.as_str()) {
                     bus.signal_topic_gap_to(topic, decoded);
                 }
@@ -1894,12 +1991,33 @@ impl ProcessExecutor {
                 None => {
                     let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
                     let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
-                    InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                    match busy_from_wire(resp.busy_retry_after, &code) {
+                        Some(retry_after_secs) => InvokeError::Busy { detail, retry_after_secs },
+                        None => {
+                            InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                        }
+                    }
                 }
             };
             (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
+}
+
+/// The longest `Retry-After` a worker's reply may ask for: the host's own compile refusals name at most a minute.
+const BUSY_RETRY_MAX_SECS: u64 = 60;
+
+/// The retry time a worker sends with its host's own [`InvokeError::Busy`] (ADR-0164 D4).
+pub(crate) fn busy_to_wire(e: &InvokeError) -> Option<u64> {
+    match e {
+        InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
+        _ => None,
+    }
+}
+
+/// The retry time the parent serves for it, or none when the reply's code is not a busy host's.
+fn busy_from_wire(secs: Option<u64>, code: &str) -> Option<u64> {
+    secs.filter(|_| code == "unavailable").map(|s| s.clamp(1, BUSY_RETRY_MAX_SECS))
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
@@ -5526,6 +5644,7 @@ mod tests {
             superseded: false,
             unknown_outcome: false,
             store_fault: None,
+            busy_retry_after: None,
             failure,
         }
     }
@@ -5547,6 +5666,36 @@ mod tests {
         }
         let (_, code, detail) = crate::http_util::invoke_error_parts(e);
         assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+    }
+
+    /// A busy host's answer keeps its `Retry-After` across the worker reply, and a verb's own `unavailable` gains none.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_reply_carries_the_retry_time_of_a_busy_host_only() {
+        for (code, status, typed, want) in [
+            ("unavailable", 503, Some(7), Some("7")),
+            ("unavailable", 503, Some(0), Some("1")),
+            ("unavailable", 503, Some(u64::MAX), Some("60")),
+            ("unavailable", 503, None, None),
+            ("internal", 500, Some(7), None),
+        ] {
+            let mut reply = failed_reply(code, None);
+            reply.status = Some(status);
+            reply.busy_retry_after = typed;
+            let err = invoke_stub(&reply).expect_err("an error reply");
+            let resp = crate::http_util::invoke_error_to_problem("any:thing", err);
+            assert_eq!(resp.status().as_u16(), status, "{code} {typed:?}");
+            let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+            assert_eq!(got, want, "{code} {typed:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_busy_host_sends_a_retry_time_from_a_worker() {
+        let detail = || "the host is busy compiling; retry later".to_string();
+        assert_eq!(busy_to_wire(&InvokeError::Busy { detail: detail(), retry_after_secs: 7 }), Some(7));
+        assert_eq!(busy_to_wire(&InvokeError::Guest { code: "unavailable".into(), message: detail() }), None);
+        assert_eq!(busy_to_wire(&InvokeError::Unavailable(detail())), None);
     }
 
     #[cfg(unix)]
@@ -7296,6 +7445,427 @@ mod tests {
         );
     }
 
+    // ---- the lifecycle events of one reply are bounded by the worker ----
+
+    /// The bytes of encoded lifecycle events one reply may carry.
+    fn lifecycle_budget() -> usize {
+        crate::events::total_max_bytes()
+    }
+
+    fn lifecycle(topic: &str, name: &str, data: &str, set: Option<String>) -> crate::events::CapturedEvent {
+        crate::events::CapturedEvent(topic.into(), name.into(), data.into(), false, set)
+    }
+
+    fn bare_delete(topic: &str) -> crate::events::CapturedEvent {
+        lifecycle(topic, "onDelete", "", None)
+    }
+
+    fn encoded(e: &crate::events::CapturedEvent) -> usize {
+        serde_json::to_string(e).unwrap().len()
+    }
+
+    fn encoded_total(events: &[crate::events::CapturedEvent]) -> usize {
+        events.iter().map(encoded).sum()
+    }
+
+    fn a_set(len: usize) -> String {
+        crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub("s".repeat(len))])
+            .encode()
+            .to_string()
+    }
+
+    #[test]
+    fn the_stdout_limit_has_room_for_a_maximal_lifecycle_load() {
+        let (memory, ring, budget) = (1024 * 1024, 64 * 1024, lifecycle_budget());
+        let mut events = vec![crate::events::CapturedEvent("t".into(), "e".into(), "\u{1}".repeat(ring), true, None)];
+        let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
+        let fits = (budget - encoded(&bare_delete(""))) / encoded(&one);
+        events.extend(std::iter::repeat_n(one.clone(), fits));
+        let rest = budget - fits * encoded(&one) - encoded(&bare_delete(""));
+        events.push(bare_delete(&"p".repeat(rest)));
+        assert_eq!(encoded_total(&events[1..]), budget, "control: the lifecycle load is maximal");
+        let resp = WireResponse {
+            ok: true,
+            output_b64: Some(b64(&vec![0u8; memory])),
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: u64::MAX,
+            events,
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            busy_retry_after: None,
+            failure: None,
+        };
+        let wire = serde_json::to_vec(&resp).unwrap().len();
+        let limit = worker_stdout_limit(memory, ring, budget);
+        assert!(wire < limit, "a worker-bounded reply of {wire} bytes against the limit of {limit}");
+        // The budget counts encoded bytes already, so it is added once and not scaled for escaping.
+        let empty = worker_stdout_limit(0, 0, budget);
+        assert!(empty < budget + 4 * 1024 * 1024, "{empty}");
+    }
+
+    #[test]
+    fn the_reply_lifecycle_bounding_cases() {
+        fn events_within_the_budget_are_left_alone() {
+            let events = vec![
+                lifecycle("a/1", "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(100))),
+                lifecycle("a/2", "onCreate", r#"{"event":"onCreate"}"#, None),
+                lifecycle("a/3", "onChange", r#"{"event":"onChange"}"#, None),
+            ];
+            let total = encoded_total(&events);
+            assert_eq!(bound_lifecycle_events(events.clone(), total), events);
+        }
+        fn a_delete_past_the_budget_keeps_its_boundary_and_loses_data_and_read_set() {
+            let data = r#"{"event":"onDelete"}"#;
+            let events: Vec<_> =
+                (0..3).map(|i| lifecycle(&format!("a/{i}"), "onDelete", data, Some(a_set(1000)))).collect();
+            let bare: usize = (0..3).map(|i| encoded(&bare_delete(&format!("a/{i}")))).sum();
+            // Room for every boundary and one full one.
+            let budget = bare + encoded(&events[0]);
+            let out = bound_lifecycle_events(events.clone(), budget);
+            assert!(encoded_total(&out) <= budget, "{} bytes against {budget}", encoded_total(&out));
+            assert_eq!(out, vec![events[0].clone(), bare_delete("a/1"), bare_delete("a/2")]);
+        }
+        fn a_large_read_set_is_given_up_before_a_later_boundary() {
+            let events: Vec<_> =
+                (0..20).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(5000)))).collect();
+            let bare: Vec<_> = (0..20).map(|i| bare_delete(&format!("a/{i}"))).collect();
+            assert_eq!(bound_lifecycle_events(events, encoded_total(&bare) + 100), bare);
+        }
+        fn bare_boundaries_are_never_left_out() {
+            let events: Vec<_> =
+                (0..5).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(10)))).collect();
+            let out = bound_lifecycle_events(events, 0);
+            assert_eq!(out, (0..5).map(|i| bare_delete(&format!("a/{i}"))).collect::<Vec<_>>());
+        }
+        fn a_create_or_change_past_the_budget_is_left_out() {
+            let big = "d".repeat(500);
+            for name in ["onCreate", "onChange"] {
+                let small = lifecycle("a/small", "onChange", "{}", None);
+                let later = lifecycle("a/later", name, &big, None);
+                // The later boundary's room is held back from the event before it.
+                let events = vec![small.clone(), later.clone(), bare_delete("a/gone")];
+                let budget = encoded(&small) + encoded(&later) + encoded(&bare_delete("a/gone")) - 1;
+                let out = bound_lifecycle_events(events, budget);
+                assert_eq!(out, vec![small, bare_delete("a/gone")], "{name}");
+            }
+        }
+        fn guest_events_are_neither_reduced_nor_counted() {
+            let guest =
+                |name: &str| crate::events::CapturedEvent("g".into(), name.into(), "v".repeat(4000), true, None);
+            let host = lifecycle("a/1", "onChange", "{}", None);
+            let events = vec![guest("say"), guest("onDelete"), host.clone()];
+            assert_eq!(bound_lifecycle_events(events.clone(), encoded(&host)), events);
+            assert_eq!(bound_lifecycle_events(events, 0), vec![guest("say"), guest("onDelete")]);
+        }
+        crate::tests::test_support::run_cases!(
+            events_within_the_budget_are_left_alone,
+            a_delete_past_the_budget_keeps_its_boundary_and_loses_data_and_read_set,
+            a_large_read_set_is_given_up_before_a_later_boundary,
+            bare_boundaries_are_never_left_out,
+            a_create_or_change_past_the_budget_is_left_out,
+            guest_events_are_neither_reduced_nor_counted,
+        );
+    }
+
+    fn a_reply(output: usize, events: Vec<crate::events::CapturedEvent>) -> WireResponse {
+        WireResponse {
+            ok: true,
+            output_b64: Some(b64(&vec![0u8; output])),
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: u64::MAX,
+            events,
+            pending_marks: (0..50).map(|i| format!("marked/{i}")).collect(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            busy_retry_after: None,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn the_reply_fitting_cases() {
+        fn a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget() {
+            let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
+            let events = vec![one; lifecycle_budget() / 60_000 + 10];
+            assert!(encoded_total(&events) > lifecycle_budget(), "control: past the parent's budget");
+            let mut reply = a_reply(16, events.clone());
+            let whole = serde_json::to_vec(&reply).unwrap();
+            assert!(fit_reply(&mut reply, whole.len()).unwrap() == whole);
+            assert!(reply.events == events, "a reply at the limit keeps every read set");
+        }
+        fn a_reply_over_the_limit_is_reduced_just_enough_to_fit() {
+            let guest = crate::events::CapturedEvent("g".into(), "say".into(), "v".repeat(4000), true, None);
+            let mut events = vec![guest.clone(), lifecycle("a/new", "onCreate", "{}", None)];
+            events.extend(
+                (0..40).map(|i| lifecycle(&format!("a/{i}"), "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(5000)))),
+            );
+            let full = events.last().map(encoded).unwrap();
+            let mut reply = a_reply(3000, events.clone());
+            let limit = serde_json::to_vec(&reply).unwrap().len() / 2;
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent == serde_json::to_vec(&reply).unwrap(), "what is sent is the reduced reply");
+            let len = sent.len();
+            assert!(len <= limit, "{len} bytes against {limit}");
+            assert!(len + full + 100 > limit, "no more is given up than it takes: {len} bytes against {limit}");
+            assert_eq!(reply.events[0], guest);
+            let boundaries = |e: &[crate::events::CapturedEvent]| -> Vec<String> {
+                e.iter().filter(|e| e.1 == "onDelete").map(|e| e.0.clone()).collect()
+            };
+            assert_eq!(boundaries(&reply.events), boundaries(&events), "every boundary is kept");
+        }
+        fn a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over() {
+            let events: Vec<_> = (0..20)
+                .map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(500))))
+                .chain([lifecycle("a/new", "onCreate", "{}", None)])
+                .collect();
+            let bare: Vec<_> = (0..20).map(|i| bare_delete(&format!("a/{i}"))).collect();
+            let floor = serde_json::to_vec(&a_reply(16, bare.clone())).unwrap().len();
+            for limit in [floor - 1, 0] {
+                let mut reply = a_reply(16, events.clone());
+                let sent = fit_reply(&mut reply, limit).unwrap();
+                assert_eq!(reply.events, bare);
+                // Over the limit, so the parent refuses it.
+                assert!(sent.len() > limit, "{} bytes against {limit}", sent.len());
+            }
+        }
+        fn the_rest_of_the_reply_counts_toward_the_limit() {
+            let events: Vec<_> =
+                (0..10).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(1000)))).collect();
+            let mut reply = a_reply(16, events.clone());
+            reply.pending_marks = (0..200).map(|i| format!("marked/{i:0>100}")).collect();
+            let marks = serde_json::to_vec(&reply.pending_marks).unwrap().len();
+            let excess = 3 * encoded(&events[0]);
+            assert!(marks > 4 * excess, "control: a size without the marks would be under the limit");
+            let limit = serde_json::to_vec(&reply).unwrap().len() - excess;
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent.len() <= limit, "{} bytes against {limit}", sent.len());
+            assert_eq!(reply.pending_marks.len(), 200);
+        }
+        crate::tests::test_support::run_cases!(
+            a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget,
+            a_reply_over_the_limit_is_reduced_just_enough_to_fit,
+            a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over,
+            the_rest_of_the_reply_counts_toward_the_limit,
+        );
+    }
+
+    /// A boundary the worker reduced reaches subscribers with the usual body, to no reader, with one gap.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_rebuilds_the_body_of_a_reduced_ondelete() {
+        let reply = events_reply(serde_json::json!([["wk/red", "onDelete", "", false, null]]));
+        let (pe, _dir) = stub_worker(&reply);
+        let (_, mut rx) = pe.inner.event_bus().subscribe("wk/red", 0);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "{evs:?}");
+        let ev = evs.iter().find(|e| e.name == "onDelete").expect("the boundary is published");
+        let body: serde_json::Value = serde_json::from_str(&ev.data)
+            .unwrap_or_else(|e| panic!("the onDelete body is not JSON ({e}): {:?}", ev.data));
+        assert_eq!(body, serde_json::json!({ "event": "onDelete", "object": "wk/red" }));
+        let set = ev.pre_delete_read.as_deref().expect("a read set");
+        assert!(!set.admits(&Principal::anonymous()), "a reduced boundary admits no one");
+    }
+
+    /// A real worker deletes objects whose read policies make a large reply: every boundary arrives, and the
+    /// deleted object's readers hear of it unless the reply itself could not carry their read set.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_deletes_many_objects_with_large_read_policies_answers_like_in_process() {
+        use crate::executors::Executor;
+        type Published = (String, String, String, Option<bool>);
+        /// Records every publish with whether its read set admits the one reader. Live receivers cannot: the
+        /// window charges a read set many times over and would evict most of this run before the test reads it.
+        struct Recorder {
+            reader: Principal,
+            log: Arc<std::sync::Mutex<Vec<Published>>>,
+        }
+        impl crate::events::EventTransport for Recorder {
+            fn publish(&self, t: &str, n: &str, d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                let mut log = self.log.lock().unwrap();
+                log.push((t.into(), n.into(), d.into(), p.map(|s| s.admits(&self.reader))));
+                log.len() as u64
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                (Vec::new(), false)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 0))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        const N: usize = 300;
+        // The lifecycle budget of the second isolated host: the deletes pass it, and the reply still fits its limit.
+        const SMALL: usize = 16 * 1024 * 1024;
+        // The third host's limit is low enough that the reply cannot carry every read set.
+        const LOW_MEMORY_MB: usize = 4;
+        const LOW_RING: usize = 256 * 1024;
+        const LOW_TOTAL: usize = 4 * 1024 * 1024;
+        let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+        let Ok(probe) = std::fs::read(probe) else {
+            crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_remove_probe.wasm",
+            );
+            return;
+        };
+        let bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+        // One reader whose name makes each boundary about 62 KiB, under the per-event data cap.
+        let reader = "r".repeat(62_000);
+        let may_read = Principal { subject: Some(reader.clone()), ..Default::default() };
+        let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+        const {
+            assert!(N * 62_000 > SMALL, "control: the deletes pass the small budget");
+            assert!(N * 63_000 < crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES, "control: and not the default");
+        };
+        let stranger = Principal { subject: Some("mallory".into()), ..Default::default() };
+        let policy = format!(r#"{{"read":["owner","sub:{reader}"],"write":["owner"],"delete":["owner"]}}"#);
+        // Each delete's event is its read set, over 62,000 bytes, and a little more: the whole run is at least
+        // `N * 62_000` bytes of reply.
+        let low_limit = worker_stdout_limit(LOW_MEMORY_MB * 1024 * 1024, LOW_RING, LOW_TOTAL);
+        assert!(N * 62_000 > low_limit + low_limit / 4, "control: the reply passes {low_limit} by a quarter");
+
+        let dirs: [_; 4] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let open = |d: &tempfile::TempDir| Arc::new(FsStore::open(crate::store::fs_store_root(d.path())).unwrap());
+        let mut inproc = WasmtimeExecutor::new(open(&dirs[0])).unwrap();
+        inproc.set_events_enabled(true);
+        let isolated = |dir: &tempfile::TempDir| {
+            let mut inner = WasmtimeExecutor::new(open(dir)).unwrap();
+            inner.set_events_enabled(true);
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            open(dir).page_token_key(&[7u8; 32]).unwrap();
+            pe.with_test_compile_child();
+            pe.set_exe(bin.clone());
+            pe.set_worker_timeout_ms(120_000);
+            pe
+        };
+        let pe = isolated(&dirs[1]);
+        let mut past_budget = isolated(&dirs[2]);
+        past_budget.set_lifecycle_limit(SMALL);
+        past_budget.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", SMALL);
+        past_budget.set_stdout_limit(worker_stdout_limit(
+            crate::wasm_exec::max_verb_memory_bytes(),
+            crate::events::ring_max_bytes(),
+            SMALL,
+        ));
+        // The parent keeps its default budget here, so only the worker's reduction narrows anything.
+        let mut past_limit = isolated(&dirs[3]);
+        past_limit.set_worker_env("RESTACT_MAX_VERB_MEMORY_MB", LOW_MEMORY_MB);
+        past_limit.set_worker_env("RESTACT_EVENT_RING_MAX_BYTES", LOW_RING);
+        past_limit.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", LOW_TOTAL);
+        past_limit.set_stdout_limit(low_limit);
+
+        let mut answers = Vec::new();
+        for (backend, exec, bus, dir) in [
+            ("in-process", &inproc as &dyn Executor, inproc.event_bus(), &dirs[0]),
+            ("process-isolation", &pe as &dyn Executor, pe.inner.event_bus(), &dirs[1]),
+            ("past the budget", &past_budget as &dyn Executor, past_budget.inner.event_bus(), &dirs[2]),
+            ("past the reply limit", &past_limit as &dyn Executor, past_limit.inner.event_bus(), &dirs[3]),
+        ] {
+            let store = open(dir);
+            let log: Arc<std::sync::Mutex<Vec<Published>>> = Arc::default();
+            bus.set_transport(Arc::new(Recorder { reader: may_read.clone(), log: log.clone() }));
+            let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+            o.policy = crate::policy::Policy::default_for("alice");
+            o.deployed_by = Some("alice".to_string());
+            o.limits.fuel = 10_000_000_000;
+            o.limits.wall_clock_ms = 60_000;
+            exec.deploy("big/{id}:wrun", &probe, o).unwrap_or_else(|e| panic!("{backend}: deploy: {e:?}"));
+
+            // A run that succeeds, and one that fails after its deletes committed.
+            for (batch, tail) in [("ok", ""), ("err", "fail\n")] {
+                let paths: Vec<String> = (0..N).map(|i| format!("big/{batch}{i:04}")).collect();
+                for p in paths.iter().chain([&format!("big/home{batch}")]) {
+                    let mut attrs = crate::store::Attrs::new();
+                    attrs.insert("$owner".into(), "alice".into());
+                    attrs.insert("$policy".into(), policy.clone().into());
+                    store.put_attrs(p, &attrs).expect("seed");
+                }
+                let mut rxs: Vec<_> = paths.iter().map(|p| bus.subscribe(p, 0).1).collect();
+                let ops: String = paths.iter().map(|p| format!("delat {p}\n")).collect::<String>() + tail;
+                let out =
+                    exec.invoke(&format!("big/home{batch}:wrun"), Some(VerbKind::Action), &alice, ops.into_bytes());
+                let answer = match out {
+                    Ok(o) => String::from_utf8_lossy(&o).into_owned(),
+                    Err(e) => {
+                        let (status, code, detail) = crate::http_util::invoke_error_parts(e);
+                        format!("{status} {code} {detail}")
+                    }
+                };
+                let left = paths.iter().filter(|p| !store.get_attrs(p).expect("read").is_empty()).count();
+                assert_eq!(left, 0, "{backend}/{batch}: control: every object was deleted; answer: {answer}");
+
+                let published = std::mem::take(&mut *log.lock().unwrap());
+                let deletes: std::collections::HashMap<&str, (&str, Option<bool>)> = published
+                    .iter()
+                    .filter(|p| p.1 == "onDelete")
+                    .map(|p| (p.0.as_str(), (p.2.as_str(), p.3)))
+                    .collect();
+                let missing = paths.iter().filter(|p| !deletes.contains_key(p.as_str())).count();
+                assert_eq!(missing, 0, "{backend}/{batch}: onDelete events lost; answer: {answer}");
+                // `told` counts the gaps the deleted object's reader may see.
+                let (mut admitted, mut told) = (0, 0);
+                for (p, rx) in paths.iter().zip(&mut rxs) {
+                    let (data, admits) = deletes[p.as_str()];
+                    let body: serde_json::Value = serde_json::from_str(data).expect("a JSON body");
+                    assert_eq!((&body["event"], &body["object"]), (&"onDelete".into(), &p.as_str().into()));
+                    let admits = admits.expect("a read set");
+                    admitted += usize::from(admits);
+                    let gaps: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| e.floor_gap).collect();
+                    assert_eq!(gaps.len(), usize::from(!admits), "{backend}/{batch}: {p}: one gap iff narrowed");
+                    for gap in &gaps {
+                        let gate = |who| crate::registrations::event_read_gate(exec, gap, who);
+                        told += usize::from(gate(&may_read).is_ok());
+                        assert!(gate(&stranger).is_err(), "{backend}/{batch}: {p}: a stranger is told");
+                    }
+                }
+                let counts = format!("{backend}/{batch}: {admitted} admitted and {told} told of {N}");
+                match backend {
+                    "past the budget" => {
+                        assert!(admitted > N / 2 && admitted < N, "{counts}");
+                        assert_eq!(told, N - admitted, "{counts}: every former reader hears of the gap");
+                    }
+                    "past the reply limit" => {
+                        assert!(admitted < N && admitted * 63_000 > low_limit * 3 / 4, "{counts}");
+                        assert_eq!(told, 0, "{counts}: a read set the reply could not carry tells no one");
+                    }
+                    _ => assert_eq!(admitted, N, "{counts}"),
+                }
+                answers.push((batch, answer));
+            }
+        }
+        let (inproc_answers, iso_answers) = answers.split_at(2);
+        for iso in iso_answers.chunks(2) {
+            assert_eq!(iso, inproc_answers, "the call answers as in process");
+        }
+    }
+
     #[test]
     fn a_refused_worker_reply_is_charged_the_fuel_limit_like_a_kill() {
         let over = Err(over_limit_err(10));
@@ -7506,6 +8076,7 @@ mod tests {
                 superseded: false,
                 unknown_outcome: false,
                 store_fault: None,
+                busy_retry_after: None,
                 failure: Some(WireFailure {
                     kind: "script-error".into(),
                     message: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
@@ -7519,7 +8090,7 @@ mod tests {
                 }),
             };
             let wire = serde_json::to_vec(&resp).unwrap().len();
-            assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+            assert!(wire < worker_stdout_limit(0, 0, 0), "{wire} bytes of reply against the limit");
         }
         /// The fixed allowance must not be what lets a maximal failed frame fit: it pays for punctuation only.
         fn the_stdout_limit_has_room_for_a_maximal_failed_frame() {
@@ -7541,10 +8112,10 @@ mod tests {
             });
             let wire = serde_json::to_vec(&reply).unwrap().len();
             let (allowance, punctuation) = (1024 * 1024, 16 * 1024);
-            assert!(wire + allowance <= worker_stdout_limit(0, 0) + punctuation, "{wire} bytes of reply");
+            assert!(wire + allowance <= worker_stdout_limit(0, 0, 0) + punctuation, "{wire} bytes of reply");
         }
         fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
-            let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
+            let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024, 0);
             assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
             assert!(l < 1024 * 1024 * 1024, "{l}");
         }

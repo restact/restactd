@@ -47,6 +47,10 @@ t "true false false false" host/src/telemetry.rs
 t "true false false false" host/src/telemetry/anything.rs
 t "true false false false" host/tests/adr0100_c8_sampler.rs
 t "true false false false" spec/decisions/0100-observability-tracing-otlp.md
+# the otel job runs the openbao tests too
+t "true false false false" host/src/secrets_openbao.rs
+t "true false false false" host/tests/support/openbao_stub.rs
+t "true false false false" host/tests/protocol_misc/public_text_425.rs
 # postgres: HEAD content `feature = "postgres"` (host/src/events.rs, host/src/quota.rs) and the named paths.
 t "false true false false" host/src/events.rs
 t "false true false false" host/src/quota.rs

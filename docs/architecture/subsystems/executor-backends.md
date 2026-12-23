@@ -73,7 +73,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   reply's lifecycle budget: one narrowed to admit no one (withheld by the verdict, over the budget, or with a missing, oversized or
   undecodable read set) signals one gap; the object is gone, so the gap carries the
   decoded read set and reaches only those it admits. A missing, oversized or undecodable set carries none, so that gap
-  reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
+  reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. The parent's reply limit has room for that lifecycle budget beside the run's other
+  output. A worker reduces its lifecycle events only when its whole reply would pass the limit. It then keeps every
+  `onDelete` boundary, and fits read sets, bodies and the other events in capture order.
+  A boundary sent without its body gets it back from the parent; one sent without its read set is the missing-set case
+  above. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
   admits no one; every other event of that reply is dropped. The run's own `pending` commit withholds it like
   any other event, and a path's own tombstone governs its descendants, not its own topic. A later event of the run on that topic is measured against the
   `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
@@ -86,6 +90,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   A stream opened when the log head cannot be read is refused `503`.
 
   **A worker that cannot read the store answers instead of exiting.** When its restore cannot list the deployments, or the root route's code cannot be read (a fenced record, or, in a worker, the check at invoke that replaces fencing at restore; see `restact-execution-engine`), `run_worker` replies with a typed error carrying `WireResponse.store_fault` (`ReadError` or `Missing`). The field is internal wire only: only the worker host sets it, never a guest or error text, and a fenced hook or composed child cannot set it. The parent maps it to the same `Busy` or `Unavailable` the in-process executor returns, with its own fixed detail, so both backends answer the same 503 and the raw store error stays on the worker's stderr. A typed reply also releases the webhook replay guard, so the sender's retry is accepted.
+
+  **A busy host's retry time crosses as a typed value**, `WireResponse.busy_retry_after`: the worker sets it only from its own `InvokeError::Busy`, and the parent rebuilds that error, so the `503` carries `Retry-After` on both backends. A verb that returns `unavailable` itself cannot set it.
 
   **A failed verb crosses as a typed value** (ADR-0214), `WireResponse.failure`: bounded fields that the parent cuts and checks again (`Failure::from_wire`), dropped when its kind does not match the reply's code, after a timeout and on a refused reply. For a trap or a script error the parent writes `detail` from its own table (`worker_detail`), whatever the worker wrote, and a failed exchange answers a fixed sentence while the cause goes to the log. The parent decides from its own registry who may see the text, but it cannot tell a worker that named another verb with that verb's true hash, claimed it was not on lent authority, or gave a false owner for it; a worker that has escaped the guest already writes the call's output.
 
@@ -238,7 +244,8 @@ beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an 
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
+native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
 
 ## The webhook replay guard (ADR-0161 D21)
 
