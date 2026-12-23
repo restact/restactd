@@ -2409,7 +2409,10 @@ fn persist_object_data_tracked(
                                 s.require_resolved()?;
                             }
                             let object_vetoed = fresh.contains_key("$owner")
-                                && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+                                && stored.as_ref().is_some_and(|s| {
+                                    !s.allows_write(principal)
+                                        || ctx.mount_own_grant_gate(&d.object_path, &fresh, s, principal).is_err()
+                                });
                             let acl_vetoed = match &prop {
                                 Some((p, _, _)) if p.scope != PropScope::Shared => {
                                     let acl_owner = data::acl_owner_of(&fresh, created.then(|| principal.label()));
@@ -2870,6 +2873,7 @@ fn persist_atomic(
                             data::WriteFlags::default(),
                         )
                     })
+                    .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     // ADR-0094 amendment item 6 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
@@ -4342,15 +4346,18 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
                     .map_err(|e| {
@@ -4499,25 +4506,28 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
-                    .map_err(|e| {
-                        if matches!(e, InvokeError::Forbidden(_))
-                            && !buf.stored.is_empty()
-                            && !effective.allows_read(&self.principal)
-                        {
-                            InvokeError::NotFound
-                        } else {
-                            e
-                        }
-                    })
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
+                        .map_err(|e| {
+                            if matches!(e, InvokeError::Forbidden(_))
+                                && !buf.stored.is_empty()
+                                && !effective.allows_read(&self.principal)
+                            {
+                                InvokeError::NotFound
+                            } else {
+                                e
+                            }
+                        })
                 });
             if let Err(e) = checked {
                 return Err(object_write_error_to_ie(e));

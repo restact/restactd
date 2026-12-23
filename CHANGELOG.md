@@ -135,6 +135,12 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
 - With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
 - When the bound object a call is about to create takes the last slot under the object cap, `set-at` and `set-at-if` on an object the caller may not read answer `quota`, as they do on an empty path. `set-at` at the default consistency level used to answer `not-found` there, which showed that the object exists.
+- On a secrets mount, a caller whom a reference's own `$policy` admits in `write` can `seal` it and set its members
+  without being able to read it, including under a policy anchor that does not admit the caller. Before, such a call was
+  refused as if it created the reference. A grant on a reference therefore reaches past the anchor. Setting `$policy`
+  under an anchor stays the anchor owner's act. A verb's held writes (bound `set` and `remove`; `set-at` and `remove-at`
+  under atomic invocation) follow the same rule, so an inherited `write` no longer changes a reference its caller
+  cannot read.
 
 ### Compatibility
 
