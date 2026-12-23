@@ -811,6 +811,15 @@ On a host that does not offer the token these are unknown parameters (`400`). Th
 the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
 and omitting it declares none, with a warning.
 
+#### A refused deploy parameter
+
+A refusal that one query parameter caused names it in `errors[0].source.parameter`, whatever the status:
+`fuel=abc` and an unknown parameter are a `400`, a `requires` token the host lacks is a `501`. Where two parameters
+conflict, it names the one the `detail` names first. The name is the parameter as decoded from the query, never its
+value; an unknown name is escaped and cut to 64 characters. A refusal with another cause has no `errors`: a missing
+credential, a policy, a quota, a precondition header, the body, or a value kept from the stored verb.
+`PUT …/code` names an unknown parameter the same way.
+
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP

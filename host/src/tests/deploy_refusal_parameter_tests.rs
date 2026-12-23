@@ -219,7 +219,7 @@ fn cases() -> Vec<Case<'static>> {
         Case { ..case("U+0000 in the verb", "/act/modules?verb=%R%%00:v", 400, "invalid-input", r#"upload parameter 'verb' may not contain U+0000"#, Want::Param("verb")) },
         Case { ..case("non-canonical object path", "/act/modules?verb=%R%//a:v", 400, "invalid-input", r#"the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'"#, Want::Param("verb")) },
         Case { ..case("object path over the cap", leak(format!("/act/modules?verb={}:v", "p".repeat(1100))), 400, "invalid-input", r#"object path is longer than 1024 bytes"#, Want::Param("verb")) },
-        Case { ..case("route over the cap", leak(format!("/act/modules?verb=%R%:{}", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got 1127)"#, Want::Param("verb")) },
+        Case { ..case("route over the cap", leak(format!("/act/modules?verb=%R%:{}", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::Param("verb")) },
         Case { ..case("empty verb name", "/act/modules?verb=%R%:", 400, "invalid-input", r#"verb name '' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)"#, Want::Param("verb")) },
         Case { ..case("verb name is not an identifier", "/act/modules?verb=%R%:Bad-name", 400, "invalid-input", r#"verb name 'Bad-name' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)"#, Want::Param("verb")) },
         Case { ..case("accessor of the wrong kind", "/act/modules?verb=%R%:get&kind=action", 400, "invalid-input", r#"accessor 'get' must be a function (got action)"#, Want::Param("verb")) },
@@ -305,8 +305,8 @@ fn cases() -> Vec<Case<'static>> {
         Case { who: Some("bob"), setup: Setup::Granted, ..case("non-owner sets invoker", "/act/modules?verb=%R%:v&invoker=1", 403, "forbidden", r#"invoker exposes the frame originator; only the owner may grant it"#, Want::NoErrors) },
         Case { ..case("secret reference outside the mount", "/act/modules?verb=%R%:v&exec=public&http=true&verify=github&verify_secret=elsewhere/k", 403, "secret-not-mount", r#""elsewhere/k" is not a canonical path under the configured secrets mount; rule secret-not-mount"#, Want::Param("verify_secret")) },
         Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, non-canonical path", "/act/%R%//a:v/policy", 400, "invalid-input", r#"the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'"#, Want::NoErrors) },
-        Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, route over the cap", leak(format!("/act/%R%:{}/policy", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got 1128)"#, Want::NoErrors) },
-        Case { method: "PUT", ..case("PUT code, route over the cap", leak(format!("/act/%R%:{}/code", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got 1128)"#, Want::NoErrors) },
+        Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, route over the cap", leak(format!("/act/%R%:{}/policy", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
+        Case { method: "PUT", ..case("PUT code, route over the cap", leak(format!("/act/%R%:{}/code", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
         Case { body: Upload::Imports("llm"), ..case("function importing llm", "/act/modules?verb=%R%:v&kind=function", 400, "forbidden-side-effect", r#"a function may not import the effectful rest-act:plugin/llm typed-connector interface; deploy it as an action, or drop the llm import"#, Want::Unruled) },
         Case { setup: Setup::OwnerGated, ..case("kept gate, redeployed as a function", "/act/modules?verb=%R%:v&kind=function&exec=public&http=true", 400, "invalid-input", r#"verify applies to an action; a webhook receiver changes state ('%R%:v' is a function)"#, Want::Unruled) },
     ]
@@ -407,7 +407,12 @@ async fn faults(full: &Arc<AppState>, bare: &Arc<AppState>, case: &Case<'_>) -> 
     if a.json["restact_code"] != case.code {
         out.push(format!("code {} (want {})", a.json["restact_code"], case.code));
     }
-    let detail = a.json["detail"].as_str().unwrap_or("").replace(&route, R);
+    // The three routes over the cap are the generated object path, a colon and 1,101 bytes.
+    let detail = a.json["detail"]
+        .as_str()
+        .unwrap_or("")
+        .replace(&route, R)
+        .replace(&format!("(got {})", route.len() + 1102), "(got %LEN%)");
     if detail != case.detail {
         out.push(format!("detail {detail:?}"));
     }
