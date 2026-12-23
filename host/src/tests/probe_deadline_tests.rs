@@ -39,7 +39,7 @@ const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_
 const JS_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 const CHILDREN: usize = 10;
-/// How long a read of `c0`'s FIFO is held before it is answered: past every deadline below.
+/// How long a read of `c0`'s FIFO is held under a 300 ms verb wall: past that wall.
 const WRITE_C0_AT: Duration = Duration::from_millis(600);
 
 // ---- fixtures -------------------------------------------------------------------------------
@@ -684,13 +684,15 @@ fn a_composed_child_creating_set_subject_at_stops_at_its_wall() {
 }
 
 /// Run `attempt` from scratch under a longer request deadline each time its call spent the whole deadline
-/// before it reached the held read, as a busy machine makes it. The last attempt is returned, held or not.
-fn until_held<T>(attempt: impl Fn(Duration) -> T, held: impl Fn(&T) -> bool) -> T {
+/// before it reached the held read, as a busy machine makes it. The last attempt is returned, held or not;
+/// `refused` checks each attempt that is not, since an expired deadline must admit nothing either.
+fn until_held<T>(attempt: impl Fn(Duration) -> T, held: impl Fn(&T) -> bool, refused: impl Fn(&T)) -> T {
     let mut out = attempt(Duration::from_millis(300));
     for ms in [1_000, 2_000] {
         if held(&out) {
             break;
         }
+        refused(&out);
         out = attempt(Duration::from_millis(ms));
     }
     out
@@ -710,6 +712,11 @@ fn run_past_request_deadline(what: &'static str, parent: &'static str, input: &'
     until_held(
         |deadline| run_under_request_deadline(what, parent, input, deadline),
         |out| out.as_ref().is_none_or(|(_, _, wrote, _)| wrote.is_some()),
+        |out| {
+            let Some((r, _, _, p_exists)) = out else { return };
+            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: a call past its deadline must time out");
+            assert!(!p_exists, "{what}: a creation past its deadline was admitted");
+        },
     )
 }
 
@@ -948,7 +955,14 @@ async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
 /// The data plane passes the request's deadline (the timeout layer's `RequestDeadline`) to its one
 /// probe per request: a `PUT` that creates `p` over a held walk answers `504 timeout` at the deadline.
 fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it() {
-    let (r, took, wrote, stored) = until_held(put_under_request_deadline, |(_, _, wrote, _)| *wrote);
+    let (r, took, wrote, stored) = until_held(
+        put_under_request_deadline,
+        |(_, _, wrote, _)| *wrote,
+        |(r, _, _, stored)| {
+            assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+            assert!(!stored, "a create past its deadline was committed");
+        },
+    );
     assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
     assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
@@ -973,11 +987,11 @@ fn put_under_request_deadline(deadline: Duration) -> (Http, Duration, bool, bool
             write_later(&d2, &paths[0], saved, held_past(deadline), wrote.clone());
             let t = Instant::now();
             let r = tokio::time::timeout(
-                MARGIN,
+                deadline + MARGIN,
                 http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(deadline)),
             )
             .await
-            .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?}"));
+            .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?} of its deadline"));
             (r, t.elapsed(), wrote.get().is_some())
         })
     });
