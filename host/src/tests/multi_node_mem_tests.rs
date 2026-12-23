@@ -168,7 +168,7 @@ impl HeldReconcile {
     }
 }
 
-/// Control (green before and after): with no reconcile running both nodes' policy writes succeed.
+/// Control: with no reconcile running both nodes' writes succeed, at an exact route and at an instance path.
 fn mn_policy_put_control_without_a_running_reconcile() {
     let (a, b) = pair();
     deploy(&a, "mnc:go");
@@ -178,12 +178,18 @@ fn mn_policy_put_control_without_a_running_reconcile() {
     assert_eq!(send(&b.st, "PUT", &policy_uri("mnc:go"), "application/json", PUBLIC.into()).0, StatusCode::NO_CONTENT);
     assert_eq!(
         send(&b.st, "PUT", &policy_uri("mnc/x:go"), "application/json", PUBLIC.into()).0,
-        StatusCode::NO_CONTENT
+        StatusCode::NOT_FOUND,
+        "nothing is defined at the instance path yet"
     );
+    assert_eq!(put_code(&b, "mnc/x:go").0, StatusCode::CREATED);
     assert_eq!(
         send(&a.st, "PUT", &policy_uri("mnc/x:go"), "application/json", PUBLIC.into()).0,
         StatusCode::NO_CONTENT
     );
+}
+
+fn put_code(n: &Node, route: &str) -> Reply {
+    send(&n.st, "PUT", &format!("/act/{route}/code"), "application/wasm", verb_component(""))
 }
 
 fn mn_policy_put_does_not_wait_for_resync() {
@@ -206,21 +212,22 @@ fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
     b.exec.reload_route("mni/{id}:go");
     assert!(b.exec.verb_info("mni/x:go").is_some(), "control: B resolves the instance path to the pattern");
     let mut hold = HeldReconcile::on(&b);
-    let rx_b = send_bg(&b.st, "PUT", policy_uri("mni/x:go"), "application/json", PUBLIC.into());
+    let code_uri = || "/act/mni/x:go/code".to_string();
+    let rx_b = send_bg(&b.st, "PUT", code_uri(), "application/wasm", verb_component(""));
     // B's write has to be waiting on the mutex (its pattern re-read); otherwise this cell proves nothing.
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         rx_b.try_recv().is_err(),
         "B's instance write answered although the reconcile mutex is held (intercept did not fire)"
     );
-    let rx_a = send_bg(&a.st, "PUT", policy_uri("mni/x:go"), "application/json", PUBLIC.into());
+    let rx_a = send_bg(&a.st, "PUT", code_uri(), "application/wasm", verb_component(""));
     let (s, body) = rx_a
         .recv_timeout(Duration::from_secs(5))
         .expect("A's write on the same instance route blocked on the cluster lock held by B's write waiting on a reconcile (restact#1177)");
-    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(s, StatusCode::CREATED, "{body}");
     hold.release();
     let (sb, bb) = rx_b.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the reconcile ends");
-    assert!(sb.is_success(), "{sb}: {bb}");
+    assert_eq!(sb, StatusCode::NO_CONTENT, "B edits the definition A created: {bb}");
 }
 
 #[test]

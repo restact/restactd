@@ -403,6 +403,10 @@ override_gate() {
   code "[$L] bob saves again -> 204"                 204 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
   code "[$L] the definition's owner edits hers -> 204" 204 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/{id}:v/code"
   code "[$L] alice may not write bob's -> 403"       403 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] bob sets the policy of his own -> 204"  204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/1:v/policy"
+  body "[$L] a policy write at an inherited path says to define it first" 'define it there first' -H "$AH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/2:v/policy"
+  code "[$L] ... and is 404"                         404 -H "$AH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/2:v/policy"
+  code "[$L] ... and stored nothing: bob still reads it" 200 -H "$BH" "$B/act/ov/2:v/code"
   stop_host
 }
 

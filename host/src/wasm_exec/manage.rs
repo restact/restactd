@@ -505,7 +505,8 @@ impl WasmtimeExecutor {
 
     /// [`Self::set_policy`] with the component its plan compiled under the scheduler. With a plan the stored
     /// code is neither read nor compiled here: the carried component is checked against the record's digest,
-    /// and a mismatch is the write's race.
+    /// and a mismatch is the write's race. `None` when no definition is at exactly `route`: an inherited one is
+    /// never copied there (ADR-0215 D9).
     pub fn set_policy_hinted(
         &self,
         route: &str,
@@ -515,7 +516,7 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         // ADR-0111 D1: ownership is fixed; a policy replacement never changes
         // the verb's owner.
         if policy.owner != dv.policy.owner {
@@ -650,7 +651,7 @@ impl WasmtimeExecutor {
     /// open by digest. `None` for a verb that is absent or source-backed (its policy write compiles nothing).
     pub(crate) fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         if dv.source_sha256.is_some() {
             return None;
         }

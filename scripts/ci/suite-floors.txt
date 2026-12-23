@@ -8,7 +8,7 @@ body-deadline-test.sh 45 1
 cas-test.sh 912 9
 check-verb-types-test.sh 113 0
 checkpoint-test.sh 152 4
-cli-test.sh 1369 1
+cli-test.sh 1375 0
 compile-ceiling-test.sh 456 1
 component-limits-test.sh 78 3
 conformance-test.sh 15 7
@@ -20,7 +20,7 @@ lent-authority-test.sh 273 2
 lifecycle-test.sh 190 6
 llm-test.sh 23 0
 native-test.sh 120 2
-object-binding-test.sh 462 8
+object-binding-test.sh 466 8
 object-delete-test.sh 123 7
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1

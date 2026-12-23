@@ -2695,7 +2695,7 @@ fn plan_gates(
         Box::new(move || exec.read_stored_blob(&d))
     };
     if policy_write {
-        if parse_policy_body(body, &policy).is_err() || verb_cap_refusal(state, route, &policy.owner).is_some() {
+        if state.exec.verb_registration_at(route).is_none() || parse_policy_body(body, &policy).is_err() {
             return Free::Skip;
         }
         return match state.exec.plan_policy_digest(route) {
@@ -2785,9 +2785,8 @@ fn code_write_gate(state: &AppState, route: &str, principal: &Principal, headers
     admitted.then_some(kind)
 }
 
-/// RESTACT_QUOTA_VERBS on the verb-property plane, for a write that creates a record: an override by
-/// `PUT :verb/code` counts against `owner` the caller, a `PUT :verb/policy` at an instance path of a
-/// wildcard definition (ADR-0108 D11) against the definition's owner. Refused `429 quota` at the cap.
+/// RESTACT_QUOTA_VERBS on the verb-property plane, for the one write there that creates a record: an override
+/// by `PUT :verb/code`, counted against `owner`, its caller. Refused `429 quota` at the cap.
 /// Whether the write creates is decided from the STORED record, never the registry; a failing count
 /// answers the store-error response.
 fn verb_cap_refusal(state: &Arc<AppState>, route: &str, owner: &str) -> Option<Response> {
@@ -2819,7 +2818,7 @@ fn property_op_locked(
     if let Err(r) = check_canonical_route(route) {
         return r.into_response();
     }
-    // PUT :code / PUT :policy may create a registration at the concrete route.
+    // PUT :code may create a registration at the concrete route; a policy write re-stores one.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
         if let Err(r) = crate::write_rules::check_route_len(state.max_route_bytes, route) {
             return r.into_response();
@@ -3126,6 +3125,16 @@ fn property_op_locked(
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
+            // Only saving code or a deployment creates a definition: a copy made here would carry the owner's
+            // authority to another path (ADR-0215 D9).
+            if state.exec.verb_registration_at(route).is_none() {
+                // Read only here, to tell a record that did not load from none.
+                if let Err(r) = code_write_target(state, route) {
+                    return r;
+                }
+                let detail = format!("no verb is defined at '{route}'; define it there first, with PUT …/code or POST /act/modules, then set its policy");
+                return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
+            }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
@@ -3147,9 +3156,6 @@ fn property_op_locked(
                     )
                 }
             };
-            if let Some(r) = verb_cap_refusal(state, route, &policy.owner) {
-                return r;
-            }
             // A policy write re-validates the stored code or source, so it is metered like a
             // deploy: refused before that work when the tenant is over quota (restact#541).
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {

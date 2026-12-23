@@ -9,10 +9,9 @@
 //!   policy or props write on an existing record are never refused, and a delete frees a slot;
 //! - the count is per owner (bob is unaffected by alice), and wasm and script verbs count together;
 //! - every creation entry is checked: `POST /act/modules` for wasm and for script source (also with
-//!   `If-None-Match: *`), and `PUT :verb/code` and `PUT :verb/policy` at an instance path of a
-//!   wildcard definition, which write a NEW record at the concrete route, saving code charged to the
-//!   caller and a policy write to the definition's owner (`:props` never creates: it is a 404 without a
-//!   stored record);
+//!   `If-None-Match: *`), and `PUT :verb/code` at an instance path of a wildcard definition, which writes a
+//!   NEW record at the concrete route, charged to the caller (`:policy` and `:props` never create: each is
+//!   a 404 without a stored record);
 //! - boot deploys (`bootstrap.rs`) are exempt, so a tiny cap never stops a host booting with its
 //!   example content;
 //! - the value parses by the `RESTACT_QUOTA_OBJECTS` rules and an unusable one names the variable.
@@ -359,11 +358,9 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
     }
 }
 
-/// A `:policy` write at a new instance path shadow-writes a NEW record (ADR-0108 D11): at the cap it
-/// is refused 429 and stores nothing; a policy write on an existing route at the cap still succeeds.
-/// A `:props` write at a new instance path never creates (it needs a stored record), so it is a 404
-/// and never a 429.
-async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404() {
+/// A `:policy` or `:props` write at an instance path with no stored record never creates one (ADR-0215 D9),
+/// so at the cap it is a 404 and never a 429; a policy write on an existing route at the cap still succeeds.
+async fn vq_policy_and_props_writes_at_a_new_wildcard_instance_path_are_a_404_and_never_a_429() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
         assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
@@ -385,7 +382,9 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
             pol.text.clone().into_bytes(),
         )
         .await;
-        assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] a policy shadow-write creation at the cap"));
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] policy never creates a record, so never 429: {}", r.text);
+        assert_eq!(r.json["restact_code"], "not-found", "[{n}] {}", r.text);
+        assert!(st.store.deployment("cap/7:v").expect("read").is_none(), "[{n}] nothing stored");
         let r = call(
             &st,
             "PUT",
@@ -575,7 +574,7 @@ async fn vq_cap_enforcement_per_owner_replace_and_delete_cases() {
 async fn vq_wildcard_shadow_precedence_fault_and_seed_cases() {
     crate::tests::test_support::run_async_cases!(
         vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_checked,
-        vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404,
+        vq_policy_and_props_writes_at_a_new_wildcard_instance_path_are_a_404_and_never_a_429,
         vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader,
         vq_an_override_is_charged_to_its_caller_not_the_definitions_owner,
         vq_an_override_refused_on_authority_or_eligibility_is_never_429,

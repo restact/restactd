@@ -1015,6 +1015,114 @@ async fn the_other_writes_at_an_inherited_path_are_still_404() {
     });
 }
 
+fn define_first(route: &str) -> String {
+    format!("no verb is defined at '{route}'; define it there first, with PUT …/code or POST /act/modules, then set its policy")
+}
+
+/// `PUT :verb/policy` as `tok`, of a body that every definition here would take.
+async fn put_policy(w: &W, tok: &str, route: &str) -> Resp {
+    w.req("PUT", &format!("/act/{}/policy", enc(route)), Some(tok), Some(json!({"execute": ["public"]}))).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_at_an_inherited_path_is_404_and_stores_nothing() {
+    each_world!(w, exec, {
+        let (alice, at) = person("alice");
+        let (_b, bt) = person("bob");
+        let o = uniq("co");
+        let def = parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
+        let route = format!("{o}/42:view");
+        let before = record_json(&w, &def);
+        let uri = format!("/act/{route}/policy");
+        let json_ct = Some("application/json");
+        // The missing definition is the answer whatever else is wrong with the request.
+        for (what, extra, body) in [
+            ("a plain write", &[][..], r#"{"execute":["public"]}"#),
+            ("a stale If-Match", &[("if-match", "\"stale\"")][..], r#"{"execute":["public"]}"#),
+            ("an owner change", &[][..], r#"{"owner":"someone-else"}"#),
+        ] {
+            let r = send_req(&w, "PUT", &uri, Some(&at), json_ct, extra, body.into()).await;
+            status(&r, StatusCode::NOT_FOUND, what);
+            assert_eq!(r.json["restact_code"], "not-found", "{what}: {}", r.text);
+            assert_eq!(r.json["detail"], define_first(&route), "{what}: {}", r.text);
+            no_record(&w, &route, what);
+        }
+        // A caller who does not manage the inherited verb learns nothing new.
+        let r = put_policy(&w, &bt, &route).await;
+        status(&r, StatusCode::FORBIDDEN, "bob does not manage the inherited verb");
+        no_record(&w, &route, "bob");
+        // The executor's own operation copies nothing either.
+        assert!(exec.set_policy(&route, Policy::default_for(&alice), None, None).is_none(), "below the HTTP plane");
+        no_record(&w, &route, "below the HTTP plane");
+        assert_eq!(record_json(&w, &def), before, "the inherited definition is untouched");
+
+        // Defined there first, its policy is its owner's to set.
+        created(&save(&w, &at, &route, &label("mine")).await, "define it");
+        status(&put_policy(&w, &at, &route).await, StatusCode::NO_CONTENT, "then set its policy");
+        status(&put_policy(&w, &at, &def).await, StatusCode::NO_CONTENT, "and the wildcard's own at its exact route");
+    });
+}
+
+/// A policy write used to carry the owner's authority to another path; every such definition is refused alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_copies_no_special_authority_to_another_path() {
+    for b in bk() {
+        let (alice, at) = person("alice");
+        let nat = uniq("conat");
+        let Some((w, exec)) = world_on(b.store.clone(), ObjectBinding::Implicit, |e| {
+            llm_offered(e);
+            native_setup(format!("{nat}/{{id}}:go"))(e);
+        }) else {
+            return;
+        };
+        for s in specials() {
+            let o = uniq("cosp");
+            let mut opt = opts(VerbKind::Action, true, true);
+            opt.policy = Policy::default_for(&alice);
+            (s.set)(&mut opt, &alice);
+            exec.deploy(&format!("{o}{}:{}", s.at, s.leaf), &s.component, opt)
+                .unwrap_or_else(|e| panic!("setup {}: {e:?}", s.name));
+            let route = format!("{o}/42:{}", s.leaf);
+            let r = put_policy(&w, &at, &route).await;
+            status(&r, StatusCode::NOT_FOUND, s.name);
+            assert_eq!(r.json["detail"], define_first(&route), "{}: {}", s.name, r.text);
+            no_record(&w, &route, s.name);
+        }
+        let route = format!("{nat}/42:go");
+        let r = put_policy(&w, &at, &route).await;
+        assert!(r.status.is_client_error(), "a native's: {} {}", r.status, r.text);
+        no_record(&w, &route, "a native's");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_over_a_record_that_cannot_be_read_or_did_not_load_is_503() {
+    let fault = FaultStore::new(Arc::new(crate::store::MemStore::new()));
+    let store: Arc<dyn Store> = fault.clone();
+    let Some((w, _exec)) = world_on(store, ObjectBinding::Implicit, |_| {}) else { return };
+    let (alice, at) = person("alice");
+    let o = uniq("co");
+    parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
+    let route = format!("{o}/42:view");
+    fault.fail_deployment_read(&route);
+    let r = put_policy(&w, &at, &route).await;
+    status(&r, StatusCode::SERVICE_UNAVAILABLE, "the exact record cannot be read");
+    assert_eq!(r.json["restact_code"], "unavailable", "{}", r.text);
+    assert!(fault.injected() > 0, "the fault fired");
+    fault.heal();
+    no_record(&w, &route, "after a read fault");
+
+    // Stored by another executor, so this host's registry never saw it.
+    let other = WasmtimeExecutor::new(w.store.clone()).expect("executor");
+    let mut opt = opts(VerbKind::Action, true, true);
+    opt.policy = Policy::default_for(&alice);
+    other.deploy(&route, &comp(1), opt).expect("setup");
+    let before = record_json(&w, &route);
+    let r = put_policy(&w, &at, &route).await;
+    status(&r, StatusCode::SERVICE_UNAVAILABLE, "stored but not loaded");
+    assert_eq!(record_json(&w, &route), before, "the record is untouched");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_code_where_nothing_is_defined_or_inherited_is_404() {
     each_world!(w, exec, {
