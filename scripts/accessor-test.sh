@@ -189,8 +189,9 @@ suite() {
   nbody "[$m] and no Retry-After"               'etry-' -D - -o /dev/null -X GET "$B/act/big/a/b/c/leaf"
   code "[$m] HEAD past the bound -> 507"        507 -I "$B/act/big/a/b/c/leaf"
   code "[$m] a conditional PUT -> 507"          507 -X PUT -H "$JA" -H 'If-Match: *' -d '{"own":"changed"}' "$B/act/big/a/b/c/leaf"
-  code "[$m] the bound verb -> 507"             507 -X POST --data-binary 'setat bigmark ran yes' "$B/act/big/a/b/c/leaf:probe"
-  code "[$m] and never ran"                     404 -X GET "$B/act/bigmark"
+  code "[$m] the bound verb still runs"         200 -X POST --data-binary 'setat bigmark ran yes' "$B/act/big/a/b/c/leaf:probe"
+  body "[$m] and its write landed"              '"ran":"yes"' -X GET "$B/act/bigmark"
+  body "[$m] and reads an inherited value"      '[0,0,0' -X POST --data-binary 'get z' "$B/act/big/a/b/c/leaf:probe"
   code "[$m] the owner sets the property"       204 -X PUT -H "$JA" -d '{"z":"own"}' "$B/act/big/a/b/c/leaf"
   body "[$m] and reads the object again"        '"own":"o"' -X GET "$B/act/big/a/b/c/leaf"
 

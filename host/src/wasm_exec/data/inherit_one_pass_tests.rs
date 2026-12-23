@@ -356,7 +356,8 @@ fn values_over_the_bound_are_refused(store: &dyn Fn() -> Arc<dyn Store>) {
     let (r, leaf) = three_holders(store(), PART);
     assert_too_large("GET", r.read(&leaf, &bob()));
     assert_too_large("If-Match", r.if_match(&leaf, &who("alice")));
-    assert_too_large("bound snapshot", r.snapshot(&leaf, &bob()));
+    let loaded = r.snapshot(&leaf, &bob()).expect("a bound load is not refused");
+    assert!(loaded.inherited.is_empty(), "nothing is seeded past the bound");
     let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
     use crate::executors::ObjectRepr;
     assert!(
@@ -390,9 +391,9 @@ fn inherited_values_over_the_bound_are_refused() {
     values_over_the_bound_are_refused(&mem);
 }
 
-/// A bound verb does not run, and a composed child's caller gets the error.
+/// A bound verb runs, and so does a composed child.
 #[test]
-fn a_verb_bound_to_an_object_over_the_bound_does_not_run() {
+fn a_verb_bound_to_an_object_over_the_bound_runs() {
     use crate::wasm_exec::NativeVerbSpec;
     let _bound = LimitOverride::set(SMALL_BOUND);
     let (r, leaf) = three_holders(mem(), PART);
@@ -415,8 +416,8 @@ fn a_verb_bound_to_an_object_over_the_bound_does_not_run() {
             Ok(Vec::new())
         }),
     );
-    assert_too_large("bound verb", r.exec.invoke(&format!("{leaf}:child"), None, &bob(), Vec::new()));
-    assert!(!ran.load(SeqCst), "the verb ran");
+    r.exec.invoke(&format!("{leaf}:child"), None, &bob(), Vec::new()).expect("bound verb");
+    assert!(ran.swap(false, SeqCst), "the verb did not run");
 
     let mut spec = NativeVerbSpec::new(VerbKind::Function, public);
     // A composed child holds only what its caller holds (E-3).
@@ -431,13 +432,7 @@ fn a_verb_bound_to_an_object_over_the_bound_does_not_run() {
         Arc::new(move |c| Ok(format!("{:?}", c.compose(&child, Vec::new())).into_bytes())),
     );
     let out = String::from_utf8(r.exec.invoke(&root, None, &bob(), Vec::new()).expect("root")).expect("utf8");
-    assert!(out.contains("memory-limit"), "the caller of the composed child got: {out}");
-    assert!(!ran.load(SeqCst), "the composed child ran");
-
-    // Under the bound both run.
-    r.exec.ctx.store.put_attrs(&r.at(3), &record(&[])).expect("drop r");
-    let out = String::from_utf8(r.exec.invoke(&root, None, &bob(), Vec::new()).expect("root")).expect("utf8");
-    assert!(out.starts_with("Ok(") && ran.load(SeqCst), "under the bound: {out}");
+    assert!(out.starts_with("Ok(") && ran.load(SeqCst), "the composed child: {out}");
 }
 
 // ---- controls: the refusal depends only on what the caller may read ----
@@ -1072,6 +1067,261 @@ fn shape_and_listings_are_never_too_large(store: &dyn Fn() -> Arc<dyn Store>) {
     }
 }
 
+// ---- a bound verb ----
+
+type Answer = Result<String, (u16, String, String, Option<String>)>;
+
+/// Registers a data-granted native verb anyone may execute.
+fn register(
+    r: &Rig,
+    route: &str,
+    kind: VerbKind,
+    runs_as_owner: bool,
+    handler: impl Fn(&mut crate::wasm_exec::NativeCtx) -> String + Send + Sync + 'static,
+) {
+    let policy = Policy {
+        owner: "alice".into(),
+        read: vec![Subject::Public],
+        execute: vec![Subject::Public],
+        write: vec![Subject::Owner],
+    };
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, policy);
+    spec.granted_data = true;
+    spec.data_properties = r.props.clone();
+    spec.runs_as_owner = runs_as_owner;
+    r.exec.register_native_verb(route, spec, Arc::new(move |c| Ok(handler(c).into_bytes())));
+}
+
+fn answer(r: &Rig, route: &str, caller: &str) -> Answer {
+    let got = r.exec.invoke(route, None, &who(caller), Vec::new());
+    got.map(|b| String::from_utf8(b).expect("utf8")).map_err(served)
+}
+
+/// A value's first letter and length, so a failure never prints the value.
+fn summary(v: Option<Value>) -> String {
+    match v.as_ref().and_then(Value::as_str) {
+        Some(s) => format!("{}{}", &s[..1], s.len()),
+        None => "none".into(),
+    }
+}
+
+fn get_all(c: &mut crate::wasm_exec::NativeCtx) -> String {
+    let got = NAMES.map(|n| match c.get_value(n) {
+        Ok(v) => summary(v),
+        Err(e) => e.code,
+    });
+    got.join(" ")
+}
+
+/// A value of `PART` bytes that names its property.
+fn named(name: &str) -> String {
+    format!("{name}{}", part(PART))
+}
+
+/// Three readable values that together pass [`SMALL_BOUND`] on three ancestors of the leaf `at(4)`.
+fn named_holders(store: Arc<dyn Store>) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    for (i, name) in NAMES.iter().enumerate() {
+        r.put(&r.at(i + 1), &[(name, &named(name))]);
+    }
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+/// A caller who may not read the object gets one answer, whether the object exists or what it stores.
+fn a_denied_caller_gets_one_answer_from_a_bound_verb(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // Any two of the values pass the bound.
+    let v = part(6_000);
+    for (gets, want) in [(false, "ran"), (true, "none none none")] {
+        let mut answers = Vec::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        for state in [None, Some(None), Some(Some("p"))] {
+            let r = rig(store(), Subject::Public);
+            for (i, name) in NAMES.iter().enumerate() {
+                r.put(&r.at(i + 1), &[(name, &v)]);
+            }
+            let leaf = r.at(4);
+            if let Some(stored) = state {
+                let closed = policy_json(false, "owner");
+                let mut fields = vec![("$policy", closed.as_str())];
+                fields.extend(stored.map(|n| (n, "stored")));
+                r.put(&leaf, &fields);
+                assert_too_large("control: the owner's read", r.read(&leaf, &who("alice")));
+                assert!(r.read(&leaf, &bob()).expect("a denied object is absent").is_none());
+            }
+            let flag = ran.clone();
+            let route = format!("{leaf}:probe");
+            register(&r, &route, VerbKind::Function, false, move |c| {
+                flag.fetch_add(1, SeqCst);
+                if gets {
+                    get_all(c)
+                } else {
+                    "ran".into()
+                }
+            });
+            answers.push(answer(&r, &route, "bob"));
+        }
+        let want: Answer = Ok(want.into());
+        assert_eq!(answers, vec![want; 3], "absent, unreadable, unreadable and storing a name (gets: {gets})");
+        assert_eq!(ran.load(SeqCst), 3, "the verb ran");
+    }
+}
+
+/// A `runs_as=owner` verb reads the owner's value beside one the caller wrote: the caller's answer is the same
+/// at every size.
+fn an_owner_switched_verb_answers_alike_at_any_size(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    const OTHER: usize = 6_000;
+    // Each value fits alone; the pair crosses the bound near 4000 bytes beside `OTHER`.
+    const SIZES: [usize; 13] = [10, 1_000, 3_800, 3_900, 3_950, 3_980, 4_000, 4_020, 4_050, 4_100, 6_000, 8_000, 9_900];
+    let props = vec![prop("p", Subject::Owner, None), prop("q", Subject::Public, None)];
+    let r = rig_with(store(), props, false);
+    let leaf = r.at(3);
+    r.put(&leaf, &[("note", "n")]);
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = read.clone();
+    let route = format!("{leaf}:probe");
+    register(&r, &route, VerbKind::Function, true, move |c| {
+        let got = ["p", "q"].map(|n| {
+            let v = c.get_value(n).ok().flatten();
+            v.as_ref().and_then(Value::as_str).map(str::len)
+        });
+        seen.lock().expect("lock").push(got);
+        "ran".into()
+    });
+    for size in SIZES {
+        for (owned, written) in [(size, OTHER), (OTHER, size)] {
+            r.put(&r.at(1), &[("p", &part(owned))]);
+            r.put(&r.at(2), &[("$owner", "bob"), ("q", &part(written))]);
+            let hidden = r.get_at(&r.at(1), "p", Held::NOTHING).expect("no fault");
+            assert!(hidden.is_none(), "control: the caller may not read the owner's value");
+            let got = answer(&r, &route, "bob");
+            assert_eq!(got, Ok("ran".into()), "owner's value {owned} bytes, caller's {written}");
+            let last = read.lock().expect("lock").pop();
+            assert_eq!(last, Some([Some(owned), Some(written)]), "what the verb read");
+        }
+    }
+}
+
+/// A declaring verb over the bound runs, and each `get` returns its value, a repeated one included.
+fn a_declaring_verb_over_the_bound_reads_each_value(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = named_holders(store());
+    let route = format!("{leaf}:probe");
+    register(&r, &route, VerbKind::Function, false, |c| format!("{} {}", get_all(c), get_all(c)));
+    let once = "p4001 q4001 r4001";
+    assert_eq!(answer(&r, &route, "bob"), Ok(format!("{once} {once}")));
+}
+
+/// A frame of bob's bound to `leaf`, loaded for a verb declaring `declared`.
+fn bound_frame(r: &Rig, leaf: &str, declared: &[PropertyDef]) -> super::super::HostState {
+    let mut st = super::super::store_read_fault_tests::frame(&r.exec, "bob");
+    let dv = declaring_verb(declared);
+    let data = super::super::try_load_object_snapshot(&r.exec.ctx, leaf, leaf, &dv, &bob()).expect("a bound load");
+    st.data = Some(data);
+    st
+}
+
+/// The inherited values a frame keeps: their names and parsed size.
+fn kept(st: &super::super::HostState) -> (Vec<String>, usize) {
+    let inherited = &st.data.as_ref().expect("bound").inherited;
+    let bytes = inherited.values().map(|(_, v)| crate::strict_json::parsed_size(v)).sum();
+    (inherited.keys().cloned().collect(), bytes)
+}
+
+/// Gets every name twice, checking the value and that the frame never keeps more than `bound`.
+fn get_twice_within(st: &mut super::super::HostState, bound: usize, what: &str) {
+    for round in 0..2 {
+        for name in NAMES {
+            let got = st.get_value(name.into()).expect("get");
+            assert!(got == Some(Value::from(named(name))), "{what}: get {name}, round {round}: {}", summary(got));
+            let (names, bytes) = kept(st);
+            assert!(bytes <= bound, "{what}: {names:?} kept, {bytes} of {bound} bytes, after get {name}");
+        }
+    }
+}
+
+/// Values kept for repeated gets stop at the bound per frame, declared or not; one past it is still returned.
+fn kept_values_stop_at_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let size = crate::strict_json::parsed_size(&Value::from(named("p")));
+    for (bound, fit) in [(2 * size, 2), (2 * size - 1, 1)] {
+        let _bound = LimitOverride::set(bound);
+        for declared in [false, true] {
+            let what = format!("bound {bound}, declared: {declared}");
+            let (r, leaf) = named_holders(store());
+            let mut st = bound_frame(&r, &leaf, if declared { &r.props } else { &[] });
+            assert_eq!(kept(&st).0, Vec::<String>::new(), "{what}: nothing is seeded past the bound");
+            get_twice_within(&mut st, bound, &what);
+            assert_eq!(kept(&st).0.len(), fit, "{what}: what fits is kept, a value just at the bound included");
+        }
+    }
+
+    // Values seeded at the load count toward what later gets may keep.
+    let bound = 2 * size;
+    let _bound = LimitOverride::set(bound);
+    let (r, leaf) = named_holders(store());
+    let mut st = bound_frame(&r, &leaf, &r.props[..2]);
+    assert_eq!(kept(&st), (vec!["p".to_string(), "q".to_string()], bound), "the declared pair is seeded");
+    get_twice_within(&mut st, bound, "beside seeded values");
+}
+
+/// After the verb's own write, removal or delete, `get` answers as it does under the bound.
+fn writes_and_delete_read_alike_over_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
+    let run = |bound: Option<usize>| -> Answer {
+        let _bound = bound.map(LimitOverride::set);
+        let (r, leaf) = named_holders(store());
+        register(&r, &format!("{}/{{id}}/{{id}}/{{id}}:w", r.root), VerbKind::Action, false, |c| {
+            let done = |r: Result<(), InvocationError>| r.err().map_or_else(|| "ok".to_string(), |e| e.code);
+            let mut out = vec![get_all(c)];
+            out.push(format!("set {}: {}", done(c.set("p", "own")), get_all(c)));
+            out.push(format!("remove {}: {}", done(c.remove("p")), get_all(c)));
+            out.push(format!("remove unset {}: {}", done(c.remove("q")), get_all(c)));
+            out.push(format!("delete {}: {}", done(c.delete()), get_all(c)));
+            out.join("; ")
+        });
+        answer(&r, &format!("{leaf}:w"), "alice")
+    };
+    let under = run(None);
+    let text = under.as_ref().expect("the verb runs under the bound");
+    assert!(text.starts_with("p4001 q4001 r4001; set ok: o3 ") && text.contains("delete ok"), "{text}");
+    assert_eq!(run(Some(SMALL_BOUND)), under);
+}
+
+fn bound_verb_cells(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_denied_caller_gets_one_answer_from_a_bound_verb(store);
+    an_owner_switched_verb_answers_alike_at_any_size(store);
+    a_declaring_verb_over_the_bound_reads_each_value(store);
+    kept_values_stop_at_the_bound(store);
+    writes_and_delete_read_alike_over_the_bound(store);
+}
+
+#[test]
+fn a_denied_caller_gets_one_answer_from_a_bound_verb_mem() {
+    a_denied_caller_gets_one_answer_from_a_bound_verb(&mem);
+}
+
+#[test]
+fn an_owner_switched_verb_answers_alike_at_any_size_mem() {
+    an_owner_switched_verb_answers_alike_at_any_size(&mem);
+}
+
+#[test]
+fn a_declaring_verb_over_the_bound_reads_each_value_mem() {
+    a_declaring_verb_over_the_bound_reads_each_value(&mem);
+}
+
+#[test]
+fn kept_values_stop_at_the_bound_mem() {
+    kept_values_stop_at_the_bound(&mem);
+}
+
+#[test]
+fn writes_and_delete_read_alike_over_the_bound_mem() {
+    writes_and_delete_read_alike_over_the_bound(&mem);
+}
+
 #[test]
 fn the_totals_behind_the_two_verdicts_mem() {
     verdict_totals(&mem);
@@ -1090,6 +1340,13 @@ fn the_pass_over_the_filesystem_store() {
     values_over_the_bound_are_refused(&store);
     used_defaults_count(&store);
     guards(&store);
+}
+
+#[test]
+fn bound_verbs_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    bound_verb_cells(&move || fs.clone());
 }
 
 /// The cells that hold before the pass and must keep holding.
@@ -1393,6 +1650,13 @@ mod pg {
         let Some(store) = pg_stores() else { return };
         values_over_the_bound_are_refused(&store);
         used_defaults_count(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_bound_verbs() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        bound_verb_cells(&store);
     }
 
     #[test]
