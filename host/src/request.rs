@@ -70,6 +70,8 @@ pub struct RequestContext {
     /// `Date` to verify an HTTP Signature. (An *uploaded* verb's request-context WIT
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
+    /// Set once a verb asked for `Accept`: the response then varies on it.
+    accept_read: AtomicBool,
     response_content_type: Mutex<Option<String>>,
     /// The status and header fields an HTTP verb's root frame assembled (ADR-0161 D8).
     http_response: Mutex<Option<HttpResponse>>,
@@ -112,6 +114,7 @@ impl RequestContext {
         Self {
             method: method.into(),
             headers,
+            accept_read: AtomicBool::new(false),
             response_content_type: Mutex::new(None),
             http_response: Mutex::new(None),
             location_text: Mutex::new(None),
@@ -176,12 +179,20 @@ impl RequestContext {
     /// A request header value by name (case-insensitive), if present.
     pub fn header(&self, name: &str) -> Option<&str> {
         let lname = name.to_ascii_lowercase();
+        if lname == "accept" {
+            self.accept_read.store(true, Ordering::SeqCst);
+        }
         self.headers.iter().find(|(k, _)| *k == lname).map(|(_, v)| v.as_str())
     }
 
     /// The `Accept` header value, if any.
     pub fn accept(&self) -> Option<&str> {
         self.header("accept")
+    }
+
+    /// Did a verb ask for `Accept`, whether or not one was sent?
+    pub(crate) fn accept_read(&self) -> bool {
+        self.accept_read.load(Ordering::SeqCst)
     }
 
     /// Set the response `Content-Type` for THIS invocation (a native verb negotiating

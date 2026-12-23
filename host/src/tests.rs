@@ -432,6 +432,9 @@ pub(crate) mod declared_grants_1947_tests;
 #[cfg(test)]
 mod explicit_allow_2252_tests;
 mod request_in_flight_tests;
+// A representation chosen by `Accept`: `Vary` and the validator (draft §Caching and conditional requests).
+#[cfg(test)]
+mod vary_accept_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
