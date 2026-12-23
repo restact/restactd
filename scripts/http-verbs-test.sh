@@ -835,6 +835,41 @@ relative_location_matrix() { # relative_location_matrix <label> [KEY=VAL...]
   stop_host
 }
 
+# ---- (7) HEAD and Content-Length on a bodyless status ----------------------------------------------
+# A 204 carries no Content-Length (RFC 9110 8.6); a 304 none but the 200's; HEAD of a 200 or a problem, the GET's.
+lengths() { # lengths <GET|HEAD> <path> [curl args]: "<status> <content-length values>" as sent
+  local m=(); [ "$1" = HEAD ] && m=(-I); local u="$B$2"; shift 2
+  curl -gs "${m[@]}" -D - -o /dev/null "$@" "$u" | tr -d '\r' | awk '/^HTTP/{s=$2} tolower($1)=="content-length:"{l=l" "$2} END{print s l}'
+}
+head_length_matrix() { # head_length_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] HEAD and Content-Length"
+  start_host "$@" || return 1
+  local g h tag len m path
+  code "[$p] deploy the 204 function" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "function handle(i){ return {status: 204}; }" "$B/act/modules?verb=hl:none&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+  code "[$p] deploy the 200 function" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "function handle(i){ return {status: 200, body: 'hello'}; }" "$B/act/modules?verb=hl:some&kind=function&lang=text/javascript&http=true&exec=public&$WALL"
+  code "[$p] store an object" 201 -X PUT -H "$JA" -d '{"v":"1"}' "$B/act/hl/1"
+  for m in GET HEAD; do
+    g="$(lengths $m /act/hl:none)"
+    [ "$g" = 204 ] && ok "[$p] $m of a 204 sends no Content-Length" || bad "[$p] $m of a 204: wanted '204', got '$g'"
+  done
+  for path in /act/hl/1 /act/hl:some /act/hl/absent; do
+    g="$(lengths GET $path)"; h="$(lengths HEAD $path)"
+    len="${g#* }"
+    [ "$g" != "$len" ] && [ "$g" = "$h" ] && ok "[$p] HEAD $path names the GET's length ($h)" || bad "[$p] $path: GET '$g', HEAD '$h'"
+  done
+  for path in /act/hl/1 /act/hl:some; do
+    tag="$(curl -gs -o /dev/null -D - "$B$path" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: //p')"
+    [ -n "$tag" ] || { bad "[$p] $path sent no ETag"; continue; }
+    len="$(lengths GET $path)"; len="${len#* }"
+    for m in GET HEAD; do
+      g="$(lengths $m $path -H "If-None-Match: $tag")"
+      case "$g" in 304|"304 $len") ok "[$p] $m $path 304 names no other length ($g)";; *) bad "[$p] $m $path: wanted '304' or '304 $len', got '$g'";; esac
+    done
+  done
+  stop_host
+}
+
 # ---- Run all groups -----------------------------------------------------------------------------
 say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
 fresh_data
@@ -873,6 +908,8 @@ if [ "$have_js" = 1 ]; then
   request_and_ceiling_matrix in-proc
   say "Request header access & ceiling: process isolation"
   request_and_ceiling_matrix iso RESTACT_ISOLATION=process
+  head_length_matrix head-inproc
+  head_length_matrix head-iso RESTACT_ISOLATION=process
   say "Relative Location and API root: in-process"
   relative_location_matrix in-proc
   say "Relative Location and API root: process isolation"

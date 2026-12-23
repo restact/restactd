@@ -1101,6 +1101,38 @@ mod tests {
         assert!(!parent_no_llm.intersect(child_has_llm).llm);
     }
 
+    /// A capability check matches the whole interface name, less any `@version`.
+    fn assert_whole_name(check: fn(&[String]) -> bool, name: &str, look_alikes: &[&str]) {
+        for version in ["", "@0.1.0"] {
+            let yes = format!("rest-act:plugin/{name}{version}");
+            assert!(check(std::slice::from_ref(&yes)), "{yes}");
+            for other in look_alikes {
+                let no = format!("rest-act:plugin/{other}{version}");
+                assert!(!check(std::slice::from_ref(&no)), "{no}");
+            }
+        }
+    }
+
+    #[test]
+    fn declares_compose_matches_the_whole_name() {
+        assert_whole_name(declares_compose, "compose", &["composex"]);
+    }
+
+    #[test]
+    fn declares_data_matches_the_whole_name() {
+        assert_whole_name(declares_data, "object", &["objects", "object-store"]);
+    }
+
+    #[test]
+    fn declares_event_matches_the_whole_name() {
+        assert_whole_name(declares_event, "event", &["events"]);
+    }
+
+    #[test]
+    fn declares_llm_matches_the_whole_name() {
+        assert_whole_name(declares_llm, "llm", &["llms"]);
+    }
+
     #[test]
     fn declares_event_detects_event_import() {
         assert!(declares_event(&["rest-act:plugin/event@0.1.0".to_string()]));
