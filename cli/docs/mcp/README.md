@@ -373,6 +373,10 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `call_function` or `call_action` can still call it, and the server decides whether the caller may.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
+- **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema
+  does not list and sends the server nothing. The message names the argument. `idempotency_key` is an
+  argument of `call_action` only, and `host` exists only with `RESTACT_MCP_HOSTS`. A tool that takes
+  no arguments ignores one named `random_string`, a filler parameter that a client may show a model.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
   `verb-conditional-requests` (verbs), so the bridge refuses the option rather than send a write
   that would not be checked.
