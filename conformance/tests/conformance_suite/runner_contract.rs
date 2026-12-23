@@ -2521,6 +2521,9 @@ struct Schedules {
     throttle: u32,
     retry_after: &'static str,
     grant_posts: Vec<std::time::Instant>,
+    /// Grant PATCHes still to answer `429`.
+    patch_throttle: u32,
+    grant_patches: Vec<std::time::Instant>,
 }
 
 /// The delegated-schedule checks up to their first grant PATCH, which answers `500`. A registration is deleted only by
@@ -2556,7 +2559,15 @@ fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
                 st.delegated = true;
                 Reply::json(200, json!({"access_token": "dtok"}))
             }
-            ("PATCH", "/act/tokens/grants/g1") => no_store(Reply::json(500, json!({"title": "boom"}))),
+            ("PATCH", "/act/tokens/grants/g1") => {
+                st.grant_patches.push(std::time::Instant::now());
+                if st.patch_throttle > 0 {
+                    st.patch_throttle -= 1;
+                    let body = json!({"title": "too many requests", "restact_code": "quota"});
+                    return no_store(Reply::json(429, body).with_header("retry-after", st.retry_after));
+                }
+                no_store(Reply::json(500, json!({"title": "boom"})))
+            }
             ("DELETE", "/act/tokens/grants/g1") => {
                 st.delegated = false;
                 no_store(Reply::empty(204))
@@ -2625,6 +2636,31 @@ fn a_throttled_grant_is_retried_after_the_advertised_wait() {
     assert_eq!(posts.len(), 2, "{}", rep.dump());
     let waited = posts[1].duration_since(posts[0]);
     assert!(waited >= std::time::Duration::from_secs(2), "retried after {waited:?}: {}", rep.dump());
+}
+
+/// The same checks against a server that throttles the grant's PATCH.
+fn throttled_patch(patch_throttle: u32) -> (stub::Report, Vec<std::time::Instant>) {
+    let state = Arc::new(Mutex::new(Schedules { patch_throttle, retry_after: "1", ..Schedules::default() }));
+    let srv = schedule_server(state.clone());
+    let own = [("RESTACT_TOKEN_DELEG_REG", "own-tok")];
+    let rep = compose_run_with(&srv, "AUTHZ/DELEG-REGISTRATION", &own);
+    let patches = state.lock().unwrap().grant_patches.clone();
+    (rep, patches)
+}
+
+#[test]
+fn a_throttled_grant_patch_is_retried_after_the_advertised_wait() {
+    let (rep, patches) = throttled_patch(1);
+    let detail = rep.detail("AUTHZ/DELEG-REGISTRATION");
+    assert!(detail.contains("500") && !detail.contains("429"), "the check stopped at the throttle: {}", rep.dump());
+    assert_eq!(patches.len(), 2, "{}", rep.dump());
+    let waited = patches[1].duration_since(patches[0]);
+    assert!(waited >= std::time::Duration::from_secs(1), "retried after {waited:?}: {}", rep.dump());
+
+    let (rep, patches) = throttled_patch(u32::MAX);
+    assert_eq!(rep.tag("AUTHZ/DELEG-REGISTRATION"), "FAIL", "{}", rep.dump());
+    assert!(rep.detail("AUTHZ/DELEG-REGISTRATION").contains("429"), "{}", rep.dump());
+    assert_eq!(patches.len(), 4, "one try and three retries: {}", rep.dump());
 }
 
 #[test]

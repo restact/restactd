@@ -57,7 +57,7 @@ The runner deploys fixture verbs through `POST /act/modules` before it checks an
 
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
-The delegation checks make many grants as one subject. When a grant creation is refused `429`, the runner waits for its `Retry-After` (at most 75 s; 1 s without one) and tries again, at most three times.
+The delegation checks make many grants as one subject. A grant creation (`POST`) or change (`PATCH`) refused with `429` is sent again after its `Retry-After` when that is at most 75 s (1 s when it has none), up to three times. No other request is retried this way.
 
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
 

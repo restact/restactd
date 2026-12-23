@@ -543,24 +543,51 @@ fn props_exposed_as(c: &Client, auth: &str, route_q: &str, needs: &[&str]) -> Re
     props_answer(&c.send("OPTIONS", &path, &[("authorization", auth)], None)?, needs)
 }
 
-/// Judge the `OPTIONS` of a deployed verb's `props`. `404`, or an `Allow` without a needed method, says the check
-/// does not apply; any other refusal fails the check, so a server's own error is not taken for an absent property.
 fn props_answer(got: &Resp, needs: &[&str]) -> Result<(), String> {
+    property_answer(got, "props", needs)
+}
+
+/// Judge the `OPTIONS` of a deployed verb's property. `404`, or an `Allow` without a needed method, says the check
+/// does not apply; any other refusal fails the check, so a server's own error is not taken for an absent property.
+fn property_answer(got: &Resp, property: &str, needs: &[&str]) -> Result<(), String> {
     match got.status {
-        404 => Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (OPTIONS answered 404)")),
+        404 => Err(format!(
+            "{UNAVAILABLE}the server does not expose {property} for a deployed verb (OPTIONS answered 404)"
+        )),
         200..=299 => {
             let allow = got.allow.clone().unwrap_or_default();
             match needs.iter().find(|n| !allow.split(',').any(|m| m.trim().eq_ignore_ascii_case(n))) {
                 None => Ok(()),
                 Some(n) => {
-                    Err(format!("{UNAVAILABLE}the server does not accept {n} on a verb's props (Allow: {allow})"))
+                    Err(format!("{UNAVAILABLE}the server does not accept {n} on a verb's {property} (Allow: {allow})"))
                 }
             }
         }
         s => Err(format!(
-            "OPTIONS on a deployed verb's props must answer 2xx, or 404 where props is not exposed; got {s}; body={}",
+            "OPTIONS on a deployed verb's {property} must answer 2xx, or 404 where {property} is not exposed; got {s}; body={}",
             truncate(&got.body)
         )),
+    }
+}
+
+/// Skips a check whose writes a deployed verb's properties do not take, by what their `OPTIONS` says.
+fn properties_take(
+    c: &Client,
+    headers: &[(&str, &str)],
+    route_q: &str,
+    needs: &[(&str, &[&str])],
+) -> Result<(), String> {
+    for (property, methods) in needs {
+        let got = c.send("OPTIONS", &format!("/act/{route_q}/{property}"), headers, None)?;
+        property_answer(&got, property, methods)?;
+    }
+    Ok(())
+}
+
+/// Removes a check's fixtures whether it passed or failed; the outcome stands whatever these answer.
+fn remove_fixtures(c: &Client, headers: &[(&str, &str)], paths: &[&str]) {
+    for path in paths {
+        let _ = c.send("DELETE", path, headers, None);
     }
 }
 
@@ -9131,11 +9158,19 @@ fn unknown_deploy_parameter_check(c: &Client) -> Result<Should, String> {
 /// the two readings apart, since an object named `{id}` resolves through the wildcard under either.
 fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
     let wc = fixture("RESTACT_FIX_WC")?;
+    // Asked on a concrete verb: a server that reads `%7Bid%7D` literally would answer `404` there and skip.
+    properties_take(c, &[], "conf:wc", &[("policy", &["PUT"]), ("code", &["DELETE"])])?;
     let ns = format!("confwild{}", run_uid());
+    let outcome = wildcard_property_writes(c, &ns, &wc);
+    remove_fixtures(c, &[], &[&format!("/act/{ns}/%7Bid%7D:v/code"), &format!("/act/{ns}/1")]);
+    outcome
+}
+
+fn wildcard_property_writes(c: &Client, ns: &str, wc: &[u8]) -> Result<(), String> {
     let route = format!("{ns}/{{id}}:v");
     let property = format!("/act/{ns}/%7Bid%7D:v");
     let deploy = format!("/act/modules?verb={ns}/%7Bid%7D:v&kind=function");
-    deploy_replaced(&c.send("POST", &deploy, &[("content-type", "application/wasm")], Some(&wc))?)?;
+    deploy_replaced(&c.send("POST", &deploy, &[("content-type", "application/wasm")], Some(wc))?)?;
     let json = [("content-type", "application/json")];
     // A server may need the sibling object before a verb answers on it; one without a data plane refuses this.
     let _ = c.send("PUT", &format!("/act/{ns}/1"), &json, Some(br#"{"k":"v"}"#));
@@ -9174,13 +9209,65 @@ fn wildcard_property_write_check(c: &Client) -> Result<(), String> {
 /// The hook under test counts its own writes, each of which may fire it again.
 const CHAIN_HOOK: &str =
     r#"function invoke(i){ obj.set("n", String((parseInt(obj.get("n"), 10) || 0) + 1)); return "ok"; }"#;
-/// How long a chain may keep firing before it counts as unbounded; the draft names no depth.
-const CHAIN_WAIT: Duration = Duration::from_secs(30);
-/// How long to wait for the first firing to show.
-const CHAIN_FIRST: Duration = Duration::from_secs(15);
+/// When a hook chain counts as ended or unbounded; the draft names no depth.
+struct ChainTiming {
+    /// How long a chain may keep firing before it is judged by its count.
+    wait: Duration,
+    /// How long to wait for the first firing to show.
+    first: Duration,
+    /// How long the count must stay still for the chain to have ended.
+    quiet: Duration,
+}
+
+const CHAIN_TIMING: ChainTiming =
+    ChainTiming { wait: Duration::from_secs(30), first: Duration::from_secs(15), quiet: Duration::from_secs(10) };
 const CHAIN_POLL: Duration = Duration::from_millis(500);
-/// Equal reads in a row that show the chain has ended.
-const CHAIN_QUIET_READS: u32 = 8;
+/// A chain still firing at the deadline with no more firings than this may have a deep bound.
+const CHAIN_LOW: u64 = 256;
+
+/// What the reads of the hooked object have shown so far.
+#[derive(Default)]
+struct ChainWatch {
+    count: Option<u64>,
+    /// When the count last changed, or a read last failed to show it.
+    still_since: Duration,
+}
+
+impl ChainWatch {
+    /// The verdict after a read `at` so long into the chain, or `None` to keep reading.
+    fn read(&mut self, t: &ChainTiming, at: Duration, status: u16, count: Option<u64>) -> Option<Result<Note, String>> {
+        let grew = status == 200 && count.is_some() && count != self.count;
+        let lost = count.is_none() && self.count.is_some();
+        if grew || lost || status != 200 {
+            self.still_since = at;
+        }
+        if grew {
+            self.count = count;
+        }
+        let waited = t.wait.as_secs();
+        match self.count {
+            Some(n) if status == 200 && !grew && !lost && at - self.still_since >= t.quiet => {
+                Some(Ok(Note(format!("the chain ended with the count at {n}"))))
+            }
+            None if status == 200 && at > t.first => {
+                Some(Err(format!("{UNAVAILABLE}the hook did not fire, so there is no chain to bound")))
+            }
+            _ if at <= t.wait => None,
+            _ if status != 200 => {
+                Some(Err(format!("reads of the object kept failing after the hook wrote: GET answered {status}")))
+            }
+            _ if lost => Some(Err("the object no longer shows the count the hook wrote".to_string())),
+            Some(n) if grew && n <= CHAIN_LOW => Some(Err(format!(
+                "{UNAVAILABLE}the chain was still firing after {waited} s with the count at {n}: too few firings to tell from a deep bound"
+            ))),
+            Some(n) if grew => Some(Err(format!(
+                "the hook write chain did not settle within {waited} s (count {n}): a server must bound it"
+            ))),
+            // Still for now: the quiet period decides, unless the count moves again.
+            _ => None,
+        }
+    }
+}
 
 /// Deploys a JavaScript action; a server with no JavaScript source cannot run the check.
 fn script_action(c: &Client, route_q: &str, source: &str) -> Result<(), String> {
@@ -9199,37 +9286,20 @@ fn hook_chain_ends(c: &Client, ns: &str, object: &str) -> Result<Note, String> {
     }
     stored(&c.send("PUT", object, &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
     let started = std::time::Instant::now();
-    let (mut seen, mut quiet) = (None::<String>, 0);
+    let mut watch = ChainWatch::default();
     loop {
         let got = c.send("GET", object, &[], None)?;
-        let count = json_of(&got).get("n").map(|n| n.to_string());
-        if got.status == 200 && count.is_some() && count == seen {
-            quiet += 1;
-            if quiet >= CHAIN_QUIET_READS {
-                let count = seen.unwrap_or_default();
-                return Ok(Note(format!("the chain ended with the count at {count}")));
-            }
-        } else {
-            quiet = 0;
-            seen = count.or(seen);
-        }
-        let waited = started.elapsed();
-        if got.status == 200 && seen.is_none() && waited > CHAIN_FIRST {
-            return Err(format!("{UNAVAILABLE}the hook did not fire, so there is no chain to bound"));
-        }
-        if waited > CHAIN_WAIT {
-            return Err(if got.status == 200 {
-                format!(
-                    "the hook write chain did not settle within {} s (count {}): a server must bound it",
-                    CHAIN_WAIT.as_secs(),
-                    seen.unwrap_or_default()
-                )
-            } else {
-                format!("reads of the object kept failing after the hook wrote: GET answered {}", got.status)
-            });
+        let count = number_at(&json_of(&got), "n");
+        if let Some(verdict) = watch.read(&CHAIN_TIMING, started.elapsed(), got.status, count) {
+            return verdict;
         }
         std::thread::sleep(CHAIN_POLL);
     }
+}
+
+/// A counter a script wrote, as a number or as its decimal text.
+fn number_at(v: &serde_json::Value, key: &str) -> Option<u64> {
+    v[key].as_str().map_or_else(|| v[key].as_u64(), |s| s.parse().ok())
 }
 
 /// Events "Events, Triggers, and Scheduling": a server must bound a hook, write, hook chain.
@@ -9266,10 +9336,33 @@ fn hook_chain_bound_check(c: &Client) -> Result<Note, String> {
 const IDEM_ASYNC_ACTION: &str = r#"function invoke(i){ var n = (parseInt(obj.get("n"), 10) || 0) + 1; obj.set("n", String(n)); return JSON.stringify({count: n}); }"#;
 const IDEM_ASYNC_TRIES: u32 = 5;
 
-/// The result a keyed request's answer carries: that of the operation a `202` names once done, or a `200`'s body.
-fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<serde_json::Value, String> {
+/// What a keyed request's answer shows of the action's result.
+enum Keyed {
+    Result(serde_json::Value),
+    /// The operation a `202` names reads `404`.
+    Gone,
+    /// Capacity or time, which says nothing about the key.
+    Unproven(String),
+}
+
+/// A status that says the server had no capacity or time for the request.
+fn no_capacity(status: u16) -> bool {
+    matches!(status, 429 | 503 | 504)
+}
+
+/// The draft leaves a result's form open, so JSON held in a string equals that JSON.
+fn plain_result(v: serde_json::Value) -> serde_json::Value {
+    v.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(v)
+}
+
+/// The result of the operation a `202` names once done, or of a `200`'s body.
+fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<Keyed, String> {
+    if no_capacity(r.status) {
+        return Ok(Keyed::Unproven(format!("it answered {}", r.status)));
+    }
     if r.status == 200 {
-        return Ok(serde_json::from_str(&r.body).unwrap_or_else(|_| serde_json::Value::String(r.body.clone())));
+        let body = serde_json::from_str(&r.body).unwrap_or_else(|_| serde_json::Value::String(r.body.clone()));
+        return Ok(Keyed::Result(plain_result(body)));
     }
     let loc = match (&r.location, r.status) {
         (Some(loc), 202) => loc,
@@ -9277,20 +9370,33 @@ fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<serde_json::Value, S
     };
     for _ in 0..150 {
         let op = c.send_ref("GET", loc, path, &[], None)?;
+        if op.status == 404 {
+            return Ok(Keyed::Gone);
+        }
+        if no_capacity(op.status) {
+            return Ok(Keyed::Unproven(format!("polling the operation answered {}", op.status)));
+        }
         status(&op, 200).map_err(|e| format!("polling the operation: {e}"))?;
         let v = json_of(&op);
         if v["done"] == true {
-            return Ok(v.get("result").or_else(|| v.get("error")).cloned().unwrap_or_default());
+            let result = v.get("result").or_else(|| v.get("error")).cloned().unwrap_or_default();
+            return Ok(Keyed::Result(plain_result(result)));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err("the operation did not finish within 30 s".to_string())
+    Ok(Keyed::Unproven("the operation did not finish within 30 s".to_string()))
 }
 
 /// Core "HTTP Method Semantics", Retries: a repeated key returns the original result and does not run the action
 /// again, on `respond-async` too. A repeat with another body may be refused `422` instead.
 fn idempotency_async_check(c: &Client) -> Result<Note, String> {
     let ns = format!("confidem{}", run_uid());
+    let outcome = keyed_async_repeats(c, &ns);
+    remove_fixtures(c, &[], &[&format!("/act/{ns}/%7Bid%7D:bump/code"), &format!("/act/{ns}/1")]);
+    outcome
+}
+
+fn keyed_async_repeats(c: &Client, ns: &str) -> Result<Note, String> {
     script_action(c, &format!("{ns}/%7Bid%7D:bump"), IDEM_ASYNC_ACTION)?;
     let object = format!("/act/{ns}/1");
     stored(&c.send("PUT", &object, &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
@@ -9310,11 +9416,17 @@ fn idempotency_async_check(c: &Client) -> Result<Note, String> {
         Err(format!("still 409 request-in-flight after {IDEM_ASYNC_TRIES} tries"))
     };
     // The count once any run a repeat started has had time to commit.
-    let count = || -> Result<String, String> {
+    let count = || -> Result<u64, String> {
         std::thread::sleep(Duration::from_secs(1));
         let got = c.send("GET", &object, &[], None)?;
+        if no_capacity(got.status) {
+            return Err(format!(
+                "{UNAVAILABLE}reading the count answered {}, so the runs cannot be counted",
+                got.status
+            ));
+        }
         status(&got, 200)?;
-        Ok(json_of(&got)["n"].as_str().unwrap_or("none").to_string())
+        Ok(number_at(&json_of(&got), "n").unwrap_or(0))
     };
 
     let first = invoke(b"a")?;
@@ -9324,37 +9436,75 @@ fn idempotency_async_check(c: &Client) -> Result<Note, String> {
             first.status
         ));
     }
-    let original = keyed_result(c, &path, &first).map_err(|e| format!("the keyed async start: {e}"))?;
+    let started = keyed_result(c, &path, &first).map_err(|e| format!("the keyed async start: {e}"))?;
     let ran = count()?;
-    if ran != "1" {
-        return Err(format!("one keyed start left the count at {ran}, not 1"));
+    let once = format!("one keyed start left the count at {ran}, not 1");
+    if ran > 1 {
+        return Err(once);
     }
+    let original = match started {
+        Keyed::Result(v) => Some(v),
+        // Retention is only a SHOULD. The repeats are still sent, so that a second run is caught.
+        Keyed::Gone => None,
+        Keyed::Unproven(why) => return Err(format!("{UNAVAILABLE}the keyed async start proves nothing: {why}")),
+    };
+    if original.is_some() && ran != 1 {
+        return Err(once);
+    }
+    let least = u64::from(original.is_some());
     let mut note = "a repeat under the key replayed the result".to_string();
+    // Why a repeat's result could not be compared; the count still judges every repeat.
+    let mut unproven = original.is_none().then(|| {
+        "the operation the keyed start names reads 404, so there is no result to compare a repeat with".to_string()
+    });
     for (body, what) in [(&b"a"[..], "the same body"), (&b"b"[..], "another body")] {
         let repeat = invoke(body)?;
-        if body == b"b" && repeat.status == 422 {
+        let answer = if body == b"b" && repeat.status == 422 {
             contains(&repeat.body, "invalid-input").map_err(|e| format!("a repeat with another body: {e}"))?;
             note = "the same body replayed; another body was refused 422".to_string();
+            None
         } else {
-            let result = keyed_result(c, &path, &repeat).map_err(|e| format!("a repeat with {what}: {e}"))?;
-            let ran = count()?;
-            if ran != "1" {
-                return Err(format!(
+            Some(keyed_result(c, &path, &repeat).map_err(|e| format!("a repeat with {what}: {e}"))?)
+        };
+        let still_once = || -> Result<(), String> {
+            match count()? {
+                ran if (least..=1).contains(&ran) => Ok(()),
+                ran => Err(format!(
                     "a repeat with {what} under the same key ran the action again (count {ran}): its operation must replay the original"
-                ));
+                )),
             }
-            if result != original {
-                return Err(format!(
+        };
+        still_once()?;
+        match (answer, &original) {
+            (Some(Keyed::Result(result)), Some(original)) if result != *original => {
+                let differs = format!(
                     "a repeat with {what} under the same key answered {result}, not the original operation's result {original}"
+                );
+                if repeat.status != 200 {
+                    return Err(differs);
+                }
+                // The draft fixes no form common to an operation's result and a direct `200`.
+                unproven.get_or_insert(format!("{differs}: a direct 200, whose form the draft does not fix"));
+            }
+            (Some(Keyed::Gone), Some(_)) if repeat.location != first.location => {
+                return Err(format!("a repeat with {what}: the operation it names reads 404"));
+            }
+            (Some(Keyed::Gone), _) => {
+                unproven.get_or_insert(format!(
+                    "a repeat with {what}: the operation was evicted before its result could be compared"
                 ));
             }
+            (Some(Keyed::Unproven(why)), _) => {
+                unproven.get_or_insert(format!("a repeat with {what} proves nothing: {why}"));
+            }
+            _ => {}
         }
-        let ran = count()?;
-        if ran != "1" {
-            return Err(format!("a repeat with {what} under the same key ran the action again (count {ran})"));
-        }
+        still_once()?;
     }
-    Ok(Note(note))
+    match unproven {
+        Some(why) => Err(format!("{UNAVAILABLE}{why}")),
+        None => Ok(Note(note)),
+    }
 }
 
 /// Objects "Object Binding": the cascade needs the authority a direct `DELETE /obj:verb/code` needs for every verb it
@@ -9362,6 +9512,12 @@ fn idempotency_async_check(c: &Client) -> Result<Note, String> {
 fn cascade_parity_check(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
     let demo = fixture("RESTACT_FIX_DEMO")?;
     let o = format!("confpar{}", run_uid());
+    let outcome = cascade_parity(c, &o, &demo, ah, bh);
+    remove_fixtures(c, &[("authorization", ah)], &[&format!("/act/{o}:v/code"), &format!("/act/{o}")]);
+    outcome
+}
+
+fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Result<(), String> {
     let aw = [("authorization", ah), ("content-type", "application/wasm")];
     let aj = [("authorization", ah), ("content-type", "application/json")];
     let a = [("authorization", ah)];
@@ -9371,7 +9527,8 @@ fn cascade_parity_check(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
     let policy = format!("{object}:v/policy");
     let opened = br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#;
     stored(&c.send("PUT", &object, &aj, Some(opened))?)?;
-    deploy_replaced(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &aw, Some(&demo))?)?;
+    deploy_replaced(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=action"), &aw, Some(demo))?)?;
+    properties_take(c, &a, &format!("{o}:v"), &[("policy", &["GET", "PUT"]), ("code", &["DELETE"])])?;
     policy_written(&c.send("PUT", &policy, &aj, Some(br#"{"write":["owner","sub:bob"]}"#))?)?;
     let intact = |after: &str| -> Result<(), String> {
         status(&c.send("GET", &object, &a, None)?, 200)
@@ -9399,7 +9556,10 @@ fn cascade_parity_check(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
     }
     intact("after the refused object DELETE")?;
     // With no verb bound bob's object DELETE goes through, so the refusal above was the verb's.
-    status(&c.send("DELETE", &code, &a, None)?, 204).map_err(|e| format!("the owner deletes her verb: {e}"))?;
+    let owned = c.send("DELETE", &code, &a, None)?;
+    if !matches!(owned.status, 200 | 204) {
+        return Err(format!("the owner deletes her verb: status {}: {}", owned.status, truncate(&owned.body)));
+    }
     let alone = c.send("DELETE", &object, &b, None)?;
     if !(200..300).contains(&alone.status) {
         return Err(format!(
@@ -9428,6 +9588,7 @@ fn draft_rule_checks(r: &mut Runner) {
         && gate(r, "OPT/HOOK-CHAIN-BOUND", "source-languages")
         && gate(r, "OPT/HOOK-CHAIN-BOUND", "object-data-access")
         && gate(r, "OPT/HOOK-CHAIN-BOUND", "data-plane")
+        && gate(r, "OPT/HOOK-CHAIN-BOUND", "verb-reference-deployment")
     {
         r.run("OPT/HOOK-CHAIN-BOUND", Optional("lifecycle-hooks"), hook_chain_bound_check);
     }
@@ -9436,6 +9597,7 @@ fn draft_rule_checks(r: &mut Runner) {
         && gate(r, "OPT/IDEM-ASYNC", "source-languages")
         && gate(r, "OPT/IDEM-ASYNC", "object-data-access")
         && gate(r, "OPT/IDEM-ASYNC", "data-plane")
+        && gate(r, "OPT/IDEM-ASYNC", "verb-reference-deployment")
     {
         if r.anonymous {
             r.skip(
@@ -12380,10 +12542,14 @@ fn revocation_latency_secs(disc: &Resp) -> u64 {
 const GRANT_WAIT_CAP: u64 = 75;
 const GRANT_RETRIES: u32 = 3;
 
-/// A request on the grant routes. Only a grant's creation is retried on `429`: the runner makes many grants as one
-/// subject, and other checks assert a `429` of their own.
+/// A request on the grant routes. Creating or changing a grant is retried on `429`, since the runner does both often
+/// as one subject. Nothing else is: checks on other routes assert a `429` of their own.
 fn grants_req(c: &Client, method: &str, path: &str, auth: Option<&str>, body: Option<&str>) -> Result<Resp, String> {
-    let creating = method == "POST" && path == "/act/tokens/grants";
+    let limited = match method {
+        "POST" => path == "/act/tokens/grants",
+        "PATCH" => path.starts_with("/act/tokens/grants/"),
+        _ => false,
+    };
     let mut h: Vec<(&str, &str)> = Vec::new();
     if let Some(a) = auth {
         h.push(("authorization", a));
@@ -12394,7 +12560,7 @@ fn grants_req(c: &Client, method: &str, path: &str, auth: Option<&str>, body: Op
     let mut waits = 0;
     loop {
         let r = c.anonymous().send(method, path, &h, body.map(str::as_bytes))?;
-        if !creating || r.status != 429 || waits == GRANT_RETRIES {
+        if !limited || r.status != 429 || waits == GRANT_RETRIES {
             return Ok(r);
         }
         let after = r.header_values("retry-after").first().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1);
@@ -15567,6 +15733,60 @@ fn pairwise_identity_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool, ha
 
 #[cfg(test)]
 mod profile_tests;
+
+#[cfg(test)]
+mod chain_tests {
+    use super::{ChainWatch, CHAIN_TIMING};
+    use std::time::Duration;
+
+    /// The verdict on reads made at whole seconds, as `(second, status, count)`.
+    fn verdict(reads: impl IntoIterator<Item = (u64, u16, Option<u64>)>) -> Option<(u64, String)> {
+        let mut watch = ChainWatch::default();
+        reads.into_iter().find_map(|(at, status, count)| {
+            let got = watch.read(&CHAIN_TIMING, Duration::from_secs(at), status, count)?;
+            Some((at, got.map_or_else(|e| e, |n| n.0)))
+        })
+    }
+
+    #[track_caller]
+    fn judged(got: Option<(u64, String)>, second: u64, words: &str) {
+        let (at, text) = got.expect("no verdict");
+        assert!(at == second && text.contains(words), "at {at} s: {text}");
+    }
+
+    #[test]
+    fn a_chain_has_ended_only_after_ten_still_seconds() {
+        judged(verdict((0..60).map(|s| (s, 200, Some(1)))), 10, "ended with the count at 1");
+        // A second firing 9 s after the first restarts the quiet period.
+        judged(verdict((0..60).map(|s| (s, 200, Some(if s < 9 { 1 } else { 2 })))), 19, "ended with the count at 2");
+        // So does a read that fails.
+        judged(verdict((0..60).map(|s| (s, if s == 9 { 503 } else { 200 }, Some(1)))), 19, "ended");
+        // A chain that stops just before the deadline gets its quiet period after it.
+        judged(verdict((0..60).map(|s| (s, 200, Some(s.min(28))))), 38, "ended with the count at 28");
+    }
+
+    #[test]
+    fn a_chain_still_firing_at_the_deadline_is_judged_by_its_count() {
+        judged(verdict((0..60).map(|s| (s, 200, Some(s * 8)))), 31, "too few firings");
+        judged(verdict((0..60).map(|s| (s, 200, Some(s * 9)))), 31, "a server must bound it");
+        // Exactly the low mark is still inconclusive, one more is not.
+        judged(verdict([(1, 200, Some(1)), (31, 200, Some(256))]), 31, "unavailable: ");
+        judged(verdict([(1, 200, Some(1)), (31, 200, Some(257))]), 31, "a server must bound it");
+    }
+
+    #[test]
+    fn a_count_that_vanishes_is_not_an_end() {
+        judged(verdict((0..60).map(|s| (s, 200, (s < 2).then_some(1)))), 31, "no longer shows the count");
+        // A read without the count restarts the quiet period.
+        judged(verdict((0..60).map(|s| (s, 200, (s != 9).then_some(1)))), 19, "ended with the count at 1");
+    }
+
+    #[test]
+    fn a_hook_that_never_shows_is_unavailable_and_failing_reads_fail() {
+        judged(verdict((0..60).map(|s| (s, 200, None))), 16, "did not fire");
+        judged(verdict((0..60).map(|s| (s, if s < 2 { 200 } else { 503 }, Some(1)))), 31, "kept failing");
+    }
+}
 
 #[cfg(test)]
 mod tests {

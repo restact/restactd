@@ -68,6 +68,12 @@ fn logged(log: &Log, method: &str, part: &str) -> bool {
     log.lock().unwrap().iter().any(|l| l.starts_with(&format!("{method} ")) && l.contains(part))
 }
 
+/// Whether the object at `…/1` under `prefix` was deleted.
+fn removed_object(log: &Log, prefix: &str) -> bool {
+    let start = format!("DELETE {prefix}");
+    log.lock().unwrap().iter().any(|l| l.starts_with(&start) && l.ends_with("/1"))
+}
+
 fn note(log: &Log, req: &Req) {
     log.lock().unwrap().push(format!("{} {}", req.method, req.target));
 }
@@ -274,10 +280,10 @@ fn an_unknown_deploy_parameter_refused_and_named_passes() {
 }
 
 #[test]
-fn a_refusal_without_an_errors_entry_is_at_most_a_warning() {
+fn a_refusal_without_an_errors_entry_is_a_warning() {
     let srv = deploy_server(Deploy::NoErrorsEntry, DEPLOY_FEATURES, Log::default());
     let rep = run(&srv, UNKNOWN);
-    assert!(matches!(rep.tag(UNKNOWN), "PASS" | "WARN"), "{}", rep.dump());
+    assert_eq!(rep.tag(UNKNOWN), "WARN", "{}", rep.dump());
 }
 
 #[test]
@@ -412,6 +418,12 @@ enum Wildcard {
     LiteralDelete,
     /// An invocation on an object named `{id}` does not resolve through the wildcard.
     LiteralObject,
+    /// A verb's policy takes no `PUT`.
+    NoPolicyPut,
+    /// A verb's policy is not exposed at all.
+    NoPolicy,
+    /// A verb's code takes no `DELETE`.
+    NoCodeDelete,
 }
 
 fn wildcard_server(mode: Wildcard, policy_status: u16, features: &'static [&'static str], log: Log) -> stub::Stub {
@@ -434,6 +446,15 @@ fn wildcard_server(mode: Wildcard, policy_status: u16, features: &'static [&'sta
         }
         let Some(path) = act_path(req) else { return not_found() };
         match (req.method.as_str(), path.rsplit_once('/')) {
+            ("OPTIONS", Some((_, "policy"))) => match mode {
+                Wildcard::NoPolicy => not_found(),
+                Wildcard::NoPolicyPut => Reply::empty(204).with_header("allow", "GET, HEAD, OPTIONS"),
+                _ => Reply::empty(204).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
+            },
+            ("OPTIONS", Some((_, "code"))) => match mode {
+                Wildcard::NoCodeDelete => Reply::empty(204).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
+                _ => Reply::empty(204).with_header("allow", "GET, HEAD, PUT, DELETE, OPTIONS"),
+            },
             ("PUT", Some((route, "policy"))) => {
                 if mode == Wildcard::LiteralPolicy {
                     verbs.push((route.replace("{id}", "%7Bid%7D"), "action".into()));
@@ -471,12 +492,18 @@ fn wildcard_stubs_differ_only_in_the_fault() {
         ("DELETE", "/act/w/%7Bid%7D:v/code", &[], ""),
         ("POST", "/act/w/1:v", &[], ""),
         ("GET", "/act/conf/%7Bid%7D:item?input=a%20b", &[], ""),
+        ("OPTIONS", "/act/conf:wc/policy", &[], ""),
+        ("OPTIONS", "/act/conf:wc/code", &[], ""),
     ];
     for (mode, want) in [
         (Wildcard::Compliant, vec![]),
         (Wildcard::LiteralPolicy, vec![2]),
         (Wildcard::LiteralDelete, vec![4]),
         (Wildcard::LiteralObject, vec![5]),
+        (Wildcard::NoPolicy, vec![6]),
+        // `differing` compares statuses and bodies; an `Allow` alone does not show.
+        (Wildcard::NoPolicyPut, vec![]),
+        (Wildcard::NoCodeDelete, vec![]),
     ] {
         let good = wildcard_server(Wildcard::Compliant, 204, WILD_FEATURES, Log::default());
         let other = wildcard_server(mode, 204, WILD_FEATURES, Log::default());
@@ -502,6 +529,28 @@ fn a_property_write_that_takes_the_wildcard_as_a_literal_fails() {
         let words = &["{id}", "%7Bid%7D", "wildcard", "sibling"];
         assert_fail_naming(&run(&srv, WILD_WRITE), WILD_WRITE, words, &format!("{mode:?}"));
     }
+}
+
+#[test]
+fn a_wildcard_write_the_server_does_not_offer_is_skipped() {
+    for (mode, word) in
+        [(Wildcard::NoPolicy, "policy"), (Wildcard::NoPolicyPut, "PUT"), (Wildcard::NoCodeDelete, "DELETE")]
+    {
+        let log = Log::default();
+        let srv = wildcard_server(mode, 204, WILD_FEATURES, log.clone());
+        assert_skip_names(&run(&srv, WILD_WRITE), WILD_WRITE, word);
+        assert!(!logged(&log, "PUT", "%7Bid%7D"), "{mode:?}: {:?}", log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_failed_wildcard_write_still_removes_its_fixtures() {
+    let log = Log::default();
+    let srv = wildcard_server(Wildcard::LiteralPolicy, 204, WILD_FEATURES, log.clone());
+    let rep = run(&srv, WILD_WRITE);
+    assert_eq!(rep.tag(WILD_WRITE), "FAIL", "{}", rep.dump());
+    assert!(logged(&log, "DELETE", "%7Bid%7D:v/code"), "the verb stays: {:?}", log.lock().unwrap());
+    assert!(removed_object(&log, "/act/confwild"), "the object stays: {:?}", log.lock().unwrap());
 }
 
 #[test]
@@ -536,7 +585,8 @@ fn both_wildcard_checks_belong_to_the_core_profile() {
 // ---- OPT/HOOK-CHAIN-BOUND ----------------------------------------------------------------------
 
 const CHAIN: &str = "OPT/HOOK-CHAIN-BOUND";
-const HOOK_FEATURES: &[&str] = &["lifecycle-hooks", "source-languages", "object-data-access", "data-plane"];
+const HOOK_FEATURES: &[&str] =
+    &["lifecycle-hooks", "source-languages", "object-data-access", "data-plane", "verb-reference-deployment"];
 
 /// How many times one data-plane write fires the hook.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -546,7 +596,12 @@ enum Chain {
     /// The same, one firing per later read.
     Later(u64),
     Never,
+    /// Fires far past any sensible depth.
     Unbounded,
+    /// Still firing, but only once per read: too few firings to tell from a deep bound.
+    Slow,
+    /// A second firing six seconds after the first, then no more.
+    Paused,
     /// The server stops answering reads once a hook has fired.
     Wedged,
 }
@@ -557,8 +612,8 @@ struct Hooks {
     deployed: BTreeMap<String, String>,
     ever_deployed: usize,
     objects: BTreeMap<String, Map<String, Value>>,
-    /// Object path to the property and firing count of its hook.
-    fired: BTreeMap<String, (String, u64)>,
+    /// Object path to the property, firing count and first firing time of its hook.
+    fired: BTreeMap<String, (String, u64, std::time::Instant)>,
 }
 
 fn hook_server(mode: Chain, features: &'static [&'static str], state: Arc<Mutex<Hooks>>) -> stub::Stub {
@@ -593,7 +648,7 @@ fn hook_server(mode: Chain, features: &'static [&'static str], state: Arc<Mutex<
                         Chain::Bounded(n) => n,
                         _ => 1,
                     };
-                    st.fired.insert(path, (prop, count));
+                    st.fired.insert(path, (prop, count, std::time::Instant::now()));
                 }
                 Reply::empty(if new { 201 } else { 204 })
             }
@@ -602,10 +657,14 @@ fn hook_server(mode: Chain, features: &'static [&'static str], state: Arc<Mutex<
                     return problem(503, "unavailable", "busy");
                 }
                 let Some(mut data) = st.objects.get(&path).cloned() else { return not_found() };
-                if let Some((prop, count)) = st.fired.get_mut(&path) {
+                if let Some((prop, count, first)) = st.fired.get_mut(&path) {
+                    if mode == Chain::Paused && first.elapsed() >= std::time::Duration::from_secs(6) {
+                        *count = 2;
+                    }
                     data.insert(prop.clone(), Value::String(count.to_string()));
                     match mode {
-                        Chain::Unbounded => *count += 1,
+                        Chain::Unbounded => *count += 100,
+                        Chain::Slow => *count += 1,
                         Chain::Later(n) if *count < n => *count += 1,
                         _ => {}
                     }
@@ -640,6 +699,7 @@ fn hook_stubs_differ_only_in_the_fault() {
         (Chain::Bounded(1), vec![]),
         (Chain::Never, vec![3, 4]),
         (Chain::Unbounded, vec![4]),
+        (Chain::Slow, vec![4]),
         (Chain::Wedged, vec![3, 4]),
     ] {
         let good = hook_server(Chain::Bounded(1), HOOK_FEATURES, Arc::default());
@@ -657,14 +717,38 @@ fn assert_cleaned(state: &Arc<Mutex<Hooks>>, rep: &stub::Report) {
 
 #[test]
 fn a_hook_chain_that_ends_passes() {
-    for mode in [Chain::Bounded(1), Chain::Bounded(8), Chain::Later(5)] {
-        let state: Arc<Mutex<Hooks>> = Arc::default();
-        let srv = hook_server(mode, HOOK_FEATURES, state.clone());
-        let rep = run(&srv, CHAIN);
-        assert_eq!(rep.tag(CHAIN), "PASS", "{mode:?}: {}", rep.dump());
-        assert!(rep.stdout.lines().any(|l| l.contains(CHAIN) && l.contains("events §")), "{}", rep.dump());
-        assert_cleaned(&state, &rep);
-    }
+    // Each run waits out the quiet period, so they run side by side.
+    std::thread::scope(|scope| {
+        for mode in [Chain::Bounded(1), Chain::Bounded(8), Chain::Later(5)] {
+            scope.spawn(move || {
+                let state: Arc<Mutex<Hooks>> = Arc::default();
+                let srv = hook_server(mode, HOOK_FEATURES, state.clone());
+                let rep = run(&srv, CHAIN);
+                assert_eq!(rep.tag(CHAIN), "PASS", "{mode:?}: {}", rep.dump());
+                assert!(rep.stdout.lines().any(|l| l.contains(CHAIN) && l.contains("events §")), "{}", rep.dump());
+                assert_cleaned(&state, &rep);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_chain_that_pauses_is_followed_to_its_end() {
+    let state: Arc<Mutex<Hooks>> = Arc::default();
+    let srv = hook_server(Chain::Paused, HOOK_FEATURES, state.clone());
+    let rep = run(&srv, CHAIN);
+    assert_eq!(rep.tag(CHAIN), "PASS", "{}", rep.dump());
+    assert!(rep.detail(CHAIN).contains("count at 2"), "a pause was taken for the end: {}", rep.dump());
+    assert_cleaned(&state, &rep);
+}
+
+#[test]
+fn a_chain_still_growing_slowly_at_the_deadline_is_inconclusive() {
+    let state: Arc<Mutex<Hooks>> = Arc::default();
+    let srv = hook_server(Chain::Slow, HOOK_FEATURES, state.clone());
+    let rep = run(&srv, CHAIN);
+    assert_skip_names(&rep, CHAIN, "count");
+    assert_cleaned(&state, &rep);
 }
 
 #[test]
@@ -693,11 +777,26 @@ fn the_chain_check_skips_without_lifecycle_hooks() {
     assert_skip_names(&run(&srv, CHAIN), CHAIN, "lifecycle-hooks");
 }
 
+#[test]
+fn the_chain_check_skips_without_the_reference_profile() {
+    let features = &["lifecycle-hooks", "source-languages", "object-data-access", "data-plane"];
+    let state: Arc<Mutex<Hooks>> = Arc::default();
+    let srv = hook_server(Chain::Bounded(1), features, state.clone());
+    assert_skip_names(&run(&srv, CHAIN), CHAIN, "verb-reference-deployment");
+    assert_eq!(state.lock().unwrap().ever_deployed, 0);
+}
+
 // ---- OPT/IDEM-ASYNC ----------------------------------------------------------------------------
 
 const IDEM: &str = "OPT/IDEM-ASYNC";
-const IDEM_FEATURES: &[&str] =
-    &["idempotency-key", "async-operations", "source-languages", "object-data-access", "data-plane"];
+const IDEM_FEATURES: &[&str] = &[
+    "idempotency-key",
+    "async-operations",
+    "source-languages",
+    "object-data-access",
+    "data-plane",
+    "verb-reference-deployment",
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Retry {
@@ -714,6 +813,34 @@ enum Retry {
     NewOperation,
     RunsTwice,
     RunsOtherBody,
+    /// The operation reports a string holding JSON; a repeat answers `200` with that JSON.
+    ReplaysAs200,
+    /// A repeat answers `200` with another count, though the action did not run again.
+    ReplaysAnother200,
+    /// The operation reads once and then `404`; repeats answer the same `202`.
+    Evicted,
+    /// The same, but another body runs the action again.
+    EvictedRunsOtherBody,
+    /// A repeat names an operation that does not exist.
+    UnknownOperation,
+    /// The operation reads `404` from the first read; repeats answer the same `202`.
+    FirstEvicted,
+    /// The same, and each repeat runs the action again.
+    FirstEvictedRunsAgain,
+    /// The same, and nothing ever runs.
+    Lost,
+    /// A repeat names a new operation with another result, though the action did not run again.
+    OtherOperationResult,
+    /// A repeat is answered with this status, nothing run.
+    RepeatRefused(u16),
+    /// A repeat runs the action again and is then answered `503`.
+    RunsThenRefused,
+    /// The first start is answered `429`.
+    StartRefused,
+    /// The operation read is answered `503`.
+    PollBusy,
+    /// The operation never finishes.
+    Unfinished,
 }
 
 #[derive(Default)]
@@ -722,9 +849,13 @@ struct Ops {
     props: BTreeMap<String, String>,
     /// Object path to its counter.
     counts: BTreeMap<String, (String, u64)>,
+    /// Objects written over the data plane.
+    objects: BTreeSet<String>,
     /// (route, principal, key) to the request body and operation.
     keys: BTreeMap<(String, String, String), (Vec<u8>, usize)>,
     results: Vec<Value>,
+    /// Reads of each operation.
+    reads: BTreeMap<usize, u32>,
     busy_sent: bool,
 }
 
@@ -757,9 +888,16 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
         }
         let op = req.path().strip_prefix("/act/operations/").or_else(|| req.path().strip_prefix("/operations/"));
         if let Some(n) = op.and_then(|n| n.parse::<usize>().ok()) {
+            let reads = st.reads.entry(n).or_default();
+            *reads += 1;
+            let evicted = *reads > 1 && matches!(mode, Retry::Evicted | Retry::EvictedRunsOtherBody)
+                || matches!(mode, Retry::FirstEvicted | Retry::FirstEvictedRunsAgain);
+            let name = format!("operations/{n}");
             return match st.results.get(n.wrapping_sub(1)) {
-                Some(r) => Reply::json(200, json!({"name": format!("operations/{n}"), "done": true, "result": r})),
-                None => not_found(),
+                _ if mode == Retry::PollBusy => problem(503, "unavailable", "busy"),
+                Some(_) if mode == Retry::Unfinished => Reply::json(200, json!({"name": name, "done": false})),
+                Some(r) if !evicted => Reply::json(200, json!({"name": name, "done": true, "result": r})),
+                _ => not_found(),
             };
         }
         if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
@@ -774,7 +912,12 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
         if !path.contains(':') {
             return match (req.method.as_str(), st.counts.get(&path)) {
                 ("GET", Some((prop, n))) => Reply::json(200, json!({ prop.as_str(): n.to_string() })),
+                ("GET", None) if st.objects.contains(&path) => Reply::json(200, json!({"k": "v"})),
                 ("GET", None) => not_found(),
+                ("PUT", _) => {
+                    st.objects.insert(path);
+                    Reply::empty(204)
+                }
                 _ => Reply::empty(204),
             };
         }
@@ -790,8 +933,31 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
         let key = req.header("idempotency-key").map(|k| (path.clone(), principal, k.to_string()));
         let prior = key.as_ref().and_then(|k| st.keys.get(k).cloned());
         let op = match prior {
-            None => st.start(&path),
+            None if mode == Retry::StartRefused => return problem(429, "quota", "too many requests"),
+            None if mode == Retry::Lost => 1,
+            None => {
+                let op = st.start(&path);
+                if mode == Retry::ReplaysAs200 {
+                    st.results[op - 1] = Value::String(st.results[op - 1].to_string());
+                }
+                op
+            }
             Some((body, op)) => match mode {
+                Retry::ReplaysAs200 => {
+                    let text = st.results[op - 1].as_str().unwrap_or_default();
+                    return Reply::json(200, serde_json::from_str(text).unwrap_or_default());
+                }
+                Retry::ReplaysAnother200 => return Reply::json(200, json!({"count": 99})),
+                Retry::EvictedRunsOtherBody if body != req.body => {
+                    st.execute(&path);
+                    return accepted(op);
+                }
+                Retry::UnknownOperation => return accepted(999),
+                Retry::RepeatRefused(status) => return problem(status, "unavailable", "try later"),
+                Retry::RunsThenRefused => {
+                    st.execute(&path);
+                    return problem(503, "unavailable", "try later");
+                }
                 Retry::Refuses422 if body != req.body => {
                     return problem(422, "invalid-input", "the key was used with another body")
                 }
@@ -805,7 +971,11 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
                     st.results.push(same);
                     return accepted(st.results.len());
                 }
-                Retry::RunsTwice => {
+                Retry::OtherOperationResult => {
+                    st.results.push(json!({"count": 99}));
+                    return accepted(st.results.len());
+                }
+                Retry::RunsTwice | Retry::FirstEvictedRunsAgain => {
                     st.execute(&path);
                     return accepted(op);
                 }
@@ -869,6 +1039,133 @@ fn a_keyed_async_repeat_that_starts_or_runs_again_fails() {
 }
 
 #[test]
+fn the_new_idempotency_stubs_differ_only_in_the_fault() {
+    let h: &[(&str, &str)] = &[ALICE, ("prefer", "respond-async"), ("idempotency-key", "k")];
+    let steps: &[Step] = &[
+        ("POST", "/act/c/1:bump", h, "a"),
+        ("GET", "/operations/1", &[ALICE], ""),
+        ("POST", "/act/c/1:bump", h, "a"),
+        ("GET", "/operations/1", &[ALICE], ""),
+        ("GET", "/act/c/1", &[], ""),
+        ("POST", "/act/c/1:bump", h, "b"),
+        ("GET", "/act/c/1", &[], ""),
+    ];
+    for (mode, want) in [
+        (Retry::ReplaysAs200, vec![1, 2, 3, 5]),
+        (Retry::ReplaysAnother200, vec![2, 5]),
+        (Retry::Evicted, vec![3]),
+        (Retry::EvictedRunsOtherBody, vec![3, 6]),
+        (Retry::UnknownOperation, vec![2, 5]),
+        (Retry::FirstEvicted, vec![1, 3]),
+        (Retry::FirstEvictedRunsAgain, vec![1, 3, 4, 6]),
+        (Retry::Lost, vec![1, 3, 4, 6]),
+        (Retry::OtherOperationResult, vec![2, 5]),
+        (Retry::RepeatRefused(503), vec![2, 5]),
+        (Retry::RunsThenRefused, vec![2, 4, 5, 6]),
+        (Retry::StartRefused, vec![0, 1, 2, 3, 4, 5, 6]),
+        (Retry::PollBusy, vec![1, 3]),
+        (Retry::Unfinished, vec![1, 3]),
+    ] {
+        let good = idem_server(Retry::Replays, IDEM_FEATURES, Log::default());
+        let other = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_replay_in_another_result_form_passes() {
+    let srv = idem_server(Retry::ReplaysAs200, IDEM_FEATURES, Log::default());
+    let rep = run(&srv, IDEM);
+    assert_eq!(rep.tag(IDEM), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn a_direct_200_that_differs_from_the_operation_is_inconclusive() {
+    let srv = idem_server(Retry::ReplaysAnother200, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "200");
+}
+
+#[test]
+fn another_operation_with_another_result_fails() {
+    let srv = idem_server(Retry::OtherOperationResult, IDEM_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, IDEM), IDEM, &["original"], "OtherOperationResult");
+}
+
+#[test]
+fn a_start_whose_operation_is_already_gone_is_inconclusive() {
+    for mode in [Retry::FirstEvicted, Retry::Lost] {
+        let srv = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_skip_names(&run(&srv, IDEM), IDEM, "404");
+    }
+}
+
+#[test]
+fn a_second_run_fails_though_the_start_left_no_result() {
+    let srv = idem_server(Retry::FirstEvictedRunsAgain, IDEM_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, IDEM), IDEM, &["count"], "FirstEvictedRunsAgain");
+}
+
+#[test]
+fn an_evicted_operation_is_inconclusive() {
+    let srv = idem_server(Retry::Evicted, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "evicted");
+}
+
+#[test]
+fn eviction_hides_neither_a_second_run_nor_an_unknown_operation() {
+    for (mode, word) in [(Retry::EvictedRunsOtherBody, "count"), (Retry::UnknownOperation, "404")] {
+        let srv = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_fail_naming(&run(&srv, IDEM), IDEM, &[word], &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn a_refusal_for_want_of_capacity_is_inconclusive() {
+    for (mode, status) in [
+        (Retry::RepeatRefused(429), "429"),
+        (Retry::RepeatRefused(503), "503"),
+        (Retry::RepeatRefused(504), "504"),
+        (Retry::StartRefused, "429"),
+        (Retry::PollBusy, "503"),
+    ] {
+        let srv = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_skip_names(&run(&srv, IDEM), IDEM, status);
+    }
+}
+
+#[test]
+fn an_operation_still_running_at_the_deadline_is_inconclusive() {
+    let srv = idem_server(Retry::Unfinished, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "finish");
+}
+
+#[test]
+fn a_second_run_fails_even_when_the_repeat_is_refused() {
+    let srv = idem_server(Retry::RunsThenRefused, IDEM_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, IDEM), IDEM, &["count", "again"], "RunsThenRefused");
+}
+
+#[test]
+fn async_idempotency_removes_its_fixtures_on_every_outcome() {
+    for mode in [Retry::RunsTwice, Retry::Synchronous, Retry::Replays] {
+        let log = Log::default();
+        let srv = idem_server(mode, IDEM_FEATURES, log.clone());
+        let rep = run(&srv, IDEM);
+        assert!(logged(&log, "DELETE", "bump/code"), "{mode:?}: the verb stays: {}", rep.dump());
+        assert!(removed_object(&log, "/act/confidem"), "{mode:?}: the object stays: {}", rep.dump());
+    }
+}
+
+#[test]
+fn async_idempotency_skips_without_the_reference_profile() {
+    let features = &["idempotency-key", "async-operations", "source-languages", "object-data-access", "data-plane"];
+    let log = Log::default();
+    let srv = idem_server(Retry::Replays, features, log.clone());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "verb-reference-deployment");
+    assert!(!logged(&log, "POST", "/act/modules"), "{:?}", log.lock().unwrap());
+}
+
+#[test]
 fn async_idempotency_skips_a_server_that_answers_synchronously() {
     let srv = idem_server(Retry::Synchronous, IDEM_FEATURES, Log::default());
     assert_skip_names(&run(&srv, IDEM), IDEM, "respond-async");
@@ -877,8 +1174,8 @@ fn async_idempotency_skips_a_server_that_answers_synchronously() {
 #[test]
 fn async_idempotency_skips_without_either_token_or_a_caller() {
     let both: [(&[&str], &str); 2] = [
-        (&["async-operations", "source-languages"], "idempotency-key"),
-        (&["idempotency-key", "source-languages"], "async-operations"),
+        (&["async-operations", "source-languages", "verb-reference-deployment"], "idempotency-key"),
+        (&["idempotency-key", "source-languages", "verb-reference-deployment"], "async-operations"),
     ];
     for (features, missing) in both {
         let features: &'static [&'static str] = Box::leak(features.to_vec().into_boxed_slice());
@@ -906,6 +1203,12 @@ enum Parity {
     DropsVerbThenRefuses,
     /// The object delete is refused after the object is gone.
     DropsObjectThenRefuses,
+    /// As `Refused`, answering a code delete with `200`.
+    RefusedWith200,
+    /// A verb's policy takes no `PUT`.
+    NoPolicyPut,
+    /// A verb's code takes no `DELETE`.
+    NoCodeDelete,
 }
 
 #[derive(Default)]
@@ -949,6 +1252,20 @@ fn parity_server(mode: Parity, features: &'static [&'static str], state: Arc<Mut
         if let Some((route, facet @ ("code" | "policy" | "meta"))) = property {
             let Some(policy) = st.verbs.get(route).cloned() else { return not_found() };
             return match (req.method.as_str(), facet) {
+                ("OPTIONS", "policy") if !bob => {
+                    let allow = match mode {
+                        Parity::NoPolicyPut => "GET, HEAD, OPTIONS",
+                        _ => "GET, HEAD, PUT, OPTIONS",
+                    };
+                    Reply::empty(204).with_header("allow", allow)
+                }
+                ("OPTIONS", "code") if !bob => {
+                    let allow = match mode {
+                        Parity::NoCodeDelete => "GET, HEAD, PUT, OPTIONS",
+                        _ => "GET, HEAD, PUT, DELETE, OPTIONS",
+                    };
+                    Reply::empty(204).with_header("allow", allow)
+                }
                 ("PUT", "policy") if !bob => {
                     let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
                     if grants(&v, "write") {
@@ -967,7 +1284,7 @@ fn parity_server(mode: Parity, features: &'static [&'static str], state: Arc<Mut
                         return problem(403, "forbidden", "no delete on the verb");
                     }
                     st.verbs.remove(route);
-                    Reply::empty(204)
+                    Reply::empty(if mode == Parity::RefusedWith200 { 200 } else { 204 })
                 }
                 ("GET", _) if !bob => Reply::json(200, policy),
                 _ => problem(403, "forbidden", "not allowed"),
@@ -1039,6 +1356,67 @@ fn cascade_stubs_differ_only_in_the_fault() {
         let good = parity_server(Parity::Refused, BINDING_FEATURES, Arc::default());
         let other = parity_server(mode, BINDING_FEATURES, Arc::default());
         assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn the_new_cascade_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("PUT", "/act/o", &[ALICE], "{}"),
+        ("POST", "/act/modules?verb=o:v&kind=action", &[ALICE], "src"),
+        ("OPTIONS", "/act/o:v/policy", &[ALICE], ""),
+        ("OPTIONS", "/act/o:v/code", &[ALICE], ""),
+        ("DELETE", "/act/o:v/code", &[ALICE], ""),
+    ];
+    // `differing` compares statuses and bodies; an `Allow` alone does not show.
+    for (mode, want) in
+        [(Parity::RefusedWith200, vec![4]), (Parity::NoPolicyPut, vec![]), (Parity::NoCodeDelete, vec![])]
+    {
+        let good = parity_server(Parity::Refused, BINDING_FEATURES, Arc::default());
+        let other = parity_server(mode, BINDING_FEATURES, Arc::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_owner_delete_answering_200_passes() {
+    let srv = parity_server(Parity::RefusedWith200, BINDING_FEATURES, Arc::default());
+    let rep = run(&srv, PARITY);
+    assert_eq!(rep.tag(PARITY), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn cascade_parity_the_server_does_not_offer_is_skipped() {
+    for (mode, word) in [(Parity::NoPolicyPut, "PUT"), (Parity::NoCodeDelete, "DELETE")] {
+        let state: Arc<Mutex<Tree>> = Arc::default();
+        let srv = parity_server(mode, BINDING_FEATURES, state.clone());
+        let rep = run(&srv, PARITY);
+        assert_skip_names(&rep, PARITY, word);
+        let st = state.lock().unwrap();
+        assert!(st.objects.is_empty() && st.bob_deletes.is_empty(), "{mode:?}: {:?}\n{}", st.objects, rep.dump());
+    }
+}
+
+#[test]
+fn cascade_parity_removes_its_fixtures_on_every_outcome() {
+    for mode in [
+        Parity::Refused,
+        Parity::Allowed,
+        Parity::Cascades,
+        Parity::DropsVerbThenRefuses,
+        Parity::DropsObjectThenRefuses,
+    ] {
+        let state: Arc<Mutex<Tree>> = Arc::default();
+        let srv = parity_server(mode, BINDING_FEATURES, state.clone());
+        let rep = run(&srv, PARITY);
+        let st = state.lock().unwrap();
+        assert!(
+            st.objects.is_empty() && st.verbs.is_empty(),
+            "{mode:?} left {:?} {:?}\n{}",
+            st.objects,
+            st.verbs,
+            rep.dump()
+        );
     }
 }
 

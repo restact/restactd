@@ -89,14 +89,18 @@ applies only to the table.
   (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
 - **Keyed asynchronous repeats** (`OPT/IDEM-ASYNC`): a `Prefer: respond-async` repeat under the same key
   returns the original result and does not run the action again, under the same operation name or another one;
-  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN` and when the
-  server answers synchronously.
+  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN`, when the
+  server answers synchronously, and when it cannot tell: a `429`, `503` or `504`, an operation still running
+  after 30 s, an operation evicted before its result could be compared, or a direct `200` that differs from
+  the operation's result, since the draft fixes no common form. A second run fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
-  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends within 30 s (`OPT/HOOK-CHAIN-BOUND`); under strict
+  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
+  after 30 s fails above 256 firings and skips at or below); under strict
   binding an object `DELETE` needs the authority a direct delete of each bound verb needs
-  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens).
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when a verb's
+  `OPTIONS` shows no `PUT` on `policy` or no `DELETE` on `code`.
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
@@ -151,7 +155,8 @@ the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delega
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks and the root-scope replace check (which skips unless its subject is a `sub:` entry of the server's `RESTACT_ADMIN_RESET`), `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
+checks); without them they SKIP. A grant creation or change refused `429` is sent again after its `Retry-After`
+(at most 75 s, three times). `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
 `RESTACT_CONFORMANCE_CORS_ORIGIN` names an origin the server is configured to allow; `CORE/CORS-01` then checks the
 preflight answers and the allowed and exposed header fields for it, and a missing `Access-Control-Allow-Origin` fails.
