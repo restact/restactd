@@ -242,7 +242,7 @@ Follows the "Server-provided verbs" paragraph of [Resource Limits](https://githu
 
 Accepted by Christopher Byrd, 2026-12-22.
 
-- **Rule.** An error a guest frame returns past its wall answers `504` `timeout` and its buffered writes are dropped, on both backends, as a late success already did. That covers a compiled verb's error, an uncaught script exception and a host refusal the guest passes on. The draft has the server discard any later result, and a caller now gets one answer for a late verb whichever tier it is written in.
-- **Limits and traps keep their codes.** Running out of fuel or memory, and a trap, are the host's findings about the frame, not a result it returned late. A `memory-limit` or `cpu-budget` that a script runner reports is such a limit too, unless a call of that frame was already refused for the wall.
+- **Rule.** An error a guest frame returns past its wall answers `504` `timeout` and its buffered writes are dropped, on both backends, as a late success already did. That covers a compiled verb's error, an uncaught script exception and a host refusal the guest passes on. The draft has the server discard any later result, and the rule is the same for compiled and script verbs.
+- **Limits and traps keep their codes.** Running out of fuel or memory, and a trap, are the host's findings about the frame, not a result it returned late. A `memory-limit` or `cpu-budget` that a script runner reports is such a limit too, unless a call of that frame was already refused for the wall. So a script that passes on a composed child's `memory-limit` late keeps the `507`, where a compiled verb that does the same answers `504`.
 - **Inside the wall nothing changes.** A caller that catches a composed child's `timeout` before its own wall handles it as any other child error.
 - This replaces the sentence of the 2026-12-09 amendment that kept a guest frame's late error code. No feature token and no change to `wit/`.
