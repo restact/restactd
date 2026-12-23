@@ -188,11 +188,11 @@ its `$policy` is malformed, a stored object that takes its policy from above ans
 caller, as "Fail-closed resolution" requires. An empty path, and an object whose own `$policy`
 refuses the caller, still answer `404`. A caller who may not read the object can therefore learn
 that something is stored at that path, and nothing about its content, owner or policy. A verb's
-`get` and `get-at` differ the other way round: an empty path below the fault fails `unavailable`,
-and an object whose own `$policy` refuses the caller reads as no value. This is accepted. Hiding it
-would take an ancestor walk on every refusal, up to one store read per level on an ordinary `404`,
-and answering `404` would tell rightful readers that their object is gone. The difference ends when
-the record is repaired or the store answers again.
+`get` and `get-at` differ the other way round: an empty path below an ancestor that cannot be read
+fails `unavailable`, and an object whose own `$policy` refuses the caller reads as no value. This is
+accepted. Hiding it would take an ancestor walk on every refusal, up to one store read per level on
+an ordinary `404`, and answering `404` would tell rightful readers that their object is gone. The
+difference ends when the record is repaired or the store answers again.
 
 ## References
 
