@@ -234,7 +234,9 @@ A rollback is planned against the verb's history, and the plan is checked again 
 - **An isolation worker states its time left.** Its question to the parent carries the time its call tree has left, and the parent waits by the smaller of that and its own deadline. The value can only shorten a wait.
 - **No bytes while waiting.** A first use does not hold the component's bytes while it waits for a slot.
 
-  *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* No wait is longer than the wall backstop, and with no deadline it is the CPU limit.
+  *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use or a reload waits at most one wall backstop, and with no deadline for the CPU limit. A worker's stated time left also bounds the compile that follows the wait. A first use that shares another caller's compile waits by its own rule, fixed when it arrives, while that compile is queued, and until its deadline once it runs. It does not count toward the 64.
+
+  A caller that shares a compile holds none of the component's bytes while it waits, because only the caller that leads the compile reads them. What bounds the callers that wait this way is the wasm execution permit each one's call holds: at most `RESTACT_MAX_WASM_INFLIGHT` on the host (256 by default), and one principal's share of it (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`, 64). With the host-wide cap at `0` there is no host-wide bound.
 - **No permit while waiting.** Deploys and verb-property writes resolve their compile before they take a wasm execution
   permit, so they hold neither a permit nor a thread while they wait.
 - **The order of the checks does not change**, for a deploy or a verb-property write.
