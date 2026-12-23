@@ -413,6 +413,8 @@ fn a_verb_bound_to_an_object_over_the_bound_does_not_run() {
     assert!(!ran.load(SeqCst), "the verb ran");
 
     let mut spec = NativeVerbSpec::new(VerbKind::Function, public);
+    // A composed child holds only what its caller holds (E-3).
+    spec.granted_data = true;
     spec.granted_compose = true;
     let child = format!("{leaf}:child");
     spec.allowed_calls = HashSet::from([child.clone()]);
@@ -592,11 +594,22 @@ fn used_defaults_count(store: &dyn Fn() -> Arc<dyn Store>) {
     // An admitted ancestor value takes the default's place; a refused holder falls back to it.
     let r = rig_with(store(), vec![prop("p", Subject::Prop("reader".into()), Some(Value::from("default")))], false);
     let leaf = r.at(2);
-    r.put(&leaf, &[("note", "n")]);
+    r.put(&leaf, &[("note", "n"), ("reader", "bob")]);
     for (reader, want) in [("bob", "held"), ("nobody", "default")] {
         r.put(&r.at(1), &[("p", "held"), ("reader", reader)]);
         let got = r.read(&leaf, &bob()).expect("no fault").expect("readable");
         assert_eq!(got.get("p"), Some(&Value::from(want)), "{reader}");
+    }
+
+    // A leaf with no `reader` refuses the default there: it is neither returned nor counted.
+    let large = Value::from(part(SMALL_BOUND));
+    let r = rig_with(store(), vec![prop("p", Subject::Prop("reader".into()), Some(large))], false);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n")]);
+    for (reader, want) in [("bob", Some("held")), ("nobody", None)] {
+        r.put(&r.at(1), &[("p", "held"), ("reader", reader)]);
+        let got = r.read(&leaf, &bob()).expect("a refused default is not counted").expect("readable");
+        assert_eq!(got.get("p"), want.map(Value::from).as_ref(), "{reader}");
     }
 }
 
