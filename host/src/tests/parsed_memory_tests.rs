@@ -29,14 +29,12 @@ fn text_of(shape: &str) -> String {
     }
 }
 
-/// Resident bytes of this process.
+/// Resident anonymous bytes of this process: code pages faulted in by the parse are not the value.
 fn resident() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
-    let pages: usize = statm.split_whitespace().nth(1).expect("resident").parse().expect("pages");
-    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
-    let line = smaps.lines().find(|l| l.starts_with("KernelPageSize:")).expect("page size");
-    let kib: usize = line.split_whitespace().nth(1).expect("kB").parse().expect("page size");
-    pages * kib * 1024
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let line = status.lines().find(|l| l.starts_with("RssAnon:")).expect("RssAnon");
+    let kib: usize = line.split_whitespace().nth(1).expect("kB").parse().expect("number");
+    kib * 1024
 }
 
 /// Runs only as the child of the test below. The text is alive across both readings, so it is not counted.
@@ -59,6 +57,8 @@ fn parsed_size_matches_resident_memory() {
         let out = Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", "tests::parsed_memory_tests::parsed_memory_child", "--ignored", "--nocapture"])
             .env(SHAPE, shape)
+            // A fixed threshold keeps glibc from retaining outgrown buffers, so held memory is what is read.
+            .env("MALLOC_MMAP_THRESHOLD_", "131072")
             .output()
             .expect("child");
         let stdout = String::from_utf8_lossy(&out.stdout);
