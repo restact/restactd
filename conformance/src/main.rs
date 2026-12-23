@@ -10754,7 +10754,7 @@ fn authz_checks(
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware, as in NARROW-01: the holder exists before the deploy.
         stored(&c.send("PUT", "/act/cnar", &h_json, Some(br#"{"seed":"0"}"#))?)?;
-        status(&c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
+        deploy_replaced(&c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?)?;
         props_exposed_as(c, &ah, "cnar/%7Bid%7D:op", &["PUT"])?;
         status(
             &c.send(

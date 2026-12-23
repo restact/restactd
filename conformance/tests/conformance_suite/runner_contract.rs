@@ -2091,6 +2091,35 @@ fn readers_matcher_refusal_leaves_out_only_its_props_leg() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// OPT/DATAPROP-NARROW-02 replaces the verb its sibling deployed: `200` and `201` both go on to props, and a refused
+/// deploy fails the check instead of passing for a server without props.
+#[test]
+fn narrow_02_judges_its_deploy_before_it_asks_for_props() {
+    const ID: &str = "OPT/DATAPROP-NARROW-02";
+    const PROPS: &str = "/act/cnar/{id}:op/props";
+    for (deploy, options, props_put) in [(200, 204, true), (201, 204, true), (500, 404, false)] {
+        let requests = Requests::default();
+        let (seen, doc) = (requests.clone(), compose_doc(false, &["data-properties"]));
+        let srv = serve(move |req: &Req| {
+            let path = stub::percent_decode(req.path());
+            seen.lock().unwrap().push((req.method.clone(), path.clone()));
+            match (req.method.as_str(), path.as_str()) {
+                (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+                ("POST", "/act/modules") => Reply::json(deploy, json!({})),
+                ("OPTIONS", PROPS) => Reply::empty(options).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
+                ("PUT", _) => Reply::empty(204),
+                _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+            }
+        });
+        let r = compose_run(&srv, ID);
+        assert_eq!(saw(&requests, "PUT", PROPS), props_put, "deploy {deploy}: {}", r.dump());
+        if !props_put {
+            assert_eq!(r.tag(ID), "FAIL", "deploy {deploy}: {}", r.dump());
+            assert!(r.detail(ID).contains("500"), "deploy {deploy}: {}", r.dump());
+        }
+    }
+}
+
 /// When a stub wrongly accepts what a policy leg expects it to refuse.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Accepts {
