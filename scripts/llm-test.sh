@@ -23,6 +23,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 for the provider stub"; exit 2; }
 
 B=localhost:$RESTACT_TEST_PORT
+# Refuse before the cleanup trap is set, so a host this suite did not start is neither used nor stopped.
+curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
 JA='Content-Type: application/json'
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
@@ -70,8 +72,7 @@ REPLIES = {
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
-        last = req["messages"][-1]["content"]
-        case = last if isinstance(last, str) else last[-1]["text"]
+        case = req["messages"][-1]["content"]  # the host sends the content as a string
         cred = "cred-ok" if self.headers.get("x-api-key") == CRED else "cred-bad"
         with open(SEEN, "a") as f:
             f.write("%s %s %s\n" % (self.path, case, cred))
