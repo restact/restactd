@@ -975,7 +975,7 @@ fn capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
 
 #[cfg(unix)]
 #[test]
-fn a_failed_fold_is_not_tried_again_until_a_write() {
+fn a_failed_fold_waits_for_the_log_to_grow_before_a_probe_retries() {
     let (dir, s) = kept();
     bloat(dir.path());
     let (layer, _guard) = capture();
@@ -987,7 +987,11 @@ fn a_failed_fold_is_not_tried_again_until_a_write() {
     assert_eq!(attempts(), 1, "two reads");
     s.note_foreign_write();
     s.probe_foreign_descendant("keep/", None, 10).unwrap();
-    assert_eq!(attempts(), 2, "after a foreign write");
+    assert_eq!(attempts(), 1, "after a foreign write");
+    bloat(dir.path());
+    s.note_foreign_write();
+    s.probe_foreign_descendant("keep/", None, 10).unwrap();
+    assert_eq!(attempts(), 2, "a MiB more");
 }
 
 #[test]
@@ -1031,11 +1035,15 @@ fn a_failed_fold_does_not_fail_the_write() {
         assert_lists(&s, &["keep/1", "new"], "a listing whose fold fails");
         assert_eq!(first_line(dir.path()), header, "control: no fold could land");
     }
-    assert_lists(&open(dir.path()), &["keep/1", "new"], "reopened");
+    // A handle that does not fold, so the fold below is the first handle's.
+    assert_lists(&FsStore::open(dir.path()).unwrap(), &["keep/1", "new"], "reopened");
+    assert_eq!(first_line(dir.path()), header, "control: nothing has folded yet");
 
+    // More than 1 MiB of dead lines: the failed fold is tried again only past that.
+    bloat(dir.path());
     s.note_foreign_write();
     assert_lists(&s, &["keep/1", "new"], "the next listing");
-    assert_folded(dir.path(), &header, "once the directory is writable again");
+    assert_folded(dir.path(), &header, "once the directory is writable again and the log 1 MiB longer");
 }
 
 #[cfg(unix)]
@@ -1179,4 +1187,141 @@ fn a_fold_check_that_failed_waits_for_another_mebibyte() {
     grow(dir.path(), "after", MIB + 64 * 1024);
     reap(&s);
     assert!(first_line(dir.path()) != header, "not folded once the directory is writable again");
+}
+
+/// The "could not be folded" warnings captured so far.
+fn failed_folds(layer: &CaptureLayer) -> usize {
+    logged(layer, "WARN").iter().filter(|m| m.contains("could not be folded")).count()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fold_that_failed_in_a_listing_holds_back_every_path_until_a_mebibyte_more() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    let (layer, _guard) = capture();
+    let _unwritable = ReadOnlyDir::new(dir.path());
+    let list = |s: &FsStore| {
+        s.note_foreign_write();
+        s.list_objects().unwrap();
+    };
+    list(&s);
+    assert_eq!(failed_folds(&layer), 1, "the listing that tried");
+
+    // Each moves the generation stamp.
+    list(&s);
+    assert_eq!(failed_folds(&layer), 1, "the next listing");
+    s.put_attrs("new", &row("1")).unwrap();
+    assert_eq!(failed_folds(&layer), 1, "a write");
+    reap(&s);
+    assert_eq!(failed_folds(&layer), 1, "a worker exit");
+
+    type Path_ = fn(&FsStore);
+    let paths: [(&str, Path_); 3] = [
+        ("a listing", |s| {
+            s.note_foreign_write();
+            s.list_objects().unwrap();
+        }),
+        ("a write", |s| s.put_attrs("later", &row("1")).unwrap()),
+        ("a worker exit", reap),
+    ];
+    for (i, (what, path)) in paths.into_iter().enumerate() {
+        grow(dir.path(), &format!("more{i}"), MIB + 64 * 1024);
+        // The write must add a path to read the longer log and append.
+        if what == "a write" {
+            s.note_foreign_write();
+        }
+        path(&s);
+        assert_eq!(failed_folds(&layer), i + 2, "{what}, a MiB more");
+        path(&s);
+        assert_eq!(failed_folds(&layer), i + 2, "{what}, at the same length");
+    }
+    assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fold_that_lands_clears_the_wait() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    {
+        let _unwritable = ReadOnlyDir::new(dir.path());
+        reap(&s);
+        s.note_foreign_write();
+        s.list_objects().unwrap();
+        assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+    }
+    grow(dir.path(), "more", MIB + 64 * 1024);
+    reap(&s);
+    let folded = first_line(dir.path());
+    assert!(folded != header, "setup: a MiB more folds");
+
+    // Due again, and still shorter than the length the failed fold waited for.
+    bloat(dir.path());
+    reap(&s);
+    assert!(first_line(dir.path()) != folded, "the wait outlived the fold that landed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wipe_clears_the_wait_of_a_failed_fold() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    {
+        let _unwritable = ReadOnlyDir::new(dir.path());
+        reap(&s);
+    }
+    s.wipe_all().unwrap();
+    worker(dir.path()).put_attrs("after", &row("1")).unwrap();
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let header = first_line(dir.path());
+    reap(&s);
+    assert!(first_line(dir.path()) != header, "the wait outlived the wipe");
+}
+
+#[test]
+fn a_wipe_clears_the_threshold_last_read() {
+    let dir = seeded(&numbered(40_000));
+    let s = open(dir.path());
+    assert_eq!(s.list_objects().unwrap().len(), 40_000);
+    s.wipe_all().unwrap();
+    worker(dir.path()).put_attrs("after", &row("1")).unwrap();
+    // Past an empty store's threshold, under the wiped one's.
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let header = first_line(dir.path());
+    reap(&s);
+    assert!(first_line(dir.path()) != header, "the threshold outlived the wipe");
+}
+
+#[test]
+fn a_fold_check_does_not_wait_for_a_held_index_lock() {
+    let (dir, s) = kept();
+    let s = Arc::new(s);
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let before = log_bytes(dir.path());
+    let header = first_line(dir.path());
+    let (layer, _guard) = capture();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    let (done, returned) = std::sync::mpsc::channel();
+    let checker = s.clone();
+    // Not joined: a check that waits for the lock would never return while it is held.
+    std::thread::spawn(move || {
+        reap(&checker);
+        done.send(())
+    });
+    returned.recv_timeout(Duration::from_secs(30)).expect("the check waited for the lock");
+    assert!(log_bytes(dir.path()) == before, "changed while the lock was held");
+    assert_eq!(failed_folds(&layer), 0);
+
+    // No growth since: a wait set by the busy lock would hold this one back.
+    lock.unlock().unwrap();
+    reap(&s);
+    assert!(first_line(dir.path()) != header, "not folded once the lock was free");
 }

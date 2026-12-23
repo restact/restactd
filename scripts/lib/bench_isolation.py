@@ -52,7 +52,7 @@ def write_file(path, data):
 
 
 def object_log(paths):
-    """A whole objects.log as a server leaves it at its worst: a base of 1,000-path lines, then one-path add lines
+    """A whole objects.log at the worst that creates alone leave: a base of 1,000-path lines, then one-path add lines
     up to just under the length that makes a fold due (the base again plus 1 MiB, ADR-0218 D9)."""
     def frame(value):
         data = json.dumps(value, separators=(",", ":")).encode()

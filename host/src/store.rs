@@ -3500,11 +3500,9 @@ pub struct FsStore {
     folds: bool,
     /// Whether the view last read wants a fold, so that asking costs no lock.
     fold_due: std::sync::atomic::AtomicBool,
-    /// `index_gen + 1` as a fold failed (0: none did): the next waits for the stamp to move.
-    fold_failed_at: std::sync::atomic::AtomicU64,
     /// [`object_log::LogView::fold_above`] of the view last read, so [`Store::fold_if_due`] needs only the file's length.
     fold_above: std::sync::atomic::AtomicU64,
-    /// The length [`Store::fold_if_due`] waits for after a failed fold (0: none failed).
+    /// After a failed fold, the next one waits for the log to pass this length (0: none failed).
     fold_retry_above: std::sync::atomic::AtomicU64,
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
@@ -3952,7 +3950,6 @@ impl FsStore {
             worker: tolerate_damaged_index,
             folds: false,
             fold_due: Default::default(),
-            fold_failed_at: Default::default(),
             fold_above: Default::default(),
             fold_retry_above: Default::default(),
             #[cfg(test)]
@@ -4224,22 +4221,25 @@ impl FsStore {
     /// Rewrite the log, if the view last read wants it. The caller holds neither the index
     /// lock nor the view. Best effort: a busy lock leaves it to a later call, and a failure is a warning.
     fn maybe_fold(&self) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use std::sync::atomic::Ordering::Relaxed;
         if !self.folds || !self.fold_due.load(Relaxed) {
             return;
         }
-        let stamp = self.index_gen.load(Acquire) + 1;
-        if self.fold_failed_at.load(Relaxed) == stamp {
+        let wait = self.fold_retry_above.load(Relaxed);
+        if wait != 0 && self.log_len() <= wait {
             return;
         }
-        self.try_fold(stamp);
+        self.try_fold();
     }
 
-    fn try_fold(&self, stamp: u64) {
+    fn log_len(&self) -> u64 {
+        fs::metadata(&self.log_path).map_or(0, |m| m.len())
+    }
+
+    fn try_fold(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         if let Err(e) = self.fold_index() {
-            self.fold_failed_at.store(stamp, Relaxed);
-            let len = fs::metadata(&self.log_path).map_or(0, |m| m.len());
+            let len = self.log_len();
             self.fold_retry_above.store(len.saturating_add(object_log::FOLD_SLACK), Relaxed);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
@@ -5676,15 +5676,14 @@ impl Store for FsStore {
         self.bump_index_gen();
     }
     fn fold_if_due(&self) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use std::sync::atomic::Ordering::Relaxed;
         if !self.folds {
             return;
         }
-        let Ok(meta) = fs::metadata(&self.log_path) else { return };
-        if meta.len() <= self.fold_above.load(Relaxed).max(self.fold_retry_above.load(Relaxed)) {
+        if self.log_len() <= self.fold_above.load(Relaxed).max(self.fold_retry_above.load(Relaxed)) {
             return;
         }
-        self.try_fold(self.index_gen.load(Acquire) + 1);
+        self.try_fold();
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // A completed isolation-worker write always bumps the stamp (see the comment above

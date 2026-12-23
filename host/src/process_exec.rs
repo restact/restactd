@@ -743,6 +743,8 @@ pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
 /// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
 /// files, by its pid, once the worker is gone.
+///
+/// Firing also calls [`Store::fold_if_due`](crate::store::Store::fold_if_due), which may block.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
