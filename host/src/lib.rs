@@ -216,7 +216,7 @@ use wasm_exec::{
 use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response, not_allowed,
-    not_found, octet_response, options_response, problem, problem_value,
+    not_found, octet_response, options_response, problem, problem_naming, problem_value,
 };
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`

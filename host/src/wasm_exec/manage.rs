@@ -131,7 +131,7 @@ impl WasmtimeExecutor {
     }
 
     /// The options a replacement of `dv`'s code is deployed with: everything the registration
-    /// carries is preserved, and only the code (and the stamp) change.
+    /// carries is preserved, and only the code, its media type and the stamp change.
     fn replace_options(
         dv: &DeployedVerb,
         source_media_type: String,
@@ -179,7 +179,7 @@ impl WasmtimeExecutor {
         let dv = self.ctx.registry.resolve(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            dv.source_media_type.clone(),
+            "application/wasm".to_string(),
             deployed_by,
             crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
@@ -234,7 +234,7 @@ impl WasmtimeExecutor {
         let dv = self.ctx.registry.resolve(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
+            media_type.unwrap_or("application/wasm").to_string(),
             None,
             crate::store::StampCtx { via: None, rollback_of: None, authored: crate::store::Authored::Code },
         );

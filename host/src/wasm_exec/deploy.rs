@@ -637,8 +637,9 @@ impl WasmtimeExecutor {
             }
             // The imports do not make a verb an HTTP one; its deployment does.
             if opts.http.is_none() {
-                return Err(DeployError::InvalidInput(format!(
-                    "the component imports {bad} but is deployed without the http parameter (http=true)"
+                return Err(DeployError::InvalidInput(InputRefusal::new(
+                    ParamCause::Always("http"),
+                    format!("the component imports {bad} but is deployed without the http parameter (http=true)"),
                 )));
             }
         }

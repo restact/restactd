@@ -34,6 +34,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Added
 
+- A deploy refused because of one query parameter names it in `errors[0].source.parameter` (`POST /act/modules`, and an unknown parameter of `PUT …:verb/code`), as a refused verb call does. The status, `restact_code` and `detail` are unchanged.
 - Conformance checks for the JavaScript and Python guest contracts (`OPT/JSG-*`, `OPT/PYG-*`): entry points, input, return mapping, coroutines and errors, each run only where discovery lists the language.
 - The conformance archive carries `http_probe_query.wasm`, so a packaged runner runs `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` without `RESTACT_FIX_HTTP_QUERY`.
 - The `/mcp` facet has a `get_operation` tool, which reads an asynchronous operation the caller started, named `operations/<id>`, as `GET /operations/<id>` does. Its six tools are annotated: all but `call_action` carry `readOnlyHint: true`. On a host with a secrets mount the facet neither lists nor calls a `seal` verb at the mount's own depth; a call of a deployed one is `403` `forbidden`.
@@ -134,6 +135,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
+- After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
+- `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.
 - The conformance runner skips, with a reason that names what is missing, instead of failing where a server does not offer what a check needs: a `PUT` on a verb's `props`, or `runs-as-owner` or `composition` beside the check's own feature. Without `composition` its setup leaves `calls=` out. `OPT/WSCOPE-400-ADDRESSABLE` also covers percent-encoded members, and the delegated-schedule checks remove what they registered.
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.

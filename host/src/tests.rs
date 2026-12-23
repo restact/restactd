@@ -266,6 +266,9 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// `PUT <verb>/code`: the size ceiling, the media type of a replaced script, and `If-Match`.
+#[cfg(test)]
+pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
@@ -395,6 +398,10 @@ pub(crate) mod http_verb_deploy_tests;
 // The stamped `requires`, the off switch and the boot lines.
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
+
+// A deploy refusal caused by one query parameter names it in `errors[]`.
+#[cfg(test)]
+pub(crate) mod deploy_refusal_parameter_tests;
 
 // A declared call's kind is recorded at the caller's write; the `calls` parse.
 #[cfg(test)]
