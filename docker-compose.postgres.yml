@@ -15,7 +15,7 @@
 # (on Linux, Docker's rules bypass ufw and firewalld).
 services:
   postgres:
-    image: postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
+    image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     environment:
       POSTGRES_PASSWORD: restact
       POSTGRES_DB: restact
