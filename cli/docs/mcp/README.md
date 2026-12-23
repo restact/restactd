@@ -375,7 +375,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `host_features`: tools that need a server feature are listed only when the server advertises it.
 - **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema
   does not list and sends the server nothing. The message names the argument. `idempotency_key` is an
-  argument of `call_action` only, and `host` exists only when the bridge serves several hosts.
+  argument of `call_action` only, and `host` exists only when the bridge serves several hosts. A tool
+  that takes no arguments ignores one named `random_string`, which some clients add to its schema.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
   `verb-conditional-requests` (verbs), so the bridge refuses the option rather than send a write
   that would not be checked.
