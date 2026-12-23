@@ -158,7 +158,7 @@ fn uploaded(props: Vec<crate::policy::PropertyDef>) -> DeployedVerb {
         description: None,
         requires: Vec::new(),
         schemas: Default::default(),
-        data_properties: props,
+        data_properties: props.into_iter().map(Into::into).collect(),
         runs_as_owner: false,
         invoker_grant: false,
         elevated: None,

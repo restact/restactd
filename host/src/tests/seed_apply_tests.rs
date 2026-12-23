@@ -1033,6 +1033,27 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
     assert!(e.contains("1024") || e.contains("propert") || e.contains("limit"), "{e}");
 }
 
+/// A seed object over the parsed-size cap (restactd#2360) refuses boot and names the entry; one under it applies.
+#[test]
+fn object_parsed_cap_a_seed_over_it_refuses_and_names_the_entry() {
+    use crate::tests::object_parsed_cap_tests::{records, OVER, UNDER};
+    let run = |path: &str, count: usize| {
+        let r = rig(ObjectBinding::Implicit);
+        let d = bundle(vec![json!({ "object": path, "members": { "k": records(count) } })], &[]);
+        let out = seed::plan(&WriteRules::from_state(&r.st), &[d.path().to_path_buf()])
+            .map_err(|e| e.to_string())
+            .and_then(|p| apply(&r, &p));
+        (out, r.store.get_attrs(path).unwrap_or_default().contains_key("k"))
+    };
+    let (ok, stored) = run("pcap/under", UNDER);
+    assert!(ok.is_ok() && stored, "control: a seed under the cap applies: {ok:?}");
+    let (out, stored) = run("pcap/over", OVER);
+    let e = out.expect_err("a seed over the cap refuses");
+    assert!(e.contains("pcap/over"), "the refusal names the entry: {e}");
+    assert!(e.contains("25165824") || e.contains("24 MiB"), "the refusal names the limit: {e}");
+    assert!(!stored, "a refused seed stored something");
+}
+
 #[test]
 fn seed_apply_hash_integrity_and_tamper_cases() {
     crate::tests::test_support::run_cases!(

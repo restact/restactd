@@ -69,7 +69,7 @@ fn declaring_verb(prop: PropertyDef, policy: Policy) -> DeployedVerb {
         description: None,
         requires: Vec::new(),
         schemas: Default::default(),
-        data_properties: vec![prop],
+        data_properties: vec![prop.into()],
         runs_as_owner: false,
         invoker_grant: false,
         elevated: None,

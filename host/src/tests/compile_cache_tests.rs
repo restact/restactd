@@ -61,7 +61,8 @@ fn opts() -> DeployOptions {
     DeployOptions {
         http: None,
         kind: VerbKind::Action,
-        limits: Limits::default(),
+        // No cell here tests the wall, and a loaded machine can stall a trivial guest past the 2 s default.
+        limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: HashSet::new(),
         source_media_type: "application/wasm".to_string(),
         policy: Policy::default_for("anonymous"),
