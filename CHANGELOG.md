@@ -34,6 +34,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Added
 
+- A deploy refused because of one query parameter names it in `errors[0].source.parameter` (`POST /act/modules`, and an unknown parameter of `PUT …:verb/code`), as a refused verb call does. The status, `restact_code` and `detail` are unchanged.
 - Conformance checks for the JavaScript and Python guest contracts (`OPT/JSG-*`, `OPT/PYG-*`): entry points, input, return mapping, coroutines and errors, each run only where discovery lists the language.
 - The conformance archive carries `http_probe_query.wasm`, so a packaged runner runs `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` without `RESTACT_FIX_HTTP_QUERY`.
 - The `/mcp` facet has a `get_operation` tool, which reads an asynchronous operation the caller started, named `operations/<id>`, as `GET /operations/<id>` does. Its six tools are annotated: all but `call_action` carry `readOnlyHint: true`. On a host with a secrets mount the facet neither lists nor calls a `seal` verb at the mount's own depth; a call of a deployed one is `403` `forbidden`.

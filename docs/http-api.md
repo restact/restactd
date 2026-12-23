@@ -813,6 +813,20 @@ On a host that does not offer the token these are unknown parameters (`400`). Th
 the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
 and omitting it declares none, with a warning.
 
+#### A refused deploy parameter
+
+A refusal that one query parameter caused names it in `errors[0].source.parameter`: `fuel=abc` and an unknown
+parameter are a `400`, a `requires` token the host lacks is a `501`. Where two parameters conflict, it names the first
+one in the `detail` to which the request gave a conflicting value; a refused call graph always names `calls`. The
+`exec` that `verify` needs is named even when the request left it out. The name is the parameter as decoded from the
+query, never its value; an unknown name is escaped and cut to 64 characters.
+
+A `401`, a `409`, a `412`, a quota refusal and a refusal of the body have no `errors`, and the only `403` that has one
+is `secret-not-mount`. There are also none on a refusal about what a secret reference holds, or on one where the value
+at fault was kept from the stored verb and the request sent no parameter of that conflict.
+
+`PUT …/code` names an unknown parameter the same way.
+
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP

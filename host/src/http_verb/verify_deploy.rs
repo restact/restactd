@@ -1,6 +1,7 @@
 //! The deploy-time checks of a verify secret reference, in the draft's order (ADR-0161 D22).
 
 use crate::secrets::{SecretValue, SecretsBackend};
+use crate::wasm_exec::ParamCause;
 
 use super::webhook::schemes::{decode_key, Scheme};
 use super::VerifyDecl;
@@ -9,6 +10,7 @@ use super::VerifyDecl;
 pub(crate) struct Refusal {
     pub(crate) code: &'static str,
     pub(crate) detail: String,
+    pub(crate) cause: ParamCause,
 }
 
 const TOO_SHORT: &str = "the secret is shorter than the 16 bytes webhook verification needs; generate a longer one at the sender (GitHub accepts any length; `openssl rand -hex 32` gives 64 characters) and write it to the reference again";
@@ -27,7 +29,10 @@ pub(crate) fn resolve_secret(backend: &dyn SecretsBackend, reference: &str) -> O
 }
 
 fn refuse(code: &'static str, detail: String) -> Result<Vec<String>, Refusal> {
-    Err(Refusal { code, detail })
+    // Only the reference's own path is named: the other rules depend on what the reference holds or who may read it.
+    let cause =
+        if code == crate::egress::SECRET_NOT_MOUNT { ParamCause::Sent(&["verify_secret"]) } else { ParamCause::NONE };
+    Err(Refusal { code, detail, cause })
 }
 
 /// The entries a reference's `verifiers` member lists, parsed as `connectors` is: a string
