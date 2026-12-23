@@ -154,9 +154,19 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
-        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .filter(|vi| listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers))
         .collect()
+}
+
+/// Whether discovery lists a verb with these `requires` and this policy to `principal`.
+pub(crate) fn listed_to(
+    requires: &[String],
+    policy: &crate::policy::Policy,
+    advertised: Option<&std::collections::BTreeSet<String>>,
+    principal: &Principal,
+    readers: &dyn crate::policy::ReadersResolver,
+) -> bool {
+    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str()))) && policy.visible_to(principal, readers)
 }
 
 /// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not

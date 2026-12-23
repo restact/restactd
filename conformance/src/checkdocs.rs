@@ -553,6 +553,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJACCESS-GRANT-01" Core "Native representation";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
+    "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";
     "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
