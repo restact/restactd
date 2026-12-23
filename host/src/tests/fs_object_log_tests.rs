@@ -1038,6 +1038,30 @@ fn a_failed_fold_does_not_fail_the_write() {
     assert_folded(dir.path(), &header, "once the directory is writable again");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_fold_whose_directory_sync_fails_stands_and_warns_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    let (layer, _guard) = capture();
+    let unsynced = || logged(&layer, "WARN").iter().filter(|m| m.contains("may not survive a power loss")).count();
+
+    // Write and search, no read: the fold's temp file and rename work, opening the directory does not.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+    // Restores on unwind too.
+    let _restore = ReadOnlyDir(dir.path().to_path_buf());
+    assert!(fs::File::open(dir.path()).is_err(), "the directory is still readable (running as root?)");
+    s.note_foreign_write();
+    assert_lists(&s, &["keep/1", "keep/2"], "the listing that folded");
+    s.note_foreign_write();
+    assert_lists(&s, &["keep/1", "keep/2"], "the next listing");
+
+    assert_folded(dir.path(), &header, "the fold landed");
+    assert_eq!(unsynced(), 1);
+}
+
 /// Appends one-path `add` lines, as workers' creates would, until the log is at least `bytes` longer.
 /// `prefix` keeps each call's paths apart.
 fn grow(root: &Path, prefix: &str, bytes: u64) {
