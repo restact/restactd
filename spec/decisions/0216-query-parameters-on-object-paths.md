@@ -34,7 +34,7 @@ is refused after authentication and the caller-level refusals, and before the ob
 depends on the path is refused after the caller's authority for that request is decided.
 
 **D3. A dispatched accessor is checked like its verb route.** The refusal comes after execute, kind and quota, and before an
-idempotency claim, a replay and the run. A verb that is not an HTTP verb, a native included, takes only `input`. `*` accepts and drops.
+idempotency claim, a replay and the run. A verb that is not an HTTP verb, a native included, takes only `input` on a function and nothing on an action. `*` accepts and drops.
 
 **D4. The built-in handling carries the refusal with the preconditions.** The refused name travels in `Preconditions` to the points that
 refuse a malformed `If-Match`: after the read for a `GET`, and under the object's lock and after the write or delete authority for `PUT` and

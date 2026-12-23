@@ -738,6 +738,7 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   [ "$seen" = 1 ] && ok "[$p] control: the quota is exhausted (429 after $i calls)" || bad "[$p] control: the quota never tripped"
   r="$(oc "$A" POST '/act/qq:act?zz=1' -d x)"; expect "[$p] an exhausted per-tenant quota is 429, not 400" 429 '' '' "$r"
   r="$(oc "$A" POST '/act/qq:hact?zz=1' -d x)"; expect "[$p] ... for an HTTP action too" 429 '' '' "$r"
+  r="$(oc "$A" GET /act/qq/1)"; expect "[$p] ... the same for an accessor on a bare path with no parameter" 429 '' '' "$r"
   r="$(oc "$A" GET '/act/qq/1?zz=1')"; expect "[$p] ... and for an accessor on a bare path" 429 '' '' "$r"
   stop_host
 }

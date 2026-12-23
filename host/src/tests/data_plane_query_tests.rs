@@ -573,8 +573,8 @@ async fn access_token_and_underscore_names_are_refused_on_every_method_and_path(
                     let ct = (!body.is_empty()).then_some("application/json");
                     let r = fx.send(method, &format!("/act/{path}?{q}"), Some(who), ct, body, &[]).await;
                     let what = format!("[{}] {method} {path}, query {cell}", be.name);
-                    assert_names(&r, name, &what);
                     assert!(!r.body.contains("s3cr3t-tok"), "{what}: the value is echoed");
+                    assert_names(&r, name, &what);
                 }
             }
         }
@@ -837,8 +837,8 @@ async fn the_listing_takes_only_its_six_names() {
             ("_=1", "_"),
         ] {
             let r = list("GET", format!("prefix={root}/&{q}")).await;
-            assert_names(&r, name, &format!("[{}] GET /act refusing {name}", be.name));
             assert!(!r.body.contains("s3cr3t-tok"), "[{}] value echoed", be.name);
+            assert_names(&r, name, &format!("[{}] GET /act refusing {name}", be.name));
             let h = list("HEAD", q.to_string()).await;
             assert_eq!(h.status, StatusCode::BAD_REQUEST, "[{}] HEAD /act refusing {name}", be.name);
         }

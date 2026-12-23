@@ -2624,10 +2624,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
             for (method, body) in [("GET", None), ("PUT", Some(&br#"{"v":"new"}"#[..]))] {
                 let headers: &[(&str, &str)] = if body.is_some() { j } else { &[] };
                 let got = c.send(method, &format!("{path}?{q}"), headers, body)?;
-                vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("{method}, query {cell}: {e}"))?;
                 if got.body.contains("sekrit9") {
                     return Err(format!("{method}, query {cell}: the value is echoed"));
                 }
+                vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("{method}, query {cell}: {e}"))?;
             }
         }
         Ok(())
