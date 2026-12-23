@@ -266,6 +266,9 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// `PUT <verb>/code`: the size ceiling, the media type of a replaced script, and `If-Match`.
+#[cfg(test)]
+pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
