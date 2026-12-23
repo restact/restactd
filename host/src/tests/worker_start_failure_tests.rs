@@ -99,14 +99,8 @@ impl Rig {
     }
 }
 
-/// A worker that cannot start answers as a fenced verb does in process; restored, the same call runs.
-fn answers_a_store_fault(break_store: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
-    let Some(rig) = Rig::open() else { return };
-    let root = crate::store::fs_store_root(rig.dir.path());
-    let restore = break_store(&root);
-
-    let (result, unknown) = rig.call();
-    assert_eq!(rig.spawns(), 1, "a worker was spawned, so the fault was met there and not in the parent");
+/// The answer of a worker that ran nothing: the one a fenced verb gets in process, with nothing unknown or charged.
+fn assert_store_fault(rig: &Rig, result: Result<Vec<u8>, InvokeError>, unknown: bool) {
     let err = result.expect_err("a worker without its store runs nothing");
     let retry = match &err {
         InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
@@ -121,6 +115,25 @@ fn answers_a_store_fault(break_store: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
     assert_eq!(retry, Some(1), "Retry-After: 1");
     assert!(!unknown, "no guest code ran, so the outcome is known");
     assert_eq!(rig.fuel(), 0, "no fuel is charged");
+}
+
+/// The answer the parent gives for a worker that exited without a reply.
+fn assert_no_reply(case: &str, result: Result<Vec<u8>, InvokeError>, unknown: bool) {
+    let (status, code, detail) = crate::http_util::invoke_error_parts(result.expect_err(case));
+    assert_eq!((status, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"), "[{case}] {detail}");
+    assert_eq!(detail, "the worker running this call gave no usable reply; the call may have run", "[{case}]");
+    assert!(unknown, "[{case}] a lost worker leaves the outcome unknown");
+}
+
+/// A worker that cannot start answers as a fenced verb does in process; restored, the same call runs.
+fn answers_a_store_fault(break_store: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
+    let Some(rig) = Rig::open() else { return };
+    let root = crate::store::fs_store_root(rig.dir.path());
+    let restore = break_store(&root);
+
+    let (result, unknown) = rig.call();
+    assert_eq!(rig.spawns(), 1, "a worker was spawned, so the fault was met there and not in the parent");
+    assert_store_fault(&rig, result, unknown);
 
     restore();
     let (result, _) = rig.call();
@@ -156,9 +169,45 @@ fn a_broken_spawn_still_gives_no_reply() {
         rig.pe.set_exe(wrapper(rig.dir.path(), &format!("env -u {unset}")));
         let (result, unknown) = rig.call();
         assert_eq!(rig.spawns(), 1, "[{unset}] the altered worker was spawned");
-        let (status, code, detail) = crate::http_util::invoke_error_parts(result.expect_err(unset));
-        assert_eq!((status, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"), "[{unset}] {detail}");
-        assert_eq!(detail, "the worker running this call gave no usable reply; the call may have run", "[{unset}]");
-        assert!(unknown, "[{unset}] a lost worker leaves the outcome unknown");
+        assert_no_reply(unset, result, unknown);
     }
+}
+
+/// Nothing listens on port 1, so the PostgreSQL path can be taken and failed with no database.
+#[cfg(feature = "postgres")]
+const DEAD_DATABASE: &str = "postgres://u@127.0.0.1:1/db";
+
+/// A rig with a whole filesystem store, whose worker is also handed `vars`, which send it to PostgreSQL.
+#[cfg(feature = "postgres")]
+fn handed(vars: &str) -> Option<Rig> {
+    let mut rig = Rig::open()?;
+    rig.pe.set_exe(wrapper(rig.dir.path(), &format!("env -u RESTACT_PG_ALLOW_PLAINTEXT {vars}")));
+    Some(rig)
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_worker_start_without_a_database_answers_a_retryable_store_fault() {
+    let vars = format!(
+        "RESTACT_DATABASE_URL='{DEAD_DATABASE}' RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_PG_ACQUIRE_TIMEOUT_MS=300"
+    );
+    let Some(mut rig) = handed(&vars) else { return };
+    let (result, unknown) = rig.call();
+    assert_eq!(rig.spawns(), 1, "a worker was spawned, so the fault was met there");
+    assert_store_fault(&rig, result, unknown);
+
+    // The filesystem store was whole all along, so the fault was on the PostgreSQL path.
+    rig.pe.set_exe(wrapper(rig.dir.path(), ""));
+    let (result, _) = rig.call();
+    assert_eq!(result.map_err(crate::http_util::invoke_error_parts).expect("without the URL"), b"ran");
+}
+
+/// Control: a URL the server's rules refuse is a broken spawn, not a store fault.
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_worker_start_with_a_refused_url_gives_no_reply() {
+    let Some(rig) = handed(&format!("RESTACT_DATABASE_URL='{DEAD_DATABASE}?sslmode=disable'")) else { return };
+    let (result, unknown) = rig.call();
+    assert_eq!(rig.spawns(), 1, "a worker was spawned");
+    assert_no_reply("refused URL", result, unknown);
 }

@@ -495,8 +495,8 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
-    /// The worker refused the request because stored code or the deployment list could not be read (ADR-0016).
-    /// Set only by the worker host's own restore and fence checks, never from a verb's reply or an error text;
+    /// The worker refused the request because it could not start on the store, or could not read stored code or
+    /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never from a verb's reply or an error text;
     /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
     /// ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1221,7 +1221,7 @@ impl ProcessExecutor {
             cmd.env(crate::boot::WORKER_DUMPABLE, "1");
         }
         // The store is the parent's decision: a filesystem parent hands over its directory and, the URL not
-        // being on its allowlist, never the URL (or `build_worker_executor` would open PostgreSQL instead).
+        // being on its allowlist, never the URL (or `worker_store_location` would open PostgreSQL instead).
         // A PostgreSQL parent's worker takes the URL from the allowlist above.
         if let Some(dir) = &self.data_dir {
             cmd.env("RESTACT_DATA_DIR", dir);
