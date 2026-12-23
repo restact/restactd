@@ -88,14 +88,13 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     };
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
-    let mut resp = match (parameter, blocking) {
-        (Some(p), _) => problem_with_parameter(status, &code, detail, verb, &p),
-        (None, Some(verbs)) => {
+    let mut resp = match blocking {
+        Some(verbs) => {
             let mut body = problem_value(status, &code, detail, verb);
             body["restact_blocking_verbs"] = serde_json::json!(verbs);
             problem_response(status, &body)
         }
-        (None, None) => problem(status, &code, detail, verb),
+        None => problem_naming(status, &code, detail, verb, parameter.as_deref()),
     };
     if retry_hint {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -409,13 +408,22 @@ pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb
 
 /// A `400 invalid-input` for a query parameter the call may not carry, naming it as the problem's source.
 pub(crate) fn query_param_problem(verb: &str, r: &crate::query_params::QueryRefusal) -> Response {
-    problem_with_parameter(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, &r.parameter)
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, Some(&r.parameter))
 }
 
-/// [`problem`] with an `errors[]` member whose `source.parameter` is `parameter` (core, "Query parameters").
-fn problem_with_parameter(status: StatusCode, code: &str, detail: String, verb: &str, parameter: &str) -> Response {
+/// [`problem`], with an `errors[]` member naming the query parameter at fault when there is one (core, "Query
+/// parameters").
+pub(crate) fn problem_naming(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    verb: &str,
+    parameter: Option<&str>,
+) -> Response {
     let mut body = problem_value(status, code, detail, verb);
-    body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    if let Some(parameter) = parameter {
+        body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    }
     problem_response(status, &body)
 }
 

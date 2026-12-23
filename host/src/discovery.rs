@@ -954,10 +954,9 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
             .data_properties
             .iter()
             .map(|p| {
-                let mut v =
-                    serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
+                let mut v = serde_json::to_value(store::PropertyDefRecord::without_default(p))
+                    .unwrap_or(serde_json::Value::Null);
                 if let Some(obj) = v.as_object_mut() {
-                    obj.remove("default");
                     obj.remove("acl");
                 }
                 v
@@ -1085,7 +1084,8 @@ mod tests {
                 default: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
-            }],
+            }
+            .into()],
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),

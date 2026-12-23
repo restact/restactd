@@ -687,7 +687,7 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
         description: None,
         requires: Vec::new(),
         schemas: Default::default(),
-        data_properties: spec.data_properties,
+        data_properties: spec.data_properties.into_iter().map(std::sync::Arc::new).collect(),
         runs_as_owner: spec.runs_as_owner,
         invoker_grant: spec.invoker_grant,
         elevated: None,

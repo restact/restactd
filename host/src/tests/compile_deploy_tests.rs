@@ -1082,6 +1082,29 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.text);
 }
 
+// ------------------------------------------------- the size ceiling answers before any compile
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_a_code_put_over_the_module_ceiling_starts_no_compile() {
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, ..RigOpts::default() });
+    owned_verb(&r, "t1bbig/a:run").await;
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let put = |body: Vec<u8>| {
+        let st = r.st.clone();
+        async move {
+            let wait = Some(Duration::from_secs(60));
+            call(&st, "alice", "PUT", "/act/t1bbig/a:run/code", "application/wasm", body, wait).await
+        }
+    };
+    let before = spawned();
+    let small = put(wat_unique(85)).await;
+    assert_eq!(small.status, StatusCode::NO_CONTENT, "{}", small.text);
+    assert_eq!(spawned(), before + 1, "the intercept fired: a replacement compiles in the counted child");
+    let reply = put(vec![0; 10 * 1024 * 1024 + 1]).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", reply.text);
+    assert_eq!(spawned(), before + 1, "no compile is started for an oversized upload");
+}
+
 // ------------------------------------------------- a source upload's charge (U16, the ledger cells)
 
 fn js_rig(o: RigOpts) -> Option<Rig> {
