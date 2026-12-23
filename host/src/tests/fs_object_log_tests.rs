@@ -575,6 +575,26 @@ fn a_batch_of_deletions_is_one_record_and_one_that_changes_nothing_is_none() {
 }
 
 #[test]
+fn a_record_in_doubt_can_hide_a_restored_row_until_its_next_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("old/1", &row("1")).unwrap();
+    s.set_fail_index_write(true);
+    s.set_fail_index_whole(true);
+    s.set_fail_index_cut(true);
+    let e = s.put_delete_batch(&[], &gone(&["old/1"])).expect_err("the failed append");
+    assert!(is_batch_torn(&e), "got {e}");
+    s.set_fail_index_write(false);
+    s.set_fail_index_whole(false);
+    s.set_fail_index_cut(false);
+    assert_eq!(s.get_attrs("old/1").unwrap(), row("1"), "the row was put back");
+    assert_lists(&s, &[], "the record still applies");
+    s.put_attrs("old/1", &row("1")).unwrap();
+    assert_lists(&s, &["old/1"], "after its next write");
+    assert_lists(&open(dir.path()), &["old/1"], "reopened");
+}
+
+#[test]
 fn a_put_delete_batch_cost_does_not_grow() {
     let costs = |n: usize| -> Vec<u64> {
         let dir = seeded(&numbered(n));

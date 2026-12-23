@@ -3507,6 +3507,9 @@ pub struct FsStore {
     /// Test fault flag: cutting that half line back fails too.
     #[cfg(test)]
     fail_index_cut: std::sync::atomic::AtomicBool,
+    /// Test fault flag: the failing append writes its whole line, not half.
+    #[cfg(test)]
+    fail_index_whole: std::sync::atomic::AtomicBool,
     /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
     #[cfg(test)]
     counts_writes: std::sync::atomic::AtomicUsize,
@@ -3941,6 +3944,8 @@ impl FsStore {
             #[cfg(test)]
             fail_index_cut: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_index_whole: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             counts_writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
@@ -4019,6 +4024,12 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn set_fail_index_cut(&self, on: bool) {
         self.fail_index_cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make a failing append leave its whole line, not half (or stop).
+    #[cfg(test)]
+    pub(crate) fn set_fail_index_whole(&self, on: bool) {
+        self.fail_index_whole.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Index log bytes (read, written) so far.
@@ -4205,10 +4216,11 @@ impl FsStore {
         object_log::set_append_fault(
             self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed),
             self.fail_index_cut.load(std::sync::atomic::Ordering::Relaxed),
+            self.fail_index_whole.load(std::sync::atomic::Ordering::Relaxed),
         );
         let appended = object_log::append(&self.log_path, tail, &change);
         #[cfg(test)]
-        object_log::set_append_fault(false, false);
+        object_log::set_append_fault(false, false, false);
         // Moved after a failure too: a listing may have applied a line that was then cut back.
         let generation = self.bump_index_gen();
         let _written = appended?;
@@ -4824,7 +4836,7 @@ impl FsStore {
         Ok(())
     }
     /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
-    /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
+    /// the batch creates or deletes a path); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
     /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
     /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
     /// which needs no free blocks. The caller holds the index lock and every key's write lock.
@@ -4913,6 +4925,19 @@ impl FsStore {
         if stuck.is_empty() {
             // The rows are back, but the batch's index record may still be in the log.
             if object_log::is_append_in_doubt(&cause) {
+                let hidden: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, a)| a.is_none())
+                    .map(|(k, _)| crate::egress::escape_field(k).into_owned())
+                    .collect();
+                if !hidden.is_empty() {
+                    tracing::error!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "error: a refused filesystem batch put its rows back, but its index record may still apply; \
+                         these objects may be stored yet missing from listings until their next write: {} ({cause})",
+                        hidden.join(", ")
+                    );
+                }
                 return Err(io::Error::new(
                     cause.kind(),
                     BatchTorn(format!("the filesystem batch failed and its index record is in doubt: {cause}")),

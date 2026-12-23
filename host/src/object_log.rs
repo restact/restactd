@@ -25,7 +25,7 @@ const FRAME: usize = 9;
 const FOLD_SLACK: u64 = 1024 * 1024;
 
 /// One record: paths added and paths deleted, applied together. An empty list is left out, and a writer
-/// never sends two or a path in both.
+/// never sends both empty, or a path in both.
 #[derive(Serialize)]
 pub(crate) struct Change<'a> {
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -396,21 +396,23 @@ pub(crate) fn is_append_in_doubt(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<AppendInDoubt>())
 }
 
-/// How the next append on this thread fails: part-way through its line, and then also on the cut-back.
+/// How the next append on this thread fails: on its write, then also on the cut-back; `whole` puts the
+/// whole line in the file before the write fails, as a failed sync would.
 #[cfg(test)]
-pub(crate) fn set_append_fault(write: bool, cut: bool) {
-    APPEND_FAULT.set((write, cut));
+pub(crate) fn set_append_fault(write: bool, cut: bool, whole: bool) {
+    APPEND_FAULT.set((write, cut, whole));
 }
 
 #[cfg(test)]
 thread_local! {
-    static APPEND_FAULT: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static APPEND_FAULT: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
 }
 
 fn write_line(file: &mut fs::File, line: &[u8]) -> io::Result<()> {
     #[cfg(test)]
     if APPEND_FAULT.get().0 {
-        file.write_all(&line[..line.len() / 2])?;
+        let landed = if APPEND_FAULT.get().2 { line.len() } else { line.len() / 2 };
+        file.write_all(&line[..landed])?;
         return Err(io::Error::other("injected index write failure"));
     }
     // One `write_all` of the whole line: readers do not take the lock.
