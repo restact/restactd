@@ -119,6 +119,19 @@ async fn object_parsed_cap_put_over_it_is_413_and_stores_nothing() {
     }
 }
 
+/// Control: a list of small records of numeric fields is ordinary data and stays admitted.
+async fn object_parsed_cap_control_six_field_records_are_admitted() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let alice = token(&uniq("alice"));
+        let one = json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6});
+        let body = serde_json::to_vec(&json!({ "k": vec![one; 16_500] })).expect("body");
+        let r = rq(&st, "PUT", &format!("/act/{}/recs", tag()), &alice, body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+    }
+}
+
 /// Control: a full stored-size array of numbers is ordinary data and stays admitted.
 async fn object_parsed_cap_control_a_full_array_of_numbers_is_admitted() {
     for b in backends() {
@@ -356,6 +369,7 @@ async fn object_parsed_cap_write_paths() {
     crate::tests::test_support::run_async_cases!(
         object_parsed_cap_put_over_it_is_413_and_stores_nothing,
         object_parsed_cap_control_a_full_array_of_numbers_is_admitted,
+        object_parsed_cap_control_six_field_records_are_admitted,
         object_parsed_cap_an_object_already_over_it_reads_and_can_only_shrink,
         object_parsed_cap_native_set_and_set_at_over_it_fail_the_call_and_store_nothing,
         object_parsed_cap_shared_properties_are_held_to_it,

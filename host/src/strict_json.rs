@@ -36,7 +36,9 @@ pub(crate) const MAX_DECLARATION_PARSED_BYTES: usize = 2 << 20;
 
 /// The bytes counted for one node of a JSON object's member map, with its allocator header.
 const NODE_BYTES: usize = 640;
-/// Members counted per node: keys inserted in order leave each node a little over half full.
+/// The members one node holds: a map up to this size is a single node.
+const NODE_CAPACITY: usize = 11;
+/// Members counted per node of a larger map: keys inserted in order leave each node a little over half full.
 const MEMBERS_PER_NODE: usize = 5;
 
 const DUPLICATE: &str = "duplicate member name";
@@ -171,8 +173,8 @@ fn parse<const REFUSE_NUL: bool>(body: &[u8]) -> Result<Value, serde_json::Error
     Ok(v)
 }
 
-/// The block behind a string or member name of `len` bytes: an 8-byte header, 16-byte steps, at least 32.
-fn string_bytes(len: usize) -> usize {
+/// The allocator block behind `len` bytes of heap: an 8-byte header, 16-byte steps, at least 32.
+fn block_bytes(len: usize) -> usize {
     match len {
         0 => 0,
         n => (n.saturating_add(23) & !15).max(32),
@@ -183,18 +185,25 @@ fn string_bytes(len: usize) -> usize {
 fn slot_bytes(len: usize) -> usize {
     match len {
         0 => 0,
-        n => n.checked_next_power_of_two().map_or(usize::MAX, |c| c.max(4).saturating_mul(size_of::<Value>())),
+        n => n
+            .checked_next_power_of_two()
+            .map_or(usize::MAX, |c| block_bytes(c.max(4).saturating_mul(size_of::<Value>()))),
     }
 }
 
 fn node_bytes(members: usize) -> usize {
-    members.div_ceil(MEMBERS_PER_NODE).saturating_mul(NODE_BYTES)
+    let nodes = match members {
+        0 => 0,
+        1..=NODE_CAPACITY => 1,
+        n => n.div_ceil(MEMBERS_PER_NODE),
+    };
+    nodes.saturating_mul(NODE_BYTES)
 }
 
 /// The heap bytes `v` owns itself; its children go on `stack`. A value's own bytes are its parent's slot or node.
 fn visit<'a>(v: &'a Value, stack: &mut Vec<&'a Value>) -> usize {
     match v {
-        Value::String(s) => string_bytes(s.len()),
+        Value::String(s) => block_bytes(s.len()),
         Value::Array(a) => {
             stack.extend(a);
             slot_bytes(a.len())
@@ -202,7 +211,7 @@ fn visit<'a>(v: &'a Value, stack: &mut Vec<&'a Value>) -> usize {
         Value::Object(m) => {
             let mut size = node_bytes(m.len());
             stack.extend(m.iter().map(|(k, v)| {
-                size = size.saturating_add(string_bytes(k.len()));
+                size = size.saturating_add(block_bytes(k.len()));
                 v
             }));
             size
@@ -230,7 +239,7 @@ pub(crate) fn check_held<'a>(members: impl IntoIterator<Item = (&'a str, &'a Val
     let mut stack: Vec<&Value> = members
         .into_iter()
         .map(|(k, v)| {
-            size = size.saturating_add(string_bytes(k.len()));
+            size = size.saturating_add(block_bytes(k.len()));
             v
         })
         .collect();
