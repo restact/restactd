@@ -576,13 +576,15 @@ impl ExecCtx {
         &self.identity
     }
 
-    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`.
+    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`. `Err` is a store
+    /// fault, never "no policy".
     /// Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_own_policy_raw`]
     /// exactly (that method now delegates here) — the same single
     /// implementation `egress::connector_policy`'s caller already fetches this
     /// way for the untyped connector path.
-    pub(crate) fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
-        self.store.get_attrs(object_path).ok().and_then(|attrs| attrs.str_of("$policy").map(String::from))
+    pub(crate) fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        Ok(attrs.str_of("$policy").map(String::from))
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no

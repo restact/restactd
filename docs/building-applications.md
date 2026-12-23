@@ -272,7 +272,8 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
+construction. `object_get` and `object_get_blob` answer `Ok(None)` for an absent or unreadable object, and an
+`InvocationError` `unavailable` (answer `503`) when the store cannot be read. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
 `PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
 route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its

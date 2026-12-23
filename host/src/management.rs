@@ -1949,16 +1949,25 @@ fn resolve_verify(
     .map_err(invalid)?;
     if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
         let route = crate::registry::canonical_route(verb);
+        let mut fault = None;
         let checked = crate::http_verb::verify_deploy::check_secret(
             mount,
             v,
             &route,
             &opts.policy.owner,
-            |r| exec.object_get(r, who),
+            |r| {
+                exec.object_get_checked(r, who).unwrap_or_else(|e| {
+                    fault = Some(e);
+                    None
+                })
+            },
             |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
-        )
-        .map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?;
-        warnings.extend(checked);
+        );
+        // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
+        if let Some(e) = fault {
+            return Err(GateOrDeploy::Invoke(e));
+        }
+        warnings.extend(checked.map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?);
     }
     Ok(warnings)
 }
