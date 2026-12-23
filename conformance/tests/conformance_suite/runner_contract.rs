@@ -1927,8 +1927,8 @@ fn props_options_decide_skip_or_fail() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// (check id, the route whose props it writes, whether alice owns that route).
-const PROPS_WRITERS: [(&str, &str, bool); 10] = [
+/// (check id, the route whose props it writes, whether alice owns that route). A `*` stands for the run's own id.
+const PROPS_WRITERS: [(&str, &str, bool); 16] = [
     ("OPT/DATAPROP-01", "dp-shared/{id}:bump", false),
     ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
     ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
@@ -1939,7 +1939,36 @@ const PROPS_WRITERS: [(&str, &str, bool); 10] = [
     ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
     ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
+    ("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "acgv/{id}:bump", true),
+    ("AUTHZ/OBJLIST-FILTER", "confvault/{id}:op", true),
+    ("AUTHZ/OBJLIST-PREFIX", "confpvault/{id}:op", true),
+    ("ACL/PROP-MATCHER", "confmail/{id}:op", true),
+    ("OBJ/SET-SUBJECT", "ssub*j/{id}:claim", true),
+    ("OBJ/SET-SUBJECT-PY", "ssub*p/{id}:claim", true),
 ];
+
+const PROPS_WRITER_FEATURES: [&str; 11] = [
+    "data-properties",
+    "put-null-removes",
+    "property-inheritance",
+    "object-data-access",
+    "ancestor-creation-guard",
+    "object-listing",
+    "object-listing-prefix",
+    "prop-matchers",
+    "object-policy",
+    "object-set-subject",
+    "readers-matchers",
+];
+
+/// Whether `path` is the `props` of `route`, whose `*` matches any run id.
+fn is_props_of(path: &str, route: &str) -> bool {
+    let Some(r) = path.strip_prefix("/act/").and_then(|p| p.strip_suffix("/props")) else { return false };
+    match route.split_once('*') {
+        Some((head, tail)) => r.strip_prefix(head).is_some_and(|rest| rest.ends_with(tail)),
+        None => r == route,
+    }
+}
 
 /// Each check runs alone, so a request on a shared route is its own. Alice's verbs answer `404` to anyone else, as a
 /// server with private verbs may: a check that asks about their props without her credential would skip a server that
@@ -1954,14 +1983,12 @@ fn checks_that_write_props_skip_only_where_props_takes_no_put() {
         (500, RW, Some("FAIL"), "500"),
         (204, RW, None, ""),
     ];
-    let doc =
-        compose_doc(false, &["data-properties", "put-null-removes", "property-inheritance", "object-data-access"]);
+    let doc = compose_doc(false, &PROPS_WRITER_FEATURES);
     let mut wrong = Vec::new();
     for (id, route, alices) in PROPS_WRITERS {
-        let props = format!("/act/{route}/props");
         for (code, allow, want, needle) in answers {
             let requests = Requests::default();
-            let (seen, doc, own) = (requests.clone(), doc.clone(), props.clone());
+            let (seen, doc) = (requests.clone(), doc.clone());
             let srv = serve(move |req: &Req| {
                 let path = stub::percent_decode(req.path());
                 let owner = !alices || req.header("authorization") == Some("Bearer alice-tok");
@@ -1971,31 +1998,151 @@ fn checks_that_write_props_skip_only_where_props_takes_no_put() {
                 match (req.method.as_str(), path.as_str()) {
                     (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
                     ("POST", "/act/modules") => Reply::json(201, json!({})),
-                    ("OPTIONS", p) if p == own && owner => Reply::empty(code).with_header("allow", allow),
+                    ("OPTIONS", p) if owner && is_props_of(p, route) => Reply::empty(code).with_header("allow", allow),
+                    // A verb policy has no instance for `prop:` to name.
+                    ("PUT", p) if p.ends_with("/policy") && String::from_utf8_lossy(&req.body).contains("prop:") => {
+                        Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input"}))
+                    }
                     ("PUT", _) if owner => Reply::empty(204),
                     _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
                 }
             });
-            let r = compose_run(&srv, id);
+            let r = compose_run_with(&srv, id, &[("RESTACT_TOKEN_OPERATOR", "op-tok")]);
+            let sent =
+                |method: &str| requests.lock().unwrap().iter().any(|(m, p)| m == method && is_props_of(p, route));
             let mut bad = Vec::new();
             match want {
                 Some(tag) if r.tag(id) != tag || !r.detail(id).contains(needle) => {
                     bad.push(format!("want {tag} naming {needle:?}"));
                 }
                 Some("SKIP") if !r.detail(id).contains("props") => bad.push("the skip does not name props".to_string()),
-                None if r.tag(id) == "SKIP" => bad.push("skipped though props takes a PUT".to_string()),
+                None if matches!(r.tag(id), "SKIP" | "MISSING") => {
+                    bad.push("did not run though props takes a PUT".to_string());
+                }
                 _ => {}
             }
-            if !saw(&requests, "OPTIONS", &props) {
+            if !sent("OPTIONS") {
                 bad.push("OPTIONS on props was never sent as the verb's owner".to_string());
             }
-            if saw(&requests, "PUT", &props) != want.is_none() {
+            if sent("PUT") != want.is_none() {
                 bad.push(format!("want props PUT sent = {}", want.is_none()));
             }
             if !bad.is_empty() {
                 let got = format!("{} {}", r.tag(id), r.detail(id));
                 wrong.push(format!("{id}, OPTIONS {code} ({allow}): {got}\n    {}", bad.join("; ")));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Only the per-property leg needs props: without them the object `$policy` leg still runs and can fail, and the pass
+/// says what it left out.
+#[test]
+fn readers_matcher_refusal_leaves_out_only_its_props_leg() {
+    const ID: &str = "AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE";
+    const OBJECT: &str = "/act/confrdobj/1";
+    const PROPS: &str = "/act/conf:rdn/props";
+    const RW: &str = "GET, HEAD, PUT, OPTIONS";
+    // (OPTIONS status, Allow, the path that wrongly accepts the matcher, tag, what the detail names, props PUT sent)
+    let cases = [
+        (404, "", "", "PASS", "404", false),
+        (204, "GET, HEAD, OPTIONS", "", "PASS", "PUT on a verb's props", false),
+        (500, RW, "", "FAIL", "500", false),
+        (204, RW, "", "PASS", "", true),
+        (404, "", OBJECT, "FAIL", "wanted 400", false),
+        (204, RW, PROPS, "FAIL", "wanted 400", true),
+    ];
+    let mut wrong = Vec::new();
+    for (code, allow, accepts, want, needle, put) in cases {
+        let requests = Requests::default();
+        let (seen, doc) = (requests.clone(), compose_doc(false, &PROPS_WRITER_FEATURES));
+        let srv = serve(move |req: &Req| {
+            let path = stub::percent_decode(req.path());
+            let owner = req.header("authorization") == Some("Bearer alice-tok");
+            if owner {
+                seen.lock().unwrap().push((req.method.clone(), path.clone()));
+            }
+            let matcher = String::from_utf8_lossy(&req.body).contains("readers:");
+            match (req.method.as_str(), path.as_str()) {
+                (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+                ("POST", "/act/modules") => Reply::json(201, json!({})),
+                ("OPTIONS", PROPS) if owner => Reply::empty(code).with_header("allow", allow),
+                ("PUT", p) if owner && matcher && p != accepts => {
+                    Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input"}))
+                }
+                ("PUT", _) if owner => Reply::empty(204),
+                _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+            }
+        });
+        let r = compose_run(&srv, ID);
+        // A check that fails on the object leg need not reach the props one.
+        let asked = saw(&requests, "OPTIONS", PROPS) || accepts == OBJECT;
+        let object = saw(&requests, "PUT", OBJECT);
+        let put_sent = saw(&requests, "PUT", PROPS);
+        if r.tag(ID) != want || !r.detail(ID).contains(needle) || !asked || !object || put_sent != put {
+            wrong.push(format!(
+                "OPTIONS {code} ({allow}), accepted by {accepts:?}: want {want} naming {needle:?}, props PUT = {put}; got {} {}, OPTIONS as owner = {asked}, object PUT = {object}, props PUT = {put_sent}",
+                r.tag(ID),
+                r.detail(ID)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The policy legs of these two checks need no props, so a server without props still fails on a policy fault.
+#[test]
+fn policy_legs_run_and_can_fail_without_props() {
+    const FACETS: &str = "AUTHZ/COND-VERB-FACETS";
+    const MATCHER: &str = "ACL/PROP-MATCHER";
+    // (check, OPTIONS status on props, the policy leg's fault is present, tag, what the detail names)
+    let cases = [
+        (FACETS, 404, false, "PASS", "props leg not run"),
+        (FACETS, 404, true, "FAIL", "412"),
+        (FACETS, 500, false, "FAIL", "500"),
+        (FACETS, 204, false, "PASS", ""),
+        (MATCHER, 404, false, "SKIP", "props"),
+        (MATCHER, 404, true, "FAIL", "wanted 400"),
+    ];
+    let mut wrong = Vec::new();
+    for (id, code, fault, want, needle) in cases {
+        let requests = Requests::default();
+        let (seen, doc) = (requests.clone(), compose_doc(false, &["prop-matchers", "verb-conditional-requests"]));
+        // One version per path: the validator of a facet changes with each accepted write.
+        let versions: Mutex<std::collections::HashMap<String, u32>> = Mutex::default();
+        let srv = serve(move |req: &Req| {
+            let path = stub::percent_decode(req.path());
+            seen.lock().unwrap().push((req.method.clone(), path.clone()));
+            let mut versions = versions.lock().unwrap();
+            let v = versions.entry(path.clone()).or_default();
+            let bad = |status| Reply::json(status, json!({"title": "refused", "restact_code": "invalid-input"}));
+            match (req.method.as_str(), path.as_str()) {
+                (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+                ("POST", "/act/modules") => Reply::json(201, json!({})),
+                ("OPTIONS", _) => Reply::empty(code).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
+                ("PUT", _) if !fault && String::from_utf8_lossy(&req.body).contains("{\"execute\":[\"prop:") => {
+                    bad(400)
+                }
+                ("PUT", _) if !fault && req.header("if-match").is_some_and(|t| t != format!("\"v{v}\"")) => bad(412),
+                ("PUT", _) => {
+                    *v += 1;
+                    Reply::empty(204).with_header("etag", &format!("\"v{v}\""))
+                }
+                ("GET", p) if p.starts_with("/act/conf:cvf/") => {
+                    Reply::json(200, json!({})).with_header("etag", &format!("\"v{v}\""))
+                }
+                _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+            }
+        });
+        let r = compose_run(&srv, id);
+        let put = requests.lock().unwrap().iter().any(|(m, p)| m == "PUT" && p.ends_with("/props"));
+        if r.tag(id) != want || !r.detail(id).contains(needle) || put != (code == 204) {
+            wrong.push(format!(
+                "{id}, OPTIONS {code}, policy fault {fault}: want {want} naming {needle:?}; got {} {}, props PUT = {put}",
+                r.tag(id),
+                r.detail(id)
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -2228,7 +2375,7 @@ fn http_deploy_params_drops_only_its_calls_leg_without_composition() {
         (true, ParamFault::HttpCalls, "FAIL", "declaring a call to an action"),
         (true, ParamFault::AccessorRedirects, "FAIL", "redirects on an accessor name"),
         (true, ParamFault::OneProduces, "FAIL", "httpVerb.produces"),
-        (false, ParamFault::None, "PASS", ""),
+        (false, ParamFault::None, "PASS", "'composition' is not advertised"),
         (false, ParamFault::AccessorRedirects, "FAIL", "redirects on an accessor name"),
         (false, ParamFault::OneProduces, "FAIL", "httpVerb.produces"),
     ];

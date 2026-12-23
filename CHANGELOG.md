@@ -133,6 +133,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- The conformance runner skips, with a reason that names what is missing, instead of failing where a server does not offer what a check needs: a `PUT` on a verb's `props`, or `runs-as-owner` or `composition` beside the check's own feature. Without `composition` its setup leaves `calls=` out. `OPT/WSCOPE-400-ADDRESSABLE` also covers percent-encoded members, and the delegated-schedule checks remove what they registered.
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
