@@ -2972,12 +2972,12 @@ async fn orb_native_removal_of_committed_blob_stays_pinned() {
     );
 }
 
-/// A bound delete that committed keeps the blob charged to the tree even when the same frame's shared merge then
-/// fails (conditional commits are not one write set), whichever kind of verb the child is.
-async fn orb_bound_delete_then_failed_shared_merge_stays_pinned(kind: &str, child: &str) {
+/// A bound delete or remove-bytes that committed keeps the blob charged to the tree even when the same frame's
+/// shared merge then fails (conditional commits are not one write set), whichever kind of verb the child is.
+async fn orb_bound_removal_then_failed_shared_merge_stays_pinned(kind: &str, child: &str, op: &str) {
     let Some(wasm) = have_probe() else { return };
     for b in crate::tests::storage_quota_tests::backends(100) {
-        let n = format!("{} {kind}", b.name);
+        let n = format!("{} {kind} {op}", b.name);
         let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
         deploy_probe_calling(&fx, &format!("{}/{{id}}:wrun", fx.root), &wasm, &["*:wrun2", "*:run"]);
         // The native `sh/{id}:run` declares the shared `cnt`, which every verb on the pattern reaches.
@@ -2996,25 +2996,30 @@ async fn orb_bound_delete_then_failed_shared_merge_stays_pinned(kind: &str, chil
             "wrun",
             &home,
             &format!(
-                "call {p}:wrun2 setb text/plain {first}\ncall {p}:{child} set cnt 7;;del\n\
+                "call {p}:wrun2 setb text/plain {first}\ncall {p}:{child} set cnt 7;;{op}\n\
                  setbat {third} text/plain {second}"
             ),
         );
         assert_eq!(fx.fault.injected(), before + 1, "[{n}] the shared put failed exactly once: {out:?}");
         assert_eq!(out[0], "ok", "[{n}] control: {out:?}");
         assert_eq!(code(&out[1]), "unavailable", "[{n}] the child fails on its shared merge: {out:?}");
-        assert!(!fx.exists(&p), "[{n}] control: the delete had committed");
+        assert!(!fx.has_blob_keys(&p), "[{n}] control: the removal had committed");
+        assert_eq!(fx.exists(&p), op == "rmb", "[{n}] control: only a delete removes the object");
         assert_eq!(code(&out[2]), "quota", "[{n}] the committed bytes stay pinned: 70 + 70 > 100: {out:?}");
         fx.fault.heal();
     }
 }
 
-async fn orb_wasm_delete_then_failed_shared_merge_stays_pinned() {
-    orb_bound_delete_then_failed_shared_merge_stays_pinned("wasm", "wrun2").await
+async fn orb_wasm_removal_then_failed_shared_merge_stays_pinned() {
+    for op in ["del", "rmb"] {
+        orb_bound_removal_then_failed_shared_merge_stays_pinned("wasm", "wrun2", op).await
+    }
 }
 
-async fn orb_native_delete_then_failed_shared_merge_stays_pinned() {
-    orb_bound_delete_then_failed_shared_merge_stays_pinned("native", "run").await
+async fn orb_native_removal_then_failed_shared_merge_stays_pinned() {
+    for op in ["del", "rmb"] {
+        orb_bound_removal_then_failed_shared_merge_stays_pinned("native", "run", op).await
+    }
 }
 
 /// remove-bytes and remove-bytes-at answer on a reserved delegation path and on a secrets-mount path as set-bytes
@@ -3050,8 +3055,8 @@ fn orb_review_cases() {
         orb_rmbat_hidden_object_at_storage_cap_is_not_found,
         orb_remove_bytes_of_committed_blob_stays_pinned,
         orb_native_removal_of_committed_blob_stays_pinned,
-        orb_wasm_delete_then_failed_shared_merge_stays_pinned,
-        orb_native_delete_then_failed_shared_merge_stays_pinned,
+        orb_wasm_removal_then_failed_shared_merge_stays_pinned,
+        orb_native_removal_then_failed_shared_merge_stays_pinned,
         orb_remove_bytes_on_reserved_paths_answers_as_set_bytes,
     );
 }
