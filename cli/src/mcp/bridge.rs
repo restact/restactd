@@ -11170,10 +11170,10 @@ mod non_json_reply_tests {
         let result =
             bounded(server(&h).call_admin_tool_impl(admin_tools::HOST_FEATURES, None, Some("t"))).await.unwrap();
         let all = serde_json::to_string(&result).unwrap();
-        assert_eq!(result.is_error, Some(true), "{all}");
-        assert!(all.contains("other.example/where"), "{all}");
-        for secret in ["pw-secret", "q-secret", "f-secret"] {
-            assert!(!all.contains(secret), "{secret} in {all}");
+        assert_eq!(result.is_error, Some(true), "a refused redirect is a tool error");
+        assert!(all.contains("other.example/where"), "the answer does not name the target");
+        for (part, secret) in ["pw-secret", "q-secret", "f-secret"].into_iter().enumerate() {
+            assert!(!all.contains(secret), "the answer holds part {part} of the Location that must stay out");
         }
     }
 
@@ -11181,19 +11181,20 @@ mod non_json_reply_tests {
     #[tokio::test]
     async fn a_followed_discovery_redirect_that_fails_holds_no_userinfo_or_query() {
         let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        for location in [
+        let locations = [
             format!("http://u:pw-secret@127.0.0.1:{dead}/where?k=q-secret"),
             "/loop?k=q-secret".to_string(),
             "ftp://u:pw-secret@other.example/where?k=q-secret".to_string(),
-        ] {
+        ];
+        for (case, location) in locations.into_iter().enumerate() {
             let header = format!("location: {location}\r\n");
             let h = mock_router(move |_| (302, header.clone(), Vec::new())).await;
             let all = match bounded(server(&h).call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await {
                 Ok(result) => serde_json::to_string(&result).unwrap(),
                 Err(err) => format!("{err:?}"),
             };
-            for secret in ["pw-secret", "q-secret"] {
-                assert!(!all.contains(secret), "{location}: {secret} in {all}");
+            for (part, secret) in ["pw-secret", "q-secret"].into_iter().enumerate() {
+                assert!(!all.contains(secret), "case {case}: the answer holds part {part} that must stay out");
             }
         }
     }

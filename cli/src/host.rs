@@ -1618,7 +1618,7 @@ mod tests {
         let err = HostClient::new(&url, None).unwrap().with_bearer(Some("t")).discover().await.unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
         let location = failure.location.as_deref().expect("a location");
-        assert!(location.starts_with(&url), "resolved: {location}");
+        assert!(location.starts_with(&url), "the location is not resolved");
         assert_eq!(location.chars().count(), SYNTHESIZED_DETAIL_LIMIT);
         assert!(!err.to_string().contains("q-secret"));
     }

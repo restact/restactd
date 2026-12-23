@@ -53,11 +53,15 @@ async fn host(reply: Reply) -> MockHost {
 
 /// The bridge's line about the OpenAPI source, with the checks every failure shares.
 fn source_line(stderr: &str) -> String {
-    let line = stderr.lines().find(|l| l.contains("OpenAPI document source")).expect(stderr).to_string();
-    assert!(line.contains("retry"), "the retry note stays: {line}");
-    assert!(stderr.contains("bridging ["), "the failure is not fatal: {stderr}");
-    for secret in ["pw-secret", "q-secret", "SECRET-BODY", BEARER] {
-        assert!(!stderr.contains(secret), "{secret} in {stderr}");
+    let line = stderr
+        .lines()
+        .find(|l| l.contains("OpenAPI document source"))
+        .expect("no line about the OpenAPI source")
+        .to_string();
+    assert!(line.contains("retry"), "the retry note stays");
+    assert!(stderr.contains("bridging ["), "the failure is not fatal");
+    for (part, secret) in ["pw-secret", "q-secret", "SECRET-BODY", BEARER].into_iter().enumerate() {
+        assert!(!stderr.contains(secret), "the log holds part {part} that must stay out");
     }
     line
 }
@@ -65,14 +69,14 @@ fn source_line(stderr: &str) -> String {
 async fn line_for(status: u16, headers: &str, body: &str) -> String {
     let h = host((status, headers.to_string(), body.as_bytes().to_vec())).await;
     let stderr = bounded(stderr_of(h.url.clone(), "30", Some(BEARER))).await;
-    assert!(h.requests().iter().any(|r| r.path == "/.well-known/restact"), "discovery was asked: {stderr}");
+    assert!(h.requests().iter().any(|r| r.path == "/.well-known/restact"), "discovery was not asked");
     source_line(&stderr)
 }
 
 fn assert_names(line: &str, wanted: &[&str]) {
-    assert!(!line.contains("unreachable"), "the host answered: {line}");
+    assert!(!line.contains("unreachable"), "the host answered, so it is not unreachable");
     for want in wanted {
-        assert!(line.contains(want), "no {want:?} in: {line}");
+        assert!(line.contains(want), "the line does not name {want:?}");
     }
 }
 
@@ -123,7 +127,10 @@ async fn a_bad_document_is_called_one_and_not_quoted() {
         let line = line_for(200, "content-type: application/json\r\n", body).await;
         assert_names(&line, &["discovery"]);
         let lower = line.to_lowercase();
-        assert!(["not valid", "invalid", "malformed", "parse"].iter().any(|w| lower.contains(w)), "{line}");
+        assert!(
+            ["not valid", "invalid", "malformed", "parse"].iter().any(|w| lower.contains(w)),
+            "the line does not call it a bad document"
+        );
     }
 }
 
@@ -145,7 +152,7 @@ async fn a_relative_redirect_after_a_followed_one_resolves_against_the_url_that_
 async fn a_refused_connection_is_unreachable() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let stderr = bounded(stderr_of(format!("http://127.0.0.1:{port}"), "30", Some(BEARER))).await;
-    assert!(source_line(&stderr).contains("unreachable"), "{stderr}");
+    assert!(source_line(&stderr).contains("unreachable"), "the line does not say unreachable");
 }
 
 // Control: so is a host that never answers. The listener accepts into its backlog and stays silent.
@@ -154,7 +161,7 @@ async fn a_timeout_is_unreachable() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", silent.local_addr().unwrap());
     let stderr = bounded(stderr_of(url, "1", Some(BEARER))).await;
-    assert!(source_line(&stderr).contains("unreachable"), "{stderr}");
+    assert!(source_line(&stderr).contains("unreachable"), "the line does not say unreachable");
 }
 
 // Control: a redirect the anonymous fetch follows is not a failure.
@@ -167,6 +174,6 @@ async fn a_followed_redirect_is_not_reported() {
     })
     .await;
     let stderr = bounded(stderr_of(h.url.clone(), "30", None)).await;
-    assert!(h.requests().iter().any(|r| r.path == "/moved"), "the redirect was followed: {stderr}");
-    assert!(stderr.contains("OpenAPI document source: none (no discovery"), "{stderr}");
+    assert!(h.requests().iter().any(|r| r.path == "/moved"), "the redirect was not followed");
+    assert!(stderr.contains("OpenAPI document source: none (no discovery"), "the followed redirect was reported");
 }
