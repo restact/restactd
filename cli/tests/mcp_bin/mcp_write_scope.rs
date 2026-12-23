@@ -366,7 +366,7 @@ fn blob_calls() -> Vec<(&'static str, &'static str, Value)> {
 }
 
 /// A file root under the system temp directory (TMPDIR is honoured), removed when it goes out of scope.
-struct TempRoot(std::path::PathBuf);
+pub(crate) struct TempRoot(std::path::PathBuf);
 
 impl std::ops::Deref for TempRoot {
     type Target = std::path::Path;
@@ -381,7 +381,7 @@ impl Drop for TempRoot {
     }
 }
 
-fn temp_root(tag: &str) -> TempRoot {
+pub(crate) fn temp_root(tag: &str) -> TempRoot {
     let root = std::env::temp_dir().join(format!("restact-scope-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

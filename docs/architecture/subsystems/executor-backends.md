@@ -240,7 +240,8 @@ beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an 
 file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
-inside the worker, so the check at the call refuses with guest code `quota` before the commit.
+inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
+native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
 
 ## The webhook replay guard (ADR-0161 D21)
 

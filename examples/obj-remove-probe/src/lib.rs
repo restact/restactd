@@ -21,6 +21,8 @@
 //!   shape                             -> props=[..]
 //!   fail                              -> the invocation returns an error
 //!   call <route> <input...>           -> the callee's output | ERR:<code>:<message>  (compose.invoke)
+//!                                        `;;` in <input> becomes a newline, so one call sends the callee a
+//!                                        script of several commands: `call p:v set x 1;;del`
 //!   raise <code> <message...>         -> the invocation returns that error (code and message verbatim)
 //!
 //! It is built from this repo's `wit/` with cargo-component (`scripts/build-examples.sh`),
@@ -99,7 +101,7 @@ impl Guest for Component {
                 }
                 "shape" => format!("props=[{}]", object::shape().properties.join(",")),
                 "call" => {
-                    let input = w.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+                    let input = w.get(2..).map(|r| r.join(" ")).unwrap_or_default().replace(";;", "\n");
                     match compose::invoke(arg(1), input.as_bytes()) {
                         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                         Err(e) => line_err(e),
