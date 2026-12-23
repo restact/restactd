@@ -10,6 +10,8 @@ Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob
 
 Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): in D4's note on the `/mcp` facet, `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (amended 2026-12-22).
 
+Amended by [ADR-0214](0214-failure-detail-for-code-writers.md): in D3, the stderr layer drops `rmcp`'s `trace` lines whatever `RESTACT_LOG` says (amended 2026-12-22).
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -167,6 +169,14 @@ An explicit value is taken verbatim. Each export layer carries its own `export_f
 INFO ceiling, so stderr verbosity never widens or narrows export: `RESTACT_LOG=warn` does not drop the
 INFO request spans, and `RESTACT_LOG=debug` makes DEBUG events visible on stderr but never exports
 them.
+
+*Amended 2026-12-22 ([ADR-0214](0214-failure-detail-for-code-writers.md)). Accepted by Christopher Byrd,
+2026-12-22.* One dependency is narrower than the verbatim rule. `rmcp` prints each `/mcp` message whole at
+`trace`, tool answers included, and an answer can hold a failed verb's runtime text, so the stderr layer drops
+the `trace` events of `rmcp` and of its submodules whatever `RESTACT_LOG` says. Its other levels and every other
+target are filtered as written. Dropping the lines is the only choice: `rmcp` fixes their level itself, and
+`trace` is already the lowest. D1 refuses the `log` bridge for the same kind of reason: dependencies log request
+headers there. An embedder that installs its own subscriber filters these lines itself.
 
 **One boot line, server process only**, opening `telemetry:` (neither `warning:`, which means a safety
 rule was overridden, nor `notice:`):

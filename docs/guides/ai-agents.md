@@ -69,6 +69,13 @@ for an operation you started over HTTP with `Prefer: respond-async`. Only `call_
 the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope). Any other message carrying it
 gets `400`.
 
+When a call fails, the tool error holds the same problem object the HTTP API would answer. If you may replace
+the failed verb's code, that object includes `restact_failure` with the runtime's message and position, and so does
+`get_operation` for a failed operation. The token on the request decides, so a read-only delegated token does not
+get it. See [a failed verb's runtime message](../reference/errors.md#a-failed-verbs-runtime-message).
+A `4xx` or `5xx` that an HTTP-shaped verb chooses to answer is not a problem object: it arrives as
+`{status, location?, body?}`, like the verb's successful answers.
+
 On this server, [create the library](../start/quickstart.md#create-the-library)
 and follow the quickstart through [changing the rule](../start/quickstart.md#change-the-rule-at-the-same-url).
 Then call the updated function through the endpoint.

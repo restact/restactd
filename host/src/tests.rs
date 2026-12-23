@@ -168,6 +168,8 @@ pub(crate) mod failure_authority_tests;
 #[cfg(test)]
 pub(crate) mod failure_detail_tests;
 #[cfg(test)]
+pub(crate) mod failure_facet_tests;
+#[cfg(test)]
 pub(crate) mod failure_operation_tests;
 #[cfg(test)]
 pub(crate) mod failure_parse_tests;

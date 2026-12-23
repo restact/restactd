@@ -5,8 +5,8 @@
 #
 # A tag-and-digest pin can outlive its digest: a registry that rebuilds a version tag drops the old manifest, and
 # every pull of the pinned ref then fails. This asks each registry whether the digest is still there, with no pull
-# and no docker daemon (python3 standard library only). The refs come from `check-image-pins.sh --list`, the one
-# scanner the pins guard uses, so both see the same set.
+# and no docker daemon. The refs come from `check-image-pins.sh --list`, the one
+# scanner the pins guard uses, so both see the same set (it needs PyYAML, scripts/ci/requirements.txt).
 #
 # Per ref, one line on stdout:
 #   OK <ref>

@@ -64,7 +64,8 @@ A deployed JS/Python verb that throws/raises at invoke returns `script-error`
 with a fixed `detail`; a trap returns `trap` the same way. The runtime message
 and source position are in `restact_failure` (`message`, `source.name`, `line`,
 `column`, `stackFrames`), sent only to a caller who may replace the failed
-verb's code: not to a path-scoped or read-only token, and not through `/mcp`.
+verb's code: not to a path-scoped or read-only token. The `/mcp` facet's tool
+error carries it under the same test.
 The response is then `Cache-Control: no-store`. A calling verb sees only the
 code and the fixed sentence. A JS verb that
 exhausts the script heap is `507` `memory-limit`, not `script-error`; Python's
