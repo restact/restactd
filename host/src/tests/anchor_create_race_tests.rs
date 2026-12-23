@@ -237,8 +237,8 @@ pub(crate) fn nodes(tag: &str) -> Vec<Node> {
         .collect()
 }
 
-/// Every path below a root that a case here locks.
-const LOCKED: [&str; 27] = [
+/// Every path below a root that a case with two writers locks.
+const LOCKED: [&str; 28] = [
     "o",
     "o/x",
     "o/x/d",
@@ -263,6 +263,7 @@ const LOCKED: [&str; 27] = [
     "a/own",
     "b",
     "b/kid",
+    "beside",
     "drv",
     "keep",
     "plain/kid",
@@ -274,7 +275,7 @@ pub(crate) fn distinct_root(coord: &dyn Coordinator, base: &str) -> String {
     std::iter::once(base.to_string())
         .chain((1..100).map(|i| format!("{base}r{i}")))
         .find(|root| {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::from([coord.stripe_of(root)]);
             LOCKED.iter().all(|p| seen.insert(coord.stripe_of(&format!("{root}/{p}"))))
         })
         .unwrap_or_else(|| panic!("no root near {base:?} keeps the locked paths on separate stripes"))

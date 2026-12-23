@@ -7,15 +7,19 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ancestry_guard::{AncestryGuard, CreateOrigin};
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, FileLockCoordinator};
+use crate::policy::Policy;
+use crate::store::{FsStore, Store};
 use crate::tests::anchor_create_race_tests::{
     isolated_pair, nodes, report, spawn, tag, warm, Cfg, Chan, Ev, Fx, Kind, Node, Out, ATOMIC, CFG, KINDS,
 };
 use crate::tests::grants_tests::token;
+use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec};
 use crate::{InvokeError, VerbKind};
 
 const STEP: Duration = Duration::from_secs(30);
@@ -142,8 +146,12 @@ fn bob_creates(fx: &Fx, kind: Kind, path: &str) -> Out {
 }
 
 fn invoke_as(fx: &Fx, subject: &str, path: &str, ops: &str) -> Out {
+    invoke_at(fx, subject, &format!("{path}:run"), ops)
+}
+
+fn invoke_at(fx: &Fx, subject: &str, route: &str, ops: &str) -> Out {
     let who = principal(subject);
-    match fx.exec.invoke(&format!("{path}:run"), Some(VerbKind::Action), &who, ops.as_bytes().to_vec()) {
+    match fx.exec.invoke(route, Some(VerbKind::Action), &who, ops.as_bytes().to_vec()) {
         Ok(out) => {
             String::from_utf8_lossy(&out).lines().find_map(|l| l.strip_prefix("ERR:")).map_or(Out::Stored, |e| {
                 let (code, detail) = e.split_once(':').unwrap_or((e, ""));
@@ -706,17 +714,22 @@ fn deep_path(fx: &Fx, below: &str) -> String {
 /// A fixture whose root keeps every prefix of `rels` on its own lock stripe, so a parked side never
 /// holds up a key it does not ask for.
 fn fx_over(node: &Node, cfg: Cfg, tag: &str, n: usize, rels: &[String]) -> Arc<Fx> {
+    let mut paths = BTreeSet::new();
+    for rel in rels {
+        paths.extend(rel.match_indices('/').map(|(end, _)| &rel[..end]));
+        paths.insert(rel);
+    }
+    fx_apart(node, cfg, tag, n, &paths)
+}
+
+/// A fixture whose root keeps itself, the harness's own paths and `rels` on separate lock stripes.
+fn fx_apart(node: &Node, cfg: Cfg, tag: &str, n: usize, rels: &BTreeSet<&str>) -> Arc<Fx> {
     let root = (0..100)
         .map(|i| format!("{tag}y{n}r{i}"))
         .find(|root| {
-            let mut paths = BTreeSet::from([root.clone(), format!("{root}/drv"), format!("{root}/keep")]);
-            for rel in rels {
-                let mut p = root.clone();
-                for segment in rel.split('/') {
-                    p = format!("{p}/{segment}");
-                    paths.insert(p.clone());
-                }
-            }
+            let mut paths =
+                BTreeSet::from([root.clone(), format!("{root}/beside"), format!("{root}/drv"), format!("{root}/keep")]);
+            paths.extend(rels.iter().map(|rel| format!("{root}/{rel}")));
             paths.iter().map(|p| node.coord.stripe_of(p)).collect::<HashSet<_>>().len() == paths.len()
         })
         .expect("a root with the paths on separate stripes");
@@ -944,11 +957,15 @@ fn an_atomic_invocation_names_at_most_166_keys() {
 fn a_deep_child_being_created_refuses_a_private_parent_at_either_end() {
     let tag = tag();
     let mut failures = Vec::new();
+    // The child's five keys and the deep parent's own; the other levels are never locked.
+    let deep = format!("x{}", "/s".repeat(DEEP));
+    let inner = deep.rsplit_once('/').expect("a parent").0;
+    let locked = BTreeSet::from(["x", "x/s", "x/s/s", inner, deep.as_str()]);
     for node in nodes(&tag) {
-        for innermost in [false, true] {
-            let fx = Fx::new(&node, GUARDED, &tag);
-            let row = deep_path(&fx, "x");
-            let x = if innermost { row.rsplit_once('/').expect("a parent").0.to_string() } else { fx.p("x") };
+        for (i, innermost) in [false, true].into_iter().enumerate() {
+            let fx = fx_apart(&node, GUARDED, &tag, i, &locked);
+            let row = fx.p(&deep);
+            let x = fx.p(if innermost { inner } else { "x" });
             let r = child_first(&fx, &fx, &x, &row, By::Verb(Kind::Json));
             if let Err(e) = check_child_first(&fx, &x, &row, &r) {
                 failures.push(format!("[{}/innermost {innermost}] {e}", node.name));
@@ -1097,6 +1114,222 @@ fn control_crossing_creations_finish() {
         }
     }
     failures.truncate(20);
+    report(failures);
+}
+
+// ---- two keys of one operation on one lock slot --------------------------------
+//
+// Slot locks are not re-entrant, so each case searches for a root that puts two keys on one slot.
+// On PostgreSQL the cases run without a collision: they do not search its 64-bit hash for one.
+
+/// One backend: the node that runs the operation, and the one that runs what follows it.
+struct Slots {
+    name: &'static str,
+    writer: (Arc<dyn Store>, Arc<dyn Coordinator>),
+    after: (Arc<dyn Store>, Arc<dyn Coordinator>),
+}
+
+/// Every backend of `nodes`, and a server and worker file lock over one directory.
+fn with_slot_backends(tag: &str, mut case: impl FnMut(&Slots)) {
+    let nodes = nodes(tag);
+    for node in &nodes {
+        let one = (node.store.clone(), node.coord.clone());
+        case(&Slots { name: node.name, writer: one.clone(), after: one });
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let open = || Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("open FsStore"));
+    let (server, worker) = (open(), open());
+    let server_locks = Arc::new(FileLockCoordinator::open_server(dir.path(), server.clone()).expect("server locks"));
+    let worker_locks = Arc::new(FileLockCoordinator::open_worker(dir.path(), worker.clone()).expect("worker locks"));
+    case(&Slots { name: "file locks", writer: (worker, worker_locks), after: (server, server_locks) });
+}
+
+impl Slots {
+    fn forced(&self) -> bool {
+        !self.writer.1.spans_nodes()
+    }
+
+    /// Fixtures over a root under which `meet` share a slot and every path of `apart` is off it.
+    fn fixtures(&self, cfg: Cfg, tag: &str, meet: [&str; 2], apart: &[&str]) -> (Arc<Fx>, Arc<Fx>) {
+        let coord = &self.writer.1;
+        let n: String = crate::tests::grants_tests::uniq("s").chars().filter(char::is_ascii_alphanumeric).collect();
+        let slot = |root: &str, rel: &str| coord.stripe_of(&format!("{root}/{rel}"));
+        let root = (0..200_000)
+            .map(|i| format!("{tag}{}r{i}", n.to_lowercase()))
+            .find(|root| {
+                let at = slot(root, meet[0]);
+                !self.forced() || (slot(root, meet[1]) == at && apart.iter().all(|p| slot(root, p) != at))
+            })
+            .expect("a root that puts the two keys on one slot");
+        if self.forced() {
+            assert_eq!(slot(&root, meet[0]), slot(&root, meet[1]), "fixture: {meet:?} share a slot");
+        }
+        let chan = Chan::new();
+        let on = |node: &(Arc<dyn Store>, Arc<dyn Coordinator>), seed| {
+            Fx::on(node.0.clone(), node.1.clone(), cfg, root.clone(), chan.clone(), seed)
+        };
+        (on(&self.writer, true), on(&self.after, false))
+    }
+}
+
+/// Run one operation on its own thread, failing rather than hanging when it never returns.
+fn returns(what: &str, fx: &Arc<Fx>, op: impl FnOnce(&Fx) -> Out + Send + 'static) -> Out {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fx = fx.clone();
+    std::thread::spawn(move || tx.send(op(&fx)));
+    match rx.recv_timeout(STEP) {
+        Ok(out) => out,
+        Err(RecvTimeoutError::Timeout) => panic!("{what}: the operation did not return, it waits on its own lock"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what}: the operation panicked"),
+    }
+}
+
+/// Whether one acquisition named both keys.
+fn locked_together(fx: &Fx, keys: [&str; 2]) -> bool {
+    fx.tap.asked().iter().any(|a| keys.iter().all(|k| a.contains(&fx.p(k))))
+}
+
+/// `kind`'s creation of `path` by the root's owner.
+fn owner_creates(fx: &Fx, kind: Kind, path: &str) -> Out {
+    let owner = Some(fx.alice.as_str());
+    match kind {
+        Kind::Json => fx.answer(fx.http("PUT", path, owner, "application/json", r#"{"k":"v"}"#)),
+        Kind::Binary => fx.answer(fx.http("PUT", path, owner, "application/octet-stream", "bytes")),
+        Kind::SetAt | Kind::AtomicSetAt => invoke_as(fx, &fx.owner(), &fx.p("drv"), &format!("setat {path} k v")),
+        Kind::Bound | Kind::AtomicBound => invoke_as(fx, &fx.owner(), path, "set k v"),
+    }
+}
+
+/// Run `op`, then the same again and a creation of `sibling`, which asks for the same parents.
+/// Every one returns and stores, and no thread takes a lock while it holds one.
+fn check_returns(
+    what: &str,
+    (fx, after): (&Arc<Fx>, &Arc<Fx>),
+    op: impl Fn(&Fx) -> Out + Clone + Send + 'static,
+    stored: &[&str],
+    sibling: &str,
+) -> Result<(), String> {
+    let first = returns(what, fx, op.clone());
+    let kept = stored.iter().all(|p| fx.exists(&fx.p(p)));
+    let again = returns(&format!("{what}, again"), after, op);
+    let path = after.p(sibling);
+    let next = returns(&format!("{what}, then a sibling"), after, move |fx| owner_creates(fx, Kind::Json, &path));
+    let depth = fx.tap.max_depth.load(Ordering::SeqCst).max(after.tap.max_depth.load(Ordering::SeqCst));
+    if first == Out::Stored && kept && again == Out::Stored && next == Out::Stored && depth <= 1 {
+        return Ok(());
+    }
+    Err(format!("{what}: {first:?}, stored {kept}; again {again:?}; sibling {next:?}; locks held at once {depth}"))
+}
+
+/// A creation whose lock pass names `meet`, two keys on one slot.
+fn one_creation_over_one_slot(meet: [&'static str; 2], apart: &[&str]) {
+    const ROW: &str = "m1/m2/d";
+    let tag = tag();
+    let mut failures = Vec::new();
+    with_slot_backends(&tag, |slots| {
+        for kind in KINDS {
+            let (fx, after) = slots.fixtures(cfg_for(kind, GUARDED), &tag, meet, apart);
+            let what = format!("[{}/{kind:?}] {meet:?}", slots.name);
+            let row = fx.p(ROW);
+            let op = move |fx: &Fx| owner_creates(fx, kind, &row);
+            let res = check_returns(&what, (&fx, &after), op, &[ROW], "m1/m2/e");
+            failures.extend(res.err());
+            if !locked_together(&fx, meet) {
+                failures.push(format!("{what}: no acquisition named both: {:?}", fx.tap.asked()));
+            }
+        }
+    });
+    report(failures);
+}
+
+#[test]
+fn two_missing_parents_on_one_slot_do_not_block_their_creation() {
+    one_creation_over_one_slot(["m1", "m1/m2"], &["m1/m2/d"]);
+}
+
+#[test]
+fn a_created_object_and_its_missing_parent_on_one_slot_do_not_block_it() {
+    one_creation_over_one_slot(["m1/m2/d", "m1"], &[]);
+}
+
+#[test]
+fn a_write_set_with_one_object_on_the_slot_of_anothers_parent_does_not_block() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    with_slot_backends(&tag, |slots| {
+        for kind in [Kind::AtomicSetAt, Kind::AtomicBound] {
+            let meet = ["one", "m"];
+            let (fx, after) = slots.fixtures(cfg_for(kind, GUARDED), &tag, meet, &["m/d"]);
+            let what = format!("[{}/{kind:?}] write set", slots.name);
+            let (one, row) = (fx.p("one"), fx.p("m/d"));
+            let op = move |fx: &Fx| match kind {
+                Kind::AtomicBound => invoke_as(fx, &fx.owner(), &row, &format!("set k v\nsetat {one} k v")),
+                _ => invoke_as(fx, &fx.owner(), &fx.p("drv"), &format!("setat {one} k v\nsetat {row} k v")),
+            };
+            let res = check_returns(&what, (&fx, &after), op, &["one", "m/d"], "m/e");
+            failures.extend(res.err());
+            if !locked_together(&fx, meet) {
+                failures.push(format!("{what}: no acquisition named both: {:?}", fx.tap.asked()));
+            }
+        }
+    });
+    report(failures);
+}
+
+/// A verb bound to `host` that writes it and composes the route on its input's first line with the
+/// remaining lines.
+fn register_nesting(fx: &Fx, child: &str) {
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(&fx.owner()));
+    spec.granted_data = true;
+    spec.granted_compose = true;
+    spec.limits.wall_clock_ms = 60_000;
+    spec.allowed_calls.insert(child.to_string());
+    let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        let input = String::from_utf8_lossy(ctx.input()).to_string();
+        let (child, ops) = input.split_once('\n').expect("a route and its operations");
+        let own = match ctx.set("k", "v") {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("ERR:{}:{}", e.code, e.message),
+        };
+        let answer = match ctx.compose(child, ops.as_bytes().to_vec()) {
+            Ok(out) => String::from_utf8_lossy(&out).to_string(),
+            Err(e) => format!("ERR:{}:{}", e.code, e.message),
+        };
+        Ok(format!("{own}\n{answer}").into_bytes())
+    });
+    fx.exec.register_native_verb(&format!("{}:nest", fx.p("host")), spec, handler);
+}
+
+/// The composed verb's key, or its missing parent, on the slot of the composing verb's own object.
+#[test]
+fn a_composed_creation_on_the_slot_of_the_composing_object_does_not_block() {
+    let tag = tag();
+    let mut failures = Vec::new();
+    with_slot_backends(&tag, |slots| {
+        for kind in [Kind::SetAt, Kind::Bound, Kind::AtomicSetAt, Kind::AtomicBound] {
+            for other in ["m/d", "m"] {
+                let meet = ["host", other];
+                let apart: &[&str] = if other == "m" { &["m/d"] } else { &["m"] };
+                let (fx, after) = slots.fixtures(cfg_for(kind, GUARDED), &tag, meet, apart);
+                let what = format!("[{}/{kind:?}] composed, host and {other}", slots.name);
+                let row = fx.p("m/d");
+                let (child, ops) = match kind {
+                    Kind::SetAt | Kind::AtomicSetAt => (format!("{}:run", fx.p("drv")), format!("setat {row} k v")),
+                    _ => (format!("{row}:run"), "set k v".to_string()),
+                };
+                register_nesting(&fx, &child);
+                register_nesting(&after, &child);
+                let input = format!("{child}\n{ops}");
+                let op = move |fx: &Fx| invoke_at(fx, &fx.owner(), &format!("{}:nest", fx.p("host")), &input);
+                let res = check_returns(&what, (&fx, &after), op, &["host", "m/d"], "m/e");
+                failures.extend(res.err());
+                // Each frame commits on its own, so the two keys meet only if one is held across the other.
+                if !meet.iter().all(|k| locked_together(&fx, [k, k])) {
+                    failures.push(format!("{what}: a key of {meet:?} was never locked: {:?}", fx.tap.asked()));
+                }
+            }
+        }
+    });
     report(failures);
 }
 
