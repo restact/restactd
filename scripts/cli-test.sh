@@ -596,6 +596,8 @@ class H(BaseHTTPRequestHandler):
             if rs and u.path.startswith("/act/") and ":" in u.path and self.command in ("GET", "POST"):
                 st, ct, loc, rb = rs
                 return self.reply(st, rb.encode(), ct, [("Location", loc)] if loc else [])
+            if self.command == "PUT" and u.path.endswith("/code") and os.path.exists(ctrl + ".overinherited"):
+                return self.reply(201, b"", "text/plain")
             if self.command in ("PUT", "DELETE"):
                 return self.reply(204, b"", "text/plain")
             if ":" in u.path.rsplit("/", 1)[-1] or ":" in u.path:
@@ -1350,6 +1352,15 @@ eq "--update is one PUT of the verb's code" 1 "$(rcount PUT /act/docs:rec/code)"
 eq "--update: Content-Type is the language" text/javascript "$(rlast PUT /act/docs:rec/code h:content-type)"
 eq "--update: the body is the file" "$(sha_of "$T7/v.js")" "$(rlast PUT /act/docs:rec/code sha)"
 eq "--update sent no POST" "$(rcount POST /act/modules)" "$n0"
+eq "control: --update on 204 says updated" "updated docs:rec" "$OUT"
+cli --json deploy "$T7/v.js" --verb docs:rec --update
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["action"] == "updated" and d["status"] == 204'; then ok "control: --json --update on 204 is action updated"; else bad "--json --update 204: $(printf '%s' "$OUT" | head -c 200)"; fi
+touch "$CTRL.overinherited"
+cli deploy "$T7/v.js" --verb docs:rec --update
+eq "--update on 201 says the caller's own definition was created" "created docs:rec (your own definition, over the inherited verb)" "$OUT"
+cli --json deploy "$T7/v.js" --verb docs:rec --update
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["action"] == "created" and d["status"] == 201'; then ok "--json --update on 201 is action created"; else bad "--json --update 201: $(printf '%s' "$OUT" | head -c 200)"; fi
+rm -f "$CTRL.overinherited"
 cli deploy "$T7/v.wasm" --verb docs:rec --update
 eq "--update of a .wasm: Content-Type application/wasm" application/wasm "$(rlast PUT /act/docs:rec/code h:content-type)"
 cli deploy "$T7/v.js" --verb docs:co --create-only

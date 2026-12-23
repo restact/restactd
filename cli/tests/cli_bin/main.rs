@@ -16,6 +16,7 @@ mod deploy_redeploy_warning;
 mod deploy_requires;
 mod deploy_schemas;
 mod deploy_target_limit;
+mod deploy_update_created;
 mod env_token_fallback;
 mod failure_member;
 mod grant_cmd;
