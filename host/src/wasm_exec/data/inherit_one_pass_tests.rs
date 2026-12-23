@@ -369,6 +369,12 @@ fn values_over_the_bound_are_refused(store: &dyn Fn() -> Arc<dyn Store>) {
     let new = BTreeMap::from([("note".to_string(), Value::from("changed"))]);
     assert_too_large("PUT with If-Match", r.exec.object_put(&leaf, &who("alice"), new, Some(pre)));
     assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    // `If-None-Match: *` is decided by existence: no tag is computed, so it stays a 412.
+    let create = Some(crate::Preconditions::create_only());
+    let new = BTreeMap::from([("note".to_string(), Value::from("changed"))]);
+    let got = r.exec.object_put(&leaf, &who("alice"), new, create);
+    assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "create over the bound: {got:?}");
+    assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
     // One property alone cannot pass the bound, nor can a report that keeps no value.
     assert!(r.get_at(&leaf, "p", Held::NOTHING).expect("one value").is_some());
     assert!(r.exec.ctx.object_access(&leaf, &bob()).expect("access").is_some());
@@ -567,6 +573,218 @@ fn an_object_over_the_bound_stays_manageable_mem() {
     an_object_over_the_bound_stays_manageable(&mem);
 }
 
+// ---- a hidden value of any size changes no answer ----
+
+/// Bytes of each readable value beside the hidden ones: three fit under [`SMALL_BOUND`].
+const READABLE: usize = 2_000;
+
+/// `p` and `q` are public; `r` is read by the subject its object names.
+fn hidden_props() -> Vec<PropertyDef> {
+    vec![
+        prop("p", Subject::Public, None),
+        prop("q", Subject::Public, None),
+        prop("r", Subject::Prop("reader".into()), None),
+    ]
+}
+
+/// Readable values of `readable` bytes on a chain of seven, with room for a value bob cannot read on `at(3)`
+/// (refused by the anchor above it), `at(5)` (by its own `$policy`) and `at(6)` (by the member's ACL).
+struct Hidden {
+    r: Rig,
+    leaf: String,
+    probe: String,
+    marked_holder: bool,
+}
+
+impl Hidden {
+    /// `leaf_policy` none leaves the leaf's gate to an anchor: `at(6)` when `marked_holder`, else `at(1)`.
+    fn new(store: Arc<dyn Store>, readable: usize, leaf_policy: Option<String>, marked_holder: bool) -> Self {
+        use crate::wasm_exec::NativeVerbSpec;
+        let r = rig_with(store, hidden_props(), false);
+        let public = policy_json(false, "public");
+        let value = |name: &str| format!("seen-{name}{}", part(readable));
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+        r.put(&r.at(2), &[("$policy", &public), ("p", &value("p")), ("r", &value("r")), ("reader", "bob")]);
+        r.put(&r.at(4), &[("$policy", &public), ("q", &value("q"))]);
+        let leaf = r.at(7);
+        match &leaf_policy {
+            Some(p) => r.put(&leaf, &[("$policy", p), ("note", "n")]),
+            None => r.put(&leaf, &[("note", "n")]),
+        }
+        let probe = format!("{leaf}:probe");
+        let policy = Policy {
+            owner: "alice".into(),
+            read: vec![Subject::Public],
+            execute: vec![Subject::Public],
+            write: vec![Subject::Owner],
+        };
+        let mut spec = NativeVerbSpec::new(VerbKind::Function, policy);
+        spec.granted_data = true;
+        spec.data_properties = r.props.clone();
+        r.exec.register_native_verb(
+            &probe,
+            spec,
+            Arc::new(|c| Ok(format!("{:?} {:?} {:?}", c.get("p"), c.get("q"), c.get("r")).into_bytes())),
+        );
+        let this = Hidden { r, leaf, probe, marked_holder };
+        this.hide(None);
+        this
+    }
+
+    fn hide(&self, bytes: Option<usize>) {
+        let value = bytes.map(part);
+        let own = |read: &str| policy_json(false, read);
+        let marked = policy_json(true, "public");
+        let at6 = if self.marked_holder { marked } else { own("public") };
+        let rows = [
+            (3, "p", vec![]),
+            (5, "q", vec![("$policy", own("owner"))]),
+            (6, "r", vec![("$policy", at6), ("reader", "nobody".into())]),
+        ];
+        for (at, name, mut fields) in rows {
+            fields.extend(value.clone().map(|v| (name, v)));
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.r.put(&self.r.at(at), &fields);
+        }
+    }
+
+    /// Everything `who` learns from the read surfaces behind GET and HEAD, `?meta=access`, get-at and a bound
+    /// verb.
+    fn answers(&self, who: &Principal) -> Vec<String> {
+        use crate::executors::ObjectRepr;
+        let (ctx, leaf) = (&self.r.exec.ctx, self.leaf.as_str());
+        let repr = match ctx.object_get_repr(leaf, who) {
+            ObjectRepr::Json(attrs, etag) => format!("{etag} {attrs:?}"),
+            ObjectRepr::Absent => "absent".into(),
+            ObjectRepr::Refused(e) => format!("refused {:?}", served(e)),
+            ObjectRepr::Fault => "fault".into(),
+            _ => "unexpected".into(),
+        };
+        let mut out = vec![repr, format!("{:?}", ctx.object_access(leaf, who).map_err(served))];
+        for name in NAMES {
+            out.push(format!("{:?}", ctx.object_get_at_checked(leaf, name, who, Held::NOTHING).map_err(served)));
+        }
+        let ran = self.r.exec.invoke(&self.probe, None, who, Vec::new());
+        out.push(format!("{:?}", ran.map(String::from_utf8).map_err(served)));
+        out
+    }
+}
+
+/// The leaf arrangements: its own `$policy` admits bob only; an anchor above the hidden values refuses him; an
+/// anchor below them admits him. With the callers asked of each, and whether bob sees the object.
+fn hidden_arrangements() -> [(Option<String>, bool, &'static [&'static str], bool); 3] {
+    [
+        (Some(policy_json(false, "sub:bob")), false, &["bob", "carol"], true),
+        (None, false, &["bob"], false),
+        (None, true, &["bob"], true),
+    ]
+}
+
+fn a_hidden_value_of_any_size_changes_no_answer(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // Small, under the bound alone but past it beside the readable values, just under it, and over it.
+    let sizes = [10, PART, SMALL_BOUND - 100, SMALL_BOUND + 100];
+    for (leaf_policy, marked_holder, callers, admitted) in hidden_arrangements() {
+        let h = Hidden::new(store(), READABLE, leaf_policy, marked_holder);
+        for caller in callers {
+            let caller = who(caller);
+            let want = h.answers(&caller);
+            let sees = admitted && caller.label() == "bob";
+            assert_eq!(want[0].contains("seen-p"), sees, "{caller:?}: {}", want[0]);
+            assert_eq!(want[0] == "absent", !sees, "{caller:?}: {}", want[0]);
+            if sees {
+                for (i, name) in [(2, "p"), (3, "q"), (4, "r")] {
+                    assert!(want[i].contains(&format!("seen-{name}")), "get-at {name}: {}", want[i]);
+                }
+            }
+            for bytes in sizes {
+                h.hide(Some(bytes));
+                let got = h.answers(&caller);
+                assert_eq!(got, want, "{caller:?}: hidden values of {bytes} bytes");
+            }
+            h.hide(None);
+        }
+    }
+}
+
+#[test]
+fn a_hidden_value_of_any_size_changes_no_answer_mem() {
+    a_hidden_value_of_any_size_changes_no_answer(&mem);
+}
+
+/// The same at the real bound, over HTTP: status, headers and body.
+#[tokio::test]
+async fn a_hidden_value_of_any_size_changes_no_http_response() {
+    const READ: usize = 4 << 20;
+    const EDGE: usize = 512 << 10;
+    for (leaf_policy, marked_holder, callers, admitted) in hidden_arrangements() {
+        let h = Hidden::new(mem(), READ, leaf_policy, marked_holder);
+        let state = crate::tests::http_tests::mk_state(h.r.exec.clone(), Some(SECRET.to_vec()), Default::default());
+        let uri = format!("/act/{}", h.leaf);
+        let access = format!("{uri}?meta=access");
+        let requests = [("GET", &uri), ("HEAD", &uri), ("GET", &access)];
+        for caller in callers {
+            let mut want = Vec::new();
+            for (method, uri) in requests {
+                want.push(send(&state, method, uri, caller, &[], "").await);
+            }
+            let status = if admitted && *caller == "bob" { 200 } else { 404 };
+            assert_eq!(want.iter().map(|w| w.status).collect::<Vec<_>>(), [status; 3], "{caller}");
+            // Small; under the bound alone but past it beside the readable values; over it.
+            for bytes in [10, BOUND - EDGE, BOUND + EDGE] {
+                h.hide(Some(bytes));
+                for ((method, uri), want) in requests.into_iter().zip(&want) {
+                    let got = send(&state, method, uri, caller, &[], "").await;
+                    let what = format!("{caller} {method} {uri}: hidden values of {bytes} bytes");
+                    assert_eq!((got.status, &got.headers), (want.status, &want.headers), "{what}");
+                    assert!(got.body == want.body, "{what}: the body changed");
+                }
+            }
+            h.hide(None);
+        }
+    }
+}
+
+// ---- telemetry ----
+
+/// One `restact.policy` span per verdict: the leaf's own, a holder's own, and one for all an anchor or the
+/// root's default decides.
+#[test]
+fn each_verdict_records_one_policy_span() {
+    use crate::tests::spans_tests::{policy_decisions, policy_spans};
+    let (layer, _guard) = crate::tests::spans_tests::install_capture();
+    let (public, anchor) = (policy_json(false, "public"), policy_json(true, "public"));
+    let closed = policy_json(true, "owner");
+    // Per case: `$policy` on the root, on both holders and on the leaf; then allows and denies.
+    let cases: [(&str, [Option<&str>; 3], usize, usize); 5] = [
+        ("one anchor for the leaf and both holders", [Some(&anchor), None, None], 1, 0),
+        ("the leaf's own and one anchor", [Some(&anchor), None, Some(&public)], 2, 0),
+        ("the leaf's and each holder's own", [None, Some(&public), Some(&public)], 3, 0),
+        ("the default for all", [None, None, None], 1, 0),
+        ("an anchor that refuses", [Some(&closed), None, None], 0, 1),
+    ];
+    for (case, [root, holders, leaf_policy], allows, denies) in cases {
+        let r = rig(mem(), Subject::Public);
+        let leaf = r.at(4);
+        let rows = [
+            (r.at(1), root, "note"),
+            (r.at(2), holders, "p"),
+            (r.at(3), holders, "q"),
+            (leaf.clone(), leaf_policy, "note"),
+        ];
+        for (path, policy, name) in rows {
+            let mut fields = vec![(name, "v")];
+            fields.extend(policy.map(|p| ("$policy", p)));
+            r.put(&path, &fields);
+        }
+        let before = (policy_spans(&layer).len(), policy_decisions(&layer, "allow"), policy_decisions(&layer, "deny"));
+        r.read(&leaf, &bob()).expect("no fault");
+        let after = (policy_spans(&layer).len(), policy_decisions(&layer, "allow"), policy_decisions(&layer, "deny"));
+        let got = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+        assert_eq!(got, (allows + denies, allows, denies), "{case}");
+    }
+}
+
 // ---- used defaults ----
 
 fn used_defaults_count(store: &dyn Fn() -> Arc<dyn Store>) {
@@ -622,6 +840,7 @@ fn used_defaults_count_toward_the_bound() {
 
 struct Wire {
     status: u16,
+    headers: Vec<(String, String)>,
     retry_after: Option<String>,
     body: String,
 }
@@ -647,8 +866,13 @@ async fn send(
     let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.expect("response");
     let status = resp.status().as_u16();
     let retry_after = resp.headers().get("retry-after").map(|v| v.to_str().unwrap_or("?").to_string());
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    Wire { status, retry_after, body: String::from_utf8_lossy(&body).into_owned() }
+    Wire { status, headers, retry_after, body: String::from_utf8_lossy(&body).into_owned() }
 }
 
 #[tokio::test]
@@ -719,6 +943,7 @@ fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
     hidden_values_over_the_bound_change_nothing(store);
     a_narrowed_anchor_judges_the_whole_read(store);
     an_object_over_the_bound_stays_manageable(store);
+    a_hidden_value_of_any_size_changes_no_answer(store);
 }
 
 // ---- differential against the per-property walk ----
@@ -778,6 +1003,29 @@ fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs
     attrs
 }
 
+/// Chains made mostly of holders, several of them admitted by their own `$policy` below an anchor, which
+/// [`random_record`] almost never produces: the answer then turns on which of them is nearest.
+fn layered_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    let policy = match rng.below(12) {
+        _ if leaf => Some(policy_json(false, "public")),
+        0 => Some(policy_json(true, "owner")),
+        1 => Some(policy_json(true, "public")),
+        2..=6 => Some(policy_json(false, "public")),
+        _ => None,
+    };
+    if let Some(p) = policy {
+        attrs.insert("$policy".to_string(), Value::from(p));
+    }
+    attrs.insert("reader".to_string(), Value::from("bob"));
+    for name in DIFF_NAMES {
+        if !leaf && rng.below(4) != 0 {
+            attrs.insert(name.to_string(), Value::from(format!("{name}{level}")));
+        }
+    }
+    attrs
+}
+
 type Inherited = BTreeMap<String, (Option<String>, Value)>;
 
 /// The nearest-holder walk of each property on its own, the reference for the pass.
@@ -812,10 +1060,11 @@ fn class(e: InvokeError) -> (u16, String) {
 }
 
 /// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
-fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen) {
+fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool) {
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let r = rig_with(store, diff_props(), true);
-    let depth = 2 + rng.below(5) as usize;
+    let depth = if layered { 6 } else { 2 + rng.below(5) as usize };
+    let random_record = if layered { layered_record } else { random_record };
     for i in 1..depth {
         if rng.below(8) != 0 {
             r.exec.ctx.store.put_attrs(&r.at(i), &random_record(rng, i, false)).expect("seed");
@@ -911,7 +1160,7 @@ fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>)
     let mut seen = Seen::default();
     let n = (seeds.end - seeds.start) as usize;
     for seed in seeds {
-        compare(store(), seed, &mut seen);
+        compare(store(), seed, &mut seen, false);
     }
     // The generator must keep reaching every outcome, or the comparison is vacuous.
     assert!(
@@ -923,6 +1172,20 @@ fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>)
 #[test]
 fn the_pass_answers_as_the_per_property_walk_does() {
     differential(&mem, 0..3000);
+}
+
+fn layered_differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>) {
+    let mut seen = Seen::default();
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        compare(store(), seed, &mut seen, true);
+    }
+    assert!(seen.inherited > n / 2, "{seen:?} over {n} chains");
+}
+
+#[test]
+fn the_pass_answers_as_the_per_property_walk_does_on_layered_chains() {
+    layered_differential(&mem, 0..3000);
 }
 
 #[cfg(feature = "postgres")]
@@ -981,5 +1244,6 @@ mod pg {
         let Some(store) = pg_stores() else { return };
         guards(&store);
         differential(&store, 0..300);
+        layered_differential(&store, 0..100);
     }
 }
