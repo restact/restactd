@@ -283,7 +283,7 @@ features and runs against any compliant server.
   multi-file investigation), and run independent pieces at the same time. Do directly what takes a handful of
   tool calls: a few file reads, a small edit, a simple search, reading a test result. Don't split one modest
   job across agents. Each specialist gets one self-contained brief, never the conversation history; don't
-  redo its work or re-derive its findings.
+  redo its work or re-derive its findings. Work done directly still follows the test-first and review rules below.
 - **TDD by dispatch order:** test-engineer writes the failing tests before an implementer is
   dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
   reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper

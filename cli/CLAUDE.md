@@ -27,9 +27,10 @@ forwards (runs-as-caller end to end) and, when configured, its file root. The ma
 
 The bridge's design, decision by decision, is in `cli/docs/mcp/DESIGN.md`. Rules that a change must keep:
 
-- Every tool that puts a route or object path in a URL goes through `cli/src/mcp/route.rs`; `host.rs`'s `verb_url` re-checks, and a refused route is never encoded (D24).
+- Every tool that puts a route or object path in a URL goes through `cli/src/mcp/route.rs`; `verb_url` in `cli/src/host.rs` re-checks, and a refused route is never encoded. The object tools refuse a path that holds `?`, `#` or `:`, raw or percent-encoded, and name the dedicated tool (D24).
 - `put_blob`/`get_blob` stay confined to `RESTACT_MCP_FILE_ROOT` by the whole-path resolver in `cli/src/mcp/blobs.rs`, and every blob object path goes through `route::check_blob_path` (D26).
-- An options redeploy of an existing route is refused (D23).
+- An options redeploy of an existing route is refused, with nothing sent, unless the host advertises `verb-private-default`; then it is one `POST /act/modules` that carries over every declaration the caller did not name and never reads, writes or restores the policy (D23).
+- A `deploy_verb` result carries `created`, and a warning when the verb runs as its owner and holds `llm` (D23).
 - Registrations are named collections gated on `schedules`/`verb-subscriptions`, never the SSE `event-subscriptions` token; `delete_registration` requires `kind`; writes need `RESTACT_MCP_ALLOW_REGISTRATIONS` (D27).
 - `get_provenance` is a read tool listed on `object-provenance`, with no flag; `boundVia`/`deployedVia` pass through verbatim, and `Problem::into_tool_error` renders a `delegation-bound` 403 as "a delegation refused this call; the host's detail says which one" (D28).
 
