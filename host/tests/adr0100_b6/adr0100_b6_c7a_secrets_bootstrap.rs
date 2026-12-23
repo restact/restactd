@@ -1153,8 +1153,7 @@ fn b6c7a_openbao_ping_unreachable_fatal_byte_pinned_os_error_masked() {
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let expected = format!(
-        "{}openbao: http://localhost:1/v1/auth/token/lookup-self: Connection Failed: Connect \
-         error: Connection refused (os error #)",
+        "{}openbao: http://localhost:1/v1/auth/token/lookup-self: io: Connection refused (os error #)",
         openbao_ping_failed_prefix()
     );
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
@@ -1455,6 +1454,30 @@ fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503
          body:\n{body}"
     );
     stub.stop_and_join();
+}
+
+/// The boot error names the OpenBao address; the runtime 503 `detail` is read by any caller, so it
+/// must not.
+#[cfg(feature = "openbao")]
+fn sec_openbao_runtime_transport_error_keeps_the_address_out_of_the_503_detail() {
+    let (_dir, token_file) = make_token_file();
+    let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":1,"versions":{}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    stub.stop_and_join();
+    let (status, body) = host.seal("ws/w1/secrets/k1", "x");
+    assert_eq!(status, 503, "expected the backend-unreachable 503");
+    // The transport arm fired: its text carries ureq's `io:` cause.
+    assert!(body.contains("openbao: ") && body.contains("Connection refused"), "the 503 is not the transport arm's");
+    let dialed = format!("127.0.0.1:{port}");
+    for (what, address) in [("host and port", dialed.as_str()), ("request path", "/v1/"), ("scheme", "http://")] {
+        assert!(!body.contains(address), "the 503 detail names the backend's {what}");
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -2529,6 +2552,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_14() {
         b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secrets,
         b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password,
         sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail,
+        sec_openbao_runtime_transport_error_keeps_the_address_out_of_the_503_detail,
     );
 }
 

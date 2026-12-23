@@ -313,12 +313,20 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // so `ping()` validates network reachability + token validity without
         // assuming anything about how narrowly the token's policy is scoped to
         // the configured mount.
-        let resp = self
-            .agent
-            .get(&self.dial_url(format!("{}/v1/auth/token/lookup-self", self.base_url))?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
-            .map_err(|e| map_ureq_err(e, &self.base_url))?;
+        let url = format!("{}/v1/auth/token/lookup-self", self.base_url);
+        let resp =
+            self.agent.get(&self.dial_url(url.clone())?).header("X-Vault-Token", self.token.as_str()).call().map_err(
+                |e| match e {
+                    ureq::Error::StatusCode(_) => map_ureq_err(e, &self.base_url),
+                    // ureq's transport errors do not name the address. Only the operator reads this one, so it can;
+                    // `map_ureq_err` also feeds a 503 `detail` any caller can read, so it must not.
+                    other => io::Error::other(format!(
+                        "openbao: {}: {}",
+                        crate::telemetry::redact_secrets_url(&url),
+                        crate::telemetry::redact_secrets_url_in(&other.to_string(), &self.base_url)
+                    )),
+                },
+            )?;
         require_status(&resp, &[200], "the boot ping")
     }
 

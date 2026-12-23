@@ -989,6 +989,7 @@ jobs:
         run: bash scripts/build-js-runner.sh
       # Only what the feature adds: the otel-only lib tests (diff of two --list runs) and the host/tests
       # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
+      # The script builds with openbao too: no other job runs those tests.
       - name: host tests (--features otel, narrowed, JS required)
         run: scripts/ci/otel-tests.sh
       - name: cpu probe (end)
