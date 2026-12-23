@@ -7,8 +7,8 @@
 # wit-bindgen currency pass) must not change what a built component imports or exports.
 #
 # The goldens leave out `wasi:clocks`: its imports, its package and every `use` of it. std and the
-# wasip1 adapter pull the clocks into every guest, and which clock functions appear follows the Rust and
-# cargo-component versions, not the example. Everything else stays recorded, `rest-act:plugin` and
+# wasip1 adapter pull the clocks into every guest, and which clock functions appear changes with the Rust and
+# cargo-component versions. The goldens therefore record none, those an example uses itself included. Everything else stays recorded, `rest-act:plugin` and
 # the other `wasi:*` interfaces included. Regenerate with --update, never by hand.
 #
 #   scripts/sdk-abi-check.sh            check against the goldens (exit 1 on a diff)
