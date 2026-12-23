@@ -1531,13 +1531,15 @@ pub mod rest_act {
             /// object-level `$policy.write` for undeclared properties, first-writer-owns,
             /// and the per-object size caps. Unlike the bound-object `set` (buffered and
             /// merged only if the whole invocation succeeds), a `set-at` write to a
-            /// FOREIGN object commits synchronously at the call (an explicit external
-            /// effect), so the returned result is authoritative. A `set-at` whose `path`
-            /// is the verb's OWN bound object is equivalent to `set` (buffered, merged on
-            /// success) — so a key never has divergent in-invocation views. Rejects the
-            /// reserved `@`/`$` namespaces and `shared`-scoped properties. A target that
-            /// exists but that the caller may not read is answered as an absent target is
-            /// (a creation refusal, else `not-found`), and nothing is written.
+            /// FOREIGN object commits synchronously at the call (held until the whole
+            /// invocation succeeds at the `atomic-invocation` level, and for a verb
+            /// deployed with `http=true`), an explicit external effect, so the returned
+            /// result is authoritative. A `set-at` whose `path` is the verb's OWN bound
+            /// object is equivalent to `set` (buffered, merged on success) — so a key
+            /// never has divergent in-invocation views. Rejects the reserved `@`/`$`
+            /// namespaces and `shared`-scoped properties. A target that exists but that
+            /// the caller may not read is answered as an absent target is (a creation
+            /// refusal, else `not-found`), and nothing is written.
             pub fn set_at(
                 path: &str,
                 name: &str,
@@ -1944,8 +1946,9 @@ pub mod rest_act {
             /// `object-remove`), under the same cross-object write-policy intersection
             /// as `set-at`: permitted only if the caller could have removed it through
             /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
-            /// commits synchronously at the call (buffered at the `atomic-invocation`
-            /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+            /// commits synchronously at the call (held until the whole invocation
+            /// succeeds at the `atomic-invocation` level, and for a verb deployed with
+            /// `http=true`), and a `remove-at` of the verb's OWN bound object is equivalent
             /// to `remove`. Returns `not-found` when no object is stored at `path`: a
             /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
             /// `shared`-scoped properties.
@@ -2121,8 +2124,9 @@ pub mod rest_act {
             /// cross-object intersection as `set-at`, but against the object's `delete`
             /// policy: permitted only if the caller could have made the same
             /// `DELETE /act/<path>`, so a verb is never a confused deputy. The answers are
-            /// those of `delete`. Like `set-at`, it commits at the call (buffered at the
-            /// `atomic-invocation` level), and a `delete-at` of the verb's OWN bound object is
+            /// those of `delete`. Like `set-at`, it commits at the call (held until the
+            /// whole invocation succeeds at the `atomic-invocation` level, and for a verb
+            /// deployed with `http=true`), and a `delete-at` of the verb's OWN bound object is
             /// equivalent to `delete`. Rejects the reserved `@` namespace.
             pub fn delete_at(path: &str) -> Result<(), InvocationError> {
                 unsafe {
@@ -2887,7 +2891,8 @@ pub mod rest_act {
             /// `set-at`: permitted only if the caller could have made the same binary
             /// `PUT /act/<path>`, so a verb is never a confused deputy. Same content-type,
             /// size, quota and error rules as `set-bytes`. Like `set-at`, it commits
-            /// synchronously at the call (buffered at the `atomic-invocation` level), and a
+            /// synchronously at the call (held until the whole invocation succeeds at the
+            /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
             /// `set-bytes-at` of the verb's OWN bound object is equivalent to `set-bytes`.
             /// Rejects the reserved `@` namespace.
             pub fn set_bytes_at(
@@ -3078,7 +3083,8 @@ pub mod rest_act {
             /// Remove the binary representation of ANOTHER object by path (feature
             /// `object-binary-write`), under the cross-object write-policy intersection of
             /// `set-bytes-at`. The answers are those of `remove-bytes`. Like `set-at`, it
-            /// commits at the call (buffered at the `atomic-invocation` level), and a
+            /// commits at the call (held until the whole invocation succeeds at the
+            /// `atomic-invocation` level, and for a verb deployed with `http=true`), and a
             /// `remove-bytes-at` of the verb's OWN bound object
             /// is equivalent to `remove-bytes`. Rejects the reserved `@` namespace.
             pub fn remove_bytes_at(path: &str) -> Result<(), InvocationError> {
