@@ -804,7 +804,7 @@ impl WasmtimeExecutor {
 
     /// The answer for a stored verb already known not to link, so a process-isolating parent can
     /// reply without spawning a worker. `None` when the route is unknown, is a script verb, is
-    /// not of the `required` kind (the worker reports that mismatch), or links as far as known.
+    /// not of the `required` kind, or links as far as known.
     pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
         let (object_path, verb) = split_route(route);
         let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;

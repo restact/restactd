@@ -4066,11 +4066,10 @@ mod tests {
 
     #[test]
     fn a_workers_verb_cases() {
-        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
-        /// taken only when the parent's own registry also resolves nothing for the route. A route the
-        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
-        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
-        fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        /// The parent resolves the route before it starts a worker, so a worker that then finds no verb raced a
+        /// deploy or a delete. The caller gets the fail-closed `not-found`: the parent never takes a worker's
+        /// word over its own registry (ADR-0138 D7).
+        fn a_workers_verb_not_deployed_is_answered_not_found() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
@@ -4354,7 +4353,7 @@ mod tests {
             );
         }
         crate::tests::test_support::run_cases!(
-            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_workers_verb_not_deployed_is_answered_not_found,
             a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
             readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
             llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
