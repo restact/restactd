@@ -26,6 +26,7 @@
 //! `cargo test -p restactd --test admin_durable -- reown_offline_392:: --test-threads=1`
 //! (PostgreSQL cells: add `--features postgres`).
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
 use crate::private_tempdir;
 use crate::require_artifact;
@@ -1057,6 +1058,7 @@ fn d6_a_dry_run_writes_no_audit_line() {
 fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints() {
     require_js!();
     let a = fresh(&plain_base());
+    bloat_log(a.path());
     let before = tree(a.path(), false);
     let dry = go(a.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(dry.code, 0, "{}", dry.dump());
@@ -1069,12 +1071,27 @@ fn d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_print
     // Beside a live server: the dry run reads, exits 0 and the server keeps its lock and store.
     let c = fresh(&plain_base());
     let h = boot(c.path(), &auth_env(INPROC, &[]));
+    bloat_log(c.path());
     let live_before = tree(c.path(), false);
     let live = go(c.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], &[]);
     assert_eq!(live.code, 0, "a dry run runs beside a live server: {}", live.dump());
     assert_eq!(counts(live.done().unwrap()).0, 5, "{}", live.dump());
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps serving");
     assert_eq!(tree(c.path(), false), live_before, "the server's holder text and store are untouched");
+}
+
+/// Only a server folds the object index log, so a booted one must.
+fn a_server_folds_the_object_index_log() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = fresh(&plain_base());
+        let bloated = bloat_log(d.path());
+        let h = boot(d.path(), &auth_env(backend, &[]));
+        assert_eq!(h.get(Some(&mint("bob")), "/act").0, 200, "[{name}]");
+        let len = std::fs::metadata(d.path().join("store/objects.log")).unwrap().len();
+        assert!(len < bloated / 4, "[{name}] the log was not folded: {bloated} -> {len} bytes");
+        h.stop();
+    }
 }
 
 /// ADR-0131 D3 step 4: busy is exit 6 and names the holder; when the holder reads `server` the
@@ -2275,6 +2292,7 @@ fn reown_offline_392_batch_03() {
 fn reown_offline_392_batch_04() {
     batch!(
         d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints,
+        a_server_folds_the_object_index_log,
         d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint,
         a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it,
         d3_the_lock_is_held_through_the_prompt_with_the_holder_reown,

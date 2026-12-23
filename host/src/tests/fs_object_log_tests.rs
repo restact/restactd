@@ -9,7 +9,9 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use crate::object_log::{encode, encode_line, Change, OBJECT_LOG_FILE};
-use crate::store::{is_batch_rolled_back, is_batch_torn, verify_snapshot, Attrs, FsStore, Store};
+use crate::store::{is_batch_rolled_back, is_batch_torn, sync_trace, verify_snapshot, Attrs, FsStore, Store};
+use crate::telemetry::test_capture::CaptureLayer;
+use tracing_subscriber::layer::SubscriberExt;
 
 fn row(v: &str) -> Attrs {
     Attrs::from([("v".to_string(), v.into())])
@@ -24,7 +26,7 @@ fn batch(paths: &[&str]) -> Vec<(String, Attrs)> {
 }
 
 fn open(root: &Path) -> FsStore {
-    FsStore::open(root).unwrap()
+    FsStore::open(root).unwrap().with_folding()
 }
 
 /// A second handle on the same directory, standing for an isolation worker.
@@ -820,14 +822,17 @@ fn a_worker_never_folds() {
 }
 
 #[test]
-fn a_handle_opened_only_to_read_never_folds() {
+fn a_handle_that_did_not_ask_never_folds() {
     let (dir, _server) = kept();
-    let reader = open(dir.path()).without_folding();
+    let plain = FsStore::open(dir.path()).unwrap();
+    let asking_worker = worker(dir.path()).with_folding();
     bloat(dir.path());
     let before = log_bytes(dir.path());
-    reader.note_foreign_write();
-    assert_lists(&reader, &["keep/1", "keep/2"], "the reader");
-    assert!(log_bytes(dir.path()) == before, "a read-only handle rewrote the log");
+    for (what, handle) in [("plain", &plain), ("a worker that asks", &asking_worker)] {
+        handle.note_foreign_write();
+        assert_lists(handle, &["keep/1", "keep/2"], what);
+        assert!(log_bytes(dir.path()) == before, "{what}: rewrote the log");
+    }
 }
 
 #[test]
@@ -954,6 +959,62 @@ impl Drop for ReadOnlyDir {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
     }
+}
+
+/// The messages of this thread's captured events at `level`.
+fn logged(layer: &CaptureLayer, level: &str) -> Vec<String> {
+    let of_level = layer.events().into_iter().filter(|e| e.level == level);
+    of_level.map(|e| e.fields.get("message").cloned().unwrap_or_default()).collect()
+}
+
+fn capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    (layer, guard)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_fold_is_not_tried_again_until_a_write() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let (layer, _guard) = capture();
+    let attempts = || logged(&layer, "WARN").iter().filter(|m| m.contains("could not be folded")).count();
+    let _unwritable = ReadOnlyDir::new(dir.path());
+    // A probe reads the file every time, and is no write.
+    s.probe_foreign_descendant("keep/", None, 10).unwrap();
+    s.probe_foreign_descendant("keep/", None, 10).unwrap();
+    assert_eq!(attempts(), 1, "two reads");
+    s.note_foreign_write();
+    s.probe_foreign_descendant("keep/", None, 10).unwrap();
+    assert_eq!(attempts(), 2, "after a foreign write");
+}
+
+#[test]
+fn a_fold_syncs_the_store_root() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    s.note_foreign_write();
+    sync_trace::start();
+    s.list_objects().unwrap();
+    let synced = sync_trace::take();
+    assert_folded(dir.path(), &header, "the listing");
+    assert_eq!(synced, [format!("sync {}", dir.path().display())]);
+}
+
+#[test]
+fn an_append_in_doubt_names_the_hidden_paths_once_and_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("old/a\nforged", &row("1")).unwrap();
+    s.set_fail_index_write(true);
+    s.set_fail_index_cut(true);
+    let (layer, _guard) = capture();
+    s.put_delete_batch(&[], &gone(&["old/a\nforged"])).expect_err("the failed append");
+    let errors = logged(&layer, "ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("old/a\\x0aforged") && !errors[0].contains('\n'), "{errors:?}");
 }
 
 #[cfg(unix)]

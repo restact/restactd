@@ -3,6 +3,8 @@
 #[macro_use]
 #[path = "../common/batch.rs"]
 pub(crate) mod batch;
+#[path = "../common/bloat_log.rs"]
+pub(crate) mod bloat_log;
 #[path = "../support/bound_port.rs"]
 pub(crate) mod bound_port;
 #[path = "../common/drained.rs"]

@@ -3489,7 +3489,7 @@ pub struct FsStore {
     index_gen: std::sync::atomic::AtomicU64,
     /// An isolation worker's handle: a torn last line may be another process's unfinished write.
     worker: bool,
-    /// Whether this handle may rewrite the log: a server's, never a worker's or a read-only command's.
+    /// Whether this handle may rewrite the log ([`FsStore::with_folding`]).
     folds: bool,
     /// Whether the view last read wants a fold, so that asking costs no lock.
     fold_due: std::sync::atomic::AtomicBool,
@@ -3939,7 +3939,7 @@ impl FsStore {
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_gen: std::sync::atomic::AtomicU64::new(0),
             worker: tolerate_damaged_index,
-            folds: !tolerate_damaged_index,
+            folds: false,
             fold_due: Default::default(),
             fold_failed_at: Default::default(),
             #[cfg(test)]
@@ -4007,9 +4007,10 @@ impl FsStore {
         Ok(())
     }
 
-    /// For a command that only reads, beside a live server: the log stays the server's to rewrite.
-    pub(crate) fn without_folding(mut self) -> Self {
-        self.folds = false;
+    /// Let this handle rewrite the log. Only the server asks: a command beside it would take the file over.
+    /// An isolation worker's handle stays unable to.
+    pub(crate) fn with_folding(mut self) -> Self {
+        self.folds = !self.worker;
         self
     }
 
@@ -4241,6 +4242,14 @@ impl FsStore {
             return Ok(());
         }
         let new = object_log::fold(&self.log_path, &log)?;
+        // The fold stands either way; a lost rename would bring back a file without the appends since.
+        if let Err(e) = sync_dir(self.root_dir()) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the fold of {} may not survive a power loss: {e}",
+                self.log_path.display()
+            );
+        }
         #[cfg(test)]
         self.index_bytes.1.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(

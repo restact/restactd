@@ -20,6 +20,7 @@
 //! tree has no database harness (the PG legs are `scripts/postgres-test.sh`), so there is no PG
 //! cell here.
 
+use crate::bloat_log::bloat_log;
 use crate::drained;
 use crate::private_tempdir;
 use crate::require_artifact;
@@ -780,6 +781,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
             assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201);
             h.stop();
         }
+        bloat_log(d.path());
         let before = tree(d.path());
         let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] control: the run had findings\n{}", o.dump());
