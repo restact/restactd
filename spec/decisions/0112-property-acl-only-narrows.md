@@ -202,7 +202,8 @@ The three conditions of A1 and the rules A2 and A3 are unchanged.
   are not held to the bound.
 
 **Consequences.** A read that returned more than the bound now fails. Smaller values on the
-ancestors bring the object back; a write without a tag precondition is unaffected.
+ancestors, or a value set on the object itself, bring the object back; a write without a tag
+precondition is unaffected.
 
 Accepted by Christopher Byrd, 2026-12-23.
 
