@@ -280,6 +280,19 @@ fn an_unknown_deploy_parameter_refused_and_named_passes() {
 }
 
 #[test]
+fn a_deploy_the_server_wrongly_accepts_is_removed() {
+    for mode in [Deploy::Ignores, Deploy::DeploysThenRefuses] {
+        let log = Log::default();
+        let srv = deploy_server(mode, DEPLOY_FEATURES, log.clone());
+        let rep = run(&srv, UNKNOWN);
+        assert_eq!(rep.tag(UNKNOWN), "FAIL", "{mode:?}: {}", rep.dump());
+        let lines = log.lock().unwrap();
+        let removed = lines.iter().any(|l| l.starts_with("DELETE /act/confparam") && l.ends_with(":v/code"));
+        assert!(removed, "{mode:?}: the verb stays: {lines:?}");
+    }
+}
+
+#[test]
 fn a_refusal_without_an_errors_entry_is_a_warning() {
     let srv = deploy_server(Deploy::NoErrorsEntry, DEPLOY_FEATURES, Log::default());
     let rep = run(&srv, UNKNOWN);
@@ -604,6 +617,8 @@ enum Chain {
     Paused,
     /// The server stops answering reads once a hook has fired.
     Wedged,
+    /// The same, but the reads are refused `429`.
+    Throttled,
 }
 
 #[derive(Default)]
@@ -656,6 +671,9 @@ fn hook_server(mode: Chain, features: &'static [&'static str], state: Arc<Mutex<
                 if mode == Chain::Wedged && !st.fired.is_empty() {
                     return problem(503, "unavailable", "busy");
                 }
+                if mode == Chain::Throttled && !st.fired.is_empty() {
+                    return problem(429, "quota", "too many requests");
+                }
                 let Some(mut data) = st.objects.get(&path).cloned() else { return not_found() };
                 if let Some((prop, count, first)) = st.fired.get_mut(&path) {
                     if mode == Chain::Paused && first.elapsed() >= std::time::Duration::from_secs(6) {
@@ -701,6 +719,7 @@ fn hook_stubs_differ_only_in_the_fault() {
         (Chain::Unbounded, vec![4]),
         (Chain::Slow, vec![4]),
         (Chain::Wedged, vec![3, 4]),
+        (Chain::Throttled, vec![3, 4]),
     ] {
         let good = hook_server(Chain::Bounded(1), HOOK_FEATURES, Arc::default());
         let other = hook_server(mode, HOOK_FEATURES, Arc::default());
@@ -739,6 +758,15 @@ fn a_chain_that_pauses_is_followed_to_its_end() {
     let rep = run(&srv, CHAIN);
     assert_eq!(rep.tag(CHAIN), "PASS", "{}", rep.dump());
     assert!(rep.detail(CHAIN).contains("count at 2"), "a pause was taken for the end: {}", rep.dump());
+    assert_cleaned(&state, &rep);
+}
+
+#[test]
+fn reads_refused_429_are_inconclusive() {
+    let state: Arc<Mutex<Hooks>> = Arc::default();
+    let srv = hook_server(Chain::Throttled, HOOK_FEATURES, state.clone());
+    let rep = run(&srv, CHAIN);
+    assert_skip_names(&rep, CHAIN, "429");
     assert_cleaned(&state, &rep);
 }
 
@@ -841,6 +869,20 @@ enum Retry {
     PollBusy,
     /// The operation never finishes.
     Unfinished,
+    /// The same, and each read of it takes half a second.
+    SlowUnfinished,
+    /// The action runs, and the operation ends in an error of this status.
+    FailedOperation(u16),
+    /// The operation ends in `503`, and each repeat runs the action again.
+    FailedThenRunsAgain,
+    /// The operation ends in `503` with nothing run.
+    FailedUnrun,
+    /// The object read is answered with this status once the action has run.
+    CountRefused(u16),
+    /// The first operation reads `404`; each repeat names a new one with its own result.
+    FirstGoneThenDiffer,
+    /// The same, with one result between them.
+    FirstGoneThenSame,
 }
 
 #[derive(Default)]
@@ -891,11 +933,26 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
             let reads = st.reads.entry(n).or_default();
             *reads += 1;
             let evicted = *reads > 1 && matches!(mode, Retry::Evicted | Retry::EvictedRunsOtherBody)
-                || matches!(mode, Retry::FirstEvicted | Retry::FirstEvictedRunsAgain);
+                || matches!(mode, Retry::FirstEvicted | Retry::FirstEvictedRunsAgain)
+                || n == 1 && matches!(mode, Retry::FirstGoneThenDiffer | Retry::FirstGoneThenSame);
             let name = format!("operations/{n}");
+            let failed = match mode {
+                Retry::FailedOperation(status) => Some(status),
+                Retry::FailedThenRunsAgain | Retry::FailedUnrun => Some(503),
+                _ => None,
+            };
+            if mode == Retry::SlowUnfinished {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
             return match st.results.get(n.wrapping_sub(1)) {
                 _ if mode == Retry::PollBusy => problem(503, "unavailable", "busy"),
-                Some(_) if mode == Retry::Unfinished => Reply::json(200, json!({"name": name, "done": false})),
+                Some(_) if matches!(mode, Retry::Unfinished | Retry::SlowUnfinished) => {
+                    Reply::json(200, json!({"name": name, "done": false}))
+                }
+                Some(_) if failed.is_some() => {
+                    let error = json!({"title": "no capacity", "status": failed, "restact_code": "unavailable"});
+                    Reply::json(200, json!({"name": name, "done": true, "error": error}))
+                }
                 Some(r) if !evicted => Reply::json(200, json!({"name": name, "done": true, "result": r})),
                 _ => not_found(),
             };
@@ -911,7 +968,10 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
         }
         if !path.contains(':') {
             return match (req.method.as_str(), st.counts.get(&path)) {
-                ("GET", Some((prop, n))) => Reply::json(200, json!({ prop.as_str(): n.to_string() })),
+                ("GET", Some((prop, n))) => match mode {
+                    Retry::CountRefused(status) => problem(status, "unavailable", "busy"),
+                    _ => Reply::json(200, json!({ prop.as_str(): n.to_string() })),
+                },
                 ("GET", None) if st.objects.contains(&path) => Reply::json(200, json!({"k": "v"})),
                 ("GET", None) => not_found(),
                 ("PUT", _) => {
@@ -935,6 +995,10 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
         let op = match prior {
             None if mode == Retry::StartRefused => return problem(429, "quota", "too many requests"),
             None if mode == Retry::Lost => 1,
+            None if mode == Retry::FailedUnrun => {
+                st.results.push(Value::Null);
+                st.results.len()
+            }
             None => {
                 let op = st.start(&path);
                 if mode == Retry::ReplaysAs200 {
@@ -966,7 +1030,12 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
                     return problem(409, "request-in-flight", "still running").with_header("retry-after", "1");
                 }
                 Retry::NewOperation => return accepted(st.start(&path)),
-                Retry::NewOperationSameResult => {
+                Retry::FirstGoneThenDiffer => {
+                    let own = json!({"count": 90 + st.results.len()});
+                    st.results.push(own);
+                    return accepted(st.results.len());
+                }
+                Retry::NewOperationSameResult | Retry::FirstGoneThenSame => {
                     let same = st.results[op - 1].clone();
                     st.results.push(same);
                     return accepted(st.results.len());
@@ -975,7 +1044,7 @@ fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub
                     st.results.push(json!({"count": 99}));
                     return accepted(st.results.len());
                 }
-                Retry::RunsTwice | Retry::FirstEvictedRunsAgain => {
+                Retry::RunsTwice | Retry::FirstEvictedRunsAgain | Retry::FailedThenRunsAgain => {
                     st.execute(&path);
                     return accepted(op);
                 }
@@ -1065,6 +1134,13 @@ fn the_new_idempotency_stubs_differ_only_in_the_fault() {
         (Retry::StartRefused, vec![0, 1, 2, 3, 4, 5, 6]),
         (Retry::PollBusy, vec![1, 3]),
         (Retry::Unfinished, vec![1, 3]),
+        (Retry::SlowUnfinished, vec![1, 3]),
+        (Retry::FailedOperation(503), vec![1, 3]),
+        (Retry::FailedThenRunsAgain, vec![1, 3, 4, 6]),
+        (Retry::FailedUnrun, vec![1, 3, 4, 6]),
+        (Retry::CountRefused(503), vec![4, 6]),
+        (Retry::FirstGoneThenDiffer, vec![1, 2, 3, 5]),
+        (Retry::FirstGoneThenSame, vec![1, 2, 3, 5]),
     ] {
         let good = idem_server(Retry::Replays, IDEM_FEATURES, Log::default());
         let other = idem_server(mode, IDEM_FEATURES, Log::default());
@@ -1097,6 +1173,50 @@ fn a_start_whose_operation_is_already_gone_is_inconclusive() {
         let srv = idem_server(mode, IDEM_FEATURES, Log::default());
         assert_skip_names(&run(&srv, IDEM), IDEM, "404");
     }
+}
+
+#[test]
+fn an_operation_that_ends_in_a_capacity_error_is_inconclusive() {
+    for (mode, status) in [
+        (Retry::FailedOperation(429), "429"),
+        (Retry::FailedOperation(503), "503"),
+        (Retry::FailedOperation(504), "504"),
+        (Retry::FailedUnrun, "503"),
+    ] {
+        let srv = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_skip_names(&run(&srv, IDEM), IDEM, status);
+    }
+}
+
+#[test]
+fn a_second_run_fails_though_the_operation_ended_in_a_capacity_error() {
+    let srv = idem_server(Retry::FailedThenRunsAgain, IDEM_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, IDEM), IDEM, &["count"], "FailedThenRunsAgain");
+}
+
+#[test]
+fn a_count_that_cannot_be_read_is_inconclusive() {
+    for status in [429, 503, 504] {
+        let srv = idem_server(Retry::CountRefused(status), IDEM_FEATURES, Log::default());
+        assert_skip_names(&run(&srv, IDEM), IDEM, &status.to_string());
+    }
+}
+
+#[test]
+fn repeats_are_held_to_each_other_when_the_start_left_no_result() {
+    let srv = idem_server(Retry::FirstGoneThenDiffer, IDEM_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, IDEM), IDEM, &["earlier"], "FirstGoneThenDiffer");
+    let srv = idem_server(Retry::FirstGoneThenSame, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "404");
+}
+
+#[test]
+fn an_operation_is_given_thirty_seconds_however_slowly_it_reads() {
+    let srv = idem_server(Retry::SlowUnfinished, IDEM_FEATURES, Log::default());
+    let started = std::time::Instant::now();
+    assert_skip_names(&run(&srv, IDEM), IDEM, "finish");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
 }
 
 #[test]

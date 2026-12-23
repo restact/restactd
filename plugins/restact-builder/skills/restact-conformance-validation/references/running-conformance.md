@@ -119,16 +119,18 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   returns the original result without running the action again, under the same operation name or another one;
   a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN`, when the
   server answers synchronously, and when it cannot tell: a `429`, `503` or `504`, an operation still running
-  after 30 s, an operation evicted before its result could be compared, or a direct `200` that differs from
-  the operation's result, since the draft fixes no common form. A second run fails in every case.
+  after 30 s or ended in one of those errors, an operation evicted before its result could be compared, or a
+  direct `200` that differs from the operation's result, since the draft fixes no common form. A second run
+  fails in every case.
 - **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
   missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
   (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
   (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends (`OPT/HOOK-CHAIN-BOUND`: its count stays still for 10 s; one still firing
-  after 30 s fails above 256 firings and skips at or below); under strict
+  after 30 s fails above 256 firings and skips at or below, and reads refused `429` skip it); under strict
   binding an object `DELETE` needs the authority a direct delete of each bound verb needs
-  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when a verb's
-  `OPTIONS` shows no `PUT` on `policy` or no `DELETE` on `code`.
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when
+  `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
+  `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a

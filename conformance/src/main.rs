@@ -9137,9 +9137,18 @@ fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<Strin
 /// Core "The reference upload": an unknown query parameter refuses the whole deployment. The `errors` entry naming it
 /// is a SHOULD, so its absence is a warning.
 fn unknown_deploy_parameter_check(c: &Client) -> Result<Should, String> {
+    let route = format!("confparam{}:v", run_uid());
+    let outcome = unknown_deploy_parameter(c, &route);
+    // A server that wrongly accepted the deploy holds the verb.
+    if outcome.is_err() {
+        remove_fixtures(c, &[], &[&format!("/act/{route}/code")]);
+    }
+    outcome
+}
+
+fn unknown_deploy_parameter(c: &Client, route: &str) -> Result<Should, String> {
     const NAME: &str = "conf_unknown";
     let wc = fixture("RESTACT_FIX_WC")?;
-    let route = format!("confparam{}:v", run_uid());
     let path = format!("/act/modules?verb={route}&kind=function&{NAME}=1");
     let r = c.send("POST", &path, &[("content-type", "application/wasm")], Some(&wc))?;
     vnd_problem(&r, 400, "invalid-input")
@@ -9253,6 +9262,10 @@ impl ChainWatch {
                 Some(Err(format!("{UNAVAILABLE}the hook did not fire, so there is no chain to bound")))
             }
             _ if at <= t.wait => None,
+            // A rate limit on the runner's own reads says nothing about the chain.
+            _ if status == 429 => Some(Err(format!(
+                "{UNAVAILABLE}reads of the object were answered 429 past {waited} s, so the chain cannot be followed to its end"
+            ))),
             _ if status != 200 => {
                 Some(Err(format!("reads of the object kept failing after the hook wrote: GET answered {status}")))
             }
@@ -9341,6 +9354,8 @@ enum Keyed {
     Result(serde_json::Value),
     /// The operation a `202` names reads `404`.
     Gone,
+    /// The operation ended in a capacity or time error, so it holds no result.
+    NoResult(u16),
     /// Capacity or time, which says nothing about the key.
     Unproven(String),
 }
@@ -9355,6 +9370,9 @@ fn plain_result(v: serde_json::Value) -> serde_json::Value {
     v.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(v)
 }
 
+/// How long an operation may run before it says nothing about the key.
+const OPERATION_WAIT: Duration = Duration::from_secs(30);
+
 /// The result of the operation a `202` names once done, or of a `200`'s body.
 fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<Keyed, String> {
     if no_capacity(r.status) {
@@ -9368,7 +9386,8 @@ fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<Keyed, String> {
         (Some(loc), 202) => loc,
         _ => return Err(format!("status {} with no operation: {}", r.status, truncate(&r.body))),
     };
-    for _ in 0..150 {
+    let started = std::time::Instant::now();
+    loop {
         let op = c.send_ref("GET", loc, path, &[], None)?;
         if op.status == 404 {
             return Ok(Keyed::Gone);
@@ -9379,12 +9398,19 @@ fn keyed_result(c: &Client, path: &str, r: &Resp) -> Result<Keyed, String> {
         status(&op, 200).map_err(|e| format!("polling the operation: {e}"))?;
         let v = json_of(&op);
         if v["done"] == true {
+            let refused = v["error"]["status"].as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| no_capacity(*s));
+            if let Some(status) = refused {
+                return Ok(Keyed::NoResult(status));
+            }
             let result = v.get("result").or_else(|| v.get("error")).cloned().unwrap_or_default();
             return Ok(Keyed::Result(plain_result(result)));
         }
+        if started.elapsed() >= OPERATION_WAIT {
+            let waited = OPERATION_WAIT.as_secs();
+            return Ok(Keyed::Unproven(format!("the operation did not finish within {waited} s")));
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(Keyed::Unproven("the operation did not finish within 30 s".to_string()))
 }
 
 /// Core "HTTP Method Semantics", Retries: a repeated key returns the original result and does not run the action
@@ -9442,10 +9468,12 @@ fn keyed_async_repeats(c: &Client, ns: &str) -> Result<Note, String> {
     if ran > 1 {
         return Err(once);
     }
-    let original = match started {
-        Keyed::Result(v) => Some(v),
-        // Retention is only a SHOULD. The repeats are still sent, so that a second run is caught.
-        Keyed::Gone => None,
+    // With no original to compare: retention is only a SHOULD, and a capacity error is no result. The repeats are
+    // still sent, so that a second run is caught.
+    let (original, mut unproven) = match started {
+        Keyed::Result(v) => (Some(v), None),
+        Keyed::Gone => (None, Some("the operation the keyed start names reads 404".to_string())),
+        Keyed::NoResult(s) => (None, Some(format!("the keyed start's operation ended in an error of status {s}"))),
         Keyed::Unproven(why) => return Err(format!("{UNAVAILABLE}the keyed async start proves nothing: {why}")),
     };
     if original.is_some() && ran != 1 {
@@ -9453,10 +9481,8 @@ fn keyed_async_repeats(c: &Client, ns: &str) -> Result<Note, String> {
     }
     let least = u64::from(original.is_some());
     let mut note = "a repeat under the key replayed the result".to_string();
-    // Why a repeat's result could not be compared; the count still judges every repeat.
-    let mut unproven = original.is_none().then(|| {
-        "the operation the keyed start names reads 404, so there is no result to compare a repeat with".to_string()
-    });
+    // The result every later repeat is held to: the start's, or else the first a repeat's operation reports.
+    let mut held = original.clone();
     for (body, what) in [(&b"a"[..], "the same body"), (&b"b"[..], "another body")] {
         let repeat = invoke(body)?;
         let answer = if body == b"b" && repeat.status == 422 {
@@ -9475,23 +9501,30 @@ fn keyed_async_repeats(c: &Client, ns: &str) -> Result<Note, String> {
             }
         };
         still_once()?;
-        match (answer, &original) {
-            (Some(Keyed::Result(result)), Some(original)) if result != *original => {
-                let differs = format!(
-                    "a repeat with {what} under the same key answered {result}, not the original operation's result {original}"
-                );
+        // `unproven` keeps the first reason a result could not be compared; the count still judges every repeat.
+        match (answer, &held) {
+            (Some(Keyed::Result(result)), Some(held)) if result != *held => {
+                let whose = if original.is_some() { "the original operation's" } else { "the earlier repeat's" };
+                let differs =
+                    format!("a repeat with {what} under the same key answered {result}, not {whose} result {held}");
                 if repeat.status != 200 {
                     return Err(differs);
                 }
                 // The draft fixes no form common to an operation's result and a direct `200`.
                 unproven.get_or_insert(format!("{differs}: a direct 200, whose form the draft does not fix"));
             }
-            (Some(Keyed::Gone), Some(_)) if repeat.location != first.location => {
+            (Some(Keyed::Result(result)), None) if repeat.status == 202 => held = Some(result),
+            (Some(Keyed::Gone), _) if original.is_some() && repeat.location != first.location => {
                 return Err(format!("a repeat with {what}: the operation it names reads 404"));
             }
             (Some(Keyed::Gone), _) => {
                 unproven.get_or_insert(format!(
                     "a repeat with {what}: the operation was evicted before its result could be compared"
+                ));
+            }
+            (Some(Keyed::NoResult(s)), _) => {
+                unproven.get_or_insert(format!(
+                    "a repeat with {what} proves nothing: its operation ended in an error of status {s}"
                 ));
             }
             (Some(Keyed::Unproven(why)), _) => {
@@ -15779,6 +15812,18 @@ mod chain_tests {
         judged(verdict((0..60).map(|s| (s, 200, (s < 2).then_some(1)))), 31, "no longer shows the count");
         // A read without the count restarts the quiet period.
         judged(verdict((0..60).map(|s| (s, 200, (s != 9).then_some(1)))), 19, "ended with the count at 1");
+    }
+
+    #[test]
+    fn a_throttled_read_is_never_a_failure() {
+        judged(
+            verdict((0..60).map(|s| (s, if s < 2 { 200 } else { 429 }, Some(1)))),
+            31,
+            "unavailable: reads of the object were answered 429",
+        );
+        judged(verdict((0..60).map(|s| (s, 429, None))), 31, "unavailable: ");
+        // A single one only restarts the quiet period.
+        judged(verdict((0..60).map(|s| (s, if s == 9 { 429 } else { 200 }, Some(1)))), 19, "ended");
     }
 
     #[test]
