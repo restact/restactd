@@ -47,7 +47,7 @@ mcp = [
 ]
 # The request-capturing mock host (`restact::testing`). Off by default so the library carries
 # no test-server code; the bridge and this crate's own tests turn it on.
-testing = ["dep:tokio"]
+testing = ["dep:tokio", "tokio/macros"]
 
 [dependencies]
 anyhow = "1"

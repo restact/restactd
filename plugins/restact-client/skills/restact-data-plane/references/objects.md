@@ -13,6 +13,8 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
   (feature `put-null-removes`; same authority as setting it). Values are **typed** (feature `typed-values`): a string, number, boolean, array or object is stored and returned as sent; a top-level `null` removes. Numbers are I-JSON (finite, whole numbers within ±(2^53−1), else `400`), nesting is capped at 64 levels, and `filter=k=5` matches both `"5"` and `5`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
+- A plain `GET`, `PUT` or `DELETE` takes no query parameter: `?zz=1` is `400` once the caller is authorized, so a
+  link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
 - Per-property write ACLs and `final` (write-once) are honored per field.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
@@ -48,7 +50,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
-(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). Creating an object with more than 32 path segments is `400 invalid-input`; one already stored deeper stays usable. A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 

@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use crate::discovery::{DiscoveryDoc, VerbKind};
-use crate::problem::{Problem, SYNTHESIZED_DETAIL_LIMIT};
+use crate::problem::{loggable_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
 
 /// Connect-phase deadline for every outbound HTTP client this client builds — bounds a
@@ -263,20 +263,6 @@ pub struct DiscoveryHttpFailure {
     pub location: Option<String>,
 }
 
-/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
-/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
-fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
-    let mut url = answered.join(location).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
-}
-
 impl DiscoveryHttpFailure {
     /// The body as text, cut to `SYNTHESIZED_DETAIL_LIMIT` characters for a message.
     pub fn body_text(&self) -> String {
@@ -348,6 +334,8 @@ pub enum Invocation {
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// True when a `Content-Type` came but its bytes are not a readable string, so `content_type` is `None`.
+        content_type_unreadable: bool,
         /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
         location: Option<String>,
         /// The response's `Restact-Write-Scope` header, verbatim: the host's echo of the scope it
@@ -812,6 +800,7 @@ impl HostClient {
         if status.is_redirection() {
             return Ok(CodeReply::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
@@ -898,8 +887,9 @@ impl HostClient {
 
         let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let content_type =
-            response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let sent_type = response.headers().get(reqwest::header::CONTENT_TYPE);
+        let content_type = sent_type.and_then(|v| v.to_str().ok()).map(str::to_string);
+        let content_type_unreadable = sent_type.is_some() && content_type.is_none();
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let warnings = crate::warning::parse_restact_warnings(
             response.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
@@ -951,11 +941,13 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                content_type_unreadable,
                 location,
                 write_scope,
             })
         } else if status.is_redirection() {
-            Ok(Invocation::Problem(Problem::redirect(status.as_u16(), location.as_deref(), content_type.as_deref())))
+            let p = Problem::redirect(status.as_u16(), response.url(), location.as_deref(), content_type.as_deref());
+            Ok(Invocation::Problem(p))
         } else {
             let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
             p.body_truncated = truncated;
@@ -1394,6 +1386,7 @@ impl HostCall<'_> {
         if status.is_redirection() {
             return Ok(BlobFetch::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
