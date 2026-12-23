@@ -301,26 +301,38 @@ async fn object_parsed_cap_shared_properties_are_held_to_it() {
     }
 }
 
-/// The object grows between the call and the commit: the invocation answers `object-too-large` and that object is not
-/// written, at both commit levels. `ctl` grows past the stored byte cap to show the commit reads the grown row (its
-/// answer is not this cap's to set, so it is not asserted).
-async fn object_parsed_cap_growth_between_call_and_commit_is_refused() {
+/// Other writes grow the object between the call and the commit: the over-cap write is not stored and the call
+/// answers as it does for the stored byte cap (`ctl`); under atomic invocation the whole set is discarded (ADR-0046).
+async fn object_parsed_cap_growth_between_call_and_commit_is_not_stored() {
     for b in backends() {
         for atomic in [false, true] {
             let n = format!("{}/{}", b.name, if atomic { "atomic" } else { "default" });
             let f = Fx::new(b.store.clone(), atomic);
-            f.put_small("ctl");
-            let grow = format!("set k {HALF}\ngrowtext {} g 1100000", f.path("ctl"));
-            let _ = f.invoke("ctl", &grow);
-            assert!(f.has("ctl", "g") && !f.has("ctl", "k"), "[{n}] control: the commit sees the grown row");
-
-            f.put_small("cap");
-            let grow = format!("set k {HALF}\ngrow {} g {HALF}", f.path("cap"));
-            match f.invoke("cap", &grow) {
-                Err(InvokeError::TooLarge(m)) => assert_cap_detail(&m, &format!("[{n}] commit")),
-                other => panic!("[{n}] expected object-too-large at commit, got {:.200}", format!("{other:?}")),
+            let shared = format!("@shared/{}/{{id}}", f.root);
+            // (object the write goes to, its stored key, the command writing `k` into it)
+            let targets = [
+                ("bound", f.path("bound"), "set k".to_string()),
+                ("foreign", f.path("foreign"), format!("setat {} k", f.path("foreign"))),
+                ("shared", shared, "set sa".to_string()),
+            ];
+            for leaf in ["ctl", "ctlside", "bound", "boundside", "foreign", "foreignside", "shared", "sharedside"] {
+                f.put_small(leaf);
             }
-            assert!(f.has("cap", "g") && !f.has("cap", "k"), "[{n}] the refused write was stored");
+            let script =
+                |write: &str, side: &str, grow: String| format!("{write} {HALF}\nsetat {} s 1\n{grow}", f.path(side));
+            let ctl = f.invoke("ctl", &script("set k", "ctlside", format!("growtext {} g 1100000", f.path("ctl"))));
+            assert!(f.has("ctl", "g") && !f.has("ctl", "k"), "[{n}] control: the commit sees the grown row");
+            assert!(!atomic || !f.has("ctlside", "s"), "[{n}] control: an atomic set is discarded whole");
+
+            for (name, key, write) in &targets {
+                let side = format!("{name}side");
+                let got = f.invoke(name, &script(write, &side, format!("grow {key} g {HALF}")));
+                assert_eq!(format!("{got:?}"), format!("{ctl:?}"), "[{n}] {name}: the answer");
+                let stored = f.store.get_attrs(key).unwrap_or_default();
+                assert_eq!(stored.get("g"), Some(&records(HALF)), "[{n}] {name}: the other writer's value");
+                assert!(!stored.contains_key("k") && !stored.contains_key("sa"), "[{n}] {name}: over the cap, stored");
+                assert!(!atomic || !f.has(&side, "s"), "[{n}] {name}: an atomic set is discarded whole");
+            }
         }
     }
 }
@@ -347,7 +359,7 @@ async fn object_parsed_cap_write_paths() {
         object_parsed_cap_an_object_already_over_it_reads_and_can_only_shrink,
         object_parsed_cap_native_set_and_set_at_over_it_fail_the_call_and_store_nothing,
         object_parsed_cap_shared_properties_are_held_to_it,
-        object_parsed_cap_growth_between_call_and_commit_is_refused,
+        object_parsed_cap_growth_between_call_and_commit_is_not_stored,
         object_parsed_cap_an_embedder_put_over_it_is_refused,
     );
 }
