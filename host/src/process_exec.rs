@@ -4734,13 +4734,7 @@ mod tests {
             // process death distinct from BOTH the parent's timeout-kill path
             // AND a clean exit with unparseable stdout.
             let killer = dir.path().join("self_kill.sh");
-            std::fs::write(&killer, "#!/bin/sh\nkill -9 $$\n").expect("write self-kill script");
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&killer).expect("stat script").permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&killer, perms).expect("chmod +x");
-            }
+            crate::tests::compile_deploy_tests::script(&killer, "#!/bin/sh\nkill -9 $$\n");
             pe.set_exe(killer);
 
             let workers = capture_worker_span(|| {
@@ -5324,13 +5318,7 @@ mod tests {
                     .as_bytes(),
                 );
                 let body = format!("#!/bin/sh\ncat '{}'\n", reply_file.display());
-                std::fs::write(&responder, body).expect("write no-tag responder script");
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut perms = std::fs::metadata(&responder).expect("stat script").permissions();
-                    perms.set_mode(0o755);
-                    std::fs::set_permissions(&responder, perms).expect("chmod +x");
-                }
+                crate::tests::compile_deploy_tests::script(&responder, &body);
                 pe.set_exe(responder);
 
                 let invokes = capture_invoke_span(|| {
