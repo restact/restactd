@@ -1266,11 +1266,11 @@ mod tests {
                 panic!("a free slot runs the first waiter")
             };
             let s2 = sched.clone();
-            // Its 0.75 s wait (half of its 1.5 s deadline) lapses while A runs: B goes late.
+            // Its 0.8 s wait (half of its 1.6 s deadline) lapses while A runs: B goes late.
             let b = tokio::spawn(async move {
-                s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await
+                s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1600))).await
             });
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             drop(lease);
             drop(run);
             let granted =

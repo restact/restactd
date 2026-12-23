@@ -414,8 +414,11 @@ fn ask_with_the_slot_held(r: Rig, left_ms: u64, deadline: Option<Duration>, give
 }
 
 fn the_parent_waits_by_the_workers_time_left_when_it_is_the_smaller() {
-    let (waited, a) = ask_with_the_slot_held(Rig::with_cpu(30), 600, None, Duration::from_secs(5));
-    assert!(waited < Duration::from_secs(5), "the worker had 0.6 s left, the parent waited {waited:?}: {a}");
+    let (waited, a) = ask_with_the_slot_held(Rig::with_cpu(30), 4_000, None, Duration::from_secs(10));
+    assert!(
+        waited >= Duration::from_millis(1500) && waited < Duration::from_millis(3500),
+        "about half of the worker's 4 s, got {waited:?}: {a}"
+    );
     assert_eq!(a["fields"]["class"], json!("busy"), "{a}");
 }
 
