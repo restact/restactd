@@ -173,6 +173,28 @@ fn a_broken_spawn_still_gives_no_reply() {
     }
 }
 
+/// Control: a worker that cannot take the cross-process write locks refuses to start (ADR-0072 D-2). It exits without
+/// a reply and never makes the seed the server owns.
+#[test]
+fn a_worker_without_its_write_locks_gives_no_reply() {
+    for case in ["no stripe seed", "a stripe lock that cannot be opened"] {
+        let Some(rig) = Rig::open() else { return };
+        let locks = crate::store::fs_store_root(rig.dir.path()).join("locks");
+        let seed = locks.join("stripe.key");
+        if case == "no stripe seed" {
+            std::fs::remove_file(&seed).expect("the seed is where the test removes it");
+        } else {
+            let first = locks.join("stripe-0000.lock");
+            let _ = std::fs::remove_file(&first);
+            std::fs::create_dir(&first).unwrap();
+        }
+        let (result, unknown) = rig.call();
+        assert_eq!(rig.spawns(), 1, "[{case}] a worker was spawned, so it met the fault");
+        assert_no_reply(case, result, unknown);
+        assert_eq!(seed.exists(), case != "no stripe seed", "[{case}] a worker never creates the seed");
+    }
+}
+
 /// Nothing listens on port 1, so the PostgreSQL path can be taken and failed with no database.
 #[cfg(feature = "postgres")]
 const DEAD_DATABASE: &str = "postgres://u@127.0.0.1:1/db";

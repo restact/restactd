@@ -390,6 +390,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         drop(executor_build);
         let mut exec = match built {
             Ok(exec) => exec,
+            // Without the cross-process write locks a worker refuses to start (ADR-0072 D-2); the refusal is logged.
+            Err(e) if e.is::<BootError>() => return Err(e),
             // No guest code has run, so the parent is told to have the call retried and nothing is left unknown.
             Err(e) => {
                 let why = failure::log_safe(&format!("{e:#}"));
