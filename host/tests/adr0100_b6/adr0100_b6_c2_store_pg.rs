@@ -13,7 +13,7 @@
 //! table; the first bullet is `lib.rs`'s fatal server-open refusal, driven for
 //! real, process-level, exactly like cluster 1):
 //! - A damaged `objects.log` is no longer a warn-and-start-empty site. A
-//!   server-role `FsStore::open` refuses (`read_object_index` returns an
+//!   server-role `FsStore::open` refuses (the index read returns an
 //!   error naming the file), and `lib.rs`'s `fatal_cannot_open_data_dir`
 //!   reports it as an ERROR on `restact.boot` (`"fatal: cannot open
 //!   RESTACT_DATA_DIR={dir}: refusing to open the store: …"`) and exits 1.
@@ -155,7 +155,7 @@ struct HostProc {
 impl HostProc {
     /// Spawn against a CALLER-PREPARED data dir — the store.rs pins below
     /// pre-populate `store/objects.log`/`store/format.json` before boot, since
-    /// `read_object_index` and the pre-stamp-adoption check both run inside
+    /// The index read and the pre-stamp-adoption check both run inside
     /// `FsStore::open`, which happens at process startup (`lib.rs`'s
     /// `data_dir` branch), not lazily.
     fn start_with_data(data: tempfile::TempDir, runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {

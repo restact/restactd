@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
 use crate::object_log::{encode, encode_line, Change, OBJECT_LOG_FILE};
 use crate::store::{is_batch_rolled_back, is_batch_torn, verify_snapshot, Attrs, FsStore, Store};
@@ -362,4 +363,124 @@ fn a_format_2_store_is_refused() {
     fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/2"}"#).unwrap();
     let e = FsStore::open(dir.path()).err().expect("a format 2 store opened").to_string();
     assert!(e.contains("restact-fsstore/2") && e.contains("restact-fsstore/3"), "{e}");
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_writer_cannot_append_while_a_live_checkpoint_copies_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    let writer = worker(dir.path());
+    let park = tempfile::tempdir().unwrap();
+    s.pause_next_log_copy_in(park.path().to_path_buf());
+    let out = tempfile::tempdir().unwrap();
+    let snap = out.path().join("snap");
+    let before = log_bytes(dir.path());
+    std::thread::scope(|scope| {
+        let copy = scope.spawn(|| s.checkpoint(&snap));
+        wait_until("the log copy", || park.path().join("reached").exists());
+        let write = scope.spawn(|| writer.put_attrs("b", &row("1")));
+        std::thread::sleep(Duration::from_millis(300));
+        let (finished, during) = (write.is_finished(), log_bytes(dir.path()));
+        fs::write(park.path().join("release"), b"").unwrap();
+        copy.join().unwrap().unwrap();
+        write.join().unwrap().unwrap();
+        assert!(!finished && during == before, "a writer appended during the log copy");
+    });
+    assert_eq!(log_bytes(&snap.join("store")), before);
+    assert_lists(&open(dir.path()), &["a", "b"], "the held write landed afterwards");
+}
+
+/// An ownerless row has the same key as a missing one, so only the state file tells them apart.
+#[test]
+fn a_row_another_handle_deleted_is_listed_again_when_rewritten() {
+    for batched in [false, true] {
+        for worker_deletes in [true, false] {
+            let what = format!("batched={batched}, worker_deletes={worker_deletes}");
+            let dir = tempfile::tempdir().unwrap();
+            let parent = open(dir.path());
+            let w = worker(dir.path());
+            let (writer, deleter) = if worker_deletes { (&parent, &w) } else { (&w, &parent) };
+            let write = || match batched {
+                true => writer.put_attrs_batch(&batch(&["p"])).unwrap(),
+                false => writer.put_attrs("p", &row("new")).unwrap(),
+            };
+            write();
+            deleter.delete_attrs("p").unwrap();
+            write();
+            assert_lists(&open(dir.path()), &["p"], &what);
+            for handle in [&parent, &w] {
+                handle.note_foreign_write();
+                assert_lists(handle, &["p"], &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeat_write_on_a_damaged_index_still_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("p", &row("1")).unwrap();
+    fs::write(dir.path().join(OBJECT_LOG_FILE), b"not a log").unwrap();
+    s.put_attrs("p", &row("2")).unwrap();
+    s.put_attrs_batch(&batch(&["p"])).unwrap();
+    assert_eq!(s.get_attrs("p").unwrap(), row("new"));
+}
+
+#[test]
+fn a_failed_append_sends_the_next_listing_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.list_objects().unwrap();
+    s.set_fail_index_write(true);
+    assert!(s.put_attrs("b", &row("1")).is_err(), "the append seam did not fire");
+    let parses = s.index_parses();
+    assert_lists(&s, &["a"], "after the failed append");
+    assert_eq!(s.index_parses(), parses + 1, "the listing was served from the view");
+}
+
+#[test]
+fn a_listing_that_reads_damage_tries_again_under_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    let good = log_bytes(dir.path());
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.path().join(OBJECT_LOG_FILE), b"not a log").unwrap();
+    s.note_foreign_write();
+    std::thread::scope(|scope| {
+        let listing = scope.spawn(|| s.list_objects());
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(dir.path().join(OBJECT_LOG_FILE), &good).unwrap();
+        lock.unlock().unwrap();
+        let listed = listing.join().unwrap().expect("the listing was refused without waiting for the writer");
+        assert_eq!(listed, ["a"]);
+    });
+}
+
+#[test]
+fn a_torn_line_is_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    push_half_line(dir.path(), "torn");
+    // Slow writes of a listed path: each catches up, none appends.
+    for owner in ["alice", "bob", "carol"] {
+        s.put_attrs("a", &owned(owner)).unwrap();
+    }
+    assert_eq!(s.torn_warnings(), 1);
 }

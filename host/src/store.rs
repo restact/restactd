@@ -2469,8 +2469,9 @@ pub trait Store: Send + Sync {
     }
 
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
-    /// each source file is internally atomic (`write_atomic`), but there is no
-    /// global lock — a write racing the copy lands in the snapshot or not, i.e.
+    /// each file is copied whole (replaced by rename, or, for the appended index
+    /// log, copied under its lock), but there is no global lock, so a write
+    /// racing the copy lands in the snapshot or not, i.e.
     /// a crash-stop image (exactly LambdaMOO fork-and-dump's consistency;
     /// ADR-0048 records the race).
     fn checkpoint(&self, dest: &Path) -> io::Result<()>;
@@ -3490,6 +3491,12 @@ pub struct FsStore {
     /// so it cannot stall the other checkpoint tests of this process).
     #[cfg(test)]
     checkpoint_pause_dir: Mutex<Option<PathBuf>>,
+    /// Test-only: the same protocol, parking the next live `checkpoint` as it is about to copy the index log.
+    #[cfg(test)]
+    log_copy_pause_dir: Mutex<Option<PathBuf>>,
+    /// Test-only: torn-line warnings emitted.
+    #[cfg(test)]
+    torn_warnings: std::sync::atomic::AtomicUsize,
 }
 
 // ---- The object index: an append-only log and the view read from it (#2357) ----
@@ -3510,6 +3517,8 @@ pub struct FsStore {
 struct IndexView {
     generation: Option<u64>,
     log: object_log::LogView,
+    /// Where the last torn line reported started.
+    torn_at: Option<u64>,
 }
 
 /// An unreadable or damaged `objects.log`, carried inside an `io::Error` so a caller can tell it
@@ -3790,7 +3799,7 @@ impl FsStore {
         // manifest would surface the manifest refusal's remediation ("restore
         // deployments from a backup, or move the file aside") for a directory
         // that was never restact's to begin with; ADR-0048's own text ("this
-        // host reads restact-fsstore/2") is the one an operator actually
+        // host reads restact-fsstore/3") is the one an operator actually
         // needs there. Adopting a MISSING stamp IS a write, so that half stays
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
@@ -3905,6 +3914,10 @@ impl FsStore {
             blob_gc_hooks: BlobGcHooks::default(),
             #[cfg(test)]
             checkpoint_pause_dir: Mutex::new(None),
+            #[cfg(test)]
+            log_copy_pause_dir: Mutex::new(None),
+            #[cfg(test)]
+            torn_warnings: Default::default(),
         };
         store.load_index_at_open()?;
         Ok(store)
@@ -4020,6 +4033,16 @@ impl FsStore {
         *self.checkpoint_pause_dir.lock_safe() = Some(dir);
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_log_copy_in(&self, dir: PathBuf) {
+        *self.log_copy_pause_dir.lock_safe() = Some(dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn torn_warnings(&self) -> usize {
+        self.torn_warnings.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// See [`MemStore::read_calls`] — the same test-only instrumentation, for `FsStore`.
     #[cfg(test)]
     pub(crate) fn read_calls(&self) -> usize {
@@ -4053,8 +4076,13 @@ impl FsStore {
         Ok(done)
     }
 
-    fn warn_torn(&self, done: &object_log::CatchUp) {
-        if done.torn && !self.worker {
+    /// Once per position: a write that appends nothing leaves the line in place.
+    fn warn_torn(&self, view: &mut IndexView, done: &object_log::CatchUp) {
+        let at = view.log.tail().end();
+        if done.torn && !self.worker && view.torn_at != Some(at) {
+            view.torn_at = Some(at);
+            #[cfg(test)]
+            self.torn_warnings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
                 "warning: {} ends in an incomplete record, which was dropped",
@@ -4071,7 +4099,7 @@ impl FsStore {
             let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
             let done = self.catch_up_view(view, generation)?;
             if at_boot {
-                self.warn_torn(&done);
+                self.warn_torn(view, &done);
             }
             Ok::<_, io::Error>(view.log.paths.clone())
         };
@@ -4101,7 +4129,7 @@ impl FsStore {
         let mut view = self.index.lock_safe();
         let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
         let done = self.catch_up_view(&mut view, generation)?;
-        self.warn_torn(&done);
+        self.warn_torn(&mut view, &done);
         Ok(())
     }
 
@@ -4161,6 +4189,12 @@ impl FsStore {
         let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
         f.lock_shared()?;
         Ok(f)
+    }
+
+    /// Whether a write of `object_path` can leave the index alone. The view may hold a path another handle
+    /// has deleted, and an ownerless row has the same [`RowKey`] as a missing one, so the file must exist.
+    fn listed_row(&self, object_path: &str) -> bool {
+        self.state_path(object_path).is_file() && self.index.lock_safe().log.paths.contains(object_path)
     }
 
     /// The owner, blob and charge of the row now stored at `object_path`; a missing or unreadable file
@@ -4560,7 +4594,7 @@ impl FsStore {
         // one is between its read of the row and its write.
         {
             let _shared = self.index_lock_shared()?;
-            if self.stored_row_key(object_path) == new && self.index.lock_safe().log.paths.contains(object_path) {
+            if self.stored_row_key(object_path) == new && self.listed_row(object_path) {
                 return self.write_state_file(object_path, &data);
             }
         }
@@ -5290,10 +5324,7 @@ impl Store for FsStore {
         {
             let _shared = self.index_lock_shared().map_err(refused_before_write)?;
             let prelim = self.batch_moves(writes);
-            if prelim.iter().all(|(o, n)| o == n) && {
-                let view = self.index.lock_safe();
-                writes.iter().all(|(k, _)| view.log.paths.contains(k.as_str()))
-            } {
+            if prelim.iter().all(|(o, n)| o == n) && writes.iter().all(|(k, _)| self.listed_row(k)) {
                 return self.write_batch_rows(&rows, || Ok(()));
             }
         }
@@ -5535,6 +5566,7 @@ impl Store for FsStore {
             // Unknown: the next read refills the view from disk, or refuses.
             *view = IndexView::default();
             self.bump_index_gen();
+            drop(view); // listings need not wait for the recount
             let _ = self.recount_locked();
             return Err(e);
         }
@@ -5599,16 +5631,24 @@ impl Store for FsStore {
         let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
-        copy_snapshot_with(self.root_dir(), self.replay_log.as_deref(), dest, |p| {
+        let before = |p: &Path| {
+            if p.file_name().is_none_or(|n| n != object_log::OBJECT_LOG_FILE) {
+                return Ok(None);
+            }
+            // An append may replace a half-written tail; a copy running across it would join both versions.
+            let shared = self.index_lock_shared()?;
+            #[cfg(test)]
+            if let Some(dir) = self.log_copy_pause_dir.lock_safe().take() {
+                park_in(&dir);
+            }
+            Ok(Some(shared))
+        };
+        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
                 if let Some(dir) = self.checkpoint_pause_dir.lock_safe().take() {
-                    let _ = fs::write(dir.join("reached"), b"");
-                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                    while !dir.join("release").exists() && std::time::Instant::now() < end {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
+                    park_in(&dir);
                 }
             }
         })
@@ -5912,6 +5952,17 @@ pub(crate) fn copy_snapshot_with(
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
+    after: impl FnMut(&Path),
+) -> io::Result<()> {
+    copy_snapshot_guarded(store_root, replay_log, dest, |_| Ok(None), after)
+}
+
+/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied.
+fn copy_snapshot_guarded(
+    store_root: &Path,
+    replay_log: Option<&Path>,
+    dest: &Path,
+    before: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     mut after: impl FnMut(&Path),
 ) -> io::Result<()> {
     let existed = dest.exists();
@@ -5926,7 +5977,9 @@ pub(crate) fn copy_snapshot_with(
             let name = src
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
+            let guard = before(src)?;
             copy_tree(src, &store_dest.join(name))?;
+            drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
                 copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
@@ -5938,6 +5991,16 @@ pub(crate) fn copy_snapshot_with(
         let _ = fs::remove_dir_all(dest);
     }
     r
+}
+
+/// The per-store form of [`test_pause`].
+#[cfg(test)]
+fn park_in(dir: &Path) {
+    let _ = fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Test hook, compiled into debug builds only: when the environment variable `var` names a

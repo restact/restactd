@@ -81,7 +81,7 @@ impl LogView {
 pub(crate) struct CatchUp {
     pub bytes_read: u64,
     /// The set was rebuilt rather than updated.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub reloaded: bool,
     /// The last line is incomplete or fails its checksum, and was left out.
     pub torn: bool,
@@ -91,6 +91,13 @@ pub(crate) struct CatchUp {
 pub(crate) struct LogTail {
     exists: bool,
     end: u64,
+}
+
+impl LogTail {
+    /// Where the next record goes.
+    pub(crate) fn end(self) -> u64 {
+        self.end
+    }
 }
 
 fn frame(json: &[u8]) -> Vec<u8> {
@@ -237,7 +244,12 @@ fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Catc
         }
     }
     *view = LogView { paths: Arc::new(paths.into_iter().collect()), seen: Some(seen), live };
-    Ok(CatchUp { bytes_read: buf.len() as u64, reloaded: true, torn })
+    Ok(CatchUp {
+        bytes_read: buf.len() as u64,
+        #[cfg(test)]
+        reloaded: true,
+        torn,
+    })
 }
 
 /// Apply what follows the view's end. `Err` holds the bytes read before finding that the file no
@@ -279,7 +291,12 @@ fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Re
         }
     }
     view.seen = Some(seen);
-    Ok(Ok(CatchUp { bytes_read: read, reloaded: false, torn }))
+    Ok(Ok(CatchUp {
+        bytes_read: read,
+        #[cfg(test)]
+        reloaded: false,
+        torn,
+    }))
 }
 
 /// Bring `view` up to the file, reading only what is new when the file continues from it.
@@ -288,9 +305,14 @@ pub(crate) fn catch_up(path: &Path, view: &mut LogView) -> io::Result<CatchUp> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let reloaded = view.seen.is_some();
+            let done = CatchUp {
+                bytes_read: 0,
+                #[cfg(test)]
+                reloaded: view.seen.is_some(),
+                torn: false,
+            };
             *view = LogView::default();
-            return Ok(CatchUp { bytes_read: 0, reloaded, torn: false });
+            return Ok(done);
         }
         Err(e) => return Err(unreadable(path, &e)),
     };
