@@ -161,6 +161,8 @@ pub struct Preconditions {
     /// Set when the query is refused: the parameter's name. `invalid` then holds the refusal's detail, so it
     /// is answered where a malformed header is, after the caller's authority (ADR-0216).
     pub refused_parameter: Option<String>,
+    /// Set on an object `DELETE` that asks to remove no verb with it (`_cascade=refuse`, ADR-0219).
+    pub refuse_cascade: bool,
 }
 
 impl Preconditions {
@@ -171,6 +173,7 @@ impl Preconditions {
             if_none_match: EntityTags::from_headers(headers, &axum::http::header::IF_NONE_MATCH)?,
             invalid: None,
             refused_parameter: None,
+            refuse_cascade: false,
         })
     }
 

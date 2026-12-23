@@ -20,6 +20,9 @@ pub(crate) struct QueryParam {
     pub(crate) value: Vec<u8>,
 }
 
+/// Asks an object `DELETE` to remove no verb with the object (ADR-0219).
+const CASCADE_PARAM: &str = "_cascade";
+
 /// A raw query, decoded once; repeats keep request order.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParsedQuery {
@@ -86,6 +89,23 @@ impl ParsedQuery {
             })
             .collect();
         Self { params }
+    }
+
+    /// Take `_cascade` out of an object `DELETE`'s query, so nothing after sees it: `true` when it asks that no
+    /// verb be removed. Any value but `refuse` is refused.
+    pub(crate) fn take_refuse_cascade(&mut self) -> Result<bool, QueryRefusal> {
+        let mut refuse = false;
+        for p in self.params.iter().filter(|p| p.name == CASCADE_PARAM) {
+            if p.value != b"refuse" {
+                return Err(refusal(
+                    &p.name,
+                    format!("query parameter '{CASCADE_PARAM}' takes only the value 'refuse'"),
+                ));
+            }
+            refuse = true;
+        }
+        self.params.retain(|p| p.name != CASCADE_PARAM);
+        Ok(refuse)
     }
 
     #[cfg(test)]

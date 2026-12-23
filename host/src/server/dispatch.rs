@@ -354,10 +354,18 @@ async fn handle_act_inner(
                     return resp;
                 }
             }
-            let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
+            let mut query = ParsedQuery::parse(raw_query.as_deref().unwrap_or(""));
+            // Only a DELETE takes `_cascade`; it leaves the query here, so no accessor sees it (ADR-0219).
+            let cascade_param = match method {
+                Method::DELETE => query.take_refuse_cascade(),
+                _ => Ok(false),
+            };
+            let query = Arc::new(query);
             // The facet the meta branch below serves, so a repeated `meta` is judged by that value.
             let facet = params.get("meta").filter(|_| method == Method::GET);
-            if let Some(r) = object_query_refusal(wants_sse, facet.map(String::as_str), &query) {
+            let bad_cascade = cascade_param.as_ref().err().cloned();
+            if let Some(r) = bad_cascade.or_else(|| object_query_refusal(wants_sse, facet.map(String::as_str), &query))
+            {
                 let resp = http_util::query_param_problem(&path, &r);
                 access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
                 return resp;
@@ -605,8 +613,10 @@ async fn handle_act_inner(
             // malformed value is carried down and refused with a 400 only after
             // the caller's authority is established (RFC 9110 13.2.1), so a
             // caller without authority gets the 403/404 it would get anyway.
+            let refuse_cascade = cascade_param.unwrap_or(false);
             let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
                 let mut pre = Preconditions::from_headers_deferred(&headers);
+                pre.refuse_cascade = refuse_cascade;
                 // These take no parameter at all. Carried with the headers, so the refusal waits for the
                 // caller's authority and a hidden object answers as an absent one (ADR-0216).
                 if let Some(r) = builtin_refusal(&[], "an object takes no query parameters", &query) {
