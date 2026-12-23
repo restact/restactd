@@ -8,11 +8,12 @@
 //! missing one into a failure). Run: `cargo test -p restactd --test worker_isolation -- store_subdir_1512::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,7 +102,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Log,
     token: Option<String>,
@@ -175,7 +176,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);

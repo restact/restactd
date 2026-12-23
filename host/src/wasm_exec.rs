@@ -62,7 +62,7 @@ pub(crate) mod component_charge;
 mod data;
 mod deploy;
 mod governor_hold;
-pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
+pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
 mod executor_impl;
@@ -330,7 +330,8 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
-/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180). The closure
+/// adds the time left ([`lazy_time_left_ms`]), so it must run on the invoking thread.
 pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError>
     + Send
     + Sync;
@@ -653,7 +654,7 @@ impl ExecCtx {
     fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
         match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Ok(None) => Err(blob_missing(sha256)),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
     }
@@ -797,8 +798,10 @@ impl ExecCtx {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            // No give-up time: the parent holds the slot, and bounds the wait for it.
+            match self.lazy_flights.join(sha, deadline, None) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 Role::Follower(_) => continue,
@@ -1063,21 +1066,33 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
     ) -> std::result::Result<VerbPre, PreError> {
-        use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        self.share_lazy(lazy, sha, deadline, lazy.sched.give_up(deadline))
+    }
+
+    /// [`Self::pre_for_sha_lazy`] for a caller that already has its deadline and give-up time.
+    fn share_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+        give_up: std::time::Instant,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
         let key = current_load_key();
         loop {
             if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            match self.lazy_flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, (deadline, give_up), &key),
             }
         }
     }
@@ -1087,7 +1102,7 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
-        deadline: Option<std::time::Instant>,
+        (deadline, give_up): (Option<std::time::Instant>, std::time::Instant),
         key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
@@ -1131,7 +1146,7 @@ impl ExecCtx {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
                     self.reload_lazy(lazy, sha, &bytes, deadline, key)
-                        .unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                        .unwrap_or_else(|| self.share_lazy(lazy, sha, deadline, give_up))
                 }
                 Err(f) => {
                     lead.finish(Shared::of_failure(&f));
@@ -1139,9 +1154,15 @@ impl ExecCtx {
                 }
             };
         }
-        let (component, census, pending, opened, lease) = match lazy.compile(&bytes, deadline) {
+        let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
+        let compiled = lazy.compile_first(bytes, deadline, give_up, Some(&lead), reread);
+        let (component, census, pending, opened, lease) = match compiled {
             Ok(x) => x,
-            Err(f) => {
+            Err(crate::compile_cache::lazy::Unbuilt::Gone(e)) => {
+                lead.finish(None);
+                return Err(e.unwrap_or_else(|| blob_missing(sha)).into());
+            }
+            Err(crate::compile_cache::lazy::Unbuilt::Failed(f)) => {
                 if f.charge {
                     if let Some(t) = charged {
                         self.compile_negative.lock_safe().record_with(
@@ -1327,6 +1348,22 @@ fn lazy_deadline() -> Option<std::time::Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// The answer for a verb whose stored code is not there.
+fn blob_missing(sha256: &str) -> InvokeError {
+    InvokeError::Trap(format!("blob {sha256} missing from store"))
+}
+
+/// What an isolation worker tells its parent it has left for a component; `u64::MAX` when nothing bounds it.
+pub(crate) fn lazy_time_left_ms() -> u64 {
+    let left = lazy_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    left.map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A sharer whose give-up time passed behind a queued compile.
+fn lazy_busy() -> InvokeError {
+    lazy_invoke_error(&crate::compile_cache::lazy::LazyFailure::busy())
 }
 
 /// What a failed first-use compile answers (ADR-0164 D6).
@@ -5419,13 +5456,13 @@ impl rest_act::plugin::event::Host for HostState {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
-            if !self.effective.event {
-                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
-            }
-            // Function purity (C2): publishing an event is an observable side effect, so
-            // a `function` (a `GET`) may not publish.
+            // Function purity (C2): publishing an event is an observable side effect, so a `function` may not
+            // publish. Judged before the grant, which a function never holds.
             if self.kind == VerbKind::Function {
                 return Err(ie("forbidden-side-effect", format!("function '{}' may not publish events", self.verb)));
+            }
+            if !self.effective.event {
+                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
             }
             // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
             // `set-at`: a refused event leaves no trace.

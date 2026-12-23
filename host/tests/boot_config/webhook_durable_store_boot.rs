@@ -7,6 +7,7 @@
 //! off its own boot line, and a refusal exits before binding, so no test shares a port.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::path::Path;
@@ -46,7 +47,7 @@ fn text(b: &Arc<Mutex<Vec<u8>>>) -> String {
 type Log = Arc<Mutex<Vec<u8>>>;
 type Reader = Option<std::thread::JoinHandle<()>>;
 
-fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log, Reader, Reader) {
+fn spawn(env: &[(&str, &str)]) -> (KillOnDrop, Log, Log, Reader, Reader) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in SCRUB {
         c.env_remove(v);
@@ -56,7 +57,7 @@ fn spawn(env: &[(&str, &str)]) -> (std::process::Child, Log, Log, Reader, Reader
         c.env(k, v);
     }
     let mut child =
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd");
     let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     (child, out, err, out_reader, err_reader)
@@ -93,24 +94,13 @@ fn serving(env: &[(&str, &str)]) -> String {
     e
 }
 
-/// Kills the host when a panicking `f` unwinds, so a failed case leaks no child.
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Boot expecting to serve, run `f` against the bound port, and return the stderr with `f`'s result.
 fn serving_with<T>(env: &[(&str, &str)], f: impl FnOnce(u16) -> T) -> (String, T) {
-    let (child, out, err, _out_reader, mut err_reader) = spawn(env);
-    let mut host = KillOnDrop(child);
-    let port = bound_port::wait_for_bound_port(&mut host.0, &out, &err, Duration::from_secs(60));
+    let (mut host, out, err, _out_reader, mut err_reader) = spawn(env);
+    let port = bound_port::wait_for_bound_port(&mut host, &out, &err, Duration::from_secs(60));
     let got = f(port);
-    let _ = host.0.kill();
-    let _ = host.0.wait();
+    let _ = host.kill();
+    let _ = host.wait();
     drained::finish(&mut err_reader, &err, "stderr");
     (text(&err), got)
 }

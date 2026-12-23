@@ -805,7 +805,7 @@ impl WasmtimeExecutor {
 
     /// The answer for a stored verb already known not to link, so a process-isolating parent can
     /// reply without spawning a worker. `None` when the route is unknown, is a script verb, is
-    /// not of the `required` kind (the worker reports that mismatch), or links as far as known.
+    /// not of the `required` kind, or links as far as known.
     pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
         let (object_path, verb) = split_route(route);
         let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;
@@ -832,6 +832,12 @@ impl WasmtimeExecutor {
         if dv.source_sha256.is_none() && dv.sha256 == sha {
             self.ctx.remember_unlinkable(sha, &pattern, import);
         }
+    }
+
+    /// The in-process resolution step (ADR-0138 D7) for the isolation parent: the definition and its route pattern.
+    pub(crate) fn resolve_call(&self, route: &str) -> Result<(Arc<DeployedVerb>, String), InvokeError> {
+        let (object_path, verb) = split_route(route);
+        resolve_route_def(&self.ctx.registry, object_path, verb).map(|(dv, _, pattern)| (dv, pattern))
     }
 
     /// Resolve a route to its verb kind (function/action), for OPTIONS.

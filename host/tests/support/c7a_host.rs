@@ -47,6 +47,7 @@ pub fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::{bound_port, drained, shared_compile_cache};
 #[path = "worker_parent.rs"]
 pub mod worker_parent;
@@ -195,7 +196,7 @@ fn capture_stdout(child: &mut Child) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinH
 }
 
 pub struct HostProc {
-    pub child: Child,
+    pub child: KillOnDrop,
     pub base: String,
     log: Arc<Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
@@ -241,12 +242,11 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let (log, reader) = capture(&mut child);
         let (stdout_log, stdout_reader) = capture_stdout(&mut child);
-        // Own the child from here on (restact#544): a panic below unwinds through this
-        // struct's `Drop`, which kills and reaps exactly this pid, so a boot that times out
-        // leaves no orphan holding the descriptors (a `flock`, say) it inherited.
+        // A panic below unwinds through this struct's `Drop`, which kills and reaps exactly this pid, so a boot
+        // that times out leaves no orphan holding the descriptors (a `flock`, say) it inherited.
         let mut h = Self {
             child,
             base: String::new(),
@@ -383,7 +383,7 @@ pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (Stri
     }
     // A refusal never warms the cache, so the lock is only held for the boot attempt.
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (log, reader) = capture(&mut child);
     // Drained for the whole spawn even though this function never reads it
     // back: `base_command` pipes stdout (for `start_in`'s boot-line read),

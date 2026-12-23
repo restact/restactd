@@ -1338,6 +1338,7 @@ impl ProcessExecutor {
         let member =
             |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
         let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        let Some(left_ms) = body.get("left_ms").and_then(serde_json::Value::as_u64) else { return fault() };
         if fp != self.engine_fp_hex {
             // Once per executor: a worker of another engine would otherwise log on every ask.
             if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1369,6 +1370,8 @@ impl ProcessExecutor {
         }
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        // The worker is untrusted: its time left can only bring the deadline closer.
+        let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
         // A component past the upload cap is never held: the store bounds the read itself. A store error
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
@@ -2620,107 +2623,70 @@ impl ProcessExecutor {
         account: &CostAccount,
         mut http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
-        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
-        // seam — under process isolation THIS impl IS that seam (the
-        // wasmtime backend's own `invoke` never runs for a process-isolated
-        // request), so it gets its own span rather than sharing the
-        // in-process backend's. `None` (an undeployed route) leaves this
-        // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `Remote{status:404,"verb-not-deployed"}` (ADR-0138
-        // D7) needs no route/kind/tier fields to report. Short-circuiting here, as
-        // `WasmtimeExecutor::invoke` does, was rejected: the worker's answer is the contract
-        // `worker_invocation_round_trips_through_real_host_binary` pins, and the worker still
-        // spawns for an undeployed route, its own `restact.worker{exit=ok}` span sitting under
-        // `restact.auth` with no `restact.invoke` sibling.
-        let info = self.inner.verb_info(route);
-        // ADR-0100 D4: mirror
-        // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
-        // under process isolation too — the SAME observability-only
-        // re-evaluation of the SAME route/principal (real enforcement still
-        // runs inside the worker; the eventual `Err` this function returns is
-        // unaffected). Entered only long enough for `invoke_span` below to
-        // pick it up as parent, exactly like the wasmtime backend.
-        let policy = self.inner.verb_policy(route);
-        let mut may_execute = true;
-        let policy_span = policy.as_ref().map(|_| crate::telemetry::facade::policy_span());
-        let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
-        if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
+        // The in-process order (ADR-0138 D7): the registry's own refusal, the route, the method, the quota.
+        if let Some(e) = self.inner.restore_refusal() {
+            return Err(e);
+        }
+        // An absent route has no span, and no worker is spawned for it.
+        let (dv, route_pattern) = self.inner.resolve_call(route)?;
+        // ADR-0100 D4: `WasmtimeExecutor::invoke`'s `restact.policy` pre-check and `restact.invoke` span, which
+        // this seam takes under process isolation. Observability only: the worker enforces the policy.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
+        let mut may_execute = false;
+        let span = {
+            let _policy_entered = policy_span.enter();
             let exec_readers = crate::executors::ExecutorReaders(&self.inner);
             let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
-            if policy.allows(Action::Execute, principal, &readers_resolver).admits() {
-                crate::telemetry::facade::record_policy_allow(policy_span);
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
+                may_execute = true;
+                crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
-                may_execute = false;
                 crate::telemetry::facade::record_policy_deny(
-                    policy_span,
+                    &policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
                 );
             }
-        }
-        let isolated_caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
-        let metric_labels = info.as_ref().map(|i| {
-            (
-                i.route.clone(),
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
-                isolated_caller_kind,
-            )
-        });
-        let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
-                &i.route,
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
+                &route_pattern,
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                isolated_caller_kind,
+                caller_kind,
             )
-        });
-        drop(_policy_entered);
-        let _entered = span.as_ref().map(tracing::Span::enter);
+        };
+        let _entered = span.enter();
         let metric_start = std::time::Instant::now();
+        let verb_kind = dv.kind.as_str();
+        let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
+        let record_outcome = |outcome: crate::telemetry::facade::InvokeOutcome| {
+            crate::telemetry::facade::record_invoke_outcome(&span, outcome);
+            crate::telemetry::facade::record_invoke_duration_metric(
+                &route_pattern,
+                verb_kind,
+                verb_tier,
+                outcome,
+                caller_kind,
+                metric_start.elapsed().as_secs_f64(),
+            );
+        };
+        let refuse = |e: InvokeError| {
+            let result = Err(e);
+            record_outcome(crate::telemetry::facade::invoke_outcome(&result));
+            result
+        };
+        if required.is_some_and(|k| k != dv.kind) {
+            return refuse(InvokeError::MethodMismatch(dv.kind));
+        }
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
-            let result = Err(InvokeError::Quota(hit));
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(InvokeError::Quota(hit));
         }
         // A declared header the request got wrong, or a policy that could not be decided, is answered after
-        // the quota check and recorded like any other refusal, the order and the telemetry the in-process backend has.
+        // the quota check.
         if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
-            let result = Err(refusal);
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(refusal);
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
@@ -2732,20 +2698,17 @@ impl ProcessExecutor {
             Some(e) => (Err(e), 0, None),
             None => self.run_in_worker(route, required, principal, input, http),
         };
-        // ADR-0138 D7: the parent never takes a worker's word over its own registry. A worker's
-        // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
-        // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
+        // ADR-0138 D7: the parent never takes a worker's word over its own registry, which resolved the route.
+        // A call racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
         let result = match result {
-            Err(InvokeError::Remote { code, detail, .. })
-                if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() =>
-            {
+            Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) => {
                 Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false })
             }
             other => other,
         };
         // A kill reports no usage: charge the root limit plus the forfeits read before it (ADR-0180). The span and
         // fuel metric record `consumed_fuel`, which on a kill is that forfeit sum, as in-process.
-        let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
+        let charged_fuel = charged_fuel(&result, consumed_fuel, Some(dv.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
@@ -2758,33 +2721,11 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        if let Some(span) = &span {
-            // Record the WORKER's own native
-            // classification when it sent one — computed in-process, on the
-            // fully-typed error, before it was ever flattened to the `code`
-            // string a guest could otherwise steer. Falls back to re-deriving
-            // one from `code` only for the host-side failure paths that never
-            // reached a worker to classify anything (spawn/decode/timeout/…)
-            // — `code` there is always a HOST-minted sentinel
-            // (`host_err`'s `"internal"`, or none at all for `Timeout`),
-            // never one a guest chose: a guest-chosen `code` only ever
-            // reaches THIS fallback through a `wire_outcome` that is already
-            // `Some(..)`, which means it never reaches this fallback at all.
-            let outcome = wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
-            crate::telemetry::facade::record_invoke_outcome(span, outcome);
-            crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    outcome,
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-                crate::telemetry::facade::record_invoke_fuel_metric(route, kind, consumed_fuel);
-            }
-        }
+        // The worker's classification was made on the typed error, before it became a `code` a guest could
+        // choose. Only host-side failures that reached no worker are re-derived here.
+        record_outcome(wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result)));
+        crate::telemetry::facade::record_invoke_fuel(&span, consumed_fuel);
+        crate::telemetry::facade::record_invoke_fuel_metric(&route_pattern, verb_kind, consumed_fuel);
         result
     }
 }
@@ -3935,24 +3876,86 @@ mod tests {
                 pe.invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec()).expect_err("memory bomb");
             assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
 
-            // A method mismatch (function required on an action) → Remote 405.
+            // A method mismatch (function required on an action) is the parent's own answer.
             let err = pe
                 .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
                 .expect_err("method mismatch");
-            assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+            assert!(matches!(err, InvokeError::MethodMismatch(VerbKind::Action)), "got {err:?}");
 
-            // An unknown route → Remote 404.
+            // So is an unknown route.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("unknown route");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "got {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "got {err:?}");
+        }
+        /// Route, then method, then quota, on both backends (ADR-0138 D7): an over-quota caller still
+        /// learns that a route is absent or takes another method.
+        fn route_and_method_are_judged_before_the_quota_on_both_backends() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let (action, function) = (Some(VerbKind::Action), Some(VerbKind::Function));
+            let cases: [(&str, &str, Option<VerbKind>, &str); 7] = [
+                ("absent route", "no:such", action, "absent"),
+                ("absent route, no method", "no:such", None, "absent"),
+                ("unaddressable object", "a/../b:act", action, "not-found"),
+                ("function call on an action", "mq:act", function, "takes-action"),
+                ("action call on a function", "mq:fn", action, "takes-function"),
+                ("right action", "mq:act", action, "run"),
+                ("right function", "mq:fn", function, "run"),
+            ];
+            let anon = Principal::anonymous();
+            let mut wrong = Vec::new();
+            for (isolated, over) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let mut inner = WasmtimeExecutor::new(store).unwrap();
+                if over {
+                    inner.set_quotas(None, Some(0));
+                }
+                let exec: Box<dyn Executor> = if isolated {
+                    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                    pe.set_confinement(None);
+                    pe.with_test_compile_child();
+                    pe.set_exe(host.clone());
+                    Box::new(pe)
+                } else {
+                    Box::new(inner)
+                };
+                exec.deploy("mq:act", &demo, opts()).expect("deploy action");
+                exec.deploy("mq:fn", &demo, DeployOptions { kind: VerbKind::Function, ..opts() })
+                    .expect("deploy function");
+                for (name, route, required, want) in cases {
+                    let want = if want == "run" && over { "quota" } else { want };
+                    let got = exec.invoke(route, required, &anon, b"echo hi".to_vec());
+                    let answered = match &got {
+                        Ok(_) => "run",
+                        Err(InvokeError::VerbNotDeployed) => "absent",
+                        Err(InvokeError::NotFound) => "not-found",
+                        Err(InvokeError::MethodMismatch(VerbKind::Action)) => "takes-action",
+                        Err(InvokeError::MethodMismatch(VerbKind::Function)) => "takes-function",
+                        Err(InvokeError::Quota(_)) => "quota",
+                        Err(_) => "other",
+                    };
+                    if answered != want {
+                        wrong.push(format!(
+                            "[isolated={isolated} over={over}] {name}: want {want}, got {:?}",
+                            got.map(|_| "run")
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
         crate::tests::test_support::run_cases!(
             management_and_data_planes_delegate_to_inner,
             worker_refuses_a_verb_requiring_an_unadvertised_feature,
             a_worker_of_an_executor_without_a_confinement_decision_refuses,
             worker_invocation_round_trips_through_real_host_binary,
+            route_and_method_are_judged_before_the_quota_on_both_backends,
         );
     }
 
@@ -4047,13 +4050,60 @@ mod tests {
         }
     }
 
+    /// A function's publish is `forbidden-side-effect` whatever its `event` grant; an action without the grant
+    /// is `forbidden`. The same on both backends.
+    #[test]
+    fn a_functions_publish_is_a_side_effect_refusal_on_both_backends() {
+        let Some(runner) = js_runner_bytes() else {
+            require_llm_test_artifacts_or_skip("js runner not built");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let src = br#"function invoke(i){ publish("pf/t","ping","{}"); return "published"; }"#;
+        let anon = Principal::anonymous();
+        let mut wrong = Vec::new();
+        for isolated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let exec: Box<dyn Executor> = if isolated {
+                let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                pe.with_test_compile_child();
+                pe.set_exe(host.clone());
+                Box::new(pe)
+            } else {
+                Box::new(inner)
+            };
+            exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+            for (route, kind, grant_event, want) in [
+                ("pf/a:fn", VerbKind::Function, true, "forbidden-side-effect"),
+                ("pf/b:fn", VerbKind::Function, false, "forbidden-side-effect"),
+                ("pf/c:act", VerbKind::Action, false, "forbidden"),
+            ] {
+                exec.deploy_source(route, src, DeployOptions { kind, grant_event, ..js_llm_opts() }).expect("deploy");
+                let code = match exec.invoke(route, Some(kind), &anon, Vec::new()) {
+                    Ok(_) => "ran".to_string(),
+                    Err(InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. }) => code,
+                    Err(e) => format!("{e:?}"),
+                };
+                if code != want {
+                    wrong.push(format!("[isolated={isolated}] {route} grant={grant_event}: want {want}, got {code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_workers_verb_cases() {
-        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
-        /// taken only when the parent's own registry also resolves nothing for the route. A route the
-        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
-        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
-        fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        /// The parent resolves the route before it starts a worker, so a worker that then finds no verb raced a
+        /// deploy or a delete. The caller gets the fail-closed `not-found`: the parent never takes a worker's
+        /// word over its own registry (ADR-0138 D7).
+        fn a_workers_verb_not_deployed_is_answered_not_found() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
@@ -4071,12 +4121,9 @@ mod tests {
             pe.set_exe(host);
             let anon = Principal::anonymous();
 
-            // The intercept fired: the worker speaks the code when neither side resolves the route.
+            // A route the parent does not resolve is answered by the parent.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "both agree the route is absent: {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "the route is absent: {err:?}");
 
             // Deployed through the parent, then removed from the store behind its back: the worker finds
             // nothing, the parent's registry still resolves the route.
@@ -4340,7 +4387,7 @@ mod tests {
             );
         }
         crate::tests::test_support::run_cases!(
-            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_workers_verb_not_deployed_is_answered_not_found,
             a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
             readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
             llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
@@ -4779,6 +4826,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4853,6 +4901,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4894,6 +4943,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             let nonexistent = dir.path().join("no-such-restactd-binary");
@@ -4919,6 +4969,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
 
@@ -5560,6 +5611,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -5588,6 +5640,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(None, Some(0));
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let err = pe
@@ -5991,6 +6044,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6192,6 +6246,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6566,6 +6621,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6696,6 +6752,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -6770,6 +6827,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -8400,6 +8458,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
         inner.set_quotas(Some(500), None);
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);

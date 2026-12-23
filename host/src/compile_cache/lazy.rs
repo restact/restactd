@@ -1,7 +1,8 @@
 //! A stored component's first use compiles in the compile child, once per sha (ADR-0164 D3, D4).
 //!
 //! The executor calls [`Flights::join`] with no lock held: one caller per sha leads and compiles through
-//! [`LazyCompiler`], the rest wait for it up to their own deadline. Only outcomes that are true of the bytes pass
+//! [`LazyCompiler`], the rest wait for it: up to their give-up time while it waits for a compile slot, else up to
+//! their deadline. Only outcomes that are true of the bytes pass
 //! to followers; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower
 //! takes the lead.
 
@@ -40,7 +41,7 @@ impl LazyFailure {
         LazyFailure { class: Class::Refused, detail, retry_after: 0, charge: true }
     }
 
-    pub(super) fn busy() -> Self {
+    pub(crate) fn busy() -> Self {
         LazyFailure { class: Class::Busy, detail: BUSY_DETAIL.to_string(), retry_after: 1, charge: false }
     }
 
@@ -80,6 +81,13 @@ pub(crate) fn class_of(name: &str) -> Option<Class> {
 
 fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
+}
+
+/// Why a first use has no component.
+pub(crate) enum Unbuilt<E> {
+    Failed(LazyFailure),
+    /// After a wait for the slot the component could not be read again, or other bytes came back (`None`).
+    Gone(Option<E>),
 }
 
 /// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
@@ -209,20 +217,69 @@ impl LazyCompiler {
         Ok(Prepared::Compile(Probe { digest, hex, entry_path, seen }))
     }
 
-    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks, then drops the
-    /// returned lease. The flag is true when a disk entry was opened and nothing compiled.
-    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
-        let probe = match self.prepare(bytes, deadline)? {
+    /// A first use of `bytes`: a verified cache entry, else a slot in the priority class and a child. A caller that
+    /// has to wait for the slot, until `give_up`, drops the bytes and takes them from `reread` after the grant
+    /// (ADR-0164 D4). `lead` tells the flight's followers which of the two it is doing. The entry a child produced
+    /// comes back unwritten so the caller stores it after dropping its own locks, then drops the returned lease.
+    /// The flag is true when a disk entry was opened and nothing compiled.
+    pub(crate) fn compile_first<E>(
+        &self,
+        bytes: Vec<u8>,
+        deadline: Option<Instant>,
+        give_up: Instant,
+        lead: Option<&Lead>,
+        reread: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Built, Unbuilt<E>> {
+        let probe = match self.prepare(&bytes, deadline).map_err(Unbuilt::Failed)? {
             Prepared::Opened(b) => return Ok(b),
             Prepared::Compile(p) => p,
         };
         let started = Instant::now();
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
-            return Err(self.no_slot(&probe, bytes.len(), started, deadline));
+        let (lease, held) = match self.sched.try_lazy() {
+            Some(lease) => (lease, Some(bytes)),
+            None => {
+                let len = bytes.len();
+                drop(bytes);
+                let wait = give_up.saturating_duration_since(Instant::now());
+                let lease = if wait.is_zero() {
+                    None
+                } else {
+                    if let Some(l) = lead {
+                        l.queued();
+                    }
+                    block_on(self.sched.acquire_first_use(wait)).flatten()
+                };
+                let Some(lease) = lease else {
+                    return Err(Unbuilt::Failed(self.no_slot(&probe, len, started, deadline)));
+                };
+                (lease, None)
+            }
         };
-        self.compile_under(probe, bytes, deadline, lease, started)
+        if let Some(l) = lead {
+            l.compiling();
+        }
+        let bytes = match held {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = reread().map_err(|e| Unbuilt::Gone(Some(e)))?;
+                // The compile is for the digest probed above: other bytes must not be stored under it.
+                if Sha256::digest(&bytes).as_slice() != probe.digest {
+                    return Err(Unbuilt::Gone(None));
+                }
+                bytes
+            }
+        };
+        self.compile_under(probe, &bytes, deadline, lease, started).map_err(Unbuilt::Failed)
+    }
+
+    /// [`Self::compile_first`] for a caller that holds the bytes throughout.
+    #[cfg(test)]
+    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
+        let (give_up, reread) = (self.sched.give_up(deadline), || Ok::<_, LazyFailure>(bytes.to_vec()));
+        self.compile_first(bytes.to_vec(), deadline, give_up, None, reread).map_err(|e| match e {
+            Unbuilt::Failed(f) | Unbuilt::Gone(Some(f)) => f,
+            Unbuilt::Gone(None) => LazyFailure::busy(),
+        })
     }
 
     /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.
@@ -400,8 +457,13 @@ pub(crate) enum Shared {
     Failed(LazyFailure),
 }
 
+/// Where a flight's leader is.
 enum State {
-    Running,
+    /// Reading and probing.
+    Opening,
+    /// Waiting for a compile slot.
+    Queued,
+    Compiling,
     Done(Option<Shared>),
 }
 
@@ -422,6 +484,8 @@ pub(crate) enum Role {
     Follower(Option<Shared>),
     /// The caller's own deadline ran out while it waited.
     TimedOut,
+    /// The caller's give-up time passed with the leader still waiting for a slot.
+    Busy,
 }
 
 /// The leader's duty to finish the flight; dropping it unfinished shares nothing, so a panic cannot strand followers.
@@ -433,6 +497,21 @@ pub(crate) struct Lead {
 }
 
 impl Lead {
+    /// The leader waits for a compile slot.
+    pub(crate) fn queued(&self) {
+        self.enter(State::Queued);
+    }
+
+    /// The leader has its slot.
+    pub(crate) fn compiling(&self) {
+        self.enter(State::Compiling);
+    }
+
+    fn enter(&self, state: State) {
+        *self.flight.state.lock_safe() = state;
+        self.flight.cv.notify_all();
+    }
+
     pub(crate) fn finish(mut self, outcome: Option<Shared>) {
         self.end(outcome);
     }
@@ -462,14 +541,15 @@ impl Shared {
 }
 
 impl Flights {
-    /// Lead the compile of `sha`, or wait for its leader until `deadline`.
-    pub(crate) fn join(self: &Arc<Self>, sha: &str, deadline: Option<Instant>) -> Role {
+    /// Lead the compile of `sha`, or wait for its leader until `deadline`; while the leader is queued for a slot,
+    /// only until `give_up` (ADR-0164 D4). A follower holds no waiting place.
+    pub(crate) fn join(self: &Arc<Self>, sha: &str, deadline: Option<Instant>, give_up: Option<Instant>) -> Role {
         let flight = {
             let mut map = self.map.lock_safe();
             match map.get(sha) {
                 Some(f) => f.clone(),
                 None => {
-                    let flight = Arc::new(Flight { state: Mutex::new(State::Running), cv: Condvar::new() });
+                    let flight = Arc::new(Flight { state: Mutex::new(State::Opening), cv: Condvar::new() });
                     map.insert(sha.to_string(), flight.clone());
                     return Role::Leader(Lead { flights: self.clone(), sha: sha.to_string(), flight, done: false });
                 }
@@ -477,21 +557,22 @@ impl Flights {
         };
         let mut st = flight.state.lock_safe();
         loop {
-            match &*st {
+            let until = match &*st {
                 State::Done(out) => return Role::Follower(out.clone()),
-                State::Running => {
-                    st = match deadline {
-                        None => flight.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
-                        Some(d) => {
-                            let left = d.saturating_duration_since(Instant::now());
-                            if left == Duration::ZERO {
-                                return Role::TimedOut;
-                            }
-                            flight.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0
-                        }
-                    };
+                State::Queued => give_up.or(deadline),
+                State::Opening | State::Compiling => deadline,
+            };
+            st = match until {
+                None => flight.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(until) => {
+                    let now = Instant::now();
+                    let left = until.saturating_duration_since(now);
+                    if left == Duration::ZERO {
+                        return if deadline.is_some_and(|d| d <= now) { Role::TimedOut } else { Role::Busy };
+                    }
+                    flight.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0
                 }
-            }
+            };
         }
     }
 }

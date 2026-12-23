@@ -44,7 +44,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
-  The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
+  The parent keeps the management/state plane (deploy, registry, quotas), resolves the route and checks
+  the method and then the quota, in the in-process order, and sends each invocation that passes
   as a small `WireRequest` to a fresh worker subprocess in a request frame on stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
@@ -135,7 +136,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   frame. It grants a commit only before that deadline and with a full 5 s grace left, and a grant moves the deadline
   to the request plus the grace, never past the original plus 10 s. A refusal, or any fault on the channel, makes the
   worker discard the batch before writing; a worker killed at the moved deadline is logged as a commit overrun. Frame lengths are checked against a per-type cap from the five-byte header before anything is
-  allocated. The only query kind served is `artifact`, `{sha, fp}`: the parent returns the component's cache entry
+  allocated. The only query kind served is `artifact`, `{sha, fp, left_ms}` (`left_ms` is the time the worker's call tree has left): the parent returns the component's cache entry
   re-tagged under K_b, or a compile outcome the worker maps to the error the in-process path would give; a bad sha or a
   different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the

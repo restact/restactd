@@ -438,13 +438,15 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     boot_key,
                     Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
                         let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex}))
-                            .inspect_err(|_| {
-                                // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
-                                // error and write; the parent sees the frame error and answers `internal`.
-                                eprintln!("restactd worker: the artifact channel failed; exiting");
-                                std::process::exit(1);
-                            })
+                        // The parent waits by the smaller of this and its own deadline (ADR-0164 D4).
+                        let left_ms = wasm_exec::lazy_time_left_ms();
+                        let body = serde_json::json!({"sha": sha, "fp": hex, "left_ms": left_ms});
+                        frames::ask(frames::QueryKind::Artifact, &body).inspect_err(|_| {
+                            // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
+                            // error and write; the parent sees the frame error and answers `internal`.
+                            eprintln!("restactd worker: the artifact channel failed; exiting");
+                            std::process::exit(1);
+                        })
                     }),
                 );
             }

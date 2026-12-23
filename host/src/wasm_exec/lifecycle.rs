@@ -1088,7 +1088,8 @@ impl WasmtimeExecutor {
         let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = rec.granted_event && declares_event(&imports);
+        let granted_event =
+            effective_event_grant(VerbKind::from_str(&rec.kind), rec.granted_event && declares_event(&imports));
         // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
         let granted_llm = effective_llm_grant(VerbKind::from_str(&rec.kind), &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API

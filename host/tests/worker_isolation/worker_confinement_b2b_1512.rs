@@ -32,13 +32,14 @@
 //! (`RESTACT_REQUIRE_JS=1` turns a missing runner into a failure). The in-process compile cell needs no Landlock.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,7 +112,7 @@ fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Arc<Mutex<Vec<u8>>>,
 }
@@ -288,7 +289,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     // Owned by a `Host` from the spawn on, so any panic after it (a reader thread that cannot start included)
     // kills and reaps the server instead of leaking it.
-    let mut host = Host { child: cmd.spawn().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
+    let mut host =
+        Host { child: cmd.spawn_owned().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
     let (stdout, mut out_reader) = drained::spawn_reader(host.child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(host.child.stderr.take().unwrap());
     host.stderr = stderr.clone();
