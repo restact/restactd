@@ -604,11 +604,7 @@ impl ExecCtx {
     /// (restact#1082).
     pub(crate) fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        Ok(match attrs.get("$owner") {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
-            None => None,
-        })
+        Ok(data::stored_owner(&attrs))
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -5975,6 +5971,8 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
         InvokeError::Refused { code, detail } => ie(&code, detail),
+        // Only the data plane mints it; the match is exhaustive.
+        InvokeError::BlockedByVerbs { detail, .. } => ie("object-binding", detail),
     }
 }
 
