@@ -13,6 +13,9 @@
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
 # anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
+# invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
+# delete committed and whose shared write then failed.
 # The Wasm cells need examples/obj-remove-probe (scripts/build-examples.sh); the hook cell needs the JS runner.
 set -u
 
@@ -310,6 +313,74 @@ kill_switch_verb_checks() {
   stop_host
 }
 
+# ledger_probe TOKEN OBJECT: as probe, with the script on stdin (a script may be larger than one argument).
+ledger_probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary @- "$B/act/$2:wrun"; }
+
+# ledger_checks LABEL LEVEL ENV...: the tree's in-flight blob ledger over HTTP. Every script commits 70 bytes in a
+# child, removes them in a second child and writes 70 more: 70 still pinned + 70 > 100, so the last line is quota.
+ledger_checks() {
+  local p="$1" level="$2" A out x op child fill70 fsize_kib=256; shift 2
+  local BASE=(RESTACT_CONSISTENCY="$level" RESTACT_OBJECT_BINDING=implicit RESTACT_DEMO_NATIVE=1 RESTACT_QUOTA_STORAGE_BYTES=100)
+  A="$(mint alice)"
+  local AH=(-H "Authorization: Bearer $A")
+  fill70="$(printf 'z%.0s' $(seq 1 69))"
+  say "=== leg: $p (blob ledger, $level) ==="
+  start_host "${BASE[@]}" "$@" || return 1
+  code "[$p] seed root led" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/led"
+  code "[$p] deploy the parent led/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=led/%7Bid%7D:wrun&kind=action&exec=public&object=allow&calls=*:wrun2,*:act&$WALL"
+  # late/{id} carries the demo native `act`; the wasm child beside it writes the bytes and is the control.
+  for x in led late; do
+    code "[$p] deploy the child $x/{id}:wrun2" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+      "$B/act/modules?verb=$x/%7Bid%7D:wrun2&kind=action&exec=public&object=allow&$WALL"
+  done
+  for x in led/home led/third led/s1; do
+    code "[$p] seed $x" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$x"
+  done
+
+  for op in "wasm del" "native delete" "wasm rmb" "native remove_bytes"; do
+    child="${op%% *}"; op="${op#* }"; x="late/$child-$op"
+    code "[$p] seed $x" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$x"
+    if [ "$child" = native ]; then out="call $x:act {\"op\":\"$op\"}"; else out="call $x:wrun2 $op"; fi
+    out="$(probe "$A" led/home "call $x:wrun2 setb text/plain a$fill70${NL}$out${NL}setbat led/third text/plain b$fill70")"
+    eq "[$p] control: the child committed 70 bytes ($child $op)" "ok" "$(printf '%s\n' "$out" | sed -n 1p)"
+    if [ "$child" = native ]; then
+      eq "[$p] control: the $child child's $op succeeded" '{"done":true}' "$(printf '%s\n' "$out" | sed -n 2p)"
+    else
+      eq "[$p] control: the $child child's $op succeeded" "ok" "$(printf '%s\n' "$out" | sed -n 2p)"
+    fi
+    case "$op" in
+      del*) code "[$p] control: $x is gone" 404 "${AH[@]}" "$B/act/$x" ;;
+      *) has "[$p] control: $x serves JSON again" "application/json" "$(ctype_of "${AH[@]}" "$B/act/$x")" ;;
+    esac
+    has "[$p] bytes the tree committed stay charged after a $child $op" "ERR:quota" "$(printf '%s\n' "$out" | sed -n 3p)"
+    # A wrongly admitted write must not weigh on the next cell.
+    eq "[$p] cleanup: led/third holds no bytes" "ok" "$(probe "$A" led/home "rmbat led/third")"
+  done
+
+  if [ "$level" = conditional ] && [[ "$*" == *RESTACT_DATABASE_URL=* ]]; then
+    skip "[$p] delete then failed shared write: the fault is a file-size limit, which PostgreSQL rows do not meet"
+  elif [ "$level" = conditional ]; then
+    say "[$p] a bound delete commits, then the same frame's shared write fails"
+    code "[$p] led/{id}:wrun2 declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+      -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/led/%7Bid%7D:wrun2/props"
+    # A file-size limit fails only the write of the big shared row: the delete and the small rows fit, and unlike an
+    # unwritable directory it holds for root too. SIGXFSZ is ignored so the write returns an error.
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    restart_keep "${BASE[@]}" "$@" bash -c 'trap "" XFSZ; ulimit -f "$1" || exit 1; exec "$2"' fsize "$fsize_kib" || return 1
+    out="$( { printf 'call led/s1:wrun2 setb text/plain a%s\ncall led/s1:wrun2 set cnt ' "$fill70"
+              head -c $((fsize_kib * 1024 + 65536)) /dev/zero | tr '\0' 'v'
+              printf ';;del\nsetbat led/third text/plain b%s' "$fill70"; } | ledger_probe "$A" led/home)"
+    eq "[$p] control: the child committed 70 bytes" "ok" "$(printf '%s\n' "$out" | sed -n 1p | cut -c1-200)"
+    has "[$p] the child fails on its shared write" "ERR:unavailable" "$(printf '%s\n' "$out" | sed -n 2p | cut -c1-200)"
+    if grep -q "object-data persist failed for '@shared/led/{id}'" "$LOG"; then ok "[$p] the fault fired on the shared row"
+    else bad "[$p] no failed write of the shared row in $LOG"; fi
+    code "[$p] control: the delete had committed" 404 "${AH[@]}" "$B/act/led/s1"
+    has "[$p] the committed bytes stay charged after the failed merge" "ERR:quota" "$(printf '%s\n' "$out" | sed -n 3p | cut -c1-200)"
+  fi
+  stop_host
+}
+
 run_leg() { # run_leg LABEL LEVEL BINDING ENV...
   local label="$1" level="$2" binding="$3"; shift 3
   say "=== leg: $label ==="
@@ -326,10 +397,16 @@ run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
 run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
+ledger_checks "ledger-inproc"        conditional
+ledger_checks "ledger-inproc-atomic" atomic-invocation
+ledger_checks "ledger-iso"           conditional       RESTACT_ISOLATION=process
+ledger_checks "ledger-iso-atomic"    atomic-invocation RESTACT_ISOLATION=process
 if [ -n "$PG_ADMIN_URL" ]; then
   pg_fresh_db || { echo "create database failed"; exit 2; }
   # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
   run_leg "pg-implicit" conditional implicit RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
+  pg_fresh_db || { echo "create database failed"; exit 2; }
+  ledger_checks "ledger-pg" conditional RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
 else
   skip "PostgreSQL leg: RESTACT_DATABASE_URL is not set"
 fi
