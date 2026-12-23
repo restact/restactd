@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use axum::http::{header, StatusCode};
 
 use crate::app_state::AppState;
-use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
+use crate::compile_cache::sched::{LazyNegativeCache, Scheduler, MAX_WAITING_FIRST_USES};
 use crate::compile_child::{ChildConfig, Class, CompileMode};
 use crate::store::MemStore;
 use crate::tests::compile_deploy_tests::{
@@ -451,6 +451,121 @@ async fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
     assert!(ok(&r), "{} {}", r.status, r.text);
     let all = fs.blob_reads();
     assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
+}
+
+/// How a test takes a component away from a first use that is waiting for its slot.
+pub(crate) type Fault = fn(&crate::tests::fault_store_tests::FaultStore, &str);
+
+pub(crate) fn remove_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.hide_blob(sha);
+}
+
+pub(crate) fn replace_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.replace_blob(sha, wat_unique(99));
+}
+
+pub(crate) fn break_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.fail_get_blob(sha);
+}
+
+/// Every waiting place is free: with the one slot held, a full set of first uses can still queue.
+pub(crate) async fn assert_every_first_use_place_is_free(sched: &Arc<Scheduler>) {
+    let held = sched.acquire_lazy(None).await.expect("the slot was given back");
+    let waiting: Vec<_> = (0..MAX_WAITING_FIRST_USES)
+        .map(|_| {
+            let s = sched.clone();
+            tokio::spawn(async move { s.acquire_lazy(Some(Duration::from_secs(600))).await.is_some() })
+        })
+        .collect();
+    until("every first use to queue or be refused", CHILD_WAIT, || {
+        sched.priority_waiters() == MAX_WAITING_FIRST_USES || waiting.iter().any(|w| w.is_finished())
+    })
+    .await;
+    assert_eq!(sched.priority_waiters(), MAX_WAITING_FIRST_USES, "a waiting place was never freed");
+    for w in waiting {
+        w.abort();
+        let _ = w.await;
+    }
+    drop(held);
+}
+
+/// The parts of a problem reply that say what happened.
+fn problem(r: &Reply) -> (StatusCode, serde_json::Value, serde_json::Value) {
+    let body: serde_json::Value = serde_json::from_str(&r.text).unwrap_or_default();
+    (r.status, body["restact_code"].clone(), body["detail"].clone())
+}
+
+async fn a_component_gone_while_its_first_use_waits_answers_as_a_bad_blob_does_and_leaves_nothing() {
+    // (what happens during the wait, the fault, the fault whose un-waited answer it must match)
+    let cases: [(&str, Fault, Fault); 3] = [
+        ("removed", remove_blob, remove_blob),
+        ("replaced", replace_blob, remove_blob),
+        ("unreadable", break_blob, break_blob),
+    ];
+    for (what, fault, like) in cases {
+        let a = route("a");
+        let bytes = wat_unique(17);
+        let sha = crate::store::sha256_hex(&bytes);
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let seed = Seed::over(fs.clone(), true, &[(&a, bytes.clone(), None)]);
+        seed.evict(&bytes);
+        let h = restart_deadline(seed, true);
+        like(&fs, &sha);
+        let unwaited = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert!(!ok(&unwaited), "[{what}] {} {}", unwaited.status, unwaited.text);
+        fs.heal();
+
+        let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+        let call = h.start(&a, Some(Duration::from_secs(60)));
+        until("the first use to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+        let fired = fs.injected();
+        fault(&fs, &sha);
+        drop(lease);
+        let (r, _) = call.await.unwrap();
+        assert!(fs.injected() > fired, "[{what}] the fault never reached a read");
+        assert_eq!(problem(&r), problem(&unwaited), "[{what}] {}", r.text);
+        assert_eq!(h.spawned(), 0, "[{what}] nothing is compiled");
+        assert!(!h.seed.entry_exists(&bytes), "[{what}] no cache entry is stored");
+        assert_eq!((h.sched.running(), h.sched.priority_waiters()), (0, 0), "[{what}] the slot is free");
+        assert_every_first_use_place_is_free(&h.sched).await;
+
+        fs.heal();
+        let later = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert!(ok(&later), "[{what}] restored, the next use succeeds: {} {}", later.status, later.text);
+        assert_eq!(h.spawned(), 1, "[{what}]");
+    }
+}
+
+async fn two_callers_of_one_cold_component_take_one_waiting_place() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(18), None)]);
+    let h = restart_deadline(seed, false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let first = h.start(&a, Some(Duration::from_secs(60)));
+    until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let second = h.start(&a, Some(REQUEST_DEADLINE));
+    let mut most = 0;
+    until("the second caller to reach its deadline", CHILD_WAIT, || {
+        most = most.max(h.sched.priority_waiters());
+        second.is_finished()
+    })
+    .await;
+    let (s, _) = second.await.unwrap();
+    assert_eq!(most, 1, "the second caller took a place of its own");
+    // A caller with its own place would be answered busy at half its time, not timed out.
+    assert_eq!(s.status, StatusCode::GATEWAY_TIMEOUT, "it waited on the first caller's compile: {}", s.text);
+    drop(lease);
+    let (f, _) = first.await.unwrap();
+    assert!(ok(&f), "{} {}", f.status, f.text);
+    assert_eq!(h.spawned(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_use_that_waited_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_component_gone_while_its_first_use_waits_answers_as_a_bad_blob_does_and_leaves_nothing,
+        two_callers_of_one_cold_component_take_one_waiting_place,
+    );
 }
 
 // -------------------------------------------------------------------------------- single-flight

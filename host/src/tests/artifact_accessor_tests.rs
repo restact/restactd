@@ -496,6 +496,43 @@ fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
     assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
 }
 
+fn two_first_asks_for_one_cold_sha_take_one_waiting_place() {
+    let mut r = rig(1);
+    // A long backstop, so only the second asker's own deadline can end its wait.
+    r.sched = Scheduler::new(1, 30);
+    r.lazy.sched = r.sched.clone();
+    let bytes = wat_unique(23);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = r.server();
+    let (blob, _) = blob_of(&bytes);
+    let (s_ref, sha_ref, blob_ref) = (&s, &sha, &blob);
+    std::thread::scope(|t| {
+        let first = t.spawn(|| s.answer(&sha, AskClass::First, "p", soon(), &blob));
+        let end = Instant::now() + Duration::from_secs(60);
+        while r.sched.priority_waiters() == 0 {
+            assert!(!first.is_finished() && Instant::now() < end, "the first asker never waited for a slot");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let own = Some(Instant::now() + Duration::from_secs(2));
+        let second = t.spawn(move || s_ref.answer(sha_ref, AskClass::First, "q", own, blob_ref));
+        let mut most = 0;
+        while !second.is_finished() {
+            most = most.max(r.sched.priority_waiters());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(most, 1, "the second asker took a place of its own");
+        match second.join().unwrap() {
+            Answer::Failed(f) => assert_eq!(f.class, Class::Deadline, "it waited on the first asker's compile: {f:?}"),
+            other => panic!("expected the second asker's deadline, got {other:?}"),
+        }
+        drop(lease);
+        entry(first.join().unwrap());
+    });
+    assert_eq!(r.spawned(), 1);
+}
+
 fn the_memo_holds_a_bounded_number_of_runners() {
     use crate::compile_cache::artifact::MEMO_MAX_ENTRIES;
     let r = rig(2);
@@ -758,6 +795,7 @@ fn artifact_accessor_memo_bounds_and_validation() {
         a_tampered_entry_is_recompiled_on_a_reload_ask_too,
         a_first_ask_does_not_wait_behind_another_principals_reload_turn,
         a_waiting_first_use_reads_the_component_again_once_it_has_the_slot,
+        two_first_asks_for_one_cold_sha_take_one_waiting_place,
         the_memo_holds_a_bounded_number_of_runners,
         a_malformed_sha_reads_nothing_and_compiles_nothing,
         a_sha_pinned_after_the_server_is_built_is_memoized,

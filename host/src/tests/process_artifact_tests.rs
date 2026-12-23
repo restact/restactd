@@ -821,6 +821,60 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     assert!(!warns[0].fields.values().any(|v| v.contains("alice")), "and names no principal: {warns:?}");
 }
 
+/// The component goes away between the parent's first read and the grant of the slot it waits for.
+fn a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing() {
+    use crate::tests::compile_lazy_tests::{
+        assert_every_first_use_place_is_free, break_blob, remove_blob, replace_blob,
+    };
+    for (what, fault) in
+        [("removed", remove_blob as fn(&FaultStore, &str)), ("replaced", replace_blob), ("unreadable", break_blob)]
+    {
+        let r = Rig::build_over(1, true, None, true, 30);
+        let sha = r.blob(&wat_unique(341));
+        let fs = r.fault.clone().expect("the faulty rig");
+        let sched = r.pe.compile_scheduler().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let lease = rt.block_on(sched.acquire_lazy(None)).expect("the free slot");
+        r.sends(vec![r.query(1, &sha)]);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| r.invoke("alice").expect("the exchange completes"));
+            let end = Instant::now() + Duration::from_secs(60);
+            while sched.priority_waiters() == 0 {
+                assert!(!run.is_finished() && Instant::now() < end, "[{what}] the parent never waited for a slot");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fault(&fs, &sha);
+            drop(lease);
+            run.join().unwrap();
+        });
+        assert!(fs.injected() > 0, "[{what}] the fault never reached a read");
+        let a = r.answers();
+        assert_eq!(a.len(), 1, "[{what}] {a:?}");
+        assert_eq!(
+            (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+            (json!(true), json!("missing")),
+            "[{what}] {a:?}"
+        );
+        assert_eq!(a[0]["tail_len"], json!(0), "[{what}]");
+        assert_eq!(r.spawned(), 0, "[{what}] nothing is compiled");
+        assert!(!r.entry_path(&sha).exists(), "[{what}] nothing is stored");
+        assert_eq!((sched.running(), sched.priority_waiters()), (0, 0), "[{what}] the slot is free");
+        rt.block_on(assert_every_first_use_place_is_free(&sched));
+
+        fs.heal();
+        r.invoke("alice").expect("the exchange completes");
+        let a = r.answers();
+        assert_eq!(a.len(), 2, "[{what}] {a:?}");
+        assert_eq!(a[1]["fields"]["outcome"], json!("entry"), "[{what}] restored, the next ask succeeds: {a:?}");
+        assert_eq!(r.spawned(), 1, "[{what}]");
+    }
+}
+
+#[test]
+fn process_artifact_gone_while_waiting_cases() {
+    crate::tests::test_support::run_cases!(a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing);
+}
+
 #[test]
 fn process_artifact_boot_key_cap_and_query_protocol_cases() {
     crate::tests::test_support::run_cases!(

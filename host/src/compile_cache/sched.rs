@@ -1234,6 +1234,27 @@ mod tests {
         let _first = queue_first_use(&sched, secs(60)).await;
     }
 
+    /// A slot file held elsewhere makes the no-wait take give its count back, and the caller then waits for the file.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_use_whose_slot_file_is_held_waits_for_the_file() {
+        use crate::compile_cache::slots::SlotFiles;
+        let d = tempfile::tempdir().unwrap();
+        let files = || SlotFiles::new(d.path().to_path_buf(), 1);
+        let sched = Scheduler::with_slot_files(1, 30, files());
+        let held = files().try_acquire().expect("a fresh file is free");
+        assert!(sched.try_lazy().is_none(), "the file is held elsewhere");
+        assert_eq!(sched.running(), 0, "the count was not given back");
+        let t = tokio::time::Instant::now();
+        let (lease, ()) = tokio::join!(sched.acquire_lazy(Some(secs(60))), async {
+            tokio::time::sleep(secs(2)).await;
+            drop(held)
+        });
+        assert!(lease.is_some(), "the freed file grants the slot");
+        assert!(t.elapsed() >= secs(2), "not before the file was free: {:?}", t.elapsed());
+        assert_eq!(sched.running(), 1);
+        assert!(files().try_acquire().is_none(), "the lease holds the file");
+    }
+
     /// A waiter past its wait rule is never picked, so a shared reload whose only waiters are past it, with no
     /// run in flight, is dead: it must leave at once, not hold the scheduler "servable" until their deadlines.
     #[test]
