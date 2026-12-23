@@ -36,6 +36,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Added
 
+- Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation or change is throttled.
 - A deploy refused because of one query parameter names it in `errors[0].source.parameter` (`POST /act/modules`, and an unknown parameter of `PUT …:verb/code`), as a refused verb call does. The status, `restact_code` and `detail` are unchanged.
 - Conformance checks for the JavaScript and Python guest contracts (`OPT/JSG-*`, `OPT/PYG-*`): entry points, input, return mapping, coroutines and errors, each run only where discovery lists the language.
 - The conformance archive carries `http_probe_query.wasm`, so a packaged runner runs `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` without `RESTACT_FIX_HTTP_QUERY`.
@@ -167,6 +168,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
   under atomic invocation) follow the same rule, so an inherited `write` no longer changes a reference its caller
   cannot read.
 - An embedder's `RouteExecutor::object_put` refuses an invalid `$policy` `invalid-input` and stores nothing, as a data-plane `PUT` does, and stores a valid one in canonical form. It used to store any string, and one with an unknown member or a bad shape left the object answering `503` to everyone.
+- `PUT …:verb/props` refuses a declaration, or its `acl`, that is a JSON array with `400` `invalid-input` and stores nothing. It was read by position, so an `acl` of `[]` stored the default access rules.
 - A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 - A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that is safe to repeat and that a retry can clear now sends `Retry-After: 1`.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
