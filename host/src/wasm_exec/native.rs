@@ -668,7 +668,7 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
         policy: spec.policy,
         granted_compose: spec.granted_compose,
         granted_data: spec.granted_data,
-        granted_event: spec.granted_event,
+        granted_event: effective_event_grant(spec.kind, spec.granted_event),
         granted_llm: spec.granted_llm,
         declared: DeclaredGrants {
             compose: spec.granted_compose,

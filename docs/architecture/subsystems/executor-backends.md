@@ -44,7 +44,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
 - **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
-  The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
+  The parent keeps the management/state plane (deploy, registry, quotas), resolves the route and checks
+  the method and then the quota, in the in-process order, and sends each invocation that passes
   as a small `WireRequest` to a fresh worker subprocess in a request frame on stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on

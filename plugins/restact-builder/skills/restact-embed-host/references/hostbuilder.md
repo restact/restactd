@@ -150,7 +150,9 @@ unrouted path answers the host's one 404.
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
-  `application/octet-stream`, as an attachment.
+  `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
+  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

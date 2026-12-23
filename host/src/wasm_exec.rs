@@ -62,7 +62,7 @@ pub(crate) mod component_charge;
 mod data;
 mod deploy;
 mod governor_hold;
-pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
+pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
 mod executor_impl;
@@ -5456,13 +5456,13 @@ impl rest_act::plugin::event::Host for HostState {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
-            if !self.effective.event {
-                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
-            }
-            // Function purity (C2): publishing an event is an observable side effect, so
-            // a `function` (a `GET`) may not publish.
+            // Function purity (C2): publishing an event is an observable side effect, so a `function` may not
+            // publish. Judged before the grant, which a function never holds.
             if self.kind == VerbKind::Function {
                 return Err(ie("forbidden-side-effect", format!("function '{}' may not publish events", self.verb)));
+            }
+            if !self.effective.event {
+                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
             }
             // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
             // `set-at`: a refused event leaves no trace.

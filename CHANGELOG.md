@@ -145,6 +145,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - An OpenBao certificate issued for another host is reported to callers without the host names. The `503` used to quote them.
 - A damaged `objects.json` is reported in the log by the line and column of the error. A wrongly typed value in it used to be quoted there.
 - When the OpenBao backend cannot be reached at start, the error names the address that was tried, without its credentials.
+- Under `RESTACT_ISOLATION=process` a call is resolved and its method checked before the quota, in the order an in-process host uses: a caller over quota gets `404` for a route with no verb and `405` for the wrong method, not `429`, and no worker is started for either.
+- A native function that picks its representation from `Accept` answers `200` and `304` with `Vary: Authorization, Accept`, and its `ETag` covers the content type as well as the bytes, so a cache no longer serves one representation for a request that asked for another. `GET …:verb/code` on a script verb lists `Accept` in `Vary`.
+- A function holds no `event` interface, whatever its `event=` flag says: discovery, `meta` and the deploy's `imports` leave it out, and `event.publish` from a function answers `403` `forbidden-side-effect` with or without the flag.
 - `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
 - After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
 - `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.
