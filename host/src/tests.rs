@@ -66,6 +66,8 @@ pub(crate) mod listen_hyper_cap_tests;
 #[cfg(test)]
 pub(crate) mod listen_tests;
 #[cfg(test)]
+pub(crate) mod listing_deadline_tests;
+#[cfg(test)]
 pub(crate) mod live_window_http_tests;
 #[cfg(test)]
 pub(crate) mod live_window_tests;
