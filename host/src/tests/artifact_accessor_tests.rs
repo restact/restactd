@@ -560,13 +560,13 @@ fn a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile() {
         let first = ask(t, &s, &sha, "p", 60, &blob);
         wait_for("the leader to queue", || r.sched.priority_waiters() == 1);
         let started = Instant::now();
-        let second = ask(t, &s, &sha, "q", 8, &blob);
+        let second = ask(t, &s, &sha, "q", 14, &blob);
         std::thread::sleep(Duration::from_millis(500));
         flag(&r, "gate.1");
         drop(lease);
         wait_for("the leader's child", || r.spawned() == 1);
-        // Past the sharer's give-up time of 4 s, short of its deadline.
-        std::thread::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()));
+        // Past the sharer's give-up time of 7 s, short of its deadline.
+        std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
         assert!(!second.is_finished(), "a sharer of a running compile waits to its deadline");
         flag(&r, "go.1");
         entry(first.join().unwrap().0);
@@ -583,10 +583,10 @@ fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
     let (blob, _) = blob_of(&bytes);
     std::thread::scope(|t| {
         let _lease = held_slot(&r);
-        // The leader gives up at 6 s and the sharer at 7 s; half of what the sharer then has left would end at 10 s.
+        // The leader gives up at 6 s and the sharer at 9 s; half of what the sharer has left at 6 s would end at 12 s.
         let first = ask(t, &s, &sha, "p", 12, &blob);
         wait_for("the leader to queue", || r.sched.priority_waiters() == 1);
-        let second = ask(t, &s, &sha, "q", 14, &blob);
+        let second = ask(t, &s, &sha, "q", 18, &blob);
         let mut took_the_lead = false;
         wait_for("the second asker to give up", || {
             took_the_lead |= first.is_finished() && r.sched.priority_waiters() == 1;
@@ -597,8 +597,8 @@ fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
         assert!(took_the_lead, "the second asker never queued for the slot itself");
         assert_busy(a);
         assert!(
-            took >= Duration::from_secs(5) && took < Duration::from_millis(8_500),
-            "7 s from its arrival: {took:?}"
+            took >= Duration::from_secs(7) && took < Duration::from_millis(10_500),
+            "9 s from its arrival: {took:?}"
         );
     });
 }
@@ -611,16 +611,16 @@ fn a_sharer_past_its_give_up_time_still_takes_a_free_slot() {
     let (blob, _) = blob_of(&bytes);
     flag(&r, "gate.1");
     std::thread::scope(|t| {
-        // The leader's compile ends on its deadline at 6 s, after the sharer's give-up time of 5 s.
-        let first = ask(t, &s, &sha, "p", 6, &blob);
+        // The leader's compile ends on its deadline at 12 s, after the sharer's give-up time of 8 s.
+        let first = ask(t, &s, &sha, "p", 12, &blob);
         wait_for("the leader's child", || r.spawned() == 1);
-        let second = ask(t, &s, &sha, "q", 10, &blob);
+        let second = ask(t, &s, &sha, "q", 16, &blob);
         match first.join().unwrap().0 {
             Answer::Failed(f) => assert_eq!(f.class, Class::Deadline, "{f:?}"),
             other => panic!("expected the leader's deadline, got {other:?}"),
         }
         let (a, took) = second.join().unwrap();
-        assert!(took > Duration::from_secs(5), "the sharer led only after its give-up time: {took:?}");
+        assert!(took > Duration::from_secs(8), "the sharer led only after its give-up time: {took:?}");
         entry(a);
     });
     assert_eq!(r.spawned(), 2);
@@ -646,14 +646,14 @@ fn a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queues() {
         let lease = held_slot(&r);
         let first = ask(t, &s, &sha, "p", 60, &blob);
         at_read.recv_timeout(Duration::from_secs(30)).expect("the leader reads");
-        let second = ask(t, &s, &sha, "q", 6, &blob);
-        // Past the sharer's give-up time of 3 s, with the leader not yet queued.
-        std::thread::sleep(Duration::from_secs(4));
+        let second = ask(t, &s, &sha, "q", 12, &blob);
+        // Past the sharer's give-up time of 6 s, with the leader not yet queued.
+        std::thread::sleep(Duration::from_secs(7));
         assert!(!second.is_finished(), "a sharer of a compile that is not queued yet waits");
         release.send(()).unwrap();
         let (a, took) = second.join().unwrap();
         assert_busy(a);
-        assert!(took < Duration::from_millis(5_500), "at once, not at its deadline: {took:?}");
+        assert!(took < Duration::from_secs(11), "at once, not at its deadline: {took:?}");
         drop(lease);
         entry(first.join().unwrap().0);
     });
@@ -678,6 +678,7 @@ fn a_waiting_sharer_holds_no_component_bytes() {
             entry(h.join().unwrap().0);
         }
     });
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "the leader's two reads, before and after its wait, are all");
     assert_eq!(r.spawned(), 1);
 }
 

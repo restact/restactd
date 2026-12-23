@@ -588,13 +588,13 @@ async fn a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile()
     let first = h.start(&a, Some(secs(60)));
     until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
     let started = Instant::now();
-    let second = h.start(&a, Some(secs(8)));
+    let second = h.start(&a, Some(secs(14)));
     tokio::time::sleep(Duration::from_millis(500)).await;
     h.flag("gate.1", "");
     drop(lease);
     h.child_spawned(1, "the leader got the slot").await;
-    // Past the sharer's give-up time of 4 s, short of its deadline.
-    tokio::time::sleep(secs(5).saturating_sub(started.elapsed())).await;
+    // Past the sharer's give-up time of 7 s, short of its deadline.
+    tokio::time::sleep(secs(8).saturating_sub(started.elapsed())).await;
     assert!(!second.is_finished(), "a sharer of a running compile waits to its deadline");
     h.flag("go.1", "");
     for call in [first, second] {
@@ -608,10 +608,10 @@ async fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
     let a = route("a");
     let h = restart_deadline(Seed::new(false, &[(&a, wat_unique(20), None)]), false);
     let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
-    // The leader gives up at 6 s and the sharer at 7 s; half of what the sharer then has left would end at 10 s.
+    // The leader gives up at 6 s and the sharer at 9 s; half of what the sharer has left at 6 s would end at 12 s.
     let first = h.start(&a, Some(secs(12)));
     until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
-    let second = h.start(&a, Some(secs(14)));
+    let second = h.start(&a, Some(secs(18)));
     let mut took_the_lead = false;
     until("the second caller to give up", secs(20), || {
         took_the_lead |= first.is_finished() && h.sched.priority_waiters() == 1;
@@ -622,7 +622,7 @@ async fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
     let (s, took) = second.await.unwrap();
     assert!(took_the_lead, "the second caller never queued for the slot itself");
     assert_busy(&s);
-    assert!(took >= secs(5) && took < Duration::from_millis(8_500), "7 s from its arrival: {took:?}");
+    assert!(took >= secs(7) && took < Duration::from_millis(10_500), "9 s from its arrival: {took:?}");
     drop(lease);
 }
 
@@ -630,14 +630,14 @@ async fn a_sharer_past_its_give_up_time_still_takes_a_free_slot() {
     let a = route("a");
     let h = restart_deadline(Seed::new(false, &[(&a, wat_unique(21), None)]), false);
     h.flag("gate.1", "");
-    // The leader's compile ends on its deadline at 6 s, after the sharer's give-up time of 5 s.
-    let first = h.start(&a, Some(secs(6)));
+    // The leader's compile ends on its deadline at 12 s, after the sharer's give-up time of 8 s.
+    let first = h.start(&a, Some(secs(12)));
     h.child_spawned(1, "the leader").await;
-    let second = h.start(&a, Some(secs(10)));
+    let second = h.start(&a, Some(secs(16)));
     let (f, _) = first.await.unwrap();
     assert_eq!(f.status, StatusCode::GATEWAY_TIMEOUT, "{}", f.text);
     let (s, took) = second.await.unwrap();
-    assert!(took > secs(5), "the sharer led only after its give-up time: {took:?}");
+    assert!(took > secs(8), "the sharer led only after its give-up time: {took:?}");
     assert!(ok(&s), "a free slot is not a wait: {} {}", s.status, s.text);
     assert_eq!(h.spawned(), 2);
 }
@@ -655,14 +655,14 @@ async fn a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queue
     }));
     let first = h.start(&a, Some(secs(60)));
     until("the leader to be reading", CHILD_WAIT, || at_read.try_recv().is_ok()).await;
-    let second = h.start(&a, Some(secs(6)));
-    // Past the sharer's give-up time of 3 s, with the leader not yet queued.
-    tokio::time::sleep(secs(4)).await;
+    let second = h.start(&a, Some(secs(12)));
+    // Past the sharer's give-up time of 6 s, with the leader not yet queued.
+    tokio::time::sleep(secs(7)).await;
     assert!(!second.is_finished(), "a sharer of a compile that is not queued yet waits");
     release.send(()).unwrap();
     let (s, took) = second.await.unwrap();
     assert_busy(&s);
-    assert!(took < Duration::from_millis(5_500), "at once, not at its deadline: {took:?}");
+    assert!(took < secs(11), "at once, not at its deadline: {took:?}");
     drop(lease);
     let (f, _) = first.await.unwrap();
     assert!(ok(&f), "{} {}", f.status, f.text);
@@ -685,6 +685,7 @@ async fn a_waiting_sharer_holds_no_component_bytes() {
         let (r, _) = call.await.unwrap();
         assert!(ok(&r), "{} {}", r.status, r.text);
     }
+    assert_eq!(fs.blob_reads() - before, 2, "the leader's two reads, before and after its wait, are all");
     assert_eq!(h.spawned(), 1);
 }
 

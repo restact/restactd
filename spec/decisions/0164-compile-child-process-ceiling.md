@@ -236,7 +236,7 @@ A rollback is planned against the verb's history, and the plan is checked again 
 
   *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use or a reload waits at most one wall backstop, and with no deadline for the CPU limit. A worker's stated time left also bounds the compile that follows the wait. A first use that shares another caller's compile waits by its own rule, fixed when it arrives, while that compile is queued, and until its deadline once it runs. It does not count toward the 64.
 
-  A caller that shares a compile holds none of the component's bytes while it waits, because only the caller that leads the compile reads them. What bounds the callers that wait this way is the wasm execution permit each one's call holds: at most `RESTACT_MAX_WASM_INFLIGHT` on the host (256 by default), and one principal's share of it (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL`, 64). With the host-wide cap at `0` there is no host-wide bound.
+  A first use that shares a compile holds none of the component's bytes while it waits, because only the caller that leads the compile reads them. What bounds the callers that wait this way is the wasm execution permit each one's call holds: at most `RESTACT_MAX_WASM_INFLIGHT` on the host (256 by default), and, within that, one authenticated principal's requests at most `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` (64) and all anonymous requests together, under authentication, at most `RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS` (128). Schedule and subscription firings are exempt from the per-principal cap; at most four run at once. With the host-wide cap at `0` there is no host-wide bound.
 - **No permit while waiting.** Deploys and verb-property writes resolve their compile before they take a wasm execution
   permit, so they hold neither a permit nor a thread while they wait.
 - **The order of the checks does not change**, for a deploy or a verb-property write.
@@ -525,6 +525,8 @@ the failed check, and an error-level line says what that costs.
 
 12. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* A first use that ends in `503` can hold a wasm execution permit, and under isolation a worker, for
     half of the time it had left, or longer where that time is more than twice the CPU limit.
+    One that shares a compile can hold them longer still: it waits to its deadline while the compile runs, and answers `503` if that
+    compile ends with nothing to share, no slot is free and its own limit has passed.
 13. *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716).* First uses are served in arrival order, so one principal's burst goes ahead of other principals'
     first uses.
 
