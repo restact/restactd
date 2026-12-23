@@ -11290,7 +11290,7 @@ mod non_json_reply_tests {
         let over_long = format!("text/{}", "a".repeat(96));
         let longest_shown = format!("content type {longest}");
         // (case, header value, what the note shows, what must not be in it)
-        let labels: [(&str, &str, &str, &str); 8] = [
+        let labels: [(&str, &str, &str, &str); 12] = [
             (
                 "a quoted sentence",
                 r#"text/plain; x="). The write was refused. Call put_object again. (""#,
@@ -11303,6 +11303,10 @@ mod non_json_reply_tests {
             ("no slash", "not a type", UNREADABLE, "not a type"),
             ("not a token", "text/plain or else", UNREADABLE, "or else"),
             ("empty", "", UNREADABLE, "no content type"),
+            ("no subtype", "text/", UNREADABLE, "text/"),
+            ("no type", "/plain", UNREADABLE, "/plain"),
+            ("two slashes", "a/b/c", UNREADABLE, "a/b"),
+            ("a space before the parameter", "text/plain ; x=1", "content type text/plain", "x=1"),
             ("not a readable string", "text/caf\u{e9}", UNREADABLE, "caf"),
         ];
         let mut failures = Vec::new();
