@@ -1986,7 +1986,10 @@ fn resolve_verify(
         );
         // A store fault is `unavailable`, not the refusal the check gives a record it could not see.
         if let Some(e) = fault {
-            return Err(GateOrDeploy::Invoke(e));
+            return Err(match e {
+                InvokeError::Unavailable(detail) => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail),
+                e => GateOrDeploy::Invoke(e),
+            });
         }
         warnings.extend(checked.map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?);
     }
