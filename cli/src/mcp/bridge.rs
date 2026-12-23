@@ -11494,3 +11494,211 @@ mod resource_uri_tests {
         }
     }
 }
+
+/// A redirect the bridge does not admit names its target without the parts that carry credentials.
+#[cfg(test)]
+mod refused_redirect_target_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    /// In every userinfo, query and fragment below; no refused redirect may show it.
+    const SECRET: &str = "zz-secret";
+    const WITH_SECRETS: &str = "http://zz-secret-user:zz-secret-pw@other.example/land?sig=zz-secret-q#zz-secret-frag";
+    const STRIPPED: &str = "http://other.example/land";
+    const NO_LOCATION: &str = "without a Location";
+
+    /// One per way the client core reports a redirect, and the status that is refused there.
+    const CALLERS: [(&str, u16); 7] = [
+        ("get_object", 302),
+        ("resources/read", 307),
+        ("call_function", 307),
+        ("an HTTP verb's own tool", 303),
+        ("call_action on an HTTP verb", 303),
+        ("get_verb source", 307),
+        ("get_blob", 307),
+    ];
+
+    /// Discovery, `meta` and `policy` answer; every other request is `status` with `location`.
+    async fn host(status: u16, location: Option<&str>) -> MockHost {
+        let head = location.map(|l| format!("location: {l}\r\n")).unwrap_or_default();
+        let http = |redirects: &str| json!({"requestHeaders": [], "produces": [], "redirects": redirects});
+        let doc = json!({
+            "service": {"features": ["data-plane", "binary-values", "verb-http-handler"]},
+            "verbs": [
+                {"route": "demo:shout", "verb": {"name": "shout", "kind": "function",
+                    "sourceMediaType": "text/javascript"}},
+                {"route": "demo:stay", "verb": {"name": "stay", "kind": "action", "httpVerb": http("none")}},
+                {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": http("same-origin")}},
+            ],
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if path == "/.well-known/restact" {
+                json_reply(200, &doc)
+            } else if path.ends_with("/meta") {
+                json_reply(
+                    200,
+                    &json!({"route": "demo:shout", "verb": {"name": "shout", "kind": "function",
+                    "sourceMediaType": "text/javascript"}}),
+                )
+            } else if path.ends_with("/policy") {
+                json_reply(200, &json!({"owner": "alice"}))
+            } else {
+                (status, head.clone(), Vec::new())
+            }
+        })
+        .await
+    }
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_file_root(std::env::temp_dir())
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        value.as_object().cloned()
+    }
+
+    async fn call(srv: &BridgeServer, caller: &str) -> Result<CallToolResult, McpError> {
+        match caller {
+            "get_object" => {
+                let a = args(json!({"path": "ws/a"})).unwrap();
+                bounded(srv.call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, Some(a), None)).await
+            }
+            "call_function" => {
+                bounded(srv.call_verb_tool_impl("call_function", args(json!({"route": "demo:shout"})), None)).await
+            }
+            "an HTTP verb's own tool" => {
+                bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route("demo:stay"), None, None)).await
+            }
+            "call_action on an HTTP verb" => {
+                bounded(srv.call_verb_tool_impl("call_action", args(json!({"route": "demo:stay"})), None)).await
+            }
+            "get_verb source" => {
+                let a = args(json!({"object": "demo", "verb": "shout", "source": true}));
+                bounded(srv.call_admin_tool_impl(admin_tools::GET_VERB, a, None)).await
+            }
+            "get_blob" => {
+                let a = args(json!({"path": "art/logo", "file": "unused.bin", "inline": true}));
+                bounded(srv.call_admin_tool_impl("get_blob", a, None)).await
+            }
+            other => unreachable!("no such caller: {other}"),
+        }
+    }
+
+    /// Everything the client of the bridge is told, and the path of the request that was redirected.
+    async fn answer(caller: &str, status: u16, location: Option<&str>) -> (String, String, String) {
+        let h = host(status, location).await;
+        let srv = server(&h.url);
+        let all = if caller == "resources/read" {
+            let uri = resources::build_uri(&h.url, "ws/a");
+            let err = bounded(srv.read_resource_impl(&uri, None)).await.err();
+            format!("{:?}", err.expect("a redirected read is an error"))
+        } else {
+            match call(&srv, caller).await {
+                Ok(result) => {
+                    assert_eq!(result.is_error, Some(true), "{caller}: a refused redirect is a tool error");
+                    serde_json::to_string(&result).unwrap()
+                }
+                Err(err) => format!("{err:?}"),
+            }
+        };
+        let redirected = h
+            .requests()
+            .into_iter()
+            .map(|r| r.path.split('?').next().unwrap_or("").to_string())
+            .find(|p| p.starts_with("/act/") && !p.ends_with("/meta") && !p.ends_with("/policy"))
+            .expect("the redirected request was never sent");
+        (all, h.url.clone(), redirected)
+    }
+
+    // Failures are collected as fixed text: the answer itself holds what must not be printed.
+
+    #[tokio::test]
+    async fn a_refused_redirect_names_the_target_without_userinfo_query_or_fragment() {
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            let (all, ..) = answer(caller, status, Some(WITH_SECRETS)).await;
+            if all.contains(SECRET) {
+                failures.push(format!("{caller}: shows part of the Location"));
+            }
+            if !all.contains(STRIPPED) {
+                failures.push(format!("{caller}: does not name the stripped target"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_relative_refused_redirect_is_named_resolved_against_the_url_that_answered() {
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            let (all, url, path) = answer(caller, status, Some("elsewhere?sig=zz-secret#zz-secret")).await;
+            if all.contains(SECRET) {
+                failures.push(format!("{caller}: shows part of the Location"));
+            }
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if !all.contains(&format!("{url}{parent}/elsewhere")) {
+                failures.push(format!("{caller}: does not name the resolved target"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_redirect_that_is_not_http_names_no_target() {
+        let locations = [
+            "javascript:alert('zz-secret')",
+            "ftp://zz-secret-user:zz-secret-pw@other.example/land",
+            "http://[zz-secret",
+        ];
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            for (case, location) in locations.into_iter().enumerate() {
+                let (all, ..) = answer(caller, status, Some(location)).await;
+                if all.contains(SECRET) || all.contains("other.example") {
+                    failures.push(format!("{caller}, case {case}: shows part of the Location"));
+                }
+                if all.contains(NO_LOCATION) || !all.contains("not followed") {
+                    failures.push(format!("{caller}, case {case}: the sentence is not true of this answer"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_redirect_without_a_location_says_so() {
+        for (caller, status) in CALLERS {
+            let (all, ..) = answer(caller, status, None).await;
+            assert!(all.contains(NO_LOCATION), "{caller}: the missing-Location sentence is gone");
+        }
+    }
+
+    // Control: a 302 or 303 that is the verb's own answer is a success carrying it as sent.
+    #[tokio::test]
+    async fn an_admitted_redirect_carries_its_location_as_sent() {
+        for (tool, route, status) in [("call_function", "demo:shout", 302), ("call_action", "demo:go", 303)] {
+            let h = host(status, Some(WITH_SECRETS)).await;
+            let srv = server(&h.url);
+            let result = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": route})), None))
+                .await
+                .expect("a tool result");
+            assert_ne!(result.is_error, Some(true), "{tool}: an admitted redirect is a success");
+            let location = result.structured_content.map(|s| s["location"].clone());
+            assert!(location == Some(Value::from(WITH_SECRETS)), "{tool}: the Location is not as sent");
+        }
+    }
+}

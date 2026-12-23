@@ -265,7 +265,9 @@ pub struct DiscoveryHttpFailure {
 
 /// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
 /// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
-fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
+/// Public only for the command line, which names a refused redirect the same way.
+#[doc(hidden)]
+pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
     let mut url = answered.join(location).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -812,6 +814,7 @@ impl HostClient {
         if status.is_redirection() {
             return Ok(CodeReply::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
@@ -955,7 +958,8 @@ impl HostClient {
                 write_scope,
             })
         } else if status.is_redirection() {
-            Ok(Invocation::Problem(Problem::redirect(status.as_u16(), location.as_deref(), content_type.as_deref())))
+            let p = Problem::redirect(status.as_u16(), response.url(), location.as_deref(), content_type.as_deref());
+            Ok(Invocation::Problem(p))
         } else {
             let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
             p.body_truncated = truncated;
@@ -1394,6 +1398,7 @@ impl HostCall<'_> {
         if status.is_redirection() {
             return Ok(BlobFetch::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));

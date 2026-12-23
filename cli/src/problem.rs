@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+use crate::host::loggable_location;
 use crate::output::{sanitize_line, sanitize_text};
 
 /// What of a `restact_failure` is shown as text. The host keeps 4096 bytes of a message, so its
@@ -138,14 +139,18 @@ impl Problem {
     }
 
     /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
-    /// problems reports it; `location` rides along for the one caller that renders 302/303 as
-    /// success.
-    pub fn redirect(status: u16, location: Option<&str>, content_type: Option<&str>) -> Problem {
-        let detail = match location {
-            Some(l) => {
-                let l: String = l.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
-                format!("the host redirected to Location: {l}; the redirect was not followed")
-            }
+    /// problems reports it. The detail names the target without its credential-carrying parts,
+    /// resolved against `answered`; `location` rides along as sent for the one caller that renders
+    /// 302/303 as success.
+    pub fn redirect(
+        status: u16,
+        answered: &reqwest::Url,
+        location: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Problem {
+        let detail = match location.map(|l| loggable_location(answered, l)) {
+            Some(Some(shown)) => format!("the host redirected to Location: {shown}; the redirect was not followed"),
+            Some(None) => "the host redirected to a Location that is not an http(s) URL; it was not followed".into(),
             None => "the host sent a redirect without a Location; it was not followed".into(),
         };
         let mut p =
