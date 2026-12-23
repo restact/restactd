@@ -2713,13 +2713,21 @@ fn property_op_locked(
                 Err(e) => return read_fault_problem(crate::wasm_exec::STORE_FAULT_DETAIL, &e, route),
             };
             let etag = format!("\"{sha}\"");
+            // A script verb has two representations and `Accept` picks one, so every answer varies on it.
+            let negotiated = state.exec.verb_info(route).is_some_and(|i| i.source_media_type != "application/wasm");
+            let varying = |mut r: Response| {
+                if negotiated {
+                    r.headers_mut().append(axum::http::header::VARY, HeaderValue::from_static("Accept"));
+                }
+                r
+            };
             // Conditional GET (F-2): If-None-Match → 304.
             if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
                 if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {
-                    return etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new());
+                    return varying(etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new()));
                 }
             }
-            let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            let mut resp = varying(etag_response(StatusCode::OK, &etag, &ctype, bytes));
             // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
             crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
