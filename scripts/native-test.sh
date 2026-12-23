@@ -59,6 +59,13 @@ vary_cells() { # vary_cells <label>
   nvary "[$label] control: a verb that never read Accept does not vary on it" -H "$A" -X GET "$B/act/notes/5"
 }
 
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
@@ -98,6 +105,9 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] native accessor dispatch (notes/{id}:get)" '"path":"notes/5"' -X GET "$B/act/notes/5"
   # The accessor sets no per-invocation Content-Type → falls back to deploy `produces`.
   hdr  "[$label] accessor Content-Type falls back to produces" "application/json" -X GET "$B/act/notes/5"
+  # ADR-0216: a native accessor declares no parameters, so a function takes input only.
+  body "[$label] native :get takes input" '"path":"notes/5"' -X GET "$B/act/notes/5?input=x"
+  refused "[$label] native :get refuses zz" zz -X GET "$B/act/notes/5?zz=1"
   # ADR-0077 amendment 2 (the object-index cache's freshness bargain), end to end.
   # `GET /act` is served by the PARENT's own store — under isolation it is the ONE
   # index read that does not happen inside the worker — so listing it BEFORE the

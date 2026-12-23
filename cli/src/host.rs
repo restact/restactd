@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use crate::discovery::{DiscoveryDoc, VerbKind};
-use crate::problem::{Problem, SYNTHESIZED_DETAIL_LIMIT};
+use crate::problem::{loggable_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
 
 /// Connect-phase deadline for every outbound HTTP client this client builds — bounds a
@@ -261,20 +261,6 @@ pub struct DiscoveryHttpFailure {
     /// A redirect's `Location`, resolved and without userinfo, query or fragment; `None` when the
     /// answer had none or it is not an http(s) URL.
     pub location: Option<String>,
-}
-
-/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
-/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
-fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
-    let mut url = answered.join(location).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
 }
 
 impl DiscoveryHttpFailure {
@@ -814,6 +800,7 @@ impl HostClient {
         if status.is_redirection() {
             return Ok(CodeReply::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));
@@ -959,7 +946,8 @@ impl HostClient {
                 write_scope,
             })
         } else if status.is_redirection() {
-            Ok(Invocation::Problem(Problem::redirect(status.as_u16(), location.as_deref(), content_type.as_deref())))
+            let p = Problem::redirect(status.as_u16(), response.url(), location.as_deref(), content_type.as_deref());
+            Ok(Invocation::Problem(p))
         } else {
             let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
             p.body_truncated = truncated;
@@ -1398,6 +1386,7 @@ impl HostCall<'_> {
         if status.is_redirection() {
             return Ok(BlobFetch::Problem(Problem::redirect(
                 status.as_u16(),
+                response.url(),
                 location.as_deref(),
                 content_type.as_deref(),
             )));

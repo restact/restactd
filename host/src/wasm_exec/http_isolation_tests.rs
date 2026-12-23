@@ -1157,8 +1157,8 @@ fn the_worker_is_handed_only_the_declared_query_pairs() {
     );
     assert_eq!(
         wire(&strict.route, HttpEntry::accessor("PUT"), Some(VerbKind::Action), &who("alice")),
-        want,
-        "an accessor drops what it did not declare and refuses nothing"
+        none,
+        "a refused accessor query"
     );
 }
 
