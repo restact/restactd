@@ -1550,10 +1550,19 @@ mod bound {
         }
     }
 
-    pub(super) fn hold_flock(path: &Path) -> std::fs::File {
+    pub(super) struct HeldFlock(std::fs::File);
+
+    /// Unlocks, since a child another test forks may hold a copy of the descriptor.
+    impl Drop for HeldFlock {
+        fn drop(&mut self) {
+            let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+        }
+    }
+
+    pub(super) fn hold_flock(path: &Path) -> HeldFlock {
         let f = std::fs::File::options().read(true).write(true).open(path).unwrap();
         rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive).expect("the test takes the lock");
-        f
+        HeldFlock(f)
     }
 
     /// Events captured on this thread while `f` runs.

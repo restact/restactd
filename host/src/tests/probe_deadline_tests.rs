@@ -701,7 +701,7 @@ fn assert_child_ends_at_its_wall(what: &str, (wall, out): Walled) {
         after_write.unwrap_or_else(|| panic!("{what}: the read of c0 was never held, so the rig proved nothing"));
     assert!(took >= held_past(wall), "{what}: ended after {took:?}, before c0's FIFO was written");
     assert!(child_timed_out(&r), "{what}: the child's write timed out and the root rethrows it; got {r:?}");
-    // The root's wall is 9.7 s past c0's release.
+    // The root's wall is at most 9.7 s past c0's release, less what ran before the first read.
     assert!(
         after_write < MARGIN,
         "{what}: ended {after_write:?} after c0 was released, near the root's wall, not the child's {wall:?}"

@@ -831,7 +831,12 @@ mod tests {
                 j += 1;
             }
             // Misread brackets would hide all that follows from the scan.
-            assert!(ended, "a test item has no end: {:?}", rest.lines().next());
+            assert!(
+                ended,
+                "the test item at line {} has no end: {:?}",
+                1 + kept[..i].iter().filter(|c| **c == '\n').count(),
+                rest.lines().next()
+            );
             for c in &mut kept[i..j] {
                 if *c != '\n' {
                     *c = ' ';
@@ -856,7 +861,7 @@ mod inline {
     // an unmatched } in a comment
     /* and { one /* nested */ here */
     fn t<'a>(x: &'a str) { let _ = ("}", r#"}"#, '}', '\'', ie("hidden-mod")); }
-    const Q: [char; 2] = ['\'','}'];
+    const Q: [char; 2] = ['\'','{'];
     const B: &[u8] = br#"a " } b"#;
 }
 fn b() { ie("kept-below-inline-module") }
