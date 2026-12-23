@@ -166,6 +166,34 @@ suite() {
   code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/act/cfg/5:probe"
   body "[$m] foreign object got set-at value"   'hi' -X GET "$B/act/cfgtgt"
 
+  # restactd#2360: the values one read inherits are bounded together; each holder alone is under the
+  # per-object caps.
+  say "[$m] Inherited values too large to return together (507 memory-limit)"
+  local big="$RUN_DIR/big" n
+  for n in x y z; do
+    awk -v k="$n" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<400000;i++)printf ",0"; print "]}"}' >"$big.$n"
+  done
+  local props='{"dataProperties":[{"name":"x","inherit":true},{"name":"y","inherit":true},{"name":"z","inherit":true}]}'
+  code "[$m] deploy big:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
+  code "[$m] declare three inherit props on big" 204 -X PUT -H "$JA" -d "$props" "$B/act/big:init/props"
+  code "[$m] deploy the leaf's bound verb"      201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big/{id}/{id}/{id}/{id}:probe&kind=action&$WALL"
+  code "[$m] declare the props on it"           204 -X PUT -H "$JA" -d "$props" "$B/act/big/{id}/{id}/{id}/{id}:probe/props"
+  code "[$m] first holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.x" "$B/act/big/a"
+  code "[$m] second holder -> 201"              201 -X PUT -H "$JA" --data-binary @"$big.y" "$B/act/big/a/b"
+  code "[$m] the leaf -> 201"                   201 -X PUT -H "$JA" -d '{"own":"o"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] two inherited values fit"          200 -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] third holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.z" "$B/act/big/a/b/c"
+  code "[$m] GET past the bound -> 507"         507 -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] with code memory-limit"            '"restact_code":"memory-limit"' -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] and the fixed detail"              'the values this object inherits are too large to return together' -X GET "$B/act/big/a/b/c/leaf"
+  nbody "[$m] and no Retry-After"               'etry-' -D - -o /dev/null -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] HEAD past the bound -> 507"        507 -I "$B/act/big/a/b/c/leaf"
+  code "[$m] a conditional PUT -> 507"          507 -X PUT -H "$JA" -H 'If-Match: *' -d '{"own":"changed"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] the bound verb -> 507"             507 -X POST --data-binary 'setat bigmark ran yes' "$B/act/big/a/b/c/leaf:probe"
+  code "[$m] and never ran"                     404 -X GET "$B/act/bigmark"
+  code "[$m] the owner sets the property"       204 -X PUT -H "$JA" -d '{"z":"own"}' "$B/act/big/a/b/c/leaf"
+  body "[$m] and reads the object again"        '"own":"o"' -X GET "$B/act/big/a/b/c/leaf"
+
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/act/acc/1"
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/act/acc/1"

@@ -1,0 +1,972 @@
+//! Reading an object holds at most one ancestor record at a time, reads each ancestor once, and refuses
+//! (`507` `memory-limit`) a read whose inherited values are too large to return together, without the
+//! refusal ever depending on a value the caller may not read.
+//!
+//! The `pg_sf_` tests run the same cells over PostgreSQL.
+
+use super::inherit_test_hooks::{self as hooks, LimitOverride};
+use super::*;
+use crate::policy::{PropAcl, Subject};
+use crate::store::{MemStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
+use crate::wasm_exec::http_isolation_tests::served;
+use axum::body::Body;
+use axum::http::{header, Request};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use tower::ServiceExt;
+
+/// The real bound on the parsed size of the values one read inherits.
+const BOUND: usize = 32 << 20;
+const DETAIL: &str = "the values this object inherits are too large to return together";
+const SECRET: &[u8] = b"one-pass-secret";
+/// The overridden bound, and a value of which two fit under it and three do not.
+const SMALL_BOUND: usize = 10_000;
+const PART: usize = 4_000;
+const NAMES: [&str; 3] = ["p", "q", "r"];
+
+fn who(sub: &str) -> Principal {
+    Principal { subject: Some(sub.into()), ..Default::default() }
+}
+
+fn bob() -> Principal {
+    who("bob")
+}
+
+fn prop(name: &str, read: Subject, default: Option<Value>) -> PropertyDef {
+    PropertyDef {
+        name: name.to_string(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default,
+        inherit: true,
+        acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
+    }
+}
+
+fn declaring_verb(props: &[PropertyDef]) -> DeployedVerb {
+    DeployedVerb {
+        call_owners: Default::default(),
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
+        http: None,
+        sha256: "deadbeef".into(),
+        kind: VerbKind::Function,
+        limits: Limits::default(),
+        imports: vec![],
+        allowed_calls: HashSet::new(),
+        action_calls: Default::default(),
+        policy: Policy::default_for("alice"),
+        granted_compose: false,
+        granted_data: true,
+        granted_event: false,
+        granted_llm: false,
+        source_media_type: "application/wasm".into(),
+        source_sha256: None,
+        produces: None,
+        description: None,
+        requires: Vec::new(),
+        schemas: Default::default(),
+        data_properties: props.iter().cloned().map(Into::into).collect(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        elevated: None,
+        paused: false,
+        code_fault: None,
+        native: None,
+    }
+}
+
+struct Rig {
+    exec: Arc<WasmtimeExecutor>,
+    fs: Arc<FaultStore>,
+    root: String,
+    props: Vec<PropertyDef>,
+}
+
+fn rig_with(store: Arc<dyn Store>, props: Vec<PropertyDef>, mount: bool) -> Rig {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos();
+    // Unique per rig: the PostgreSQL cells share one database.
+    let root = format!("iop{nanos:x}x{}", N.fetch_add(1, SeqCst));
+    let fs = FaultStore::new(store);
+    let dynamic: Arc<dyn Store> = fs.clone();
+    let mut exec = WasmtimeExecutor::new(dynamic).expect("executor");
+    exec.set_policy_inheritance(true);
+    if mount {
+        exec.set_secrets_mount_pattern(Some(format!("{root}/{{id}}")));
+    }
+    exec.ctx.registry.insert(&format!("{root}/"), "decl", declaring_verb(&props));
+    Rig { exec: Arc::new(exec), fs, root, props }
+}
+
+fn rig(store: Arc<dyn Store>, read: Subject) -> Rig {
+    rig_with(store, NAMES.iter().map(|n| prop(n, read.clone(), None)).collect(), false)
+}
+
+fn policy_json(marked: bool, read: &str) -> String {
+    let mut rec = json!({ "read": [read], "write": ["owner"], "delete": ["owner"] });
+    if marked {
+        rec["inherit"] = Value::Bool(true);
+    }
+    rec.to_string()
+}
+
+fn record(extra: &[(&str, &str)]) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::from([("$owner".to_string(), Value::from("alice"))]);
+    attrs.extend(extra.iter().map(|(k, v)| (k.to_string(), Value::from(*v))));
+    attrs
+}
+
+/// A string whose parsed size is about `bytes`.
+fn part(bytes: usize) -> String {
+    "x".repeat(bytes)
+}
+
+impl Rig {
+    /// The path of `segments` segments under this rig's root (1 is the root itself).
+    fn at(&self, segments: usize) -> String {
+        format!("{}{}", self.root, "/s".repeat(segments - 1))
+    }
+
+    fn put(&self, path: &str, extra: &[(&str, &str)]) {
+        self.exec.ctx.store.put_attrs(path, &record(extra)).expect("seed");
+    }
+
+    fn attrs(&self, path: &str) -> crate::store::Attrs {
+        self.exec.ctx.store.get_attrs(path).expect("record")
+    }
+
+    fn read(&self, path: &str, principal: &Principal) -> Result<Option<crate::store::Attrs>, InvokeError> {
+        self.exec.ctx.read_object_checked(path, principal)
+    }
+
+    fn get_at(&self, path: &str, name: &str, held: Held<'_>) -> Result<Option<Value>, InvokeError> {
+        self.exec.ctx.object_get_at_checked(path, name, &bob(), held)
+    }
+
+    fn snapshot(&self, path: &str, principal: &Principal) -> Result<super::super::ObjData, InvokeError> {
+        let dv = declaring_verb(&self.props);
+        super::super::try_load_object_snapshot(&self.exec.ctx, path, path, &dv, principal)
+    }
+
+    /// `If-Match` against a tag that never matches: computing the current tag is what is under test.
+    fn if_match(&self, path: &str, principal: &Principal) -> Result<(), InvokeError> {
+        let pre = WritePrecondition::IfMatch("\"none\"".to_string());
+        self.exec.ctx.check_write_precondition(path, principal, &self.attrs(path), &pre)
+    }
+
+    fn reads_of(&self, from: usize, path: &str) -> usize {
+        self.fs.get_attrs_log()[from..].iter().filter(|p| *p == path).count()
+    }
+}
+
+/// `at(1)`..`at(depth - 1)` each hold every property; `at(depth)` is the leaf.
+fn holding_chain(store: Arc<dyn Store>, read: Subject, depth: usize) -> (Rig, String) {
+    let r = rig(store, read);
+    for i in 1..depth {
+        r.put(&r.at(i), &[("p", "held"), ("q", "held"), ("r", "held")]);
+    }
+    let leaf = r.at(depth);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn mem() -> Arc<dyn Store> {
+    Arc::new(MemStore::new())
+}
+
+type Call = fn(&Rig, &str);
+
+fn call_repr(r: &Rig, leaf: &str) {
+    let got = r.exec.ctx.object_get_repr(leaf, &bob());
+    assert!(matches!(got, crate::executors::ObjectRepr::Json(..)), "the leaf is readable");
+}
+
+fn call_read(r: &Rig, leaf: &str) {
+    assert!(r.read(leaf, &bob()).expect("no fault").is_some());
+}
+
+fn call_if_match(r: &Rig, leaf: &str) {
+    let got = r.if_match(leaf, &bob());
+    assert!(matches!(got, Err(InvokeError::PreconditionFailed(_))), "got {got:?}");
+}
+
+fn call_snapshot(r: &Rig, leaf: &str) {
+    r.snapshot(leaf, &bob()).expect("snapshot");
+}
+
+fn call_get_at(r: &Rig, leaf: &str) {
+    r.get_at(leaf, "p", Held::NOTHING).expect("get-at");
+}
+
+fn call_access(r: &Rig, leaf: &str) {
+    assert!(r.exec.ctx.object_access(leaf, &bob()).expect("no fault").is_some());
+}
+
+/// Ancestor records held by the memo now.
+fn memo_records() -> usize {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let mut seen = HashSet::new();
+        for (_, entry) in m.iter().flat_map(|m| m.entries.values()) {
+            if let Some(record) = &entry.record {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+            if let Governance::Anchor(record) = &entry.governance {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+        }
+        seen.len()
+    })
+}
+
+/// The most records live at any store read of `call`, by the memo and the gauge, and the reads sampled.
+fn peak_live(r: &Rig, leaf: &str, call: Call) -> (usize, usize) {
+    let (peak, sampled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (p, n) = (peak.clone(), sampled.clone());
+    hooks::reset();
+    r.fs.on_each_get_attrs(Some(Arc::new(move || {
+        p.fetch_max(memo_records().max(hooks::live()), SeqCst);
+        n.fetch_add(1, SeqCst);
+    })));
+    call(r, leaf);
+    r.fs.on_each_get_attrs(None);
+    (peak.load(SeqCst).max(hooks::loaded_and_peak().1), sampled.load(SeqCst))
+}
+
+/// `loads` says the call returns inherited values, so the pass must have reported what it loaded.
+fn assert_one_live(what: &str, store: &dyn Fn() -> Arc<dyn Store>, call: Call, loads: bool) {
+    for depth in [16, 64] {
+        let (r, leaf) = holding_chain(store(), Subject::Owner, depth);
+        let (peak, sampled) = peak_live(&r, &leaf, call);
+        assert!(sampled >= depth - 1, "{what}: only {sampled} reads sampled at depth {depth}");
+        assert!(peak <= 1, "{what}: {peak} ancestor records live at depth {depth}");
+        if loads {
+            let (loaded, _) = hooks::loaded_and_peak();
+            assert!(loaded >= depth - 1, "{what}: the pass reported {loaded} records at depth {depth}");
+        }
+    }
+}
+
+#[test]
+fn a_get_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("GET and HEAD", &mem, call_repr, true);
+}
+
+#[test]
+fn an_if_match_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("If-Match", &mem, call_if_match, true);
+}
+
+#[test]
+fn a_bound_snapshot_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("bound snapshot", &mem, call_snapshot, true);
+}
+
+#[test]
+fn a_facet_read_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("object read", &mem, call_read, true);
+}
+
+#[test]
+fn an_access_report_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("?meta=access", &mem, call_access, false);
+}
+
+#[test]
+fn a_get_at_holds_one_ancestor_record_at_a_time() {
+    assert_one_live("get-at", &mem, call_get_at, true);
+}
+
+// ---- reads and parses ----
+
+/// Every ancestor stores a `$policy` and every property, which refuses bob; `denied` closes the leaf too.
+fn policied_chain(store: Arc<dyn Store>, depth: usize, denied: bool) -> (Rig, String) {
+    let r = rig(store, Subject::Owner);
+    for i in 1..depth {
+        let policy = policy_json(false, "public");
+        r.put(&r.at(i), &[("$policy", &policy), ("p", "held"), ("q", "held"), ("r", "held")]);
+    }
+    if denied {
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+    }
+    let leaf = r.at(depth);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn one_read_and_parse_per_ancestor(store: &dyn Fn() -> Arc<dyn Store>) {
+    const DEPTH: usize = 16;
+    let calls: [(&str, Call); 4] = [
+        ("read", |r, l| drop(r.read(l, &bob()))),
+        ("repr", |r, l| drop(r.exec.ctx.object_get_repr(l, &bob()))),
+        ("snapshot", call_snapshot),
+        ("get-at", |r, l| drop(r.get_at(l, "p", Held::NOTHING))),
+    ];
+    let mut over = Vec::new();
+    for denied in [false, true] {
+        for (what, call) in calls {
+            let (r, leaf) = policied_chain(store(), DEPTH, denied);
+            let from = r.fs.get_attrs_log().len();
+            let parses = crate::store::policy_parses::count();
+            call(&r, &leaf);
+            let parses = crate::store::policy_parses::count() - parses;
+            let most = (1..DEPTH).map(|i| r.reads_of(from, &r.at(i))).max().unwrap_or(0);
+            assert!(most >= 1 && parses >= 1, "{what}: the counters never fired");
+            // The leaf has no `$policy`, so every parse is an ancestor's.
+            if most > 1 || parses >= DEPTH {
+                over.push(format!("{what} (denied: {denied}): {most} reads of one ancestor, {parses} parses"));
+            }
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("; "));
+}
+
+#[test]
+fn each_ancestor_is_read_and_parsed_once() {
+    one_read_and_parse_per_ancestor(&mem);
+}
+
+// ---- the bound ----
+
+/// Three properties of `bytes` each, on three ancestors, all readable by everyone.
+fn three_holders(store: Arc<dyn Store>, bytes: usize) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    let v = part(bytes);
+    for (i, name) in NAMES.iter().enumerate() {
+        r.put(&r.at(i + 1), &[(name, &v)]);
+    }
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+fn assert_too_large<T>(what: &str, got: Result<T, InvokeError>) {
+    let Err(e) = got else { panic!("{what}: served values past the bound") };
+    let (status, code, _, retry) = served(e);
+    assert_eq!((status, code.as_str(), retry), (507, "memory-limit", None), "{what}");
+}
+
+fn values_over_the_bound_are_refused(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(store(), PART);
+    assert_too_large("GET", r.read(&leaf, &bob()));
+    assert_too_large("If-Match", r.if_match(&leaf, &who("alice")));
+    assert_too_large("bound snapshot", r.snapshot(&leaf, &bob()));
+    let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+    use crate::executors::ObjectRepr;
+    assert!(
+        !matches!(repr, ObjectRepr::Json(..) | ObjectRepr::Binary { .. } | ObjectRepr::Absent),
+        "GET and HEAD answer the refusal, not the object or its absence"
+    );
+    // A conditional write stores nothing.
+    let pre = crate::Preconditions::if_match_value("*");
+    let before = r.attrs(&leaf);
+    let new = BTreeMap::from([("note".to_string(), Value::from("changed"))]);
+    assert_too_large("PUT with If-Match", r.exec.object_put(&leaf, &who("alice"), new, Some(pre)));
+    assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    // One property alone cannot pass the bound, nor can a report that keeps no value.
+    assert!(r.get_at(&leaf, "p", Held::NOTHING).expect("one value").is_some());
+    assert!(r.exec.ctx.object_access(&leaf, &bob()).expect("access").is_some());
+
+    // Two of the three fit.
+    r.exec.ctx.store.put_attrs(&r.at(3), &record(&[])).expect("drop r");
+    let got = r.read(&leaf, &bob()).expect("under the bound").expect("readable");
+    assert_eq!(got.len(), 3, "note, p and q");
+}
+
+#[test]
+fn inherited_values_over_the_bound_are_refused() {
+    values_over_the_bound_are_refused(&mem);
+}
+
+/// A bound verb does not run, and a composed child's caller gets the error.
+#[test]
+fn a_verb_bound_to_an_object_over_the_bound_does_not_run() {
+    use crate::wasm_exec::NativeVerbSpec;
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(mem(), PART);
+    let ran = Arc::new(AtomicBool::new(false));
+    let public = Policy {
+        owner: "alice".into(),
+        read: vec![Subject::Public],
+        execute: vec![Subject::Public],
+        write: vec![Subject::Owner],
+    };
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, public.clone());
+    spec.granted_data = true;
+    spec.data_properties = r.props.clone();
+    let flag = ran.clone();
+    r.exec.register_native_verb(
+        &format!("{leaf}:child"),
+        spec,
+        Arc::new(move |_| {
+            flag.store(true, SeqCst);
+            Ok(Vec::new())
+        }),
+    );
+    assert_too_large("bound verb", r.exec.invoke(&format!("{leaf}:child"), None, &bob(), Vec::new()));
+    assert!(!ran.load(SeqCst), "the verb ran");
+
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, public);
+    spec.granted_compose = true;
+    let child = format!("{leaf}:child");
+    spec.allowed_calls = HashSet::from([child.clone()]);
+    let root = format!("{}:root", r.root);
+    r.exec.register_native_verb(
+        &root,
+        spec,
+        Arc::new(move |c| Ok(format!("{:?}", c.compose(&child, Vec::new())).into_bytes())),
+    );
+    let out = String::from_utf8(r.exec.invoke(&root, None, &bob(), Vec::new()).expect("root")).expect("utf8");
+    assert!(out.contains("memory-limit"), "the caller of the composed child got: {out}");
+    assert!(!ran.load(SeqCst), "the composed child ran");
+
+    // Under the bound both run.
+    r.exec.ctx.store.put_attrs(&r.at(3), &record(&[])).expect("drop r");
+    let out = String::from_utf8(r.exec.invoke(&root, None, &bob(), Vec::new()).expect("root")).expect("utf8");
+    assert!(out.starts_with("Ok(") && ran.load(SeqCst), "under the bound: {out}");
+}
+
+// ---- controls: the refusal depends only on what the caller may read ----
+
+/// A caller the object refuses sees an absent object, whatever its ancestors hold.
+fn a_denied_caller_sees_absence(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    for bytes in [PART, 10] {
+        let r = rig(store(), Subject::Public);
+        let v = part(bytes);
+        r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+        for (i, name) in NAMES.iter().enumerate() {
+            // Self-governed and public, so the values are admitted before the gate is decided.
+            r.put(&r.at(i + 2), &[("$policy", &policy_json(false, "public")), (name, &v)]);
+        }
+        let leaf = r.at(5);
+        r.put(&leaf, &[("note", "n")]);
+        assert!(r.read(&leaf, &bob()).expect("no error").is_none(), "{bytes}");
+        let repr = r.exec.ctx.object_get_repr(&leaf, &bob());
+        assert!(matches!(repr, crate::executors::ObjectRepr::Absent), "{bytes}");
+        let tag = r.if_match(&leaf, &bob());
+        assert!(matches!(tag, Err(InvokeError::PreconditionFailed(_))), "{bytes}: got {tag:?}");
+    }
+}
+
+fn expect_values(r: &Rig, leaf: &str, value: &str, what: &str) {
+    let got = r.read(leaf, &bob()).unwrap_or_else(|e| panic!("{what}: {e}")).expect("readable");
+    for name in NAMES {
+        assert_eq!(got.get(name), Some(&Value::from(value)), "{what}: {name}");
+    }
+}
+
+/// Values on a holder the caller turns out to be refused never cause a refusal or lose a fallback.
+fn hidden_values_over_the_bound_change_nothing(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let big = part(PART);
+    let all = |v: &str, rest: &[(&str, &str)]| -> Vec<(String, String)> {
+        NAMES
+            .iter()
+            .map(|n| (n.to_string(), v.to_string()))
+            .chain(rest.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect()
+    };
+    let put = |r: &Rig, i: usize, f: Vec<(String, String)>| {
+        let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        r.put(&r.at(i), &f);
+    };
+    let own = policy_json(false, "public");
+
+    // The leaf's gate is decided at once; the nearest holder is refused by the anchor above it.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "owner"))]);
+    put(&r, 2, all("small", &[("$policy", &own)]));
+    put(&r, 3, all(&big, &[]));
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "hidden holder over a fallback");
+
+    // A lower anchor refuses its region; the values of a region above are still read.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    put(&r, 2, all("small", &[]));
+    r.put(&r.at(3), &[("$policy", &policy_json(true, "owner"))]);
+    put(&r, 4, all(&big, &[]));
+    let leaf = r.at(5);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "refused region under a public one");
+
+    // Large fallbacks that the verdict makes irrelevant.
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    put(&r, 2, all(&big, &[("$policy", &own)]));
+    put(&r, 3, all("small", &[]));
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &own)]);
+    expect_values(&r, &leaf, "small", "admitted nearer values over large fallbacks");
+}
+
+/// The object's gate and holders are never judged by a policy older than what they are read beside.
+fn a_narrowed_anchor_judges_the_whole_read(store: &dyn Fn() -> Arc<dyn Store>) {
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    r.put(&r.at(3), &[("p", "v"), ("q", "v")]);
+    let leaf = r.at(4);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+    let (anchor, inner) = (r.at(1), r.exec.ctx.store.clone());
+    let narrowed = record(&[("$policy", &policy_json(true, "owner"))]);
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    r.fs.after_next_get_attrs(
+        &r.at(3),
+        Box::new(move || {
+            inner.put_attrs(&anchor, &narrowed).expect("narrow");
+            flag.store(true, SeqCst);
+        }),
+    );
+    let got = r.read(&leaf, &bob()).expect("no fault").expect("readable");
+    assert!(fired.load(SeqCst), "the holder was never read");
+    assert_eq!(got.keys().cloned().collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+/// Writes that read nothing back still work, and a local value recovers the object.
+fn an_object_over_the_bound_stays_manageable(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (r, leaf) = three_holders(store(), PART);
+    let alice = who("alice");
+    assert!(r.exec.ctx.object_access(&leaf, &alice).expect("access").is_some());
+    let own = BTreeMap::from([("p".to_string(), Value::from("mine"))]);
+    r.exec.object_put(&leaf, &alice, own, None).expect("PUT without If-Match");
+    let got = r.read(&leaf, &bob()).expect("recovered").expect("readable");
+    assert_eq!(got.get("p"), Some(&Value::from("mine")));
+    let (r, leaf) = three_holders(store(), PART);
+    r.exec.object_delete(&leaf, &alice, CascadeMode::RefuseIfAnchored, None).expect("DELETE");
+}
+
+#[test]
+fn a_denied_caller_sees_absence_over_and_under_the_bound() {
+    a_denied_caller_sees_absence(&mem);
+}
+
+#[test]
+fn hidden_values_over_the_bound_change_nothing_mem() {
+    hidden_values_over_the_bound_change_nothing(&mem);
+}
+
+#[test]
+fn a_narrowed_anchor_judges_the_whole_read_mem() {
+    a_narrowed_anchor_judges_the_whole_read(&mem);
+}
+
+#[test]
+fn an_object_over_the_bound_stays_manageable_mem() {
+    an_object_over_the_bound_stays_manageable(&mem);
+}
+
+// ---- used defaults ----
+
+fn used_defaults_count(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let defaults = |read: Subject| -> Vec<PropertyDef> {
+        NAMES.iter().map(|n| prop(n, read.clone(), Some(Value::from(part(PART))))).collect()
+    };
+    let make = |read: Subject, leaf_policy: Option<String>| {
+        let r = rig_with(store(), defaults(read), false);
+        let leaf = r.at(2);
+        match leaf_policy {
+            Some(p) => r.put(&leaf, &[("$policy", &p)]),
+            None => r.put(&leaf, &[("note", "n")]),
+        }
+        (r, leaf)
+    };
+    let (r, leaf) = make(Subject::Public, None);
+    assert_too_large("used defaults", r.read(&leaf, &bob()));
+    let (r, leaf) = make(Subject::Owner, None);
+    let got = r.read(&leaf, &bob()).expect("denied defaults are not counted").expect("readable");
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["note"]);
+    let (r, leaf) = make(Subject::Public, Some(policy_json(false, "owner")));
+    assert!(r.read(&leaf, &bob()).expect("a denied object is absent").is_none());
+
+    // An admitted ancestor value takes the default's place; a refused holder falls back to it.
+    let r = rig_with(store(), vec![prop("p", Subject::Prop("reader".into()), Some(Value::from("default")))], false);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n")]);
+    for (reader, want) in [("bob", "held"), ("nobody", "default")] {
+        r.put(&r.at(1), &[("p", "held"), ("reader", reader)]);
+        let got = r.read(&leaf, &bob()).expect("no fault").expect("readable");
+        assert_eq!(got.get("p"), Some(&Value::from(want)), "{reader}");
+    }
+}
+
+#[test]
+fn used_defaults_count_toward_the_bound() {
+    used_defaults_count(&mem);
+}
+
+// ---- the real bound, over HTTP ----
+
+struct Wire {
+    status: u16,
+    retry_after: Option<String>,
+    body: String,
+}
+
+async fn send(
+    state: &Arc<crate::app_state::AppState>,
+    method: &str,
+    uri: &str,
+    sub: &str,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> Wire {
+    let tok = crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    let req = req.body(Body::from(body.to_string())).expect("request");
+    let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let status = resp.status().as_u16();
+    let retry_after = resp.headers().get("retry-after").map(|v| v.to_str().unwrap_or("?").to_string());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    Wire { status, retry_after, body: String::from_utf8_lossy(&body).into_owned() }
+}
+
+#[tokio::test]
+async fn the_bound_is_32_mib_and_the_refusal_names_no_object() {
+    const NEAR: usize = 512 << 10;
+    for (total, over) in [(BOUND - NEAR, false), (BOUND + NEAR, true)] {
+        let (r, leaf) = three_holders(mem(), total / 3);
+        let state = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::mk_state(
+            r.exec.clone(),
+            Some(SECRET.to_vec()),
+            Default::default(),
+        ));
+        let uri = format!("/act/{leaf}");
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_object", "arguments": {"path": leaf}}});
+        let mcp = [
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-protocol-version", "2025-11-25"),
+        ];
+        let got = send(&state, "GET", &uri, "bob", &[], "").await;
+        let facet = send(&state, "POST", "/mcp", "bob", &mcp, &call.to_string()).await;
+        let head = |w: &Wire| w.body[..w.body.len().min(300)].to_string();
+        if !over {
+            assert_eq!(got.status, 200, "{total} bytes fit: {}", head(&got));
+            assert!(facet.body.contains("\"isError\":false"), "facet under the bound: {}", head(&facet));
+            continue;
+        }
+        let refused = |what: &str, w: &Wire| {
+            assert_eq!(w.status, 507, "{what}: {}", head(w));
+            assert_eq!(w.retry_after, None, "{what}");
+        };
+        refused("GET", &got);
+        let problem: Value = serde_json::from_str(&got.body).expect("problem");
+        assert_eq!((&problem["restact_code"], &problem["detail"]), (&json!("memory-limit"), &json!(DETAIL)));
+        assert!(facet.body.contains("memory-limit") && facet.body.contains(DETAIL), "facet: {}", head(&facet));
+        refused("HEAD", &send(&state, "HEAD", &uri, "bob", &[], "").await);
+        let before = r.attrs(&leaf);
+        let headers = [("content-type", "application/json"), ("if-match", "*")];
+        refused("PUT", &send(&state, "PUT", &uri, "alice", &headers, r#"{"note":"changed"}"#).await);
+        assert_eq!(r.attrs(&leaf), before, "a refused conditional write stored something");
+    }
+}
+
+/// Any one ancestor's value fits, however large.
+#[test]
+fn one_large_ancestor_value_is_returned() {
+    let r = rig(mem(), Subject::Public);
+    r.put(&r.at(1), &[("p", &part(20 << 20))]);
+    let leaf = r.at(2);
+    r.put(&leaf, &[("note", "n")]);
+    assert!(r.read(&leaf, &bob()).expect("fits").expect("readable").contains_key("p"));
+}
+
+#[test]
+fn the_pass_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store = move || fs.clone();
+    values_over_the_bound_are_refused(&store);
+    used_defaults_count(&store);
+    guards(&store);
+}
+
+/// The cells that hold before the pass and must keep holding.
+fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_denied_caller_sees_absence(store);
+    hidden_values_over_the_bound_change_nothing(store);
+    a_narrowed_anchor_judges_the_whole_read(store);
+    an_object_over_the_bound_stays_manageable(store);
+}
+
+// ---- differential against the per-property walk ----
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<T: Clone>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u64) as usize].clone()
+    }
+}
+
+const DIFF_NAMES: [&str; 4] = ["p", "q", "r", "value"];
+
+fn diff_props() -> Vec<PropertyDef> {
+    vec![
+        prop("p", Subject::Prop("reader".into()), None),
+        prop("q", Subject::Public, Some(Value::from("dq"))),
+        prop("r", Subject::Owner, None),
+        // The member name a secret mount withholds on its slots.
+        prop("value", Subject::Public, None),
+    ]
+}
+
+fn random_record(rng: &mut Rng, level: usize, leaf: bool) -> crate::store::Attrs {
+    let mut attrs = BTreeMap::new();
+    let owner = match rng.below(12) {
+        0 => Value::from(7),
+        1 | 2 => Value::from("bob"),
+        _ => Value::from("alice"),
+    };
+    attrs.insert("$owner".to_string(), owner);
+    let policy = match rng.below(10) {
+        0 => Some(Value::from("{not json")),
+        1 => Some(Value::from(policy_json(true, "public"))),
+        2 => Some(Value::from(policy_json(true, "owner"))),
+        3 => Some(Value::from(policy_json(false, "public"))),
+        4 => Some(Value::from(policy_json(false, "owner"))),
+        _ => None,
+    };
+    if let Some(p) = policy {
+        attrs.insert("$policy".to_string(), p);
+    }
+    attrs.insert("reader".to_string(), Value::from(rng.pick(&["bob", "bob", "nobody"])));
+    for name in DIFF_NAMES {
+        if rng.below(if leaf { 6 } else { 2 }) == 0 {
+            attrs.insert(name.to_string(), Value::from(format!("{name}{level}")));
+        }
+    }
+    attrs
+}
+
+type Inherited = BTreeMap<String, (Option<String>, Value)>;
+
+/// The nearest-holder walk of each property on its own, the reference for the pass.
+fn reference(r: &Rig, path: &str, principal: &Principal, held: Held<'_>) -> Result<Inherited, InvokeError> {
+    let attrs = r.attrs(path);
+    let mut out = Inherited::new();
+    for p in r.props.iter().filter(|p| !attrs.contains_key(&p.name)) {
+        match r.exec.ctx.inherited_holder_value_over(path, p, principal, held)? {
+            Some((holder, v)) => drop(out.insert(p.name.clone(), (Some(holder), v))),
+            None => {
+                let owner = acl_owner_of(&attrs, None);
+                if let Some(d) = p.default.as_ref().filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(&attrs))) {
+                    out.insert(p.name.clone(), (None, d.clone()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default, Debug)]
+struct Seen {
+    inherited: usize,
+    refused_object: usize,
+    defaulted: usize,
+    faulted: usize,
+}
+
+fn class(e: InvokeError) -> (u16, String) {
+    let (status, code, ..) = served(e);
+    (status, code)
+}
+
+/// One seeded chain: the pass (whole GET, bound snapshot, `get-at` over frame buffers) against the walk.
+fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen) {
+    let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let r = rig_with(store, diff_props(), true);
+    let depth = 2 + rng.below(5) as usize;
+    for i in 1..depth {
+        if rng.below(8) != 0 {
+            r.exec.ctx.store.put_attrs(&r.at(i), &random_record(rng, i, false)).expect("seed");
+        }
+    }
+    let leaf = r.at(depth);
+    r.exec.ctx.store.put_attrs(&leaf, &random_record(rng, depth, true)).expect("seed");
+    let principal = who(rng.pick(&["bob", "bob", "alice"]));
+
+    let buffer_at = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    let stored = r.attrs(&buffer_at);
+    let deleted = rng.below(3) == 0;
+    let attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
+    let buffered = if rng.below(2) == 0 {
+        let wrote = attrs.keys().cloned().collect();
+        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_admitted: false, deleted };
+        ForeignBufs::from([(buffer_at, buf)])
+    } else {
+        ForeignBufs::new()
+    };
+    let bound = r.at(1 + rng.below(depth as u64 - 1) as usize);
+    let empty = ForeignBufs::new();
+    let held = Held { foreign: &buffered, deleted_bound: (rng.below(4) == 0).then_some(bound.as_str()) };
+
+    if rng.below(3) == 0 {
+        r.fs.fail_get_attrs(&r.at(1 + rng.below(depth as u64 - 1) as usize));
+    }
+    let ctx = &r.exec.ctx;
+    let own = r.attrs(&leaf);
+    let gate = ctx.object_read_allowed_checked(&leaf, &own, &principal);
+
+    // The whole GET: values, holders and error class.
+    let want = match &gate {
+        Ok(false) => Ok(None),
+        Ok(true) => reference(&r, &leaf, &principal, Held { foreign: &empty, deleted_bound: None }).map(Some),
+        Err(_) => Err(InvokeError::Unavailable(String::new())),
+    };
+    let got = ctx.read_object_from_attrs_held(&leaf, &own, &principal);
+    match (want, got) {
+        (Ok(None), Ok(None)) => seen.refused_object += 1,
+        (Ok(Some(want)), Ok(Some((map, holders)))) => {
+            for name in DIFF_NAMES.iter().filter(|n| !own.contains_key(**n)) {
+                assert_eq!(map.get(*name), want.get(*name).map(|w| &w.1), "seed {seed}: GET value of {name}");
+            }
+            let want_holders: std::collections::BTreeSet<_> = want.values().filter_map(|w| w.0.clone()).collect();
+            let got_holders: std::collections::BTreeSet<_> = holders.into_iter().collect();
+            assert_eq!(got_holders, want_holders, "seed {seed}: GET holders");
+            seen.inherited += want.values().filter(|w| w.0.is_some()).count();
+            seen.defaulted += want.values().filter(|w| w.0.is_none()).count();
+        }
+        (Err(want), Err(got)) => {
+            assert_eq!(class(got), class(want), "seed {seed}: GET error");
+            seen.faulted += 1;
+        }
+        (want, got) => panic!("seed {seed}: GET {got:?}, the walk says {want:?}"),
+    }
+
+    // The bound snapshot keeps, per property, the holder and value the walk picks.
+    if matches!(gate, Ok(true)) {
+        let want = reference(&r, &leaf, &principal, Held { foreign: &empty, deleted_bound: None });
+        match (want, r.snapshot(&leaf, &principal)) {
+            (Ok(want), Ok(data)) => {
+                let want: BTreeMap<_, _> = want.into_iter().filter_map(|(n, (h, v))| Some((n, (h?, v)))).collect();
+                assert_eq!(data.inherited, want, "seed {seed}: snapshot");
+            }
+            (Err(want), Err(got)) => assert_eq!(class(got), class(want), "seed {seed}: snapshot error"),
+            (want, got) => panic!("seed {seed}: snapshot {:?}, the walk says {want:?}", got.map(|d| d.inherited)),
+        }
+    }
+
+    // `get-at` through the frame's buffers and a deleted bound object.
+    for name in DIFF_NAMES.iter().filter(|n| !own.contains_key(**n)) {
+        if !matches!(gate, Ok(true)) {
+            break;
+        }
+        // A mount slot's own secret member is never read through `get-at`.
+        let slot = crate::secrets::is_mount_value_member(Some(&format!("{}/{{id}}", r.root)), &leaf, name);
+        let want = reference(&r, &leaf, &bob(), held).map(|m| m.get(*name).filter(|_| !slot).map(|w| w.1.clone()));
+        let bob_reads = ctx.object_read_allowed_checked(&leaf, &own, &bob());
+        let got = r.get_at(&leaf, name, held);
+        match (bob_reads, want, got) {
+            (Ok(true), Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}: get-at {name}"),
+            (Ok(false), _, Ok(got)) => assert_eq!(got, None, "seed {seed}: get-at {name} of a refused object"),
+            // The reference reads every property, so it can meet the fault where one property does not.
+            (Ok(true), Err(_), Ok(_)) => {}
+            (_, _, Err(got)) => assert_eq!(class(got).0, 503, "seed {seed}: get-at {name} error"),
+            (gate, want, got) => panic!("seed {seed}: get-at {name} {got:?}, walk {want:?}, gate {gate:?}"),
+        }
+    }
+}
+
+fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>) {
+    let mut seen = Seen::default();
+    let n = (seeds.end - seeds.start) as usize;
+    for seed in seeds {
+        compare(store(), seed, &mut seen);
+    }
+    // The generator must keep reaching every outcome, or the comparison is vacuous.
+    assert!(
+        seen.inherited > n / 4 && seen.refused_object > n / 20 && seen.defaulted > n / 10 && seen.faulted > n / 40,
+        "{seen:?} over {n} chains"
+    );
+}
+
+#[test]
+fn the_pass_answers_as_the_per_property_walk_does() {
+    differential(&mem, 0..3000);
+}
+
+#[cfg(feature = "postgres")]
+mod pg {
+    use super::*;
+
+    /// A store per call over `RESTACT_DATABASE_URL`, or `None` (skip) when it is unset.
+    fn pg_stores() -> Option<impl Fn() -> Arc<dyn Store>> {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP postgres leg of inherit_one_pass_tests: RESTACT_DATABASE_URL unset");
+            return None;
+        };
+        let backend = crate::pg::test_support::backend(&url).expect("connect the PostgreSQL test backend");
+        Some(move || {
+            Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend.clone(), None)) as Arc<dyn Store>
+        })
+    }
+
+    fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+        crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn pg_sf_one_pass_holds_one_record_and_reads_once() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        let calls: [(&str, Call, bool); 6] = [
+            ("GET", call_repr, true),
+            ("If-Match", call_if_match, true),
+            ("bound snapshot", call_snapshot, true),
+            ("object read", call_read, true),
+            ("?meta=access", call_access, false),
+            ("get-at", call_get_at, true),
+        ];
+        for (what, call, loads) in calls {
+            assert_one_live(what, &store, call, loads);
+        }
+        one_read_and_parse_per_ancestor(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_bound() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        values_over_the_bound_are_refused(&store);
+        used_defaults_count(&store);
+    }
+
+    #[test]
+    fn pg_sf_one_pass_guards() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        guards(&store);
+        differential(&store, 0..300);
+    }
+}
