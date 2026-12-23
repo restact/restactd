@@ -18,6 +18,9 @@ use crate::sync::LockExt;
 pub(crate) const QUEUE_DEPTH: usize = 8;
 /// Most deploy compiles waiting host-wide.
 pub(crate) const HOST_WAITING: usize = 64;
+/// First uses that may wait for a slot at once.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const MAX_WAITING_FIRST_USES: usize = 64;
 /// How long a memory refusal is remembered.
 const MEMORY_TTL: Duration = Duration::from_secs(600);
 /// The negative cache stops growing here; a full one drops its expired entries, then one arbitrary entry.
@@ -414,9 +417,13 @@ impl Scheduler {
     /// after the compile's own CPU limit, never past one backstop, and with no deadline for the CPU limit, as
     /// a deploy does. A free slot starts at once.
     pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
+        self.acquire_priority_within(self.lazy_wait(deadline)).await
+    }
+
+    /// How long a first use or a reload waits for a slot, given the time left to its deadline.
+    fn lazy_wait(&self, left: Option<Duration>) -> Duration {
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
-        let wait = deadline.map_or(cpu, |d| d.saturating_sub(cpu).min(self.backstop()));
-        self.acquire_priority_within(wait).await
+        left.map_or(cpu, |d| d.saturating_sub(cpu).min(self.backstop()))
     }
 
     async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
@@ -600,8 +607,7 @@ impl Scheduler {
         );
         let started = Instant::now();
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
-        let wait =
-            deadline.map_or(cpu, |d| d.saturating_duration_since(started).saturating_sub(cpu).min(self.backstop()));
+        let wait = self.lazy_wait(deadline.map(|d| d.saturating_duration_since(started)));
         let (tx, rx) = oneshot::channel();
         let id = {
             let mut st = self.state.lock_safe();
@@ -976,6 +982,220 @@ mod tests {
         });
     }
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// The wait is the larger of the time left less the CPU limit and half the time left, up to one backstop.
+    #[test]
+    fn a_lazy_wait_is_the_larger_of_the_spare_time_and_half_the_time_left() {
+        let sched = Scheduler::new(1, 30);
+        let half = Duration::from_millis(2500);
+        for (left, want) in [
+            (Some(secs(60)), secs(30)),
+            (Some(secs(30)), secs(15)),
+            (Some(secs(5)), half),
+            (Some(secs(2)), secs(1)),
+            (Some(Duration::ZERO), Duration::ZERO),
+            (None, secs(30)),
+            (Some(secs(600)), sched.backstop()),
+        ] {
+            assert_eq!(sched.lazy_wait(left), want, "time left {left:?}, CPU limit 30 s");
+        }
+        assert_eq!(Scheduler::new(1, 60).lazy_wait(Some(secs(60))), secs(30), "time left 60 s, CPU limit 60 s");
+    }
+
+    /// Whether a first use with `left` gets the one slot when its holder lets go after `free_after`, and how long
+    /// the answer took.
+    async fn first_use_against_a_held_slot(left: Duration, free_after: Option<Duration>) -> (bool, Duration) {
+        let sched = Scheduler::new(1, 30);
+        let held = sched.acquire_lazy(None).await.expect("a free slot");
+        let t = tokio::time::Instant::now();
+        let release = async {
+            match free_after {
+                Some(after) => {
+                    tokio::time::sleep(after).await;
+                    drop(held);
+                    None
+                }
+                None => Some(held),
+            }
+        };
+        let answer = async {
+            let got = sched.acquire_lazy(Some(left)).await.is_some();
+            (got, t.elapsed())
+        };
+        let (answer, _held) = tokio::join!(answer, release);
+        answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_use_gets_a_slot_freed_inside_half_of_its_time() {
+        let (got, took) = first_use_against_a_held_slot(secs(30), Some(secs(14))).await;
+        assert!(got, "a slot freed at 14 s of 30 s left must be taken; gave up after {took:?}");
+        let (got, took) = first_use_against_a_held_slot(secs(2), Some(Duration::from_millis(500))).await;
+        assert!(got, "a slot freed at 0.5 s of 2 s left must be taken; gave up after {took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_use_that_gets_no_slot_ends_busy_with_time_still_left() {
+        let (got, took) = first_use_against_a_held_slot(secs(30), None).await;
+        assert!(!got);
+        assert!(took >= secs(15) && took < secs(30), "half of 30 s, not the deadline: {took:?}");
+    }
+
+    /// The same for a reload, whose deadline is an instant.
+    async fn reload_against_a_held_slot(free_after: Option<Duration>) -> (bool, Duration) {
+        let sched = Scheduler::new(1, 30);
+        let held = sched.acquire_lazy(None).await.expect("a free slot");
+        let t = tokio::time::Instant::now();
+        let release = async {
+            match free_after {
+                Some(after) => {
+                    tokio::time::sleep(after).await;
+                    drop(held);
+                    None
+                }
+                None => Some(held),
+            }
+        };
+        let answer = async {
+            let joined = sched.join_reload("s", "k", Some(Instant::now() + secs(30))).await;
+            (matches!(joined, Joined::Run(..)), t.elapsed())
+        };
+        let (answer, _held) = tokio::join!(answer, release);
+        answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_gets_a_slot_freed_inside_half_of_its_time() {
+        let (got, took) = reload_against_a_held_slot(Some(secs(14))).await;
+        assert!(got, "a slot freed at 14 s of 30 s left must be taken; gave up after {took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_that_gets_no_slot_ends_busy_with_time_still_left() {
+        let (got, took) = reload_against_a_held_slot(None).await;
+        assert!(!got);
+        assert!(took >= secs(14) && took < secs(30), "about half of 30 s, not the deadline: {took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deploys_wait_is_still_its_time_left_less_the_cpu_limit() {
+        let sched = Scheduler::new(1, 30);
+        let _held = sched.acquire_lazy(None).await.expect("a free slot");
+        for (left, want) in [(secs(30), 0), (secs(40), 10)] {
+            let t = tokio::time::Instant::now();
+            assert!(sched.acquire("k", Some(left)).await.is_err(), "the one slot stays held");
+            let took = t.elapsed();
+            assert!(took >= secs(want) && took < secs(want) + secs(1), "{left:?} left: waited {took:?}");
+        }
+    }
+
+    type Waiting = tokio::task::JoinHandle<Option<Lease>>;
+
+    /// Spawn one first use and let it reach the queue.
+    async fn queue_first_use(sched: &Arc<Scheduler>, left: Duration) -> Waiting {
+        let before = sched.priority_waiting();
+        let s = sched.clone();
+        let h = tokio::spawn(async move { s.acquire_lazy(Some(left)).await });
+        while sched.priority_waiting() == before && !h.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!h.is_finished(), "a first use under the limit waits");
+        h
+    }
+
+    /// A first use asked of a full queue answers without waiting.
+    async fn assert_refused_at_once(sched: &Arc<Scheduler>, when: &str) {
+        let t = tokio::time::Instant::now();
+        assert!(sched.acquire_lazy(Some(secs(60))).await.is_none(), "{when}: the one slot stays held");
+        assert!(t.elapsed() < secs(1), "{when}: refused after {:?}, not at once", t.elapsed());
+    }
+
+    /// The slots held, and the most first uses that may wait, each with 60 s left.
+    async fn full_of_waiting_first_uses(slots: usize) -> (Arc<Scheduler>, Vec<Lease>, Vec<Waiting>) {
+        let sched = Scheduler::new(slots, 30);
+        let mut held = Vec::new();
+        for _ in 0..slots {
+            held.push(sched.acquire_lazy(Some(secs(60))).await.expect("a free slot is not a wait"));
+        }
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_WAITING_FIRST_USES {
+            waiting.push(queue_first_use(&sched, secs(60)).await);
+        }
+        (sched, held, waiting)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_use_past_the_waiting_limit_is_refused_at_once() {
+        assert_eq!(MAX_WAITING_FIRST_USES, 64);
+        // Two slots: the first uses that took them are not counted.
+        let (sched, _held, _waiting) = full_of_waiting_first_uses(2).await;
+        assert_refused_at_once(&sched, "64 waiting").await;
+        assert_eq!(sched.priority_waiting(), MAX_WAITING_FIRST_USES, "the refused one left nothing queued");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_first_use_that_leaves_frees_its_place() {
+        let (sched, mut held, mut waiting) = full_of_waiting_first_uses(1).await;
+
+        // Dropped.
+        let gone = waiting.pop().expect("a waiter");
+        gone.abort();
+        let _ = gone.await;
+        waiting.push(queue_first_use(&sched, secs(60)).await);
+        assert_refused_at_once(&sched, "after a drop").await;
+
+        // Granted: the first in the queue takes the slot and keeps it.
+        drop(held.pop());
+        let granted = waiting.remove(0).await.expect("waiter").expect("the freed slot");
+        waiting.push(queue_first_use(&sched, secs(60)).await);
+        assert_refused_at_once(&sched, "after a grant").await;
+
+        // Timed out: one with less time left than the others gives up first.
+        let gone = waiting.pop().expect("a waiter");
+        gone.abort();
+        let _ = gone.await;
+        let short = queue_first_use(&sched, secs(40)).await;
+        assert!(short.await.expect("waiter").is_none(), "the slot stays held");
+        waiting.push(queue_first_use(&sched, secs(60)).await);
+        assert_refused_at_once(&sched, "after a timeout").await;
+        drop(granted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reloads_and_the_operator_reset_wait_past_the_first_use_limit() {
+        let (sched, _held, _waiting) = full_of_waiting_first_uses(1).await;
+        let t = tokio::time::Instant::now();
+        assert!(sched.acquire_priority().await.is_none(), "the slot stays held");
+        assert!(t.elapsed() >= sched.backstop() - secs(1), "the reset waits its backstop: {:?}", t.elapsed());
+
+        let (sched, _held, _waiting) = full_of_waiting_first_uses(1).await;
+        let t = tokio::time::Instant::now();
+        let joined = sched.join_reload("s", "k", Some(Instant::now() + secs(60))).await;
+        assert!(matches!(joined, Joined::Busy), "the slot stays held");
+        assert!(t.elapsed() >= secs(29), "a reload waits its share: {:?}", t.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_resets_and_reloads_take_no_first_use_place() {
+        let sched = Scheduler::new(1, 30);
+        let _held = sched.acquire_lazy(None).await.expect("a free slot");
+        let mut others = Vec::new();
+        for i in 0..MAX_WAITING_FIRST_USES {
+            let (a, b) = (sched.clone(), sched.clone());
+            others.push(tokio::spawn(async move { drop(a.acquire_priority().await) }));
+            others.push(tokio::spawn(async move {
+                drop(b.join_reload(&format!("s{i}"), "k", Some(Instant::now() + secs(60))).await)
+            }));
+        }
+        while sched.priority_waiting() < MAX_WAITING_FIRST_USES {
+            tokio::task::yield_now().await;
+        }
+        let _first = queue_first_use(&sched, secs(60)).await;
+    }
+
     /// A waiter past its wait rule is never picked, so a shared reload whose only waiters are past it, with no
     /// run in flight, is dead: it must leave at once, not hold the scheduler "servable" until their deadlines.
     #[test]
@@ -987,11 +1207,11 @@ mod tests {
                 panic!("a free slot runs the first waiter")
             };
             let s2 = sched.clone();
-            // Its 0.5 s wait (1.5 s deadline less the 1 s CPU limit) lapses while A runs: B goes late.
+            // Its 0.75 s wait (half of its 1.5 s deadline) lapses while A runs: B goes late.
             let b = tokio::spawn(async move {
                 s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await
             });
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
             drop(lease);
             drop(run);
             let granted =

@@ -435,6 +435,24 @@ async fn a_stored_component_child_deadline_calls_cases() {
     );
 }
 
+// -------------------------------------------------------------------------------- held bytes
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
+    let a = route("a");
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let h = restart(Seed::over(fs.clone(), false, &[(&a, wat_unique(14), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let call = h.start(&a, Some(Duration::from_secs(60)));
+    until("the first use to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let while_waiting = fs.blob_reads();
+    drop(lease);
+    let (r, _) = call.await.unwrap();
+    assert!(ok(&r), "{} {}", r.status, r.text);
+    let all = fs.blob_reads();
+    assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
+}
+
 // -------------------------------------------------------------------------------- single-flight
 
 async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked() {

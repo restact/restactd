@@ -431,9 +431,9 @@ fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
 }
 
 /// With the slot held, a reload of S waits in the ring. A first ask of S must take its own turn in the priority
-/// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it has no time to
-/// wait for a slot and answers busy at once. As a follower of the reload's flight it would wait out its whole
-/// deadline and answer deadline.
+/// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it waits half of it
+/// for a slot and answers busy. As a follower of the reload's flight it would wait out its whole deadline and
+/// answer deadline.
 fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
     let r = rig(1);
     let bytes = wat_unique(21);
@@ -460,11 +460,40 @@ fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
         Answer::Failed(f) => assert_eq!(f.class, Class::Busy, "its own acquire found no slot, after {took:?}: {f:?}"),
         other => panic!("expected busy from its own turn, got {other:?}"),
     }
-    assert!(took < Duration::from_millis(1500), "waited {took:?} behind the other principal's reload");
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(1900),
+        "about half of its 2 s, not the whole of it behind the other principal's reload: {took:?}"
+    );
     assert_eq!(r.sched.queued_keys(), vec!["p".to_string()], "the reload still holds its ring turn");
     drop(lease);
     let e = entry(reloader.join().unwrap());
     assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
+}
+
+/// A first use waiting for a slot holds no component bytes, so it reads them again once it has one.
+fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
+    let r = rig(1);
+    let bytes = wat_unique(22);
+    let sha = hex_of(&bytes);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let lease = rt.block_on(r.sched.acquire_lazy(None)).expect("the free slot");
+    let s = Arc::new(r.server());
+    let (blob, reads) = blob_of(&bytes);
+    let asker = {
+        let (s, sha) = (s.clone(), sha.clone());
+        std::thread::spawn(move || s.answer(&sha, AskClass::First, "p", soon(), &blob))
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while r.sched.priority_waiters() == 0 {
+        assert!(Instant::now() < end, "the first use never waited for a slot (the intercept did not fire)");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let while_waiting = reads.load(Ordering::SeqCst);
+    drop(lease);
+    let e = entry(asker.join().unwrap());
+    assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
+    let all = reads.load(Ordering::SeqCst);
+    assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
 }
 
 fn the_memo_holds_a_bounded_number_of_runners() {
@@ -728,6 +757,7 @@ fn artifact_accessor_memo_bounds_and_validation() {
         a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key,
         a_tampered_entry_is_recompiled_on_a_reload_ask_too,
         a_first_ask_does_not_wait_behind_another_principals_reload_turn,
+        a_waiting_first_use_reads_the_component_again_once_it_has_the_slot,
         the_memo_holds_a_bounded_number_of_runners,
         a_malformed_sha_reads_nothing_and_compiles_nothing,
         a_sha_pinned_after_the_server_is_built_is_memoized,
