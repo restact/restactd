@@ -140,6 +140,7 @@ running instance first.
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
+| `./scripts/llm-test.sh` | The `llm` capability against a stub provider on loopback, in-process: a JavaScript and a Python verb read `text`, the dropped-content flag and the stop reason of a text-only reply and of one with a tool-use block (needs both runners). |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
 | `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |

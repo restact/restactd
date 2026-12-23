@@ -18,6 +18,7 @@ http-verbs-test.sh 438 14
 isolation-test.sh 131 5
 lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6
+llm-test.sh 23 0
 native-test.sh 100 2
 object-binding-test.sh 437 7
 object-delete-test.sh 95 4
