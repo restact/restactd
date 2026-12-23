@@ -414,10 +414,23 @@ impl Scheduler {
         self.acquire_priority_within(self.backstop(), false).await
     }
 
-    /// A first use's slot: the priority class, waiting by [`Self::lazy_wait`]. A free slot starts at once; past
+    /// A first use's slot: the priority class, waiting at most `wait`. A free slot starts at once; past
     /// [`MAX_WAITING_FIRST_USES`] waiting, the answer is `None` at once.
-    pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
-        self.acquire_priority_within(self.lazy_wait(deadline), true).await
+    pub(crate) async fn acquire_first_use(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
+        self.acquire_priority_within(wait, true).await
+    }
+
+    /// [`Self::acquire_first_use`] for a caller arriving with `left` to its deadline.
+    #[cfg(test)]
+    pub async fn acquire_lazy(self: &Arc<Self>, left: Option<Duration>) -> Option<Lease> {
+        self.acquire_first_use(self.lazy_wait(left)).await
+    }
+
+    /// When a caller that arrives now with `deadline` stops waiting for a slot (ADR-0164 D4). Taken once per
+    /// caller, so a sharer that takes the lead does not start over.
+    pub(crate) fn give_up(&self, deadline: Option<Instant>) -> Instant {
+        let now = Instant::now();
+        now + self.lazy_wait(deadline.map(|d| d.saturating_duration_since(now)))
     }
 
     /// A first use's slot if it needs no wait; `None` takes nothing.

@@ -798,8 +798,10 @@ impl ExecCtx {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            // No give-up time: the parent holds the slot, and bounds the wait for it.
+            match self.lazy_flights.join(sha, deadline, None) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 Role::Follower(_) => continue,
@@ -1064,21 +1066,33 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
     ) -> std::result::Result<VerbPre, PreError> {
-        use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        self.share_lazy(lazy, sha, deadline, lazy.sched.give_up(deadline))
+    }
+
+    /// [`Self::pre_for_sha_lazy`] for a caller that already has its deadline and give-up time.
+    fn share_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+        give_up: std::time::Instant,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
         let key = current_load_key();
         loop {
             if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            match self.lazy_flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, (deadline, give_up), &key),
             }
         }
     }
@@ -1088,7 +1102,7 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
-        deadline: Option<std::time::Instant>,
+        (deadline, give_up): (Option<std::time::Instant>, std::time::Instant),
         key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
@@ -1132,7 +1146,7 @@ impl ExecCtx {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
                     self.reload_lazy(lazy, sha, &bytes, deadline, key)
-                        .unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                        .unwrap_or_else(|| self.share_lazy(lazy, sha, deadline, give_up))
                 }
                 Err(f) => {
                     lead.finish(Shared::of_failure(&f));
@@ -1141,7 +1155,8 @@ impl ExecCtx {
             };
         }
         let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
-        let (component, census, pending, opened, lease) = match lazy.compile_first(bytes, deadline, reread) {
+        let compiled = lazy.compile_first(bytes, deadline, give_up, Some(&lead), reread);
+        let (component, census, pending, opened, lease) = match compiled {
             Ok(x) => x,
             Err(crate::compile_cache::lazy::Unbuilt::Gone(e)) => {
                 lead.finish(None);
@@ -1344,6 +1359,11 @@ fn blob_missing(sha256: &str) -> InvokeError {
 pub(crate) fn lazy_time_left_ms() -> u64 {
     let left = lazy_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
     left.map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A sharer whose give-up time passed behind a queued compile.
+fn lazy_busy() -> InvokeError {
+    lazy_invoke_error(&crate::compile_cache::lazy::LazyFailure::busy())
 }
 
 /// What a failed first-use compile answers (ADR-0164 D6).
