@@ -459,7 +459,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_sub_tokens_http_util = restactd.host.sub_tokens -> restactd.host.http_util "uses" "" "Minor"
         r_telemetry_auth = restactd.host.telemetry -> restactd.host.auth "uses" "" "Minor"
         r_telemetry_egress = restactd.host.telemetry -> restactd.host.egress "uses" "" "Minor"
-        r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses"
         r_unread_body_lib = restactd.host.unread_body -> restactd.host.lib "uses" "" "Minor"
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
@@ -771,7 +771,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_request_policy
             exclude r_telemetry_auth
             exclude r_telemetry_egress
-            exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
             autoLayout tb
@@ -815,7 +814,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_identity_boot
-            exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_frames
@@ -834,7 +832,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.webhook_replay_fs
             include restactd.host.worker
             exclude r_query_params_wasm_exec
-            exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_query_params
             autoLayout tb
@@ -940,7 +937,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.write_rules
             exclude r_pg_sync
             exclude r_seed_wasm_exec
-            exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
