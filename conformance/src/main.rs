@@ -508,13 +508,22 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
 }
 
 /// A server with data properties need not expose `props` (the draft: "A server that exposes
-/// `props` ..."): when a GET of it is not 200 the checks that declare through it do not apply.
+/// `props` ..."): when a GET of it is 404 the checks that declare through it do not apply.
 fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
-    let got = c.send("GET", &format!("/act/{route_q}/props"), &[], None)?;
-    if got.status == 200 {
-        return Ok(());
+    props_answer(&c.send("GET", &format!("/act/{route_q}/props"), &[], None)?)
+}
+
+/// Judge a `props` read by a caller who may read the verb. Only `404` says the property is not there; any
+/// other refusal comes from a server that has it, so it fails the check.
+fn props_answer(got: &Resp) -> Result<(), String> {
+    match got.status {
+        200 => Ok(()),
+        404 => Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered 404)")),
+        s => Err(format!(
+            "a read of a deployed verb's props must answer 200, or 404 where props is not exposed; got {s}; body={}",
+            truncate(&got.body)
+        )),
     }
-    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
 }
 
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
@@ -3232,14 +3241,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err("grants must not name object for a verb deployed with object=deny".into());
             }
         }
+        let mut not_exercised: Vec<String> = Vec::new();
         if meta_has_dp {
             up("confmeta:props", "", &probe)?;
-            dp_props(
-                c,
-                "confmeta:props",
-                r#"[{"name":"apikey","default":"conf-secret","acl":{"read":["owner"],"write":["owner"]}}]"#,
-            )?;
-            check("confmeta:props", true)?;
+            match props_exposed(c, "confmeta:props") {
+                Ok(()) => {
+                    dp_props(
+                        c,
+                        "confmeta:props",
+                        r#"[{"name":"apikey","default":"conf-secret","acl":{"read":["owner"],"write":["owner"]}}]"#,
+                    )?;
+                    check("confmeta:props", true)?;
+                }
+                // Only this leg needs `props`: the legs after it still run.
+                Err(e) => not_exercised.push(e.strip_prefix(UNAVAILABLE).ok_or(&e)?.to_string()),
+            }
         }
         if meta_has_src {
             let js = c.send(
@@ -3258,8 +3274,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
-        Ok((!distinct_readers)
-            .then(|| "no two distinct readers (no credential): one-body equality not exercised".into()))
+        if !distinct_readers {
+            not_exercised.push("no two distinct readers (no credential): one-body equality not exercised".into());
+        }
+        Ok((!not_exercised.is_empty()).then(|| not_exercised.join("; ")))
     });
 
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.

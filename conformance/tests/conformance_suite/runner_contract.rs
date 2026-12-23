@@ -1708,6 +1708,14 @@ fn wscope_set_bytes_and_shared_feature_gating_matrix() {
     }
 
     // The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
+    // Only a `404` says `props` is not exposed; any other refusal of the read is the server failing it.
+    for props in [500, 401, 403, 405] {
+        let srv = wscope_server(&["data-properties"], props);
+        let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
+        assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "FAIL", "props GET {props}\n{}", r.dump());
+        assert!(r.detail("OPT/WSCOPE-SHARED").contains(&props.to_string()), "props GET {props}\n{}", r.dump());
+    }
+
     let srv = wscope_server(&["object-binary-write", "object-binary", "data-properties"], 200);
     for (only, ids) in [
         ("OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"][..]),
@@ -1718,4 +1726,182 @@ fn wscope_set_bytes_and_shared_feature_gating_matrix() {
             assert_eq!(r.tag(id), "FAIL", "advertised ({id})\n{}", r.dump());
         }
     }
+}
+
+// ---- a `props` read decides whether the server exposes it ----------------------------------------
+
+/// Method and path of each request the stub saw, in order.
+type Requests = Arc<Mutex<Vec<(String, String)>>>;
+
+fn saw(requests: &Requests, method: &str, path: &str) -> bool {
+    requests.lock().unwrap().iter().any(|(m, p)| m == method && p == path)
+}
+
+/// A server good enough for CORE/META-ENTRY to reach its `props` and source-language legs.
+/// `props_get` and `props_put` are the statuses of `/props`; `js_media_type` is the JavaScript verb's
+/// `sourceMediaType`.
+fn meta_server(props_get: u16, props_put: u16, js_media_type: &'static str) -> (stub::Stub, Requests) {
+    let requests = Requests::default();
+    let seen = requests.clone();
+    let verb = json!({"name": "v", "kind": "action", "capabilities": {"interfaces": []}});
+    let routes = ["conf:wc", "confmeta:og", "confmeta:od", "confmeta:props", "confmeta:js"];
+    let entries: Vec<Value> = routes.iter().map(|r| json!({"route": r, "verb": verb})).collect();
+    let mut doc = discovery_doc(Value::Array(entries));
+    doc["service"]["features"] = json!(["code-management", "data-properties", "source-languages"]);
+    let srv = serve(move |req: &Req| {
+        let path = stub::percent_decode(req.path());
+        seen.lock().unwrap().push((req.method.clone(), path.clone()));
+        let meta_route = path.strip_prefix("/act/").and_then(|p| p.strip_suffix("/meta"));
+        match (req.method.as_str(), path.as_str()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("OPTIONS", _) if meta_route.is_some() => Reply::empty(204).with_header("allow", "GET, HEAD, OPTIONS"),
+            ("GET", _) if meta_route.is_some() => {
+                let route = meta_route.unwrap_or_default();
+                let mut meta = json!({"route": route, "verb": verb});
+                if route == "confmeta:js" {
+                    meta["sourceMediaType"] = json!(js_media_type);
+                }
+                Reply::json(200, meta)
+            }
+            ("PUT", p) if p.ends_with("/policy") => Reply::empty(204),
+            ("GET", p) if p.ends_with("/props") => Reply::json(props_get, json!({})),
+            ("PUT", p) if p.ends_with("/props") => Reply::empty(props_put),
+            _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+        }
+    });
+    (srv, requests)
+}
+
+#[test]
+fn meta_entry_props_leg_matrix() {
+    const ID: &str = "CORE/META-ENTRY";
+    const PROPS: &str = "/act/confmeta:props/props";
+    struct Cell {
+        label: &'static str,
+        props_get: u16,
+        props_put: u16,
+        js_media_type: &'static str,
+        credential: bool,
+        want: &'static str,
+        detail: &'static [&'static str],
+        put_sent: bool,
+        js_read: bool,
+    }
+    let ok = Cell {
+        label: "exposed",
+        props_get: 200,
+        props_put: 204,
+        js_media_type: JS,
+        credential: true,
+        want: "PASS",
+        detail: &[],
+        put_sent: true,
+        js_read: true,
+    };
+    let absent = Cell { props_get: 404, props_put: 404, want: "SKIP", detail: &["props"], put_sent: false, ..ok };
+    let broken = |label, props_get, detail| Cell {
+        label,
+        props_get,
+        want: "FAIL",
+        detail,
+        put_sent: false,
+        js_read: false,
+        ..ok
+    };
+    let cells = [
+        Cell { label: "props not exposed", ..absent },
+        Cell {
+            label: "props not exposed, one reader",
+            credential: false,
+            detail: &["props", "two distinct readers"],
+            ..absent
+        },
+        Cell {
+            label: "props not exposed, bad JavaScript meta",
+            js_media_type: "text/plain",
+            want: "FAIL",
+            detail: &["sourceMediaType"],
+            ..absent
+        },
+        broken("props GET 401", 401, &["401"]),
+        broken("props GET 403", 403, &["403"]),
+        broken("props GET 405", 405, &["405"]),
+        broken("props GET 500", 500, &["500"]),
+        Cell { label: "props exposed", ..ok },
+        Cell {
+            label: "exposed props refuses the PUT",
+            props_put: 404,
+            want: "FAIL",
+            detail: &["404"],
+            js_read: false,
+            ..ok
+        },
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_OBJPROBE", dummy_fixture(dir.path(), "objprobe.wasm")));
+    let mut wrong = Vec::new();
+    for cell in cells {
+        let (srv, requests) = meta_server(cell.props_get, cell.props_put, cell.js_media_type);
+        let mut env = as_env(&fixtures);
+        env.push(("RESTACT_CONFORMANCE_NO_SETUP", "1"));
+        env.push(("RESTACT_CONFORMANCE_ONLY", ID));
+        if cell.credential {
+            env.push(("RESTACT_CONFORMANCE_TOKEN", "run-tok"));
+        }
+        let r = run_conformance(&srv.base, &env);
+        let mut bad = Vec::new();
+        if r.tag(ID) != cell.want {
+            bad.push(format!("want {}", cell.want));
+        }
+        bad.extend(cell.detail.iter().filter(|n| !r.detail(ID).contains(**n)).map(|n| format!("detail lacks {n:?}")));
+        // The `props` answers are only exercised if the runner asked.
+        if cell.props_get != 200 && !saw(&requests, "GET", PROPS) {
+            bad.push("props was never read".to_string());
+        }
+        if saw(&requests, "PUT", PROPS) != cell.put_sent {
+            bad.push(format!("want props PUT sent = {}", cell.put_sent));
+        }
+        if cell.js_read && !(saw(&requests, "POST", "/act/modules") && saw(&requests, "GET", "/act/confmeta:js/meta")) {
+            bad.push("the JavaScript verb's meta was never read".to_string());
+        }
+        if !bad.is_empty() {
+            wrong.push(format!("{}: {} {}\n    {}", cell.label, r.tag(ID), r.detail(ID), bad.join("; ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn props_read_status_decides_skip_or_fail() {
+    const ID: &str = "OPT/DATAPROP-SHAPE-01";
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(["data-properties"]);
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_NO_SETUP", "1"));
+    env.push(("RESTACT_CONFORMANCE_ONLY", ID));
+    let mut wrong = Vec::new();
+    for (props, want) in [(404, "SKIP"), (401, "FAIL"), (403, "FAIL"), (405, "FAIL"), (500, "FAIL")] {
+        let requests = Requests::default();
+        let (seen, doc) = (requests.clone(), doc.clone());
+        let srv = serve(move |req: &Req| {
+            let path = stub::percent_decode(req.path());
+            seen.lock().unwrap().push((req.method.clone(), path.clone()));
+            match (req.method.as_str(), path.as_str()) {
+                (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+                ("POST", "/act/modules") => Reply::json(201, json!({})),
+                ("GET", "/act/dp-shape:op/props") => Reply::json(props, json!({})),
+                _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+            }
+        });
+        let r = run_conformance(&srv.base, &env);
+        assert!(saw(&requests, "GET", "/act/dp-shape:op/props"), "props GET {props}\n{}", r.dump());
+        if r.tag(ID) != want || !r.detail(ID).contains(&props.to_string()) {
+            wrong.push(format!("props GET {props}: want {want}, got {} {}", r.tag(ID), r.detail(ID)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
