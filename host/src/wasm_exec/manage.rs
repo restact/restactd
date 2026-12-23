@@ -833,6 +833,12 @@ impl WasmtimeExecutor {
         }
     }
 
+    /// The in-process resolution step (ADR-0138 D7) for the isolation parent: the definition and its route pattern.
+    pub(crate) fn resolve_call(&self, route: &str) -> Result<(Arc<DeployedVerb>, String), InvokeError> {
+        let (object_path, verb) = split_route(route);
+        resolve_route_def(&self.ctx.registry, object_path, verb).map(|(dv, _, pattern)| (dv, pattern))
+    }
+
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);

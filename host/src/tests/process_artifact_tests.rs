@@ -127,6 +127,7 @@ impl Rig {
         if let Some(c) = ceiling {
             inner.set_charge_ceiling(c);
         }
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let worker = dir.path().join("worker.py");
