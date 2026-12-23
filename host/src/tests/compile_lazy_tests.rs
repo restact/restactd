@@ -707,16 +707,15 @@ async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked()
     let (a_bytes, b_bytes) = (wat_unique(11), wat_unique(12));
     let seed = Seed::new(true, &[(&a, a_bytes.clone(), None), (&b, b_bytes, None)]);
     seed.evict(&a_bytes);
-    let h = restart(seed, true);
+    let h = restart_deadline(seed, true);
     h.flag("gate.1", "");
     let blocked = h.start(&a, Some(Duration::from_secs(60)));
     h.child_spawned(1, "sha A's first use").await;
-    let t = Instant::now();
-    let other = tokio::time::timeout(Duration::from_secs(3), h.invoke(&b, Some(Duration::from_secs(60))))
+    // A is held until `go.1`, so B answering at all shows it did not wait for A; the timeout only ends a hang.
+    let other = tokio::time::timeout(CHILD_WAIT, h.invoke(&b, Some(Duration::from_secs(60))))
         .await
         .expect("B's first use waited behind A's compile");
     assert!(ok(&other), "{} {}", other.status, other.text);
-    assert!(t.elapsed() < Duration::from_secs(2), "B answered promptly: {:?}", t.elapsed());
     assert_eq!(h.spawned(), 1, "B was a cache hit: no second child");
     assert!(!blocked.is_finished(), "A is still compiling");
     h.flag("go.1", "");
