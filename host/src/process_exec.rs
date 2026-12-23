@@ -264,7 +264,7 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
-    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
     /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
     target: String,
@@ -2700,8 +2700,8 @@ impl ProcessExecutor {
             }
             return result;
         }
-        // A declared header the request got wrong is answered after the quota check and recorded like any
-        // other refusal, the order and the telemetry the in-process backend has.
+        // A declared header the request got wrong, or a policy that could not be decided, is answered after
+        // the quota check and recorded like any other refusal, the order and the telemetry the in-process backend has.
         if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
             let result = Err(refusal);
             if let Some(span) = &span {

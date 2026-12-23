@@ -108,7 +108,8 @@ decoded value is not UTF-8 is `400`. The order matters: `access_token` and `_` n
 request is authenticated; every other refusal comes after the execute, kind and per-tenant quota checks, so a
 caller who may not run the verb gets the `403`, `404`, `405` or `429` it would get without the parameter, and learns
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
-delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. An object path
+delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. For the same reason a request with a
+query gets the `503` of a `readers:` rule that cannot be checked, not the stored answer or a `202`. An object path
 has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
 
 #### Query parameters on an object path

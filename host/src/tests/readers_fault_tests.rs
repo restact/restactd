@@ -1,7 +1,8 @@
 //! A `readers:` matcher whose store read failed (ADR-0108 D7): a decision that depended on it is `503`
 //! `unavailable` with `Retry-After`, never the `401`/`403` of a caller who may not. A listing keeps hiding the verb.
 //!
-//! The fault is injected below the store, so the parent and an isolation worker fail alike.
+//! The fault is injected below the store, so the parent and an isolation worker fail alike
+//! unless a test says otherwise.
 
 use std::path::PathBuf;
 use std::sync::Arc;
