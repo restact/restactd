@@ -537,9 +537,15 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 superseded: false,
                 unknown_outcome,
                 store_fault: None,
+                failure: None,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
+                // ADR-0214: taken from the typed value, before the error is flattened to strings.
+                let failure = match &e {
+                    InvokeError::VerbFailed(f) => Some(f.to_wire()),
+                    _ => None,
+                };
                 let (status, code, detail) = invoke_error_parts(e);
                 // A guest picks both strings; the parent reads only a bounded reply.
                 let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);
@@ -561,6 +567,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     superseded,
                     unknown_outcome,
                     store_fault,
+                    failure,
                 }
             }
         };

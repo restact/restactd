@@ -1201,6 +1201,11 @@ impl WasmtimeExecutor {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
     }
 
+    /// The most a loaded component may be charged on this host.
+    pub(crate) fn census_ceiling(&self) -> u64 {
+        self.ctx.census.ceiling
+    }
+
     /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
     pub(crate) fn engine_fingerprint(&self) -> restact_cwasm::Fingerprint {
         restact_cwasm::Fingerprint::of(&self.ctx.engine)

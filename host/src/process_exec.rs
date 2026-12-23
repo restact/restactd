@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
+use crate::failure::Failure;
+pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
@@ -499,6 +501,10 @@ pub struct WireResponse {
     /// ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
+    /// The failed frame, when a verb failed to run. Set by the worker's host code from its typed error,
+    /// and checked again by the parent (ADR-0214).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WireFailure>,
 }
 
 /// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
@@ -824,13 +830,14 @@ pub struct ProcessExecutor {
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
 /// encoded), the events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
-/// bounded error code and detail, and a fixed allowance for the rest of the envelope.
+/// bounded error code, detail and failed frame, and a fixed allowance for the rest of the envelope.
 fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -> usize {
     (max_verb_memory_bytes / 3)
         .saturating_add(1)
         .saturating_mul(4)
         .saturating_add(event_total_bytes.saturating_mul(6))
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
+        .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
         .saturating_add(1024 * 1024)
 }
 
@@ -1319,7 +1326,14 @@ impl ProcessExecutor {
             });
             match sized {
                 Ok((Ok(()), buf)) => buf,
-                Ok((Err(e), _)) | Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None),
+                Ok((Err(e), _)) | Err(e) => {
+                    return (
+                        Err(not_started(format!("serialize worker request: {e}"))),
+                        0,
+                        WorkerExit::SpawnFailed,
+                        None,
+                    )
+                }
             }
         };
         // A request the worker would refuse for its size never spawns one.
@@ -1342,7 +1356,7 @@ impl ProcessExecutor {
         let spawn_phase = phase_timing::stamp();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
+            Err(e) => return (Err(not_started(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
         };
         let spawned = spawn_phase.map(|s| s.stop());
         let worker_pid = child.id();
@@ -1374,7 +1388,7 @@ impl ProcessExecutor {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
         };
 
         // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
@@ -1391,7 +1405,7 @@ impl ProcessExecutor {
         if let Err(e) = writer {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
         }
         let stdin = match wrx.recv_timeout(deadline_at.saturating_duration_since(Instant::now())) {
             Ok((stdin, res)) => {
@@ -1471,7 +1485,7 @@ impl ProcessExecutor {
                             let _ = child.kill();
                             let _ = child.wait();
                             crate::request::mark_unknown_outcome();
-                            return (Err(host_err(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
+                            return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                         }
                     }
                 }
@@ -1535,7 +1549,7 @@ impl ProcessExecutor {
                         #[cfg(not(unix))]
                         let killed_by_signal = false;
                         let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                        (Err(host_err(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
+                        (Err(no_reply(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
                     }
                 };
             }
@@ -1568,7 +1582,7 @@ impl ProcessExecutor {
                 let killed_by_signal = false;
                 crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                return (Err(host_err(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
+                return (Err(no_reply(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
             }
         };
         if resp.unknown_outcome {
@@ -1867,17 +1881,23 @@ impl ProcessExecutor {
                     .and_then(WireOutcomeTag::to_invoke_outcome)
                     .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
             );
-            (
-                Err(InvokeError::Remote {
-                    status: resp.status.unwrap_or(500),
-                    code: resp.code.unwrap_or_else(|| "internal".to_string()),
-                    detail: resp.detail.unwrap_or_default(),
-                    over_limit: false,
-                }),
-                consumed,
-                WorkerExit::Ok,
-                wire_outcome,
-            )
+            // Only the worker's own code cuts these, so the parent cuts them again.
+            let code = truncate_to(resp.code.unwrap_or_else(|| "internal".to_string()), WORKER_CODE_MAX_BYTES);
+            // ADR-0214: only the typed value rebuilds a failed verb, so later code sees what it sees
+            // in-process. A reply that refused or cut short the run has none.
+            let failure = resp
+                .failure
+                .filter(|_| !resp.superseded && resp.outcome != Some(WireOutcomeTag::Timeout))
+                .and_then(|wire| Failure::from_wire(wire, &code));
+            let err = match failure {
+                Some(failure) => InvokeError::VerbFailed(Box::new(failure)),
+                None => {
+                    let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
+                    let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
+                    InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                }
+            };
+            (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
 }
@@ -1911,6 +1931,24 @@ pub(crate) fn truncate_to(mut s: String, max: usize) -> String {
 
 fn host_err(detail: String) -> InvokeError {
     InvokeError::Remote { status: 500, code: "internal".to_string(), detail, over_limit: false }
+}
+
+/// What a caller reads when no worker ran the call, or one gave no reply the parent could use.
+const WORKER_NOT_STARTED_DETAIL: &str = "the host could not start a worker for this call";
+const WORKER_NO_REPLY_DETAIL: &str = "the worker running this call gave no usable reply; the call may have run";
+
+/// `why` holds the operating system's words, so it goes to the operator's log alone.
+fn not_started(why: String) -> InvokeError {
+    let why = crate::failure::log_safe(&why);
+    tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "{why}");
+    host_err(WORKER_NOT_STARTED_DETAIL.to_string())
+}
+
+/// `why` may quote the worker, which runs guest code, so its line is never exported (ADR-0100 rule 8).
+fn no_reply(why: String) -> InvokeError {
+    let why = crate::failure::log_safe(&why);
+    tracing::error!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{why}");
+    host_err(WORKER_NO_REPLY_DETAIL.to_string())
 }
 
 /// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
@@ -4414,6 +4452,12 @@ mod tests {
             })
         };
         pe.set_worker_timeout_ms(6_000);
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()))
+        };
+        tracing::callsite::rebuild_interest_cache();
         let err = pe
             .invoke(
                 "pw/tmp:spin",
@@ -4426,9 +4470,11 @@ mod tests {
         watcher.join().unwrap();
         // A SIGKILLed worker writes no reply frame, so the exchange breaks: not the deadline's `Timeout`.
         assert!(
-            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("worker exchange: frame i/o")),
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail == WORKER_NO_REPLY_DETAIL),
             "the worker must die by the kill, not its own deadline: got {err:?}"
         );
+        let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+        assert!(lines.iter().any(|m| m.starts_with("worker exchange: frame i/o")), "{lines:?}");
         let planted = worker_tmp
             .lock()
             .unwrap()
@@ -5030,7 +5076,7 @@ mod tests {
                 let err = pe
                     .invoke("wrk:throws", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
                     .expect_err("an uncaught script throw must not report success");
-                assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "script-error"), "got {err:?}");
+                assert!(matches!(&err, InvokeError::VerbFailed(f) if f.code() == "script-error"), "got {err:?}");
             });
             assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
             assert_eq!(
@@ -5438,6 +5484,293 @@ mod tests {
         };
         pe.deploy("rp:echo", &demo, opts()).expect("deploy");
         assert_eq!(ran_produces_of(&pe, "rp:echo").as_deref(), Some("text/plain"));
+    }
+
+    // ---- ADR-0214: what the parent accepts as a failed frame from a worker's reply ----
+
+    #[cfg(unix)]
+    const R14_MARK: &str = "leak-r14";
+
+    #[cfg(unix)]
+    fn wire_failure(kind: &str) -> WireFailure {
+        WireFailure {
+            kind: kind.into(),
+            message: format!("Error: {R14_MARK}"),
+            position: Some((8, Some(10))),
+            frames: vec![(Some("invoke".into()), 8, Some(10))],
+            route: "pantry/{id}:recount".into(),
+            code_sha: "ab".repeat(32),
+            lent: true,
+            owner: "alice".into(),
+            log_text: format!("Error: {R14_MARK}\n    at invoke (eval_script:8:10)\n"),
+        }
+    }
+
+    /// An error reply as a worker writes one. Its `detail` carries the marker, which no parent may serve.
+    #[cfg(unix)]
+    fn failed_reply(code: &str, failure: Option<WireFailure>) -> WireResponse {
+        WireResponse {
+            ok: false,
+            output_b64: None,
+            status: Some(if code == "trap" { 500 } else { 422 }),
+            code: Some(code.into()),
+            detail: Some(format!("detail {R14_MARK}")),
+            consumed_fuel: 1,
+            events: Vec::new(),
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            failure,
+        }
+    }
+
+    #[cfg(unix)]
+    fn invoke_stub(reply: &WireResponse) -> Result<Vec<u8>, InvokeError> {
+        let (pe, _dir) = stub_worker(&serde_json::to_string(reply).unwrap());
+        pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+    }
+
+    /// Nothing of the reply's text reaches a caller or a print of the error.
+    #[cfg(unix)]
+    fn assert_no_worker_text(e: InvokeError, ctx: &str) {
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains(R14_MARK), "{ctx}: printed: {shown}");
+        if let InvokeError::VerbFailed(f) = &e {
+            let held = f.snapshot().to_string();
+            assert!(!held.contains(R14_MARK), "{ctx}: the failure was taken: {held}");
+        }
+        let (_, code, detail) = crate::http_util::invoke_error_parts(e);
+        assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typed_failure_in_a_worker_reply_is_rebuilt_as_a_failed_verb() {
+        for (kind, detail) in
+            [("trap", crate::failure::TRAP_DETAIL), ("script-error", crate::failure::SCRIPT_ERROR_DETAIL)]
+        {
+            let err = invoke_stub(&failed_reply(kind, Some(wire_failure(kind)))).expect_err("an error reply");
+            let InvokeError::VerbFailed(f) = err else { panic!("{kind}: want VerbFailed, got {err:?}") };
+            let got = f.snapshot();
+            assert_eq!(got["kind"], kind);
+            assert_eq!(got["message"], format!("Error: {R14_MARK}"), "{got}");
+            assert_eq!(got["position"], serde_json::json!([8, 10]), "{got}");
+            assert_eq!(got["frames"], serde_json::json!([["invoke", 8, 10]]), "{got}");
+            assert_eq!(got["route"], "pantry/{id}:recount", "{got}");
+            assert_eq!(got["code_sha"], "ab".repeat(32), "{got}");
+            assert_eq!(got["lent"], true, "a lent frame must stay lent across the boundary: {got}");
+            assert!(got["log_text"].as_str().unwrap().contains("eval_script:8:10"), "{got}");
+            assert_eq!(f.detail(), detail);
+            assert!(!format!("{f} {f:?}").contains(R14_MARK));
+        }
+    }
+
+    /// The parent bounds every field again: a worker's bounds are not the parent's.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_bounds_a_worker_failure_again() {
+        let mut wf = wire_failure("script-error");
+        wf.message = format!("\0{}", "m".repeat(20_000));
+        wf.log_text = "l".repeat(20_000);
+        wf.frames = vec![(Some("n".repeat(1000)), 1, Some(1)); 200];
+        let err = invoke_stub(&failed_reply("script-error", Some(wf))).expect_err("an error reply");
+        let InvokeError::VerbFailed(f) = err else { panic!("want VerbFailed, got {err:?}") };
+        let got = f.snapshot();
+        let (message, log) = (got["message"].as_str().unwrap(), got["log_text"].as_str().unwrap());
+        assert!(message.len() <= 4096 && !message.contains('\0'), "message of {} bytes", message.len());
+        assert!(log.len() <= 4096, "log text of {} bytes", log.len());
+        let frames = got["frames"].as_array().unwrap();
+        assert!(frames.len() <= 32, "{} frames", frames.len());
+        assert!(frames.iter().all(|f| f[0].as_str().unwrap().len() <= 128), "a frame name over the bound");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_the_reply_does_not_support_is_not_taken() {
+        // The kind and the reply's code disagree, either way round.
+        for (code, kind) in [("script-error", "trap"), ("trap", "script-error"), ("forbidden", "trap")] {
+            let e = invoke_stub(&failed_reply(code, Some(wire_failure(kind)))).expect_err("an error reply");
+            if code == "forbidden" {
+                assert!(!matches!(e, InvokeError::VerbFailed(_)), "{code}/{kind}: {e:?}");
+            } else {
+                assert_no_worker_text(e, &format!("{code}/{kind}"));
+            }
+        }
+        // No failure at all: the sentence is this process's, never the worker's detail.
+        for code in ["trap", "script-error"] {
+            let e = invoke_stub(&failed_reply(code, None)).expect_err("an error reply");
+            assert_no_worker_text(e, code);
+        }
+        // A kind no failure has.
+        let e = invoke_stub(&failed_reply("script-error", Some(wire_failure("other")))).expect_err("an error reply");
+        assert_no_worker_text(e, "unknown kind");
+
+        let mut superseded = failed_reply("script-error", Some(wire_failure("script-error")));
+        superseded.superseded = true;
+        assert_no_worker_text(invoke_stub(&superseded).expect_err("superseded"), "superseded");
+
+        let mut fault = failed_reply("script-error", Some(wire_failure("script-error")));
+        fault.store_fault = Some(StoreFaultKind::from(crate::registry::CodeFault::Missing));
+        assert_no_worker_text(invoke_stub(&fault).expect_err("a store fault"), "store fault");
+
+        let mut timeout = failed_reply("script-error", Some(wire_failure("script-error")));
+        timeout.outcome = Some(WireOutcomeTag::Timeout);
+        assert_no_worker_text(invoke_stub(&timeout).expect_err("a timeout"), "timeout outcome");
+
+        let mut ok = failed_reply("script-error", Some(wire_failure("script-error")));
+        (ok.ok, ok.output_b64) = (true, Some(b64(b"fine")));
+        assert_eq!(invoke_stub(&ok).expect("a success carries no failure"), b"fine");
+    }
+
+    /// A forged reply for a verb that failed to run carries no words of the worker's, with a detail or
+    /// without one. The one exception is the host's own component-ceiling refusal.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_detail_for_a_failed_verb_is_replaced_by_the_parent() {
+        for (code, sentence) in
+            [("trap", crate::failure::TRAP_DETAIL), ("script-error", crate::failure::SCRIPT_ERROR_DETAIL)]
+        {
+            for detail in [Some(format!("forged {R14_MARK}")), None] {
+                let mut reply = failed_reply(code, None);
+                reply.detail = detail;
+                let (_, got, said) = crate::http_util::invoke_error_parts(invoke_stub(&reply).expect_err("error"));
+                assert_eq!((got.as_str(), said.as_str()), (code, sentence));
+            }
+        }
+        // The one kept sentence is the host's component-ceiling refusal, with the parent's own number (ADR-0168 D8).
+        use crate::wasm_exec::component_charge::{ceiling_detail, CEILING};
+        for claimed in [1, 1 << 20, u64::MAX] {
+            let mut reply = failed_reply("trap", None);
+            reply.detail = Some(ceiling_detail(claimed));
+            let (_, _, said) = crate::http_util::invoke_error_parts(invoke_stub(&reply).expect_err("error"));
+            assert_eq!(said, ceiling_detail(CEILING), "the worker claimed {claimed}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workers_code_and_detail_are_cut_by_the_parent() {
+        let mut reply = failed_reply("forbidden", None);
+        reply.code = Some("c".repeat(10_000));
+        reply.detail = Some("d".repeat(100_000));
+        let err = invoke_stub(&reply).expect_err("an error reply");
+        let InvokeError::Remote { code, detail, .. } = err else { panic!("want Remote, got {err:?}") };
+        assert_eq!((code.len(), detail.len()), (WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES));
+    }
+
+    /// A route or a hash the parent cannot take is dropped whole, and a line or column of 0 is no position.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_drops_a_workers_route_hash_or_position_that_cannot_be() {
+        let taken = |wf: WireFailure| {
+            let err = invoke_stub(&failed_reply("script-error", Some(wf))).expect_err("an error reply");
+            let InvokeError::VerbFailed(f) = err else { panic!("want VerbFailed, got {err:?}") };
+            f.snapshot()
+        };
+        let nul = |s: &str| s.replace('.', "\0");
+        for (route, code_sha) in [("r".repeat(20_000), "a".repeat(65)), (nul("a.b"), nul("c.d"))] {
+            let mut wf = wire_failure("script-error");
+            (wf.route, wf.code_sha) = (route, code_sha);
+            wf.position = Some((0, Some(3)));
+            wf.frames = vec![(Some("zero".into()), 0, Some(1)), (Some("kept".into()), 2, Some(0))];
+            let got = taken(wf);
+            assert_eq!(got["route"], "", "{got}");
+            assert_eq!(got["code_sha"], "", "{got}");
+            assert_eq!(got["position"], serde_json::Value::Null, "{got}");
+            assert_eq!(got["frames"], serde_json::json!([["kept", 2, null]]), "{got}");
+        }
+        let mut wf = wire_failure("script-error");
+        wf.position = Some((8, Some(0)));
+        assert_eq!(taken(wf)["position"], serde_json::json!([8, null]));
+    }
+
+    /// An exchange with the worker that failed is the host's fault: the caller reads a sentence of its
+    /// own, with no operating-system or decoder text and nothing the worker wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_worker_exchange_names_nothing_to_the_caller() {
+        fn check(what: &str, sentence: &str, r: Result<Vec<u8>, InvokeError>) {
+            let (status, code, detail) = crate::http_util::invoke_error_parts(r.expect_err(what));
+            assert_eq!((status.as_u16(), code.as_str()), (500, "internal"), "{what}: {detail}");
+            assert_eq!(detail, sentence, "{what}: the caller acts on whether the call may have run");
+            for banned in [R14_MARK, "stderr", "os error", "No such file", "decode", "line 1"] {
+                assert!(!detail.contains(banned), "{what}: `{banned}` in {detail:?}");
+            }
+        }
+        let invoke =
+            |pe: &ProcessExecutor| pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        // A decoder quotes the value it could not read.
+        let (pe, _dir) = stub_worker(&format!(r#"{{"ok":"{R14_MARK}"}}"#));
+        check("an undecodable reply", WORKER_NO_REPLY_DETAIL, invoke(&pe));
+        let (pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exit 3");
+        check("a worker that exits with no reply", WORKER_NO_REPLY_DETAIL, invoke(&pe));
+        let (mut pe, dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exit 0");
+        pe.set_exe(dir.path().join("absent"));
+        check("a worker that cannot be spawned", WORKER_NOT_STARTED_DETAIL, invoke(&pe));
+    }
+
+    /// A decoder quotes what it could not read, so its line is kept off the exported targets (ADR-0100
+    /// rule 8), bounded and on one line.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_that_quotes_the_worker_is_bounded_escaped_and_never_exported() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        // An unknown variant is quoted raw by the decoder, unlike a mistyped string.
+        let long = "x".repeat(100_000);
+        let hostile = format!("{R14_MARK}\nforged-second-line\x1b\u{202e}{long}");
+        let (pe, _dir) = stub_worker(&serde_json::json!({"ok": false, "store_fault": hostile}).to_string());
+        pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect_err("undecodable");
+        let events = logs.events();
+        let quoting: Vec<_> =
+            events.iter().filter(|e| e.fields.get("message").is_some_and(|m| m.contains(R14_MARK))).collect();
+        assert_eq!(quoting.len(), 1, "one line quotes the worker");
+        let line = &quoting[0].fields["message"];
+        assert!(quoting[0].target.starts_with("restact.guest."), "target {}", quoting[0].target);
+        assert!(line.contains("forged-second-line"), "the operator reads the text: {line:.300}");
+        assert!(!line.contains(['\n', '\x1b', '\u{202e}']), "unescaped: {line:.300}");
+        assert!(line.len() <= 4096 + 512, "an unbounded line of {} bytes", line.len());
+    }
+
+    /// The real worker sends what it holds: the message, position, and the route of the frame that
+    /// failed, which for a passed-on error is the callee.
+    #[test]
+    fn an_isolated_verb_failure_reaches_the_parent_typed() {
+        let Some(js_runner) = js_runner_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let opts = || js_opts_with_policy(Policy::default_for("anonymous"));
+        pe.deploy_source("wrk:inner", b"function invoke(i){ throw new Error('leak-wrk'); }", opts()).expect("inner");
+        let mut outer = opts();
+        outer.grant_compose = true;
+        outer.allowed_calls = HashSet::from(["wrk:inner".to_string()]);
+        pe.deploy_source("wrk:outer", b"function invoke(i){ return compose('wrk:inner', ''); }", outer).expect("outer");
+
+        for route in ["wrk:inner", "wrk:outer"] {
+            let err = pe
+                .invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("an uncaught throw");
+            let InvokeError::VerbFailed(f) = err else { panic!("{route}: want VerbFailed, got {err:?}") };
+            let got = f.snapshot();
+            assert_eq!(got["message"], "Error: leak-wrk", "{route}: {got}");
+            assert_eq!(got["route"], "wrk:inner", "{route}: the failed frame is the callee: {got}");
+            assert_eq!(got["position"][0], 1, "{route}: {got}");
+            assert!(!got["code_sha"].as_str().unwrap().is_empty(), "{route}: {got}");
+        }
     }
 
     // ---- restact#645: what the parent accepts from a worker's reply is bounded ----
@@ -7173,9 +7506,42 @@ mod tests {
                 superseded: false,
                 unknown_outcome: false,
                 store_fault: None,
+                failure: Some(WireFailure {
+                    kind: "script-error".into(),
+                    message: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
+                    position: Some((u32::MAX, Some(u32::MAX))),
+                    frames: vec![(Some("\u{1}".repeat(128)), u32::MAX, Some(u32::MAX)); 32],
+                    route: "r".repeat(1024),
+                    code_sha: "0".repeat(64),
+                    lent: true,
+                    owner: "\u{1}".repeat(4096),
+                    log_text: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
+                }),
             };
             let wire = serde_json::to_vec(&resp).unwrap().len();
             assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+        }
+        /// The fixed allowance must not be what lets a maximal failed frame fit: it pays for punctuation only.
+        fn the_stdout_limit_has_room_for_a_maximal_failed_frame() {
+            use crate::failure::{CODE_SHA_MAX_BYTES, FRAMES_MAX, NAME_MAX_BYTES, ROUTE_MAX_BYTES, TEXT_MAX_BYTES};
+            let worst = |n: usize| "\x01".repeat(n);
+            let failure = WireFailure {
+                kind: "script-error".into(),
+                message: worst(TEXT_MAX_BYTES),
+                position: Some((u32::MAX, Some(u32::MAX))),
+                frames: vec![(Some(worst(NAME_MAX_BYTES)), u32::MAX, Some(u32::MAX)); FRAMES_MAX],
+                route: worst(ROUTE_MAX_BYTES),
+                code_sha: worst(CODE_SHA_MAX_BYTES),
+                lent: true,
+                owner: worst(crate::failure::OWNER_MAX_BYTES),
+                log_text: worst(TEXT_MAX_BYTES),
+            };
+            let reply = serde_json::json!({
+                "code": worst(WORKER_CODE_MAX_BYTES), "detail": worst(WORKER_DETAIL_MAX_BYTES), "failure": failure,
+            });
+            let wire = serde_json::to_vec(&reply).unwrap().len();
+            let (allowance, punctuation) = (1024 * 1024, 16 * 1024);
+            assert!(wire + allowance <= worker_stdout_limit(0, 0) + punctuation, "{wire} bytes of reply");
         }
         fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
             let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
@@ -7185,6 +7551,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary,
             the_stdout_limit_covers_a_maximal_error_reply,
+            the_stdout_limit_has_room_for_a_maximal_failed_frame,
             the_stdout_limit_covers_the_output_the_events_and_an_envelope,
         );
     }

@@ -14077,7 +14077,7 @@ impl crate::shared_state::SharedState for ListFailsShared {
     fn op_get(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {
         self.0.op_get(id, owner)
     }
-    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+    fn op_settle(&self, id: &str, outcome: crate::shared_state::OpOutcome) {
         self.0.op_settle(id, outcome)
     }
     fn op_cancel(&self, id: &str, owner: &str) -> Option<crate::shared_state::OperationView> {

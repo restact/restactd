@@ -459,7 +459,8 @@ optional: it is present only when the host was started with the runner
 A source upload is syntax-checked at deploy by a compile-only parse; a script that does not parse is
 rejected up front with `422` (`restact_code: invalid-source`), carrying the engine's message, rather
 than a `201` that only fails at first invoke. Runtime errors (reference errors, thrown values) still
-surface at invoke as `script-error`.
+surface at invoke as `script-error`; [Errors](reference/errors.md#a-failed-verbs-runtime-message) says
+where to read them.
 
 ### Distinguishing host errors (both scripting tiers)
 
@@ -555,10 +556,10 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   accept binary input, author the verb in Rust.
 - `invoke` may be `async`. Queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`) run to completion inside the call,
   and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
-- A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
-  whose message text (including any QuickJS source location) is returned in the RFC 9457
-  `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
-  caller-visible.
+- An uncaught exception is a `422` `script-error` with a fixed `detail`. Its message and source
+  position are in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message), sent only to
+  a caller who may replace the verb's code. When a lifecycle hook, a schedule or a
+  subscription firing fails they go to the host's log too, so don't put secrets in error messages. To tell every caller something, return an error with a code the verb may raise.
 - The source is parsed on every invoke. There is no persistent bytecode cache; each invocation
   re-evaluates the stored script. Keep hot scripts small.
 - The runner is trusted (TCB). Every JS verb shares the one runner component, so a script's
@@ -662,9 +663,8 @@ The Python tier is interpreted, so the same properties as the JS tier apply:
   unchanged, a `str` passes through, a `dict`/`list`/number/`bool` is JSON-serialized, and `None` is
   an empty body. The [Python guide](guides/python.md#a-function-you-can-call-with-get) lists what
   other values become. To accept binary input, author the verb in Rust.
-- A raised error's message reaches the caller. An uncaught exception surfaces as a `script-error`
-  whose message text is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
-  and treat a script's diagnostics as caller-visible.
+- An uncaught exception is a `422` `script-error` with a fixed `detail`, and its message and line are
+  in `restact_failure` under the same rule as in JavaScript.
 - The source is parsed on every invoke. There is no persistent cache; each
   invocation re-evaluates the stored script. Keep hot scripts small.
 - The runner is trusted (TCB). Every Python verb shares the one monty runner component, so a
@@ -707,7 +707,8 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
   request started, such as a composed call or a hook, sees `GET` or `POST` by its kind. In a JavaScript or
   Python verb deployed without `http=true`, calling it ends the call `500` `trap`. A verb that composes such a
-  verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
+  verb receives `trap` from `compose` and may catch it; the trap ends only the callee. The message that names
+  the call and `http=true` is in [`restact_failure.message`](reference/errors.md#a-failed-verbs-runtime-message).
 - `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which

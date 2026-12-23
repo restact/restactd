@@ -1183,7 +1183,7 @@ fn fired_from(rec: &RegistrationRecord, res: Result<Ran, tokio::task::JoinError>
             // newline (the `[hook …] not fired: {e}` precedent) -- both
             // escaped before this line prints.
             let target = crate::egress::escape_field(&rec.target);
-            let e_str = e.to_string();
+            let e_str = e.log_line();
             // A refusal's text names no principal, so the line names the registrant.
             let registrant = if matches!(
                 e,

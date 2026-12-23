@@ -95,7 +95,7 @@ fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
 // ---- a counting secrets backend -------------------------------------------------------------------
 
 #[derive(Default)]
-struct Counting {
+pub(crate) struct Counting {
     map: Mutex<HashMap<String, Vec<u8>>>,
     resolves: AtomicUsize,
 }
@@ -180,7 +180,7 @@ fn json_bytes(v: &Value) -> Vec<u8> {
 }
 
 impl Rig {
-    fn open(o: Opts) -> Option<Rig> {
+    pub(crate) fn open(o: Opts) -> Option<Rig> {
         let js = runner()?;
         let dir = tempfile::tempdir().expect("tempdir");
         let fs: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));

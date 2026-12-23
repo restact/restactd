@@ -26,15 +26,21 @@ pub struct CliError {
 }
 
 /// The one-line error for a problem answer. The title is one line; the detail may span lines but
-/// is cleaned of bidi and format characters, as every server-supplied string is.
+/// is cleaned of bidi and format characters, as every server-supplied string is. A failed verb's
+/// own runtime text follows, indented.
 pub fn problem_message(problem: &Problem) -> String {
     let head = problem.restact_code.as_deref().or(problem.title.as_deref()).unwrap_or("unknown");
-    format!(
+    let mut message = format!(
         "{} (HTTP {}): {}",
         sanitize_line(head),
         problem.status.unwrap_or(0),
         sanitize_text(problem.detail.as_deref().unwrap_or(""))
-    )
+    );
+    if let Some(failure) = problem.failure_text() {
+        message.push_str("\n  ");
+        message.push_str(&failure);
+    }
+    message
 }
 
 impl CliError {

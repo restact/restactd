@@ -14008,7 +14008,54 @@ mod tests {
             assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "the bound object is unchanged");
             assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
         }
+        /// A write another call made first discards the atomic commit: the discard is logged, not as a
+        /// fault of the host's, the call succeeds (ADR-0046) and nothing of the write set is stored.
+        fn a_discarded_atomic_commit_is_logged_and_the_call_succeeds() {
+            use tracing_subscriber::layer::SubscriberExt;
+            let narrowed = acl_pdef("once", PropScope::Instance, Subject::Public, Subject::Public);
+            let shared = acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public);
+            // A policy another call narrowed, and a shared object another call filled.
+            for (prop, key) in [(narrowed, "m1/1"), (shared, "@shared/m1/1")] {
+                let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+                let mut exec = WasmtimeExecutor::new(store).expect("executor");
+                exec.set_atomic_invocation(true);
+                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                let name = prop.name.clone();
+                let bound_to_shared = key.starts_with('@');
+                let dv = verb_with("carol", vec![prop]);
+                let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+                if bound_to_shared {
+                    d.shared_attrs.insert(name.clone(), "b".repeat(600_000).into());
+                    d.wrote_shared.insert(name.clone());
+                } else {
+                    d.instance_attrs.insert(name.clone(), "mine".into());
+                    d.wrote_instance.insert(name.clone());
+                }
+                if bound_to_shared {
+                    let mut cur = exec.ctx.store.get_attrs(key).unwrap_or_default();
+                    cur.insert("other".into(), "o".repeat(600_000).into());
+                    exec.ctx.store.put_attrs(key, &cur).expect("concurrent write");
+                } else {
+                    put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
+                }
+
+                let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
+                let before = (stored("m1/1"), stored("@shared/m1/1"));
+
+                let logs = crate::telemetry::test_capture::CaptureLayer::new();
+                let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+                tracing::callsite::rebuild_interest_cache();
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None);
+                assert!(r.is_ok(), "{key}: {r:?}");
+                assert_eq!((stored("m1/1"), stored("@shared/m1/1")), before, "{key}: the write set was stored");
+                let lines: Vec<String> =
+                    logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+                assert!(lines.iter().any(|m| m.contains("commit DISCARDED")), "the refusal ran: {lines:?}");
+                assert!(!lines.iter().any(|m| m.contains("could not run a verb")), "{key}: {lines:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_discarded_atomic_commit_is_logged_and_the_call_succeeds,
             s450_conditional_commit_rechecks_the_size_cap_on_shared_state,
             vr784_both_commit_paths_refuse_a_reserved_tombstone,
             vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer,

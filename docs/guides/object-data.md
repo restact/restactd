@@ -316,7 +316,7 @@ With `atomic-invocation`:
 
 ```json
 {"from":70,"to":80}
-{"detail":"Error: insufficient funds\n    at invoke (eval_script:7:38)\n","restact_code":"script-error",…}
+{"detail":"a script raised an error that it did not handle","restact_code":"script-error","restact_failure":{"message":"Error: insufficient funds","line":7,"column":38,…},…}
 {"balance":70}
 ```
 

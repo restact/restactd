@@ -562,6 +562,11 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FAILDETAIL-ASYNC",
+    "OPT/FAILDETAIL-COMPOSED",
+    "OPT/FAILDETAIL-JS",
+    "OPT/FAILDETAIL-PY",
+    "OPT/FAILDETAIL-TRAP",
     "OPT/FNCOND-ACCESSOR-01",
     "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
@@ -726,7 +731,9 @@ fn runner_source() -> String {
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
         Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs")].join("\n").replace("\r\n", "\n")
+            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
+                .join("\n")
+                .replace("\r\n", "\n")
         }
         None => panic!("the test module marker moved; update runner_source"),
     }

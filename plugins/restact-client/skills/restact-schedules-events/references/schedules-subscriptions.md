@@ -66,7 +66,7 @@ A record shows how its last firing went; read it with `GET /act/schedules/$ID` o
 
 - `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
 - `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
-  seconds). `code` is a registered `restact_code` (`trap`, `timeout`, `forbidden`, …) as is;
+  seconds). `code` is a registered `restact_code` (`trap`, `script-error`, `timeout`, `forbidden`, …) as is;
   a code the target chose itself reads `application-error`; other host-side failures read
   `internal`. Never any message text. It stays after a later `ok`.
 - `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.
