@@ -12,9 +12,18 @@ use restact::host::HostClient;
 /// Build the MCP resource URI for the object at `path` on the host whose base URL is
 /// `host_base`: `{host_base}/act/{path}`. Self-describing and multi-host-safe (the URI
 /// alone tells a client which host and which object it names), and exactly what
-/// `parse_uri` below parses back.
+/// `parse_uri` below parses back. `path` is decoded (callers refuse or never hold escapes), so it is
+/// encoded once, here, with the set the host's MCP facet uses.
 pub fn build_uri(host_base: &str, path: &str) -> String {
-    format!("{host_base}/act/{path}")
+    let mut uri = format!("{host_base}/act/");
+    for b in path.bytes() {
+        if b <= b' ' || b >= 0x7f || b"\"#%<>?`{}".contains(&b) {
+            uri.push_str(&format!("%{b:02X}"));
+        } else {
+            uri.push(char::from(b));
+        }
+    }
+    uri
 }
 
 /// Parse a `resources/read` URI against the bridge's configured `hosts`. Returns the
