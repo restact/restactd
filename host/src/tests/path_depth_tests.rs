@@ -31,9 +31,9 @@ use crate::VerbKind;
 
 const LIMIT: usize = 32;
 const OVER: usize = LIMIT + 1;
-const JSON: &str = "application/json";
+pub(crate) const JSON: &str = "application/json";
 
-fn name(prefix: &str) -> String {
+pub(crate) fn name(prefix: &str) -> String {
     uniq(prefix).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
@@ -52,29 +52,35 @@ fn scratch_also(b: &Backend, tag: &str, also: &[&str]) -> Scratch {
     b.scratch_also(tag, also)
 }
 
-fn scratch(b: &Backend, tag: &str) -> Scratch {
+pub(crate) fn scratch(b: &Backend, tag: &str) -> Scratch {
     scratch_also(b, tag, &[])
 }
 
-fn report(failures: Vec<String>) {
+pub(crate) fn report(failures: Vec<String>) {
     assert!(failures.is_empty(), "{} case(s) failed:\n{}", failures.len(), failures.join("\n"));
 }
 
-struct Rig {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
+pub(crate) struct Rig {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) exec: Arc<WasmtimeExecutor>,
     fault: Arc<FaultStore>,
     seals: Arc<Seals>,
-    owner: String,
+    pub(crate) owner: String,
     token: String,
 }
 
 fn rig(b: &Backend, atomic: bool, mount: Option<&str>) -> Rig {
-    let fault = FaultStore::new(b.store.clone());
+    rig_on(b.store.clone(), atomic, mount, None)
+}
+
+/// [`rig`] over any store, with an optional connector prefix.
+pub(crate) fn rig_on(backing: Arc<dyn Store>, atomic: bool, mount: Option<&str>, connector: Option<&str>) -> Rig {
+    let fault = FaultStore::new(backing);
     let store: Arc<dyn Store> = fault.clone();
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_policy_inheritance(true);
     exec.set_atomic_invocation(atomic);
+    exec.set_egress_connector_prefix(connector.map(str::to_string));
     let seals = Arc::new(Seals::default());
     if let Some(m) = mount {
         exec.set_secrets_mount_pattern(Some(m.to_string()));
@@ -96,7 +102,7 @@ impl Rig {
         let ctype = (!body.is_empty()).then_some(ctype);
         raw(&self.st, method, &format!("/act/{uri}"), Some(&self.token), ctype, body).await
     }
-    fn stored(&self, path: &str) -> Attrs {
+    pub(crate) fn stored(&self, path: &str) -> Attrs {
         self.st.store.get_attrs(path).expect("get_attrs")
     }
     /// Straight to the store, past every creation rule.
@@ -290,7 +296,7 @@ fn script() -> NativeHandler {
     })
 }
 
-fn spec(owner: &str) -> NativeVerbSpec {
+pub(crate) fn spec(owner: &str) -> NativeVerbSpec {
     let mut s = NativeVerbSpec::new(VerbKind::Action, Policy::default_for(owner));
     s.granted_data = true;
     s.limits.wall_clock_ms = 30_000;
@@ -314,7 +320,7 @@ fn wide(owner: &str) -> NativeVerbSpec {
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 
-fn have_probe() -> Option<Vec<u8>> {
+pub(crate) fn have_probe() -> Option<Vec<u8>> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
     match std::fs::read(&p) {
         Ok(b) => Some(b),
@@ -326,7 +332,7 @@ fn have_probe() -> Option<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-enum Verb<'a> {
+pub(crate) enum Verb<'a> {
     Native,
     Guest(&'a [u8]),
 }
@@ -349,7 +355,7 @@ impl Verb<'_> {
         }
     }
 
-    async fn deploy_as(self, r: &Rig, pattern: &str, verb: &str, spec: NativeVerbSpec) {
+    pub(crate) async fn deploy_as(self, r: &Rig, pattern: &str, verb: &str, spec: NativeVerbSpec) {
         let wasm = match self {
             Verb::Native => return r.exec.register_native_verb(&format!("{pattern}:{verb}"), spec, script()),
             Verb::Guest(w) => w,

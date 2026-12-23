@@ -326,6 +326,9 @@ pub(crate) mod cron_tests;
 mod declaration_cap_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+/// restactd#2414: a write over an object cap answers a non-reader as at an absent path.
+#[cfg(test)]
+mod hidden_size_cap_tests;
 /// A document's value and non-empty-object counts are bounded.
 #[cfg(test)]
 pub(crate) mod json_ceiling_tests;

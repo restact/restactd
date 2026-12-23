@@ -186,6 +186,51 @@ parsed_cap_matrix() {
   rm -f "$d".*
 }
 
+# cap_answer BASE PATH-SUFFIX CURL-ARGS...: status, headers but Date, and body, the object path written {p}.
+cap_answer() {
+  local path="$1"; shift
+  curl -gs -D - -H 'Expect:' "$@" "$B/$path" | tr -d '\r' | grep -iv '^date:' | sed "s|${path#act/}|{p}|g"
+}
+# restactd#2414: a write over an object cap answers a caller who may not read the object as at an absent path.
+hidden_cap_matrix() {
+  local p="hc-$1" d="$RUN_DIR/hc.$$" AH BH cap free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  say "[$p] a write over a cap at a hidden object"
+  parsed_body "$d.parsed" k 50000
+  python3 -c 'import json,sys; json.dump({"k": "x" * (1<<20)}, open(sys.argv[1], "w"))' "$d.bytes"
+  python3 -c 'import json,sys; json.dump({"p%d" % i: 1 for i in range(1024)}, open(sys.argv[1], "w"))' "$d.props"
+  for cap in parsed bytes props; do
+    code "[$p] seed a hidden object ($cap)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-$cap"
+    code "[$p] control: bob cannot read it ($cap)" 404 -H "$BH" "$B/act/$p/h-$cap"
+    free="$(cap_answer "act/$p/a-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    want_sub "[$p] the absent path is object-too-large ($cap)" '"restact_code":"object-too-large"' "$free"
+    got="$(cap_answer "act/$p/h-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    same_val "[$p] the hidden object answers as the absent path ($cap)" "$free" "$got"
+    body "[$p] the hidden object is unchanged ($cap)" '{"a":"1"' -H "$AH" "$B/act/$p/h-$cap"
+  done
+  rm -f "$d".*
+  need_js "[$p] a verb's write over a cap at a hidden object" || return 0
+  code "[$p] deploy the writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.setAt(i,"k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:wr&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  free="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/a-verb")"
+  want_sub "[$p] set-at at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+  code "[$p] seed a hidden object (verb)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-verb"
+  got="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/h-verb")"
+  same_val "[$p] set-at at a hidden object answers as at an absent path" "$free" "$got"
+  nbody "[$p] set-at wrote nothing" '"k":' -H "$AH" "$B/act/$p/h-verb"
+  code "[$p] deploy the bound writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-b/%7Bid%7D:set&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  local how method type suffix
+  for how in set PATCH; do
+    if [ "$how" = set ]; then method=POST; type='Content-Type: text/plain'; suffix=':set'
+    else method=PATCH; type='Content-Type: application/merge-patch+json'; suffix=''; fi
+    free="$(cap_answer "act/$p-b/a-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/a-$how|{p}|g")"
+    want_sub "[$p] bound $how at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+    code "[$p] seed a hidden object (bound $how)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p-b/h-$how"
+    got="$(cap_answer "act/$p-b/h-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/h-$how|{p}|g")"
+    same_val "[$p] bound $how at a hidden object answers as at an absent path" "$free" "$got"
+    nbody "[$p] bound $how wrote nothing" '"k":' -H "$AH" "$B/act/$p-b/h-$how"
+  done
+}
+
 cas_and_self_path_matrix() {
   local p="$1"
   parsed_cap_matrix "$p"
@@ -1665,6 +1710,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
       differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
     fi
     remove_matrix "inproc"
+    hidden_cap_matrix "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
     code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/act/persist/p"
@@ -1676,6 +1722,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
     remove_matrix "isolation"
+    hidden_cap_matrix "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi
 }
