@@ -32,7 +32,7 @@ flag it to the orchestrator instead of guessing.
   they cover in `sources:`; revise a note when that code moves or changes shape, and keep `make check-c4` green.
 - **Records close = issues, not rows.** At a close, file the residuals as GitHub issues (labels,
   Program field, sub-issue / blocked-by links), close the issues the work resolved, and never mint
-  a `D-` id or add a row to `DEFERRED.md`.
+  a `D-` id or add a markdown row.
 - **Absolute dates only.** Convert any relative date reference ("today", "last week", "recently")
   to an absolute date (e.g. `2026-10-14`) before it lands in a doc.
 - **Reference, don't duplicate.** Cross-link between README/CLAUDE.md/docs/ rather than repeating
@@ -76,7 +76,6 @@ flag it to the orchestrator instead of guessing.
   is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
   native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
-  `DEFERRED.md` is a frozen stub.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim
 done with failing tests.
