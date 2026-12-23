@@ -865,6 +865,7 @@ if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep 
 else bad "atomic commit: bank=$bankb vault=$vaultb (want gold:10 + holder:alice)"; fi
 
 # Each verb of a call tree commits or discards its own writes, on both executor backends: calls on A, reads on B.
+# tree:catch returns the code it caught, since a refused call would leave the same objects as a callee that failed.
 tree_deploy() { # tree_deploy LABEL VERB SOURCE [EXTRA_QUERY]
   hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$3" \
     "$A/act/modules?verb=$2&kind=action&lang=text/javascript&$WALL${4:-}"
@@ -884,13 +885,13 @@ for mode in "" "RESTACT_ISOLATION=process"; do
   tree_deploy "$lbl" tree:kid 'function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
   tree_deploy "$lbl" tree:kidfail 'function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
   tree_deploy "$lbl" tree:top 'function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }' '&calls=tree:kid'
-  tree_deploy "$lbl" tree:catch 'function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return "caught"; } }' '&calls=tree:kidfail'
+  tree_deploy "$lbl" tree:catch 'function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }' '&calls=tree:kidfail'
   hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:top"
   case "$HBODY" in *"after new"*) ok "[$lbl] the caller fails after its callee committed";; *) bad "[$lbl] tree:top: curl=$HRC HTTP $HCODE body='$HBODY'";; esac
   tree_reads "$lbl" "the failed caller's own write is discarded" tree/caller-discarded old
   tree_reads "$lbl" "the callee's write outlives its caller's failure" tree/callee-kept new
   hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:catch"
-  [ "$HBODY" = caught ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
+  [ "$HBODY" = script-error ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
   tree_reads "$lbl" "the surviving caller's write is committed" tree/caller-kept new
   tree_reads "$lbl" "the failed callee's write is discarded" tree/callee-discarded old
 done

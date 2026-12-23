@@ -358,11 +358,12 @@ RESV='function invoke(i){ obj.set("a","1"); try { obj.setAt("o/2","@x","v"); ret
 CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 
 # Each verb of a call tree commits or discards its own writes: tree:top fails after its callee committed, tree:catch
-# survives a callee that failed. Every written object starts at "old", so a discard and a lost callee commit read apart.
+# survives a callee that failed, and returns its error code: a refused call would leave the same objects. Every written
+# object starts at "old", so a discarded write is read back as a value, not as a 404.
 KID='function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
 KID_FAIL='function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
 TOP='function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }'
-CATCH='function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return "caught"; } }'
+CATCH='function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }'
 composed_commit_matrix() {
   local p="$1" o
   for o in caller-discarded callee-kept caller-kept callee-discarded; do
@@ -375,7 +376,7 @@ composed_commit_matrix() {
   body "[$p] the caller fails after its callee committed" "after new" -X POST --data-binary 'go' "$B/act/tree:top"
   body "[$p] the failed caller's own write is discarded" '"v":"old"' "$B/act/tree/caller-discarded"
   body "[$p] the callee's write outlives its caller's failure" '"v":"new"' "$B/act/tree/callee-kept"
-  exact "[$p] the caller catches its callee's failure" "caught" -X POST --data-binary 'go' "$B/act/tree:catch"
+  exact "[$p] the caller catches its callee's failure" "script-error" -X POST --data-binary 'go' "$B/act/tree:catch"
   body "[$p] the surviving caller's write is committed" '"v":"new"' "$B/act/tree/caller-kept"
   body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
 }
