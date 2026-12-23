@@ -1,5 +1,6 @@
 //! A real worker that cannot open the store or build its executor ran no guest code, so it answers with a store
-//! fault: the caller gets a retryable `503` and nothing is marked unknown. A broken spawn still gives no reply.
+//! fault: the caller gets a retryable `503` and nothing is marked unknown. A broken spawn, or a worker without its
+//! write locks, still gives no reply.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;

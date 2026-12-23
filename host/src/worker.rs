@@ -10,7 +10,7 @@ enum WorkerStore {
 }
 
 /// A worker handed no usable store location is a broken spawn and gives no reply, so this is checked apart from
-/// opening the store, whose failures are answered.
+/// opening the store, whose failures are answered unless the write locks cannot be set up.
 fn worker_store_location() -> anyhow::Result<WorkerStore> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {

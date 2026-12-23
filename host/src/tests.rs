@@ -507,7 +507,7 @@ pub(crate) mod wasm_threads_tests;
 /// A damaged object index under process isolation: the worker still opens.
 #[cfg(test)]
 pub(crate) mod worker_damaged_index_tests;
-/// A worker that cannot open the store answers a store fault; a broken spawn does not.
+/// A worker that cannot open the store answers a store fault; a broken spawn, or one without its write locks, does not.
 #[cfg(all(test, unix))]
 pub(crate) mod worker_start_failure_tests;
 
