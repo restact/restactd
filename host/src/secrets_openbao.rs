@@ -428,7 +428,7 @@ fn rustls_error(e: &ureq::Error) -> Option<&rustls::Error> {
 
 /// Map a `ureq` error from a live OpenBao call to an `io::Error` fit to reach
 /// stderr AND, via `InvokeError::Unavailable`, an HTTP 503 `detail` seen by
-/// any caller, so it never names the backend's address. ADR-0100 D10:
+/// any caller. ADR-0100 D10:
 /// - a status error's response BODY is operator/OpenBao-controlled content
 ///   (e.g. a policy-engine error naming an internal path) that this adapter
 ///   has no business echoing to an arbitrary invoker; replaced with the HTTP

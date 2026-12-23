@@ -137,7 +137,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
-- The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. A missing credential gives `denied`, and a store that refused while a delete removed the verbs below the secret gives `backend-error`. All of these used to say `error`.
+- The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. A store that refused while a delete removed the verbs below the secret gives `backend-error`. Both used to say `error`.
 - An OpenBao certificate issued for another host is reported to callers without the host names. The `503` used to quote them.
 - A damaged `objects.json` is reported in the log by the line and column of the error. A wrongly typed value in it used to be quoted there.
 - When the OpenBao backend cannot be reached at start, the error names the address that was tried, without its credentials.
