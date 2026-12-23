@@ -1674,6 +1674,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool) -> Tool {
     // Never point the model at a tool this bridge does not list.
     let remove = if allow_deploy { "remove each with `delete_verb` first" } else { "a person must remove those first" };
+    // RESTACT_MCP_ALLOW_DEPLOY=false hides `delete_verb` but does not stop the host's cascade.
+    let still = if allow_deploy { "" } else { ", although this bridge has no tool that deletes a verb directly" };
     let mut properties = serde_json::Map::new();
     properties.insert(
         "path".to_string(),
@@ -1691,8 +1693,8 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool)
         DELETE_OBJECT_TOOL_NAME,
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
-             /act/<path>) — on a host running a coupled object-binding mode this can also \
-             cascade to the object's bound verbs and shared state (host-side decision). It is \
+             /act/<path>). On a host with strict object binding this also deletes every verb \
+             stored on the object, with its shared state{still}. It is \
              refused while the object has a verb that runs as its owner or has the invoker grant; \
              `restact_blocking_verbs` lists them: {remove}. This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
@@ -2527,6 +2529,8 @@ mod tests {
             let description = find_tool(&catalog, "delete_object").description.clone().unwrap_or_default();
             assert!(description.contains("restact_blocking_verbs"), "{description}");
             assert_eq!(description.contains("delete_verb"), allow_deploy, "{description}");
+            assert!(description.contains("also deletes every verb"), "{description}");
+            assert_eq!(description.contains("no tool that deletes a verb directly"), !allow_deploy, "{description}");
         }
     }
 
