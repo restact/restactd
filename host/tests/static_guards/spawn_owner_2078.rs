@@ -115,7 +115,7 @@ fn exists(pid: u32) -> bool {
 fn a_panic_after_spawn_leaves_no_process() {
     let pid = AtomicU32::new(0);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        let child = Command::new("sleep").arg("600").spawn_owned().expect("spawn sleep");
+        let child = Command::new("sleep").arg("60").spawn_owned().expect("spawn sleep");
         pid.store(child.id(), Ordering::Relaxed);
         assert!(exists(child.id()), "the program must be running for this case to mean anything");
         panic!("the boot line never came");
@@ -123,11 +123,7 @@ fn a_panic_after_spawn_leaves_no_process() {
     assert!(unwound.is_err());
     let pid = pid.load(Ordering::Relaxed);
     assert_ne!(pid, 0, "the spawn was never reached");
-    let left = exists(pid);
-    if left {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-    }
-    assert!(!left, "process {pid} outlived the panic");
+    assert!(!exists(pid), "process {pid} outlived the panic");
 }
 
 fn a_consumed_child_still_yields_its_output() {

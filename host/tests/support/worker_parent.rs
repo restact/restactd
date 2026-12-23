@@ -146,12 +146,15 @@ pub fn drive(mut cmd: Command, mut wire: serde_json::Value, components: &[&Path]
     });
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let (child, done) = (child.clone(), done.clone());
+        // Weak, so a panic in this function drops the child, which kills the worker, at once.
+        let (child, done) = (Arc::downgrade(&child), done.clone());
         std::thread::spawn(move || {
             let deadline = Instant::now() + RUN_DEADLINE;
             while !done.load(Ordering::Relaxed) {
                 if Instant::now() > deadline {
-                    let _ = child.lock().expect("child").kill();
+                    if let Some(child) = child.upgrade() {
+                        let _ = child.lock().expect("child").kill();
+                    }
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
