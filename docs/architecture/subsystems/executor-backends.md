@@ -155,7 +155,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
-`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
+`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its

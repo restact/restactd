@@ -104,7 +104,7 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 ##### Stored objects
 
-A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, one request [rewrites the index](storage.md#the-object-index).
+A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, or once creates have outgrown the part last rewritten, one request [rewrites the index](storage.md#the-object-index).
 
 The filesystem store loads that index on every isolated call: about 28 ms of the call at 100,000 objects and about 290 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 

@@ -42,7 +42,7 @@ If the rows cannot be put back, the log carries an error that lists each leftove
 
 #### The object index
 
-The store keeps the list of object paths in `store/objects.log`. A create or a delete appends one line to it. When deleted entries make up most of the file, the server rewrites it with only the live paths. That happens inside the request that triggers it and takes about 30 ms at 100,000 objects and 250 ms at 1,000,000. Offline commands and isolation workers never rewrite it.
+The store keeps the list of object paths in `store/objects.log`. A create or a delete appends one line to it. The server rewrites the file with only the live paths when deleted entries make up most of it, or when what creates have appended outgrows the part last rewritten. That happens inside the request that triggers it (under process isolation, the call whose worker exits with the file past the threshold pays for it) and takes about 30 ms at 100,000 objects and 250 ms at 1,000,000. Offline commands and isolation workers never rewrite it.
 
 A damaged index is never read as an empty one. The host refuses to start on one and names the file, and a running host answers a request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.log` is an empty index.
 
