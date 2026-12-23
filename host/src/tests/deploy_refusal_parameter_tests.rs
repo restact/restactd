@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::http_verb::HttpVerbsConfig;
+use crate::http_verb::{HttpVerbsConfig, LLM_VERIFY_DETAIL};
 use crate::management::deploy_params;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{MemStore, Store};
@@ -115,8 +115,6 @@ enum Setup {
 enum Want<'a> {
     Param(&'a str),
     NoErrors,
-    /// The cause is not clearly one parameter: `errors` is not pinned.
-    Unruled,
 }
 
 struct Case<'a> {
@@ -307,8 +305,14 @@ fn cases() -> Vec<Case<'static>> {
         Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, non-canonical path", "/act/%R%//a:v/policy", 400, "invalid-input", r#"the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'"#, Want::NoErrors) },
         Case { method: "PUT", body: Upload::Json(r#"{"read":"owner","execute":"owner","write":"owner"}"#), ..case("PUT policy, route over the cap", leak(format!("/act/%R%:{}/policy", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
         Case { method: "PUT", ..case("PUT code, route over the cap", leak(format!("/act/%R%:{}/code", "v".repeat(1101))), 400, "invalid-input", r#"route exceeds 1024 bytes (got %LEN%)"#, Want::NoErrors) },
-        Case { body: Upload::Imports("llm"), ..case("function importing llm", "/act/modules?verb=%R%:v&kind=function", 400, "forbidden-side-effect", r#"a function may not import the effectful rest-act:plugin/llm typed-connector interface; deploy it as an action, or drop the llm import"#, Want::Unruled) },
-        Case { setup: Setup::OwnerGated, ..case("kept gate, redeployed as a function", "/act/modules?verb=%R%:v&kind=function&exec=public&http=true", 400, "invalid-input", r#"verify applies to an action; a webhook receiver changes state ('%R%:v' is a function)"#, Want::Unruled) },
+        Case { body: Upload::Imports("llm"), ..case("function importing llm", "/act/modules?verb=%R%:v&kind=function", 400, "forbidden-side-effect", r#"a function may not import the effectful rest-act:plugin/llm typed-connector interface; deploy it as an action, or drop the llm import"#, Want::NoErrors) },
+        Case { setup: Setup::OwnerGated, ..case("kept gate, redeployed as a function", "/act/modules?verb=%R%:v&kind=function&exec=public&http=true", 400, "invalid-input", r#"verify applies to an action; a webhook receiver changes state ('%R%:v' is a function)"#, Want::NoErrors) },
+        // A gate kept from the stored verb: the detail's first parameter was not sent, so the next one sent is named.
+        Case { setup: Setup::OwnerGated, ..case("kept gate, requires=object-cas without http", "/act/modules?verb=%R%:v&exec=public&requires=object-cas", 400, "invalid-input", r#"http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them"#, Want::Param("requires")) },
+        Case { setup: Setup::OwnerGated, ..case("kept gate, requires=object-cas with http=false", "/act/modules?verb=%R%:v&kind=action&exec=public&http=false&requires=object-cas", 400, "invalid-input", r#"http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them"#, Want::Param("requires")) },
+        Case { setup: Setup::OwnerGated, ..case("kept gate, redirects without verify", "/act/modules?verb=%R%:v&http=true&redirects=same-origin", 400, "invalid-input", r#"verify needs redirects=none"#, Want::Param("redirects")) },
+        Case { setup: Setup::OwnerGated, body: Upload::Imports("llm"), ..case("kept gate, llm=allow without verify", "/act/modules?verb=%R%:v&llm=allow", 400, "invalid-input", LLM_VERIFY_DETAIL, Want::Param("llm")) },
+        Case { setup: Setup::Deploy("kind=action"), ..case("redeploy without exec keeps the owner-only policy", "/act/modules?verb=%R%:v&http=true&verify=github&verify_secret=ws/1/secrets/k", 400, "invalid-input", r#"a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)"#, Want::Param("exec")) },
     ]
 }
 

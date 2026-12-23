@@ -714,7 +714,8 @@ pub(crate) fn check_record(
         return sent(&["verify", "redirects"], "verify needs redirects=none");
     }
     if !execute.iter().any(|s| matches!(s, crate::policy::Subject::Public)) {
-        // The request has to state `exec`: without it a redeploy gets the owner-only default.
+        // `Always`, though `exec` may be unsent: a new verb defaults to owner-only and a redeploy keeps the
+        // stored policy, so stating `exec` is what clears this.
         return Err(InputRefusal::new(
             ParamCause::Always("exec"),
             "a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)",

@@ -1382,6 +1382,7 @@ async fn upload_module_inner(
             Ok(h) => h,
             Err(resp) => return *resp,
         };
+    let http_on = http.is_some();
     let http_produces = http.as_ref().map(|h| h.produces.as_slice()).unwrap_or_default();
     if let Err(r) = check_presentation_kind(kind, p.produces.as_deref(), http_produces, &p.verb) {
         return r.into_upload_response();
@@ -1768,8 +1769,9 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string(), Retry::Invited))));
-    // Which parameter a refusal from the executor names, if the request carries it.
-    let sent = |name: &str| keys.contains(&name);
+    // Which parameter a refusal from the executor names, if the request carries it. `http` is at fault only when
+    // it turned HTTP on: under `http=false` a kept verify gate keeps the stored declaration.
+    let sent = |name: &str| keys.contains(&name) && (name != "http" || http_on);
     let parameter = match &result {
         Err(GateOrDeploy::Deploy(e)) => e.param_cause().name(sent),
         _ => None,
