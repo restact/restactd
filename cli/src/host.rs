@@ -634,10 +634,14 @@ impl HostClient {
     /// verbs/shared state, entirely a host-side decision). See
     /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
-    async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
+    async fn delete_object(&self, path: &str, refuse_cascade: bool, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
         let url = format!("{}/act/{path}", self.base_url);
-        self.execute(self.client.delete(&url), ctx).await
+        let mut request = self.client.delete(&url);
+        if refuse_cascade {
+            request = request.query(&[("_cascade", "refuse")]);
+        }
+        self.execute(request, ctx).await
     }
 
     /// `PUT {base}/act/<route>/code` — redeploy an EXISTING route's source (management
@@ -845,6 +849,7 @@ impl HostClient {
             write_scope: self.default_write_scope.clone(),
             plain_read: false,
             echo: None,
+            refuse_cascade: false,
         }
     }
 
@@ -969,6 +974,9 @@ pub struct RequestOptions {
 
 /// The feature token for `If-Match` on the data plane.
 pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
+
+/// The feature token of a host whose object `DELETE` accepts `_cascade=refuse`.
+pub const DELETE_REFUSE_CASCADE: &str = "delete-refuse-cascade";
 /// The feature token for the `?meta=access` facet (`get_access`); the host always advertises it.
 pub const OBJECT_ACCESS_READ: &str = "object-access-read";
 /// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
@@ -1048,6 +1056,7 @@ pub struct HostCall<'a> {
     write_scope: Option<String>,
     plain_read: bool,
     echo: Option<&'a EchoReport>,
+    refuse_cascade: bool,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -1079,6 +1088,13 @@ impl<'a> HostCall<'a> {
     /// Attach request options to every request this view sends (except discovery).
     pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
         self.options = options;
+        self
+    }
+
+    /// Make `delete_object` send `_cascade=refuse`, so the host removes no verb with the object; the
+    /// caller has checked it advertises `delete-refuse-cascade`.
+    pub fn with_refuse_cascade(mut self) -> HostCall<'a> {
+        self.refuse_cascade = true;
         self
     }
 
@@ -1275,7 +1291,7 @@ impl HostCall<'_> {
     }
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_object(path, &self.ctx()).await
+        self.host.delete_object(path, self.refuse_cascade, &self.ctx()).await
     }
 
     /// Follow the operation a 202 started: `location` (a URI reference, resolved against
