@@ -139,7 +139,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
 - `OPTIONS` and a `405` on a function's path or a plain object's path list `HEAD` in `Allow` beside `GET`. The paths already served it.
 - A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.
-- A `:verb/policy` write whose stored code a deploy would now refuse answers as that deploy does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
+- A `:verb/policy` write whose check of the stored code fails answers as a deploy of that code does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
 - A component that imports an interface whose name only begins like a host interface, such as `rest-act:plugin/requests` or `rest-act:plugin/llms`, is refused `403` `disallowed-import` like any unknown interface, not with that interface's own refusal.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.

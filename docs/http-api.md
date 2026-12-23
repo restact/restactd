@@ -866,7 +866,7 @@ code bytes); it needs `write` on the verb. The current code, and each entry whos
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
 kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
-A policy write checks the stored code as a deploy does. Where a deploy would now refuse that code, the write answers the same, for example `400` `invalid-call-graph` (a function whose callee has since become an action) or `403` `disallowed-import` (an import the host no longer offers), with no `Retry-After`, and changes nothing. Deploy the verb again with code and calls the host accepts.
+A policy write also checks the stored code. Where that check fails, the write answers as a deploy of the code does, for example `400` `invalid-call-graph` (a function whose callee has since become an action) or `403` `disallowed-import` (an import the host no longer offers), with no `Retry-After`, and changes nothing. Deploy the verb again with code and calls the host accepts.
 
 **Store faults on the management plane.** A `:verb` request or a deploy whose store read or write fails, or
 that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
