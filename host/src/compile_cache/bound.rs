@@ -260,9 +260,19 @@ impl BoundLock<'_> {
     }
 }
 
-#[cfg(test)]
+/// Unlocks rather than only closing: a child forked before its exec holds a copy of the open file
+/// description, and the lock would outlive this value until that copy closes.
 impl Drop for BoundLock<'_> {
     fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.fd, FlockOperation::Unlock);
+        #[cfg(test)]
+        self.record();
+    }
+}
+
+#[cfg(test)]
+impl BoundLock<'_> {
+    fn record(&self) {
         let phases = PHASES.with(|p| std::mem::take(&mut *p.borrow_mut()));
         if self.pass {
             self.cache.bound_seams().record_pass(self.since.elapsed(), phases);
@@ -495,6 +505,8 @@ impl CompileCache {
                 gate.pass();
             }
             if self.bound_seams().take_abandon() {
+                // A dead writer holds no lock, whatever child another test is starting.
+                let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
                 drop(file);
                 return Ok(());
             }
@@ -1050,5 +1062,31 @@ fn touch_now() -> rustix::fs::Timestamps {
     rustix::fs::Timestamps {
         last_access: rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT },
         last_modification: rustix::fs::Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_NOW },
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_bound_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cc");
+        let cfg = super::super::CompileCacheConfig::resolve(|k: &str| {
+            (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_str().unwrap().to_string())
+        })
+        .expect("resolve is not fatal")
+        .expect("a fresh private root enables the disk cache");
+        let cache = CompileCache::for_engine(cfg, &wasmtime::Engine::default());
+        let Ok(dirs) = cache.dirs(true) else { panic!("the cache directories are usable") };
+        let Ok(lock) = cache.lock(&dirs, Wait::Call) else { panic!("a fresh lock is free") };
+        // What a child forked before its exec holds: the same open file description.
+        let copy = lock.fd.try_clone().unwrap();
+        cache.bound_seams().set_budget(Duration::ZERO);
+        assert!(matches!(cache.lock(&dirs, Wait::Call), Err(Skip::Busy)), "control: a held lock is busy");
+        drop(lock);
+        assert!(cache.lock(&dirs, Wait::Call).is_ok(), "the copy kept the dropped lock");
+        drop(copy);
     }
 }
