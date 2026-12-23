@@ -63,24 +63,23 @@ execution. Two implementations exist, and **every observable behavior must hold 
   the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
   log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
   ordered against the delete (ADR-0156).
-  It likewise drops those on a topic whose authorization floor is at or above `S0` or cannot be read, where `S0` is a
-  sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
+  It likewise drops those, the host's own `onDelete` aside, on a topic whose authorization floor is at or above `S0`
+  or cannot be read, where `S0` is a sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
   reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
-  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its events on
-  that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its other events
+  on that object and on the objects whose floor it governs (ADR-0158 D7, D10).
   A verb-side `delete` in a worker captures its `onDelete` with the object's encoded pre-delete read set as a fifth
   element of the event record; the parent republishes it as the host's own lifecycle event on an addressable object
-  path, decoding the set fail-closed to an empty one (ADR-0159). It is always recorded, whatever the late verdict or the
-  reply's lifecycle budget: one narrowed to admit no one (withheld by the verdict, over the budget, or with a missing, oversized or
-  undecodable read set) signals one gap; the object is gone, so the gap carries the
+  path, decoding the set fail-closed to an empty one (ADR-0159). It is always recorded, and the floor is not applied to
+  it: the read set alone says who receives it, whoever moved the floor during the run. One narrowed to admit no one
+  (over the reply's lifecycle budget, or with a missing, oversized or undecodable read set) signals one gap; the object is gone, so the gap carries the
   decoded read set and reaches only those it admits. A missing, oversized or undecodable set carries none, so that gap
   reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. The parent's reply limit has room for that lifecycle budget beside the run's other
   output. A worker reduces its lifecycle events only when its whole reply would pass the limit. It then keeps every
   `onDelete` boundary, and fits read sets, bodies and the other events in capture order.
   A boundary sent without its body gets it back from the parent; one sent without its read set is the missing-set case
   above. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
-  admits no one; every other event of that reply is dropped. The run's own `pending` commit withholds it like
-  any other event, and a path's own tombstone governs its descendants, not its own topic. A later event of the run on that topic is measured against the
+  admits no one; every other event of that reply is dropped. A later event of the run on that topic is measured against the
   `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
   `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
   `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). The boundary

@@ -1810,17 +1810,13 @@ impl ProcessExecutor {
         for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
             // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
             // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
-            // earlier owner's history. A verdict or a budget that would withhold it narrows its read set to
-            // admit no one instead (ADR-0159).
+            // earlier owner's history. A budget or a read set that would withhold it narrows the set to admit no
+            // one instead (ADR-0159).
             if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
                 let set_len = read_set.as_deref().map_or(0, str::len);
                 lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
-                // The run's own pending commit holds this event back like any other change (ADR-0158 D11), and a
-                // path's own tombstone governs its descendants, not its own topic (D4).
-                let withheld = !matches!(
-                    verdicts.get(topic),
-                    Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
-                );
+                // No floor verdict here: the carried set, taken under the delete lock, alone says who is told
+                // (ADR-0158 D7).
                 let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
@@ -1832,7 +1828,7 @@ impl ProcessExecutor {
                     .map(std::sync::Arc::new)
                     // A reply the parent does not trust to speak for the run has no say over who is told.
                     .filter(|_| events_allowed);
-                let narrowed = withheld || !in_budget || decoded.is_none();
+                let narrowed = !in_budget || decoded.is_none();
                 let set = match &decoded {
                     Some(d) if !narrowed => d.clone(),
                     _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
@@ -1963,8 +1959,8 @@ impl ProcessExecutor {
         }
         // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
         // it cannot read this bus's counter. Date exactly the objects it reports. The mark is read after the
-        // commit, so it bounds every event accepted before it; the run's own events on those topics were
-        // already dropped above.
+        // commit, so it bounds every event accepted before it; the run's own events on those topics, its
+        // `onDelete` aside, were already dropped above.
         for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
             self.inner.replace_pending_replay_floor(path);
         }
@@ -7159,28 +7155,224 @@ mod tests {
             let bus = pe.inner.event_bus();
             assert!(bus.deletion_floor("wk/anc/x") > 0, "the child's deletion floor did not advance");
             assert!(bus.deletion_floor("wk/anc") > 0, "the anchor's deletion floor did not advance");
-            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
-            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
-            assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
-            // The child is gone, so its gap reaches only those the delete's own read set admits.
-            let gap = ex.iter().find(|e| e.floor_gap).expect("the child's gap");
-            let set = gap.pre_delete_read.as_deref().expect("a gap on a deleted topic carries the delete's read set");
-            assert!(set.admits(&alice()), "the gap's read set refuses a reader of the deleted child: {gap:?}");
-            assert!(
-                !set.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
-                "the gap's read set admits a principal who could not read the deleted child"
+            only_its_reader_is_handed_the_delete("the child", &ex);
+            only_its_reader_is_handed_the_delete("the anchor", &ea);
+        }
+        fn bob() -> Principal {
+            Principal { subject: Some("bob".into()), ..Default::default() }
+        }
+        /// One onDelete, for the readers its set names (alice) and nobody else, and no gap.
+        fn only_its_reader_is_handed_the_delete(what: &str, evs: &[crate::events::Event]) {
+            let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
+            assert_eq!(del.len(), 1, "{what}: {evs:?}");
+            let set = del[0].pre_delete_read.as_deref().expect("the onDelete carries a read set");
+            assert!(set.admits(&alice()), "{what}: the onDelete was withheld from its reader: {evs:?}");
+            assert!(!set.admits(&bob()), "{what}: a principal the carried set does not name is admitted");
+            assert!(!set.admits(&Principal::anonymous()), "{what}: anonymous is admitted");
+            assert!(!evs.iter().any(|e| e.floor_gap), "{what}: a gap was sent beside a delivered onDelete: {evs:?}");
+        }
+        /// A pending replay-floor tombstone at `anchor`, as a worker's delete of a marked anchor stores it: every
+        /// descendant topic is withheld.
+        fn pend_tombstone(pe: &ProcessExecutor, anchor: &str) {
+            let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
             );
-            assert!(
-                admits_alice(&ea),
-                "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
-            );
+            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key(anchor), &attrs).unwrap();
         }
         /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
-        /// holds the child's onDelete back behind the run's own pending anchor mark with a gap (ADR-0158 amendment,
-        /// D11), records both boundaries (ADR-0143 D2, ADR-0156 D8), and delivers the anchor's own onDelete, which
-        /// its own tombstone does not govern (ADR-0158 D4).
+        /// records both boundaries (ADR-0143 D2, ADR-0156 D8), and each onDelete goes to the readers it carries,
+        /// the child's too although the run's own pending anchor mark holds that topic's floor (ADR-0158 D7).
         fn odi_children_then_anchor_records_both_boundaries() {
             check_children_then_anchor(true);
+        }
+        /// The subscription loop's tap sees the child's onDelete with its read set, so a subscribed verb is fired.
+        fn odi_a_childs_ondelete_reaches_the_global_tap() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set.encode()]]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let mut seen = Vec::new();
+            while let Ok(ev) = tap.try_recv() {
+                seen.push(ev);
+            }
+            only_its_reader_is_handed_the_delete("the tap", &seen);
+        }
+        /// A change another principal makes during the run moves the floor; the run's onDelete is still decided by
+        /// its carried set.
+        fn odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/pol", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            only_its_reader_is_handed_the_delete("the moved topic", &live_events(&mut rx));
+        }
+        /// Only the onDelete passes a moved floor: what the run published on the same topic before and after it,
+        /// by the host or by the verb, stays withheld even from a reader admitted since, with one plain gap.
+        fn odi_the_runs_other_events_stay_withheld_beside_its_ondelete() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "note", "{\"m\":\"PRE\"}", true],
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()],
+                ["wk/pol", "onCreate", "{}", false],
+                ["wk/pol", "note", "{\"m\":\"POST\"}", true]
+            ]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            let live = live_events(&mut rx);
+            assert!(
+                live.iter().all(|e| e.name == "onDelete" || e.name == "gap"),
+                "a withheld event reached a live subscriber: {live:?}"
+            );
+            let plain = live.iter().filter(|e| e.floor_gap && e.pre_delete_read.is_none()).count();
+            assert_eq!(plain, 1, "one gap for the withheld events: {live:?}");
+            while let Ok(ev) = tap.try_recv() {
+                assert!(ev.name == "onDelete", "a withheld event reached the tap: {ev:?}");
+            }
+            let replay = replay_names(&pe, "wk/pol");
+            assert!(replay.iter().all(|n| n == "onDelete"), "a withheld event was retained: {replay:?}");
+        }
+        /// A failed sequence reservation dates the run at 0 (ADR-0158 D7): every marked topic withholds the run's
+        /// other events, and its onDelete still goes to the readers it carries.
+        fn odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails() {
+            type Published = (String, Option<(bool, bool)>);
+            struct Reserving {
+                reserved: Option<u64>,
+                asked: Arc<std::sync::atomic::AtomicBool>,
+                log: Arc<std::sync::Mutex<Vec<Published>>>,
+            }
+            impl crate::events::EventTransport for Reserving {
+                fn publish(&self, _t: &str, n: &str, _d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    let readers = p.map(|s| (s.admits(&alice()), s.admits(&bob())));
+                    self.log.lock().unwrap().push((n.to_string(), readers));
+                    20
+                }
+                fn reserve_seq(&self) -> Option<u64> {
+                    self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.reserved
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 5))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
+            }
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()]
+            ]));
+            // With a reservation past the mark the onChange goes out too, so only the failure can withhold it.
+            for reserved in [Some(9), None] {
+                let (pe, _dir) = stub_worker(&reply);
+                let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let bus = pe.inner.event_bus();
+                bus.set_transport(Arc::new(Reserving { reserved, asked: asked.clone(), log: log.clone() }));
+                let mut attrs = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut attrs, &bus.replay_mark().expect("the transport's mark"));
+                pe.inner.store().put_attrs("wk/pol", &attrs).unwrap();
+                let (_, mut rx) = bus.subscribe("wk/pol", 0);
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no reservation");
+                let got = log.lock().unwrap().clone();
+                let delete = ("onDelete".to_string(), Some((true, false)));
+                let gaps = live_events(&mut rx).iter().filter(|e| e.floor_gap).count();
+                if reserved.is_some() {
+                    assert_eq!(got, [("onChange".to_string(), None), delete], "control: a reserved run");
+                    assert_eq!(gaps, 0, "control: a reserved run");
+                } else {
+                    assert_eq!(got, [delete], "an undated run");
+                    assert_eq!(gaps, 1, "one gap for the withheld onChange");
+                }
+            }
+        }
+        /// Neither a verb's own event named onDelete nor a host onDelete on a topic no object can have gets past a
+        /// floor: the name alone decides nothing.
+        fn odi_only_the_hosts_ondelete_of_an_object_passes_a_floor() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/anc/verb", "onDelete", "{}", true, set.encode()],
+                ["wk/anc/@sys/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc/say", "say", "{}", true]
+            ]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let topics = ["wk/anc/verb", "wk/anc/@sys/x", "wk/anc/say"];
+            let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                let live = live_events(rx);
+                assert!(live.iter().all(|e| e.name == "gap"), "{t}: published: {live:?}");
+                assert!(replay_names(&pe, t).is_empty(), "{t}: retained");
+            }
+            let tapped = tap.try_recv();
+            assert!(tapped.is_err(), "published to the tap: {tapped:?}");
+            assert!(pe.inner.event_bus().deletion_floor("wk/anc/verb") == 0, "a verb's onDelete recorded a boundary");
+        }
+        /// A missing, undecodable or oversized read set admits no one and sends one gap, whether or not the floor
+        /// holds the topic.
+        fn odi_a_bad_read_set_admits_no_one_with_one_gap() {
+            let huge = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(
+                "a".repeat(crate::events::max_event_data_bytes() + 1024),
+            )]);
+            let topics = ["wk/anc/absent", "wk/anc/junk", "wk/anc/huge"];
+            for floored in [false, true] {
+                let reply = events_reply(serde_json::json!([
+                    [topics[0], "onDelete", "{}", false],
+                    [topics[1], "onDelete", "{}", false, "{not a set"],
+                    [topics[2], "onDelete", "{}", false, huge.encode()]
+                ]));
+                let (mut pe, _dir) = stub_worker(&reply);
+                pe.inner.set_policy_inheritance(true);
+                if floored {
+                    pend_tombstone(&pe, "wk/anc");
+                }
+                let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                    let evs = live_events(rx);
+                    assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "{t} floored={floored}: {evs:?}");
+                    assert_eq!(evs.iter().filter(|e| e.name == "onDelete").count(), 1, "{t} floored={floored}");
+                    for e in &evs {
+                        let admitted = e
+                            .pre_delete_read
+                            .as_deref()
+                            .is_some_and(|s| s.admits(&alice()) || s.admits(&Principal::anonymous()));
+                        assert!(!admitted, "{t} floored={floored}: a bad set admitted someone: {e:?}");
+                    }
+                }
+            }
         }
         /// odi_children_then_anchor_with_an_unreported_pending_mark: the same outcome when the pending mark at the
         /// anchor path is not in the worker's report.
@@ -7224,7 +7416,7 @@ mod tests {
             assert!(evs.iter().any(|e| e.name == "onDelete"), "the onDelete was dropped: {evs:?}");
             assert!(!admits_alice(&evs), "an onDelete past the total must admit no one");
             assert!(pe.inner.event_bus().deletion_floor("wk/ov/del") > 0, "no boundary was recorded");
-            assert!(evs.iter().any(|e| e.floor_gap), "narrowing to deny-all signalled no gap: {evs:?}");
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "narrowing to deny-all sends one gap: {evs:?}");
         }
         /// odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused: the host's own onDelete names an object, so
         /// a topic no object can have is not forwarded even unmarked.
@@ -7324,13 +7516,16 @@ mod tests {
             assert_eq!(got, vec!["wk/own/t:onDelete", "wk/own/u:onCreate"], "got {got:?}");
         }
         /// odi_recreated_topic_still_gets_a_plain_gap: a run that deletes and re-creates a withheld path tells the
-        /// new object's readers, whom the old delete's read set does not name, with a gap of their own.
+        /// new object's readers, whom the old delete's read set does not name, with a gap of their own, also when the
+        /// old delete sent its own gap for a set it could not read.
         fn odi_recreated_topic_still_gets_a_plain_gap() {
-            let set = the_set("alice");
-            let events = serde_json::json!([
-                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
-                ["wk/anc/x", "onCreate", "{}", false]
-            ]);
+            for set in [the_set("alice").encode().to_string(), "{not a set".to_string()] {
+                recreated_topic_gets_a_plain_gap(&set);
+            }
+        }
+        fn recreated_topic_gets_a_plain_gap(set: &str) {
+            let events =
+                serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set], ["wk/anc/x", "onCreate", "{}", false]]);
             let reply = serde_json::json!({
                 "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": ["wk/anc"]
             });
@@ -7411,6 +7606,7 @@ mod tests {
                 assert!(replay_names(&pe, t).is_empty(), "{t}: another event of a refused reply was forwarded");
             }
             let evs = live_events(&mut rx);
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "one gap for the narrowed delete: {evs:?}");
             let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
             assert_eq!(del.len(), 1, "{evs:?}");
             let got = del[0].pre_delete_read.as_deref().expect("with a set");
@@ -7420,6 +7616,12 @@ mod tests {
             odi_http_breach_still_records_the_delete_boundary,
             odi_recreated_topic_still_gets_a_plain_gap,
             odi_children_then_anchor_records_both_boundaries,
+            odi_a_childs_ondelete_reaches_the_global_tap,
+            odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change,
+            odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails,
+            odi_the_runs_other_events_stay_withheld_beside_its_ondelete,
+            odi_only_the_hosts_ondelete_of_an_object_passes_a_floor,
+            odi_a_bad_read_set_admits_no_one_with_one_gap,
             odi_ondelete_boundary_survives_another_delete_during_the_run,
             odi_ondelete_is_not_dropped_by_the_lifecycle_total,
             odi_children_then_anchor_with_an_unreported_pending_mark,
