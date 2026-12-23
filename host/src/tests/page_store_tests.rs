@@ -188,3 +188,34 @@ fn the_pool_is_usable_after_a_load_that_stopped_early() {
         assert_eq!(got, paths.iter().collect::<Vec<_>>(), "no row left over and none lost");
     }
 }
+
+/// A load is several statements: 64 paths, then twice as many. After a load that stopped early, the next one
+/// starts at twice what that load used.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_load_statement_is_sized_by_what_the_last_load_used() {
+    use crate::pg::take_statement_sizes;
+
+    let Ok(url) = std::env::var("RESTACT_DATABASE_URL") else {
+        eprintln!("SKIP: RESTACT_DATABASE_URL is not set");
+        return;
+    };
+    let store = crate::pg::test_support::connect_with_env(&url, &[]).expect("connect").store;
+    let p = root();
+    let paths: Vec<String> = (0..300).map(|i| format!("{p}r{i:03}")).collect();
+    for path in &paths {
+        put(&store, path, &[("body", json!("b".repeat(4096)))]);
+    }
+    let load = |max: usize| {
+        let n = store.load_rows(&paths, max, None).expect("load").len();
+        (n, take_statement_sizes())
+    };
+    load(usize::MAX);
+    assert_eq!(load(usize::MAX), (300, vec![64, 128, 108]));
+    let (used, sizes) = load(40_000);
+    assert!(used > 1 && used < 32, "stopped in the first statement: {used}");
+    assert_eq!(sizes, vec![64]);
+    assert_eq!(load(40_000).1, vec![2 * used], "about twice what the last load used");
+    assert_eq!(load(usize::MAX).1[0], 2 * used);
+    assert_eq!(load(usize::MAX).1[0], 64, "no early stop, the usual start");
+}
