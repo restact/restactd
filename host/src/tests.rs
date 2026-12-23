@@ -339,6 +339,9 @@ pub(crate) mod object_count_tests;
 pub(crate) mod object_parsed_cap_tests;
 #[cfg(test)]
 mod object_parsed_limit_tests;
+/// The parsed-size estimate agrees with resident memory (restactd#2360).
+#[cfg(all(test, target_os = "linux"))]
+mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
