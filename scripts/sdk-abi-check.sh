@@ -6,6 +6,11 @@
 # diffs that against the goldens under sdk/rust/abi-golden/. A bindings-generator change (the
 # wit-bindgen currency pass) must not change what a built component imports or exports.
 #
+# The goldens leave out `wasi:clocks`: its imports, its package and every `use` of it. std and the
+# wasip1 adapter pull the clocks into every guest, and which clock functions appear changes with the Rust and
+# cargo-component versions. The goldens therefore record none, those an example uses itself included. Everything else stays recorded, `rest-act:plugin` and
+# the other `wasi:*` interfaces included. Regenerate with --update, never by hand.
+#
 #   scripts/sdk-abi-check.sh            check against the goldens (exit 1 on a diff)
 #   scripts/sdk-abi-check.sh --update   rewrite the goldens from the current build
 #
@@ -40,13 +45,27 @@ if [ "${SDK_ABI_RUNNERS:-0}" != 1 ]; then
   cc_examples=$(echo "$cc_examples" | grep -vE '^(js|py)-runner$' || true)
 fi
 
+# drop_clocks: `wasm-tools component wit` text on stdin, the same text without wasi:clocks on stdout.
+drop_clocks() {
+  awk '
+    /^package wasi:clocks@/ { skip = 1; next }
+    skip == 1 { if ($0 == "}") skip = 2; next }
+    skip == 2 && $0 == "" { next }
+    { skip = 0 }
+    /^ *(import|use) wasi:clocks\// { next }
+    { print }
+  '
+}
+
 fail=0
 check() { # check <example> <wasm>
   local ex=$1 wasm=$2 got
   [ -f "$wasm" ] || { echo "FAIL $ex: no component at $wasm"; fail=1; return; }
   got=$(mktemp "${TMPDIR:-/tmp}/sdk-abi-check.XXXXXX")
-  wasm-tools component wit "$wasm" >"$got"
-  if [ "$update" = 1 ]; then
+  wasm-tools component wit "$wasm" | drop_clocks >"$got"
+  if grep -n 'wasi:clocks' "$got"; then
+    echo "FAIL $ex: wasi:clocks survived drop_clocks; the wasm-tools output format changed"; fail=1
+  elif [ "$update" = 1 ]; then
     cp "$got" "$golden/$ex.wit"
     echo "updated $golden/$ex.wit"
   elif [ ! -f "$golden/$ex.wit" ]; then
