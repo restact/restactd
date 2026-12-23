@@ -3402,17 +3402,14 @@ mod tests {
     /// `deploy_verb`'s does, and only the target host's discovery is fetched: alpha is
     /// unreachable here and the call to beta does not notice.
     async fn multi_host_call_verb_explicit_host_arg_routes_there() {
-        // A port nothing listens on: any request to alpha fails to connect.
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", listener.local_addr().unwrap())
-        };
+        // Nothing listens on port 1. A port freed here could go to another test's mock, which would answer.
+        let dead = "http://127.0.0.1:1";
         let (url_b, handle_b) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
             (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "B!"}"#),
         ])
         .await;
-        let host_a = HostClient::new(&dead, None).unwrap();
+        let host_a = HostClient::new(dead, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
 
@@ -8512,10 +8509,7 @@ mod discovery_http_failure_tests {
 
     /// No HTTP answer at all (nothing listening) keeps today's protocol error.
     async fn a_refused_discovery_connection_stays_a_protocol_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let srv = server(&url);
+        let srv = server("http://127.0.0.1:1");
         for (label, result) in run_all(&srv).await {
             let err = result.expect_err(label);
             assert!(err.message.contains("discovery failed"), "{label}: {}", err.message);
@@ -11180,9 +11174,8 @@ mod non_json_reply_tests {
     // The anonymous fetch follows redirects, so its failures are about a URL the server chose.
     #[tokio::test]
     async fn a_followed_discovery_redirect_that_fails_holds_no_userinfo_or_query() {
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let locations = [
-            format!("http://u:pw-secret@127.0.0.1:{dead}/where?k=q-secret"),
+            "http://u:pw-secret@127.0.0.1:1/where?k=q-secret".to_string(),
             "/loop?k=q-secret".to_string(),
             "ftp://u:pw-secret@other.example/where?k=q-secret".to_string(),
         ];

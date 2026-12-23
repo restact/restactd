@@ -24,7 +24,7 @@ impl CapturedRequest {
     }
 }
 
-/// One-shot mock HTTP server. Accepts exactly one connection, captures the request
+/// One-shot mock HTTP server. Answers exactly one request: it captures the request
 /// head + body, then replies with the given canned status/extra-headers/body.
 /// Returns the base URL to point a `HostClient` at, plus a join handle yielding the
 /// captured request once the response has been written.
@@ -37,7 +37,7 @@ pub async fn mock_once(
     (url, tokio::spawn(async move { handle.await.unwrap().remove(0) }))
 }
 
-/// Serves `responses` in order over that many sequential connections (each still
+/// Serves `responses` in order, one request each over its own connection (each still
 /// sent with `connection: close`, so `reqwest` opens a fresh connection per request
 /// rather than reusing a keep-alive socket) — for tests exercising a
 /// discover-then-call sequence, e.g. a listing or a read, which fetches
@@ -149,9 +149,8 @@ pub async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> T {
         .expect("test future did not finish within 15 s (a hang is a failure)")
 }
 
-/// The next connection that sends a request, with that request. Each connection is read on its own task, so one that
-/// closes or stays silent neither ends the mock nor holds up the next. If the mock ended there, its listener would
-/// close under a client waiting in the accept queue, which then sees a reset.
+/// The next connection that sends a request, with that request. Each is read on its own task, so one that closes or
+/// stays silent does not end the mock, which would reset a client still waiting in the accept queue.
 async fn next_request(
     listener: &TcpListener,
     pending: &mut JoinSet<Option<(TcpStream, CapturedRequest)>>,
@@ -172,13 +171,17 @@ async fn next_request(
 }
 
 /// Read a request head (method/path/headers) off `socket`, then the declared
-/// `Content-Length` bytes of body, if any. `None` when the connection ends before its first byte.
+/// `Content-Length` bytes of body, if any. `None` when the connection is closed or reset before its first byte.
 async fn read_request(socket: &mut TcpStream) -> Option<CapturedRequest> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 512];
     let head_end = loop {
         let read = socket.read(&mut chunk).await;
-        if buf.is_empty() && !matches!(read, Ok(n) if n > 0) {
+        let ended = match &read {
+            Ok(n) => *n == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        if buf.is_empty() && ended {
             return None;
         }
         let n = read.unwrap();
@@ -249,6 +252,15 @@ mod tests {
         two_answers_past_idle_connections(url.strip_prefix("http://").unwrap()).await;
         let seen = bounded(handle).await.unwrap();
         assert_eq!(seen.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/x", "/x"]);
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_off_in_its_head_still_fails_the_mock() {
+        let (url, handle) = mock_sequence(vec![(200, String::new(), b"one")]).await;
+        let mut s = TcpStream::connect(url.strip_prefix("http://").unwrap()).await.unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nhost").await.unwrap();
+        drop(s);
+        assert!(bounded(handle).await.unwrap_err().is_panic());
     }
 
     #[tokio::test]
