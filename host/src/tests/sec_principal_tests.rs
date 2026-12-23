@@ -32,7 +32,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::store::Store;
 use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
-use crate::tests::grants_tests::{backends, call, create, token, uniq, Resp, SECRET};
+use crate::tests::grants_tests::{backends, backends_own_db, call, create, token, uniq, Resp, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 // ---- shared plumbing --------------------------------------------------------
@@ -139,7 +139,7 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         // Control: the operator's own bearer deploys a root accessor (so a red run is
@@ -194,7 +194,7 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         let ops = token("ops");
@@ -263,7 +263,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
     if !have_runner() {
         return;
     }
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = op_state(b.store.clone());
         for route in [":set", ":create"] {

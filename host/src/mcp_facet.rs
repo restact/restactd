@@ -362,6 +362,21 @@ fn scope_refusal(detail: &'static str) -> CallToolResult {
     CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ""))
 }
 
+/// The `400 invalid-input` tool error of an argument `tool` does not list; one such name, never a value.
+fn unlisted_argument(tool: &str, args: &JsonObject) -> Option<CallToolResult> {
+    // The published schema is the list, so it and this check cannot disagree; a tool without one has every name refused.
+    let schema = tool_catalog().into_iter().find(|t| t.name == tool).map(|t| t.input_schema);
+    let listed = schema.as_ref().and_then(|s| s.get("properties")).and_then(Value::as_object);
+    // A client may show a model a made-up `random_string` parameter on a tool that takes none, so it is ignored there.
+    let takes_nothing = listed.is_some_and(serde_json::Map::is_empty);
+    let filler = |k: &str| takes_nothing && k == "random_string";
+    let extra = args.keys().find(|k| !filler(k) && !listed.is_some_and(|l| l.contains_key(*k)))?;
+    // The name is client text: escaped and cut.
+    let extra: String = extra.chars().flat_map(char::escape_default).take(64).collect();
+    let detail = format!("{tool} does not take the argument '{extra}'");
+    Some(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, "")))
+}
+
 /// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
 fn cancelled() -> McpError {
     McpError::internal_error("the request was cancelled", None)
@@ -909,6 +924,10 @@ impl RestactMcpServer {
         // A tool with no class, or an arm whose class differs from the tool's, is refused (ADR-0188 D9).
         let unknown = || McpError::invalid_params(format!("unknown tool '{name}'"), None);
         let Some(class) = tool_class(name) else { return Err(unknown()) };
+        // Ahead of every arm, so a refused call resolves, reads and charges nothing.
+        if let Some(refusal) = unlisted_argument(name, &args) {
+            return Ok(refusal);
+        }
         match (class, name) {
             (ToolClass::Invocation, CALL_FUNCTION_TOOL | CALL_ACTION_TOOL) => {
                 let tool_kind = if name == CALL_FUNCTION_TOOL { VerbKind::Function } else { VerbKind::Action };
@@ -2296,6 +2315,24 @@ mod tests {
         assert!(store.recorded_reads().is_empty());
         assert_eq!(state.read_limiter.available().0, 2);
         assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_with_an_unlisted_argument_is_answered_as_cancelled() {
+        let server = RestactMcpServer { state: with_mcp_enabled(fresh_state()) };
+        let request = CallRequest {
+            identity: FacetIdentity { principal: Principal::anonymous(), deleg: None },
+            headers: axum::http::HeaderMap::new(),
+            version: Some(ProtocolVersion::V_2025_11_25),
+            deadline: None,
+            echo: None,
+        };
+        let args = json!({"notAnArgument": 1}).as_object().unwrap().clone();
+        let params = CallToolRequestParams::new("list_verbs").with_arguments(args);
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let r = server.call_tool_core(params, request, &ct).await;
+        assert!(matches!(&r, Err(e) if e.message == "the request was cancelled"), "got {r:?}");
     }
 
     /// A request the layer never saw is an internal error, never the anonymous caller.

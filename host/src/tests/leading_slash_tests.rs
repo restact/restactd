@@ -17,7 +17,7 @@ use crate::policy::Subject;
 use crate::store::AttrsExt;
 use crate::tests::ancestry_guard_tests::{exists, state, tag, Cfg};
 use crate::tests::anchored_definitions_tests::{have_runner, raw, R};
-use crate::tests::grants_tests::{backends, token};
+use crate::tests::grants_tests::{backends, backends_own_db, token};
 use crate::wasm_exec::{is_addressable_object_path, strip_leading_slash, without_leading_slash};
 use crate::write_scope::WriteScope;
 
@@ -93,7 +93,7 @@ fn assert_400(n: &str, what: &str, r: &R) {
 }
 
 async fn the_listing_prefix_drops_one_leading_slash_and_shares_page_tokens() {
-    for b in backends() {
+    for b in backends_own_db().await {
         let n = b.name;
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
