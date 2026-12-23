@@ -1274,17 +1274,17 @@ mod tests {
     fn a_reload_only_late_waiters_remain_on_is_dropped_when_its_run_ends_unshared() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
-            let sched = Scheduler::new(1, 1);
+            let sched = Scheduler::new(1, 2);
             let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else {
                 panic!("a free slot runs the first waiter")
             };
             let s2 = sched.clone();
-            // Its 1.5 s wait (half of its 3 s deadline) lapses while A runs: B goes late.
+            // Its 2 s wait (its 4 s deadline less the 2 s CPU limit, also half) lapses while A runs: B goes late.
             let b =
                 tokio::spawn(
-                    async move { s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(3))).await },
+                    async move { s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(4))).await },
                 );
-            tokio::time::sleep(Duration::from_millis(2200)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             drop(lease);
             drop(run);
             let granted =
