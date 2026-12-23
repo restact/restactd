@@ -958,7 +958,8 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// merely by relying on the generic prefix rule to happen not to admit it).
 /// Nothing else passes: `rmcp` prints each request whole at `trace` on target
 /// `rmcp::service`, a tool call's raw arguments included, so a level gate would hand
-/// them to the exporter once an operator raised `RESTACT_LOG`. The target decides, not the level. The `otel` trace layer (`otlp::trace_layer`) wraps this
+/// them to the exporter once an operator raised `RESTACT_LOG`. The target decides,
+/// not the level. The `otel` trace layer (`otlp::trace_layer`) wraps this
 /// SAME filter rather than inventing its own allowlist, and
 /// `spans_tests.rs`'s `install_capture()` exercises it in tests, so a
 /// third-party target showing up in a captured test means this allowlist —

@@ -246,12 +246,11 @@ pub(crate) fn policy_decisions(layer: &CaptureLayer, decision: &str) -> usize {
 ///
 /// Filtered by `telemetry::export_filter()` (ADR-0100 D4
 /// ruling), NOT a bare `LevelFilter::INFO` floor. An INFO floor would hide a
-/// REAL finding rather than pin it: `rmcp` (3.1.4, `service.rs:1535`) emits
-/// `tracing::debug!(%id, ?request, …)` carrying a tool call's raw
-/// arguments, which a level floor keeps out of every capture below at the
-/// default posture but would let straight through to stage C's future
-/// exporter the moment an operator raises `RESTACT_LOG` to `debug` — a level
-/// knob was never the guarantee this crate wants. `export_filter()` is the
+/// REAL finding rather than pin it: `rmcp` prints a tool call's raw arguments
+/// at `trace`, which a level floor keeps out of every capture below at the
+/// default posture but would let straight through to the exporter the moment
+/// an operator raises `RESTACT_LOG` to `trace` — a level knob was never the
+/// guarantee this crate wants. `export_filter()` is the
 /// PRODUCTION target allowlist (also what stage C's OTel layer will wrap),
 /// so this harness exercises the real mechanism instead of a test-only
 /// stand-in. Every span this facade mints is `tracing::info_span!` (INFO)
@@ -1310,12 +1309,9 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
     let span = crate::telemetry::facade::auth_span();
     {
         let _entered = span.enter();
-        // Stands in for `rmcp` (3.1.4, `service.rs:1535`)'s own
-        // `tracing::debug!(%id, ?request, …)` on target `rmcp::service` —
-        // exercised at BOTH DEBUG and INFO to prove the rejection is by
-        // TARGET, never by level (an operator raising `RESTACT_LOG` to
-        // `debug` must never surface a third-party crate's raw arguments to
-        // a future exporter).
+        // Stands in for `rmcp`'s own lines on target `rmcp::service`, which carry
+        // raw tool arguments at `trace`. DEBUG and INFO show the rejection is by
+        // TARGET, never by level: raising `RESTACT_LOG` must not hand them to an exporter.
         tracing::debug!(target: "rmcp::service", probe = "rmcp_probe_debug", "received request");
         tracing::info!(target: "rmcp::service", probe = "rmcp_probe_info", "received request");
     }
