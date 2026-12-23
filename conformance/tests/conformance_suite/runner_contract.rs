@@ -888,12 +888,19 @@ fn seen_dump(seen: &Seen) -> String {
 /// The checks under test authenticate as alice and bob. `only` is a prefix filter, so a run also
 /// includes sibling checks whose ids extend it (`-PY`, `-NO-MINT`).
 fn compose_run(srv: &stub::Stub, only: &str) -> stub::Report {
+    compose_run_with(srv, only, &[])
+}
+
+/// `compose_run` with further variables.
+fn compose_run_with(srv: &stub::Stub, only: &str, extra: &[(&'static str, &str)]) -> stub::Report {
     let dir = tempfile::tempdir().unwrap();
-    let fixtures = with_all_fixtures(dir.path());
+    let mut fixtures = with_all_fixtures(dir.path());
+    fixtures.push(("RESTACT_FIX_COUNTER", dummy_fixture(dir.path(), "counter.js")));
     let mut env = as_env(&fixtures);
     env.push(("RESTACT_TOKEN_ALICE", "alice-tok"));
     env.push(("RESTACT_TOKEN_BOB", "bob-tok"));
     env.push(("RESTACT_CONFORMANCE_ONLY", only));
+    env.extend_from_slice(extra);
     run_conformance(&srv.base, &env)
 }
 
@@ -1915,6 +1922,477 @@ fn props_options_decide_skip_or_fail() {
         assert!(saw(&requests, "OPTIONS", "/act/dp-shape:op/props"), "props OPTIONS {props}\n{}", r.dump());
         if r.tag(ID) != want || !r.detail(ID).contains(detail) {
             wrong.push(format!("props OPTIONS {props} ({allow}): want {want}, got {} {}", r.tag(ID), r.detail(ID)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (check id, the route whose props it writes, whether alice owns that route).
+const PROPS_WRITERS: [(&str, &str, bool); 10] = [
+    ("OPT/DATAPROP-01", "dp-shared/{id}:bump", false),
+    ("OPT/DATAPROP-02", "dp-final/{id}:bump", false),
+    ("OPT/DATAPROP-03", "dp-acl/{id}:bump", false),
+    ("OPT/PUTNULL-FINAL", "dp-nfinal/{id}:bump", false),
+    ("OPT/PROPDEF-01", "dp-default:carry", false),
+    ("OPT/PROPDEF-02", "cinh:decl", true),
+    ("OPT/PROPDEF-03", "dp-absent:carry", false),
+    ("OPT/DATAPROP-NARROW-01", "cnar/{id}:op", true),
+    ("OPT/DATAPROP-NARROW-02", "cnar/{id}:op", true),
+    ("OPT/DATAPROP-NARROW-03", "cnarv/{id}:setter", true),
+];
+
+/// Each check runs alone, so a request on a shared route is its own. Alice's verbs answer `404` to anyone else, as a
+/// server with private verbs may: a check that asks about their props without her credential would skip a server that
+/// does expose them.
+#[test]
+fn checks_that_write_props_skip_only_where_props_takes_no_put() {
+    const RW: &str = "GET, HEAD, PUT, OPTIONS";
+    // (OPTIONS status, Allow, tag, what the detail names); no tag: the check goes on to its PUT.
+    let answers = [
+        (404, "", Some("SKIP"), "404"),
+        (204, "GET, HEAD, OPTIONS", Some("SKIP"), "PUT"),
+        (500, RW, Some("FAIL"), "500"),
+        (204, RW, None, ""),
+    ];
+    let doc =
+        compose_doc(false, &["data-properties", "put-null-removes", "property-inheritance", "object-data-access"]);
+    let mut wrong = Vec::new();
+    for (id, route, alices) in PROPS_WRITERS {
+        let props = format!("/act/{route}/props");
+        for (code, allow, want, needle) in answers {
+            let requests = Requests::default();
+            let (seen, doc, own) = (requests.clone(), doc.clone(), props.clone());
+            let srv = serve(move |req: &Req| {
+                let path = stub::percent_decode(req.path());
+                let owner = !alices || req.header("authorization") == Some("Bearer alice-tok");
+                if owner {
+                    seen.lock().unwrap().push((req.method.clone(), path.clone()));
+                }
+                match (req.method.as_str(), path.as_str()) {
+                    (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+                    ("POST", "/act/modules") => Reply::json(201, json!({})),
+                    ("OPTIONS", p) if p == own && owner => Reply::empty(code).with_header("allow", allow),
+                    ("PUT", _) if owner => Reply::empty(204),
+                    _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+                }
+            });
+            let r = compose_run(&srv, id);
+            let mut bad = Vec::new();
+            match want {
+                Some(tag) if r.tag(id) != tag || !r.detail(id).contains(needle) => {
+                    bad.push(format!("want {tag} naming {needle:?}"));
+                }
+                Some("SKIP") if !r.detail(id).contains("props") => bad.push("the skip does not name props".to_string()),
+                None if r.tag(id) == "SKIP" => bad.push("skipped though props takes a PUT".to_string()),
+                _ => {}
+            }
+            if !saw(&requests, "OPTIONS", &props) {
+                bad.push("OPTIONS on props was never sent as the verb's owner".to_string());
+            }
+            if saw(&requests, "PUT", &props) != want.is_none() {
+                bad.push(format!("want props PUT sent = {}", want.is_none()));
+            }
+            if !bad.is_empty() {
+                let got = format!("{} {}", r.tag(id), r.detail(id));
+                wrong.push(format!("{id}, OPTIONS {code} ({allow}): {got}\n    {}", bad.join("; ")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- checks that need runs-as-owner or composition besides their own token -------------------------
+
+/// A check, the tokens it needs besides its own, and text every deploy it opens with contains.
+struct Needs {
+    id: &'static str,
+    tokens: &'static [&'static str],
+    deploy: [&'static str; 2],
+}
+
+const NEEDS: [Needs; 11] = [
+    Needs {
+        id: "COMPOSE/PATTERN-RAO",
+        tokens: &["runs-as-owner", "composition"],
+        deploy: ["verb=dest:accept", "runs_as=owner"],
+    },
+    Needs { id: "OPT/ADMIN-REOWN-02", tokens: &["runs-as-owner"], deploy: ["verb=confrw2:who", "runs_as=owner"] },
+    Needs { id: "IDENT/INVOKER", tokens: &["runs-as-owner"], deploy: ["verb=inv:who", "runs_as=owner"] },
+    Needs { id: "IDENT/INVOKER-PY", tokens: &["runs-as-owner"], deploy: ["verb=invpy:who", "runs_as=owner"] },
+    Needs { id: "IDENT/INVOKER-PAIRWISE", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/javascript"] },
+    Needs { id: "IDENT/INVOKER-PAIRWISE-PY", tokens: &["runs-as-owner"], deploy: ["verb=ipw", "lang=text/x-python"] },
+    Needs { id: "OPT/VND-04", tokens: &["composition"], deploy: ["verb=vnd4hall:go", "calls="] },
+    Needs { id: "OPT/VND-05", tokens: &["composition"], deploy: ["verb=vnd5hall:go", "calls="] },
+    Needs { id: "AUTHZ/VND-EXEC-COMPOSE", tokens: &["composition"], deploy: ["verb=vndx2:accept", ""] },
+    Needs { id: "CORE/METH-05", tokens: &["composition"], deploy: ["verb=conf:fnpure", "calls="] },
+    Needs { id: "CORE/CALLS-SCHEME-01", tokens: &["composition"], deploy: ["verb=conf-cs:a", "calls="] },
+];
+
+/// A server without `missing`: it refuses `calls=` with `501` and `runs_as` with `400` when it lacks their token. With
+/// `composition`, a URL in `calls` and a function that declares a call are refused `400`.
+fn needs_server(missing: Option<&'static str>, seen: Seen) -> stub::Stub {
+    let has = move |tok: &str| missing != Some(tok);
+    let mut extra =
+        vec!["compose-patterns", "verb-not-deployed", "admin-reown", "identity-invoker", "identity-subject-kind"];
+    if has("runs-as-owner") {
+        extra.push("runs-as-owner");
+    }
+    let doc = compose_doc(has("composition"), &extra);
+    let problem = |status, code: &str| Reply::json(status, json!({"title": "refused", "restact_code": code}));
+    serve(move |req: &Req| {
+        seen.lock().unwrap().push(format!("{} {}", req.method, stub::percent_decode(&req.target)));
+        match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules") => match req.query("calls") {
+                Some(_) if !has("composition") => problem(501, "unsupported-feature"),
+                Some(c) if c.contains("://") => problem(400, "invalid-input"),
+                Some(_) if req.query("kind").as_deref() == Some("function") => problem(400, "invalid-call-graph"),
+                _ if req.query("runs_as").is_some() && !has("runs-as-owner") => problem(400, "invalid-input"),
+                _ => Reply::json(201, json!({})),
+            },
+            _ => problem(404, "not-found"),
+        }
+    })
+}
+
+#[test]
+fn checks_skip_without_each_token_they_need_and_run_without_the_others() {
+    let mut wrong = Vec::new();
+    for missing in [Some("runs-as-owner"), Some("composition"), None] {
+        for n in &NEEDS {
+            let seen: Seen = Arc::default();
+            let srv = needs_server(missing, seen.clone());
+            let r = compose_run_with(&srv, n.id, &[("RESTACT_TOKEN_OPERATOR", "op-tok")]);
+            let gated = missing.filter(|m| n.tokens.contains(m));
+            let sent = seen.lock().unwrap().iter().any(|l| n.deploy.iter().all(|d| l.contains(d)));
+            let mut bad = Vec::new();
+            match gated {
+                Some(tok) if r.tag(n.id) != "SKIP" || !r.detail(n.id).contains(tok) => {
+                    bad.push(format!("want SKIP naming {tok}"));
+                }
+                None if matches!(r.tag(n.id), "SKIP" | "MISSING") => bad.push("want it to run".to_string()),
+                _ => {}
+            }
+            if sent != gated.is_none() {
+                bad.push(format!("want its deploy sent = {}", gated.is_none()));
+            }
+            // These two pass on a server that refuses the deploy as this one does.
+            if missing.is_none() && n.id.starts_with("CORE/") && r.tag(n.id) != "PASS" {
+                bad.push("want PASS".to_string());
+            }
+            if !bad.is_empty() {
+                let got = format!("{} {}", r.tag(n.id), r.detail(n.id));
+                wrong.push(format!("{} without {missing:?}: {got}\n    {}", n.id, bad.join("; ")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn setup_leaves_out_calls_without_composition_and_stays_fatal_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (demo, wc) = (dummy_fixture(dir.path(), "demo.wasm"), dummy_fixture(dir.path(), "wc.wasm"));
+    let env = [
+        ("RESTACT_FIX_DEMO", demo.as_str()),
+        ("RESTACT_FIX_WC", wc.as_str()),
+        ("RESTACT_CONFORMANCE_ONLY", "CORE/DISC-03"),
+    ];
+    for composition in [true, false] {
+        let seen: Seen = Arc::default();
+        let (log, mut doc) = (seen.clone(), discovery_doc(json!([])));
+        if composition {
+            doc["service"]["features"] = json!(["composition"]);
+        }
+        let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules") => {
+                log.lock().unwrap().push(stub::percent_decode(&req.target));
+                if req.query("calls").is_some() {
+                    Reply::json(501, json!({"title": "unsupported", "restact_code": "unsupported-feature"}))
+                } else {
+                    Reply::json(201, json!({}))
+                }
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        });
+        let r = run_conformance(&srv.base, &env);
+        if composition {
+            assert_eq!(r.code, Some(2), "an advertised feature refused is fatal: {}", r.dump());
+            assert!(r.stderr.contains("fatal") && r.stderr.contains("calls="), "{}", r.dump());
+            assert!(seen_has(&seen, "calls="), "{}", seen_dump(&seen));
+            continue;
+        }
+        assert_eq!(r.tag("CORE/DISC-03"), "PASS", "setup must complete without composition: {}", r.dump());
+        assert!(!seen_has(&seen, "calls="), "{}", seen_dump(&seen));
+        let deployed: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.split("verb=").nth(1))
+            .map(|q| q.split('&').next().unwrap_or("").to_string())
+            .collect();
+        let chain = (0..9).map(|i| format!("conf:c{i}"));
+        for route in ["conf:run", "conf:other", "conf:loop", "conf:fan"].map(String::from).into_iter().chain(chain) {
+            assert!(deployed.contains(&route), "{route} was not deployed: {deployed:?}");
+        }
+    }
+}
+
+/// How a server under OPT/HTTPV-DEPLOY-PARAMS departs from the deployment rules.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ParamFault {
+    None,
+    /// Accepts `redirects` on an accessor name.
+    AccessorRedirects,
+    /// Lists only the first media type in discovery.
+    OneProduces,
+    /// Accepts an HTTP verb that declares a call to an action.
+    HttpCalls,
+}
+
+fn http_params_server(composition: bool, fault: ParamFault, seen: Seen) -> stub::Stub {
+    let mut features = vec!["verb-http-handler"];
+    if composition {
+        features.push("composition");
+    }
+    let verbs: Mutex<Vec<Value>> = Mutex::default();
+    // The first rule a deploy breaks: status, code and detail.
+    let broken = move |req: &Req| -> Option<(u16, &'static str, String)> {
+        let q = |k: &str| req.query(k).filter(|v| !v.is_empty());
+        let bad = |why: String| Some((400, "invalid-input", why));
+        let http = q("http").as_deref() == Some("true");
+        if let Some(p) = ["request_headers", "http_produces", "redirects"].into_iter().find(|p| !http && q(p).is_some())
+        {
+            return bad(format!("{p} needs http=true"));
+        }
+        if let Some(v) = q("redirects").filter(|v| v != "none") {
+            let accessor = q("verb").is_some_and(|v| v.ends_with(":get")) && fault != ParamFault::AccessorRedirects;
+            if v != "same-origin" || accessor {
+                return bad("redirects is not allowed here".to_string());
+            }
+        }
+        if let Some(v) = q("http_produces") {
+            let refused = |t: &str| {
+                t.starts_with("application/problem+") || t == "text/event-stream" || t.contains(char::is_control)
+            };
+            if v.split(',').count() > 16 || v.split(',').any(refused) {
+                return bad("http_produces is not a valid list".to_string());
+            }
+        }
+        if let Some(v) = q("request_headers") {
+            return bad(format!("request_headers: {v} is not in this server's request-header allowlist"));
+        }
+        if q("calls").is_some() && !composition {
+            return Some((501, "unsupported-feature", "calls".to_string()));
+        }
+        if q("calls").is_some() && fault != ParamFault::HttpCalls {
+            return Some((400, "invalid-call-graph", "an HTTP verb calls an action".to_string()));
+        }
+        None
+    };
+    serve(move |req: &Req| {
+        seen.lock().unwrap().push(req.target.clone());
+        match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => {
+                let mut doc = discovery_doc(json!(*verbs.lock().unwrap()));
+                doc["service"]["features"] = json!(features);
+                Reply::json(200, doc)
+            }
+            ("POST", "/act/modules") => {
+                if let Some((status, code, detail)) = broken(req) {
+                    return Reply::json(status, json!({"title": "refused", "restact_code": code, "detail": detail}));
+                }
+                let first = req.query("produces").unwrap_or_else(|| "text/plain".to_string());
+                let more = req.query("http_produces").unwrap_or_default();
+                let mut produces = vec![first];
+                if fault != ParamFault::OneProduces {
+                    produces.extend(more.split(',').filter(|t| !t.is_empty()).map(String::from));
+                }
+                let route = req.query("verb").unwrap_or_default();
+                verbs.lock().unwrap().push(json!({"route": route, "verb": {"httpVerb": {"produces": produces}}}));
+                Reply::json(201, json!({}))
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+#[test]
+fn http_deploy_params_drops_only_its_calls_leg_without_composition() {
+    const ID: &str = "OPT/HTTPV-DEPLOY-PARAMS";
+    let dir = tempfile::tempdir().unwrap();
+    let http = dummy_fixture(dir.path(), "http.wasm");
+    let cases = [
+        (true, ParamFault::None, "PASS", ""),
+        (true, ParamFault::HttpCalls, "FAIL", "declaring a call to an action"),
+        (true, ParamFault::AccessorRedirects, "FAIL", "redirects on an accessor name"),
+        (true, ParamFault::OneProduces, "FAIL", "httpVerb.produces"),
+        (false, ParamFault::None, "PASS", ""),
+        (false, ParamFault::AccessorRedirects, "FAIL", "redirects on an accessor name"),
+        (false, ParamFault::OneProduces, "FAIL", "httpVerb.produces"),
+    ];
+    let mut wrong = Vec::new();
+    for (composition, fault, want, needle) in cases {
+        let seen: Seen = Arc::default();
+        let srv = http_params_server(composition, fault, seen.clone());
+        let r = compose_run_with(&srv, ID, &[("RESTACT_FIX_HTTP", http.as_str())]);
+        if r.tag(ID) != want || !r.detail(ID).contains(needle) || seen_has(&seen, "calls=") != composition {
+            wrong.push(format!(
+                "composition={composition} {fault:?}: want {want} naming {needle:?}, calls= sent = {composition}; got {} {}, calls= sent = {}",
+                r.tag(ID),
+                r.detail(ID),
+                seen_has(&seen, "calls=")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- OPT/WSCOPE-400-ADDRESSABLE decodes a member once ---------------------------------------------
+
+/// Decodes a scope member once, then refuses one no client can address, except `flipped`, which it judges the other way.
+fn addressable_server(flipped: Option<&'static str>, scopes: Seen) -> stub::Stub {
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(["invocation-write-scope"]);
+    let objects: Mutex<std::collections::HashSet<String>> = Mutex::default();
+    let refuses = move |member: &str| {
+        let path = stub::percent_decode(member);
+        let bad = path.contains(':')
+            || path.split('/').any(|s| matches!(s, "" | "." | ".." | "*") || s.starts_with('{') && s.ends_with('}'));
+        bad != (flipped == Some(member))
+    };
+    serve(move |req: &Req| {
+        let path = stub::percent_decode(req.path());
+        if let Some(value) = req.header("restact-write-scope") {
+            scopes.lock().unwrap().push(value.to_string());
+            if value.split(',').any(|m| refuses(m.trim().trim_matches('"'))) {
+                return Reply::json(400, json!({"title": "bad request", "restact_code": "invalid-input"}));
+            }
+        }
+        let object = path.strip_prefix("/act/").unwrap_or_default().to_string();
+        match (req.method.as_str(), path.as_str()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("POST", "/act/ws400:act") => {
+                // `setat <path> k v`
+                let input = String::from_utf8_lossy(&req.body).into_owned();
+                objects.lock().unwrap().insert(input.split(' ').nth(1).unwrap_or_default().to_string());
+                Reply::json(200, json!("ok"))
+            }
+            ("PUT", _) => {
+                objects.lock().unwrap().insert(object);
+                Reply::empty(204)
+            }
+            ("DELETE", _) if objects.lock().unwrap().remove(&object) => Reply::empty(204),
+            ("GET", _) if objects.lock().unwrap().contains(&object) => Reply::json(200, json!({"k": "v"})),
+            _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
+        }
+    })
+}
+
+#[test]
+fn wscope_addressable_decodes_each_member_exactly_once() {
+    const ID: &str = "OPT/WSCOPE-400-ADDRESSABLE";
+    const MEMBERS: [&str; 4] = ["ws400/%2A", "ws400/%2a", "ws400/%7Bid%7D", "ws400/%252A"];
+    let mut wrong = Vec::new();
+    for flipped in std::iter::once(None).chain(MEMBERS.map(Some)) {
+        let scopes: Seen = Arc::default();
+        let srv = addressable_server(flipped, scopes.clone());
+        let r = wscope_run(&srv, ID);
+        let (want, needle) = flipped.map_or(("PASS", ""), |m| ("FAIL", m));
+        if r.tag(ID) != want || !r.detail(ID).contains(needle) {
+            wrong.push(format!(
+                "misjudged {flipped:?}: want {want} naming {needle:?}, got {} {}",
+                r.tag(ID),
+                r.detail(ID)
+            ));
+        }
+        if flipped.is_none() {
+            wrong.extend(MEMBERS.iter().filter(|m| !seen_has(&scopes, m)).map(|m| format!("never sent {m}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- schedules a failing delegated-schedule check registered ---------------------------------------
+
+/// What the delegated-schedule stub holds: `(target, principal)` per live schedule, the targets ever registered, and
+/// whether the delegated token still works.
+#[derive(Default)]
+struct Schedules {
+    live: Vec<(String, &'static str)>,
+    registered: Vec<String>,
+    delegated: bool,
+}
+
+/// The delegated-schedule checks up to their first grant PATCH, which answers `500`. A schedule is deleted only by its
+/// own principal, and the delegated token stops with its grant.
+fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
+    let doc = compose_doc(false, &["schedules", "verb-subscriptions", "runs-as-owner"]);
+    let no_store = |r: Reply| r.with_header("cache-control", "no-store");
+    serve(move |req: &Req| {
+        let mut st = state.lock().unwrap();
+        let who = match req.header("authorization") {
+            Some("Bearer own-tok") => "owner",
+            Some("Bearer dtok") if st.delegated => "owner",
+            Some("Bearer bob-tok") => "bob",
+            _ => "",
+        };
+        match (req.method.as_str(), req.path()) {
+            (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+            ("POST", "/act/modules" | "/act/subscriptions") => Reply::json(201, json!({"id": "sub1"})),
+            ("POST", "/act/tokens/grants") => no_store(Reply::json(201, json!({"id": "g1"}))),
+            ("POST", "/act/tokens/exchange") => {
+                st.delegated = true;
+                Reply::json(200, json!({"access_token": "dtok"}))
+            }
+            ("PATCH", "/act/tokens/grants/g1") => no_store(Reply::json(500, json!({"title": "boom"}))),
+            ("DELETE", "/act/tokens/grants/g1") => {
+                st.delegated = false;
+                no_store(Reply::empty(204))
+            }
+            ("POST", "/act/schedules") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                if body["intervalSeconds"] == 1 {
+                    let detail = "intervalSeconds=1 is below the server floor 2";
+                    return Reply::json(400, json!({"title": "bad request", "detail": detail}));
+                }
+                let target = body["target"].as_str().unwrap_or_default().to_string();
+                let id = target.replace(':', "-");
+                st.registered.push(target);
+                st.live.push((id.clone(), who));
+                Reply::located(201, &format!("/act/schedules/{id}"), json!({"id": id}))
+            }
+            ("DELETE", p) if p.starts_with("/act/schedules/") => {
+                let id = p.trim_start_matches("/act/schedules/");
+                let before = st.live.len();
+                st.live.retain(|(live, owner)| live != id || *owner != who);
+                Reply::empty(if st.live.len() < before { 204 } else { 404 })
+            }
+            ("PUT", _) => Reply::empty(204),
+            ("GET", "/act/dgrgs" | "/act/dgrgb" | "/act/dgds") => Reply::json(200, json!({"n": "1"})),
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+#[test]
+fn failing_delegated_schedule_checks_remove_their_schedules() {
+    let mut wrong = Vec::new();
+    for (id, target) in [("AUTHZ/DELEG-REGISTRATION", "dgrgs:tick"), ("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", "dgds:act")]
+    {
+        let state: Arc<Mutex<Schedules>> = Arc::default();
+        let srv = schedule_server(state.clone());
+        let own = [("RESTACT_TOKEN_DELEG_REG", "own-tok"), ("RESTACT_TOKEN_DELEG_DOOR", "own-tok")];
+        let r = compose_run_with(&srv, id, &own);
+        // The refused PATCH is what stops the check, after it registered the schedule.
+        assert_eq!(r.tag(id), "FAIL", "{}", r.dump());
+        assert!(r.detail(id).contains("500"), "{id} stopped elsewhere: {}", r.dump());
+        let st = state.lock().unwrap();
+        assert_eq!(st.registered, [target], "{id}: {}", r.dump());
+        if !st.live.is_empty() {
+            wrong.push(format!("{id} left {:?} registered", st.live));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
