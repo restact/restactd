@@ -58,6 +58,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     frames = component "frames" "The framed query/answer channel between an isolation parent and its worker" "Rust module" "Component"
+                    object_log = component "object_log" "The append-only object index log: one checksummed JSON record per line, after a header naming the file's epoch…" "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
                     phase_timing = component "phase_timing" "Per-phase timing of one isolated invocation, for scripts/bench-isolation.sh." "Rust module" "Component"
                     process_exec = component "process_exec" "Process-isolation Executor backend." "Rust module" "Component"
@@ -354,6 +355,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_mcp_facet_wasm_exec = restactd.host.mcp_facet -> restactd.host.wasm_exec "uses" "" "Minor"
         r_mcp_facet_write_scope = restactd.host.mcp_facet -> restactd.host.write_scope "uses" "" "Minor"
         r_object_list_lib = restactd.host.object_list -> restactd.host.lib "uses" "" "Minor"
+        r_object_log_store = restactd.host.object_log -> restactd.host.store "uses" "" "Minor"
         r_oidc_auth = restactd.host.oidc -> restactd.host.auth "uses" "" "Minor"
         r_openapi_doc_discovery = restactd.host.openapi_doc -> restactd.host.discovery "uses" "" "Minor"
         r_openapi_doc_lib = restactd.host.openapi_doc -> restactd.host.lib "uses" "" "Minor"
@@ -442,6 +444,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
+        r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
         r_strict_json_canonical_json = restactd.host.strict_json -> restactd.host.canonical_json "uses" "" "Minor"
@@ -790,6 +793,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.frames
             include restactd.host.identity
             include restactd.host.management
+            include restactd.host.object_log
             include restactd.host.pg
             include restactd.host.shared_state
             include restactd.host.store
@@ -802,6 +806,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_identity_boot
+            exclude r_object_log_store
+            exclude r_store_object_log
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator

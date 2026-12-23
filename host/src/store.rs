@@ -2484,8 +2484,9 @@ pub trait Store: Send + Sync {
     }
 
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
-    /// each file is copied whole (replaced by rename, or, for the appended index
-    /// log, copied under its lock), but there is no global lock, so a write
+    /// a file replaced by rename is copied whole, the appended index log is copied
+    /// under its lock, and `webhook-replay.log` can end in part of a record, which
+    /// its loader ignores. There is no global lock, so a write
     /// racing the copy lands in the snapshot or not, i.e.
     /// a crash-stop image (exactly LambdaMOO fork-and-dump's consistency;
     /// ADR-0048 records the race).
