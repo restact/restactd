@@ -511,6 +511,32 @@ pub struct WireResponse {
     pub failure: Option<WireFailure>,
 }
 
+impl WireResponse {
+    /// The reply of a worker that ran nothing over a store fault; the parent answers in its own words.
+    pub(crate) fn store_fault(kind: StoreFaultKind) -> Self {
+        WireResponse {
+            ok: false,
+            output_b64: None,
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: 0,
+            events: Vec::new(),
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: Some(kind),
+            busy_retry_after: None,
+            failure: None,
+        }
+    }
+}
+
 /// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
