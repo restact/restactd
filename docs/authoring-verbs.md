@@ -769,7 +769,9 @@ Whole-response rules:
   reference against the URL a request to its own route would have: the route with its characters percent-encoded
   and no query. A `Location` set there is checked and sent as it is in the root frame.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
-  field, never the value you gave. The first refusal sticks, even when the script catches it.
+  field, never the value you gave. The first refusal sticks, even when the script catches it. A trap of
+  the call itself or a resource limit still wins: a call that then runs out of CPU or memory, or does not catch a limit error such
+  as an oversized `getBytes`, answers `429` `cpu-budget` or `507` `memory-limit`.
 - A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
   events. The body is still sent, so a `404` can say why.
 

@@ -131,6 +131,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // sub-invocation's host failure, its code is reserved — honor the
         // matching status; application codes fall back to 422.
         Guest { code, message } => (restact_status(&code), code, message),
+        ScriptLimit { limit, detail } => (restact_status(limit.code()), limit.code().into(), detail),
         MethodMismatch(k) => (
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed".into(),

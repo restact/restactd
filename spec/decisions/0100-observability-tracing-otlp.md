@@ -248,7 +248,7 @@ root linked to its kickoff (D8).
 | `restact.verb.route` | deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric only through D5's view | Never the concrete path. Deployer-minted and caller-extensible under `implicit` binding. |
 | `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist, one value each, chosen from the verb's source media type. |
 | `restact.invoke.depth` | `0` root, `n` composed | span | |
-| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. |
+| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. A script frame's `cpu-budget` is `fuel-exhausted` and its `memory-limit` is `memory` (ADR-0161 D9, amended 2026-12-22). |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process`/`process` | resource; metric | As a metric it is a per-point label on `restact.invoke.inflight` only. |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token`, `delegated` | span, metric | Derived from the principal's shape (`is_anonymous()`, `sub_scope`), never its id; `delegated` (changed by ADR-0109) for a request authenticated through a delegated token. `Principal` has no agent class, so there is no `agent` value. |
