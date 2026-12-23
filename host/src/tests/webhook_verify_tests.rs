@@ -1987,6 +1987,24 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
     }
 }
 
+/// Green before and after: a webhook's execute list always holds `public`, so a failed `readers:` read in it
+/// never refuses a delivery, adds no store read, and the delivery claims its replay identity as usual.
+async fn a_delivery_runs_when_a_readers_read_fails_beside_public() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
+        let body = br#"{"d":1}"#;
+        let store = rig.fault.clone().expect("a fault store");
+        store.fail_get_attrs(&acl);
+        let signed = github(KEY, body);
+        let first = deliver(&rig.st, &g.route, body, &signed).await;
+        assert!(store.injected() > 0, "[{be:?}] the fault was never hit");
+        assert_eq!(first.status, StatusCode::OK, "[{be:?}] {}", first.text);
+        assert!(first.header("restact-webhook-replay").is_none(), "[{be:?}] a run, not a replay");
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "[{be:?}] one commit");
+    }
+}
+
 /// A full limiter refuses a junk-signature delivery `503` after the wait and reads nothing; once it frees, the
 /// same delivery gets its signature refusal, so the reads were skipped for the limiter and nothing else.
 async fn a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads() {
@@ -2113,6 +2131,7 @@ async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_
 async fn repeated_readers_entries_read_holds_anonymous_cases() {
     crate::tests::test_support::run_async_cases!(
         repeated_readers_entries_cost_one_pre_signature_read_per_delivery,
+        a_delivery_runs_when_a_readers_read_fails_beside_public,
         a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads,
         a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run,
         a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads,

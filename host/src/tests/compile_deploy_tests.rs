@@ -1082,6 +1082,43 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.text);
 }
 
+// ------------------------------------------------- a `readers:` matcher whose store read failed (ADR-0108 D7)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_failed_is_503_and_compiles_nothing() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    owned_verb(&r, "t2352d/a:run").await;
+    let wait = Some(Duration::from_secs(60));
+    let put = |uri: &'static str, ct: &'static str, body: Vec<u8>| {
+        let st = r.st.clone();
+        async move { call(&st, "alice", "PUT", uri, ct, body, wait).await }
+    };
+    let acl = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec();
+    assert!(put("/act/t2352dacl", "application/json", acl).await.status.is_success(), "setup: the readers object");
+    let policy = br#"{"write":["readers:t2352dacl"]}"#.to_vec();
+    let reply = put("/act/t2352d/a:run/policy", "application/json", policy).await;
+    assert!(reply.status.is_success(), "setup: the policy: {}", reply.text);
+
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let before = spawned();
+    let healthy = deploy_at(&r.st, "bob", "t2352d/a:run", &wat_unique(91), wait).await;
+    assert!(healthy.status.is_success(), "control: bob replaces the code: {}", healthy.text);
+    assert_eq!(spawned(), before + 1, "the intercept fired: a replacement compiles in the counted child");
+
+    store.fail_get_attrs("t2352dacl");
+    let fired = store.injected();
+    let deployed = deploy_at(&r.st, "bob", "t2352d/a:run", &wat_unique(92), wait).await;
+    let replaced = call(&r.st, "bob", "PUT", "/act/t2352d/a:run/code", "application/wasm", wat_unique(93), wait).await;
+    assert!(store.injected() > fired, "the fault was never hit");
+    assert_eq!(spawned(), before + 1, "nothing compiles for a write that could not be decided");
+    for (what, reply) in [("deploy", deployed), ("PUT code", replaced)] {
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", reply.text);
+        assert!(reply.headers.contains_key("retry-after"), "{what}: {:?}", reply.headers);
+        assert!(reply.text.contains("\"restact_code\":\"unavailable\""), "{what}: {}", reply.text);
+    }
+}
+
 // ------------------------------------------------- the size ceiling answers before any compile
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
