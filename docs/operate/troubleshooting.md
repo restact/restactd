@@ -123,7 +123,7 @@ A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY
 Error: refusing to boot: could not read the deployments from the store: <error>
 ```
 
-The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
 
 ### Refuses to start over an authentication setting
 
@@ -397,10 +397,10 @@ The second form has no `Retry-After`. The store answered and has no such code, o
 ### `503` on every request after a failed reset
 
 ```json
-{"detail":"the verb's stored code could not be read; retry","restact_code":"unavailable",…}
+{"detail":"the list of deployed verbs could not be read; retry","restact_code":"unavailable",…}
 ```
 
-`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with the same `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
+`POST /admin/reset` failed to wipe the store, and the host then could not list what the wipe left. It cannot say which property declarations still apply, so it refuses every request that reads or writes object data or a deployment, `/mcp` and event subscriptions included, with this `503` and `Retry-After: 1`. `/healthz`, `/readyz`, discovery, `/openapi.json` and `POST /admin/reset` stay open. Run the reset again once the store is healthy: a reset that wipes lifts the refusal at once. On PostgreSQL the next reconcile tick lifts it too, if the list reads. On the filesystem store a restart does.
 
 ### `503` on a call, or a lifecycle hook that did not run, after many verbs were deployed
 

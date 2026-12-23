@@ -661,6 +661,10 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
                     "{label} fenced before the heal: {}",
                     fenced.text
                 );
+                if matches!(fault, Fault::ReadError) {
+                    let body: serde_json::Value = serde_json::from_str(&fenced.text).expect("problem body");
+                    assert_eq!(body["detail"], CODE_UNREAD, "{label} a fenced verb names its own code");
+                }
                 w.fault.heal();
                 crate::executors::Executor::reload_all(exec.as_ref());
                 let r =
@@ -681,6 +685,18 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
 
 // ---- 11: the whole list fails ----------------------------------------------------------------
 
+const LIST_UNREAD: &str = "the list of deployed verbs could not be read; retry";
+const CODE_UNREAD: &str = "the verb's stored code could not be read; retry";
+
+/// A refusal over an unreadable deployment list names the list, not a verb's code, and is retryable.
+fn assert_list_unread(what: &str, r: &R) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.text);
+    assert_eq!(r.retry_after.as_deref(), Some("1"), "{what}: the refusal says to retry");
+    let body: serde_json::Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("{what}: {e}: {}", r.text));
+    assert_eq!(body["restact_code"], "unavailable", "{what}: {}", r.text);
+    assert_eq!(body["detail"], LIST_UNREAD, "{what}: {}", r.text);
+}
+
 async fn a_worker_that_cannot_list_deployments_answers_busy_to_every_request() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -700,7 +716,7 @@ async fn a_worker_that_cannot_list_deployments_answers_busy_to_every_request() {
                 r.status,
                 r.text
             );
-            assert_eq!(r.retry_after.as_deref(), Some("1"), "[{}] {what}: the failure is transient", backend.name);
+            assert_list_unread(&format!("[{}] {what} on a worker", backend.name), &r);
         }
     }
 }
@@ -1013,6 +1029,7 @@ async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile()
                 r.text
             );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+            assert_list_unread(&format!("[{label}] {what}"), &r);
         }
         w.fault.heal();
         crate::executors::Executor::reload_all(exec.as_ref());
@@ -1162,7 +1179,7 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
             );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
             if !sse {
-                assert_eq!(r.retry_after.as_deref(), Some("1"), "[{label}] {what}: the refusal says to retry");
+                assert_list_unread(&format!("[{label}] {what}"), &r);
             }
         }
         for (what, path) in [
@@ -1236,9 +1253,14 @@ async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
             matches!(Executor::object_get_repr(exec.as_ref(), &path, &who), ObjectRepr::Fault),
             "[{label}] a read answered from an empty registry"
         );
-        assert!(
-            Executor::object_put(exec.as_ref(), &path, &who, incoming, None).is_err(),
-            "[{label}] a write decided against an empty registry"
+        let Err(refusal) = Executor::object_put(exec.as_ref(), &path, &who, incoming, None) else {
+            panic!("[{label}] a write decided against an empty registry");
+        };
+        let (status, code, detail) = crate::http_util::invoke_error_parts(refusal);
+        assert_eq!(
+            (status, code.as_str(), detail.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable", LIST_UNREAD),
+            "[{label}] the primitive's refusal"
         );
         assert!(
             Executor::object_delete(exec.as_ref(), &path, &who, false, None).is_err(),
@@ -1306,6 +1328,7 @@ async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
                 r.text
             );
             assert!(!names_secret(&r.text), "[{label}] {what} served the owner-only property: {}", r.text);
+            assert_list_unread(&format!("[{label}] {what} on an isolating parent"), &r);
         }
     }
 }

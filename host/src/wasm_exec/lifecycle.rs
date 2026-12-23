@@ -555,7 +555,7 @@ impl WasmtimeExecutor {
     /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
     /// list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
-        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(|| code_fault_error(CodeFault::ReadError))
+        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(list_fault_error)
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.

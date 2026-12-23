@@ -220,7 +220,12 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - Replay stays safe through the pending tombstone and ADR-0143's `onCreate` bound, but a live subscriber can miss
     the `onDelete`.
   - Worker-made property writes already carry the same class of loss.
-  - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus), and `worker_stdout_limit` does not count lifecycle events.
+  - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus).
+- **A worker's reply has one size limit.** It has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of lifecycle events beside
+  the run's other output. Where the whole reply would still pass the limit, the worker keeps every `onDelete` boundary
+  first and fills in read sets and bodies in capture order. A boundary that lost its read set signals a gap that reaches
+  nobody, as a missing set does (D10), and an `onCreate` or `onChange` that does not fit is dropped. A run whose bare
+  boundaries alone do not fit still fails after its deletes.
 - **Native commits and the ADR-0152 ledger.** The native commit path settles no in-flight ledger entry: restactd#2291 (https://github.com/restact/restactd/issues/2291).
 - **Test gap.** No test covers the ADR-0152 put-back after a bound delete committed and a later shared merge failed: restactd#2295 (https://github.com/restact/restactd/issues/2295).
 - **ABI goldens.** The cargo-component goldens drift on WASI clock imports; `obj-remove-probe`'s was trimmed by hand: restactd#2292 (https://github.com/restact/restactd/issues/2292).

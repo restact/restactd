@@ -817,6 +817,14 @@ pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be
 pub(crate) const BLOB_MISSING_DETAIL: &str =
     "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
 
+/// The detail of the 503 every request gets while the deployments cannot be listed: no one verb is at fault.
+pub(crate) const LIST_FAULT_DETAIL: &str = "the list of deployed verbs could not be read; retry";
+
+/// The refusal over an unreadable deployment list (ADR-0016).
+pub(crate) fn list_fault_error() -> InvokeError {
+    InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
+}
+
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
     match fault {
