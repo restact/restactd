@@ -160,8 +160,12 @@ fn not_the_refusal(r: &Value, name: &str) -> Option<String> {
 /// Call each built-in with `extra` beside its required arguments; every one must refuse unsent.
 fn assert_all_refuse(h: &MockHost, b: &mut Bridge, extra: &str, value: Value) {
     let tools = built_ins(b);
+    assert_refused_by(h, b, &tools, extra, value);
+}
+
+fn assert_refused_by(h: &MockHost, b: &mut Bridge, tools: &[Value], extra: &str, value: Value) {
     let mut wrong = Vec::new();
-    for tool in &tools {
+    for tool in tools {
         let name = tool["name"].as_str().unwrap();
         let mut args = required_args(tool);
         args.insert(extra.to_string(), value.clone());
@@ -211,6 +215,84 @@ async fn a_multi_host_bridge_refuses_an_unlisted_argument_beside_host() {
     let hosts = format!("a={url},b={url}", url = h.url);
     let mut b = everything(&root, ("RESTACT_MCP_HOSTS", &hosts), &[]);
     assert_all_refuse(&h, &mut b, EXTRA, json!(CANARY));
+}
+
+/// Whether the published schema lists no property.
+fn takes_nothing(tool: &Value) -> bool {
+    tool["inputSchema"]["properties"].as_object().is_some_and(Map::is_empty)
+}
+
+/// The built-ins that publish no property on a one-host bridge; with several hosts each lists `host`.
+const NO_PROPERTY: [&str; 2] = ["host_features", "list_registrations"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_with_no_property_ignores_random_string() {
+    // The write-scope token, so a call under `RESTACT_MCP_WRITE_SCOPE` is answered rather than refused.
+    let h = host([FEATURES, &["invocation-write-scope"]].concat().leak()).await;
+    let root = file_root();
+    let sent = |from: usize| -> Vec<String> {
+        h.requests()[from..].iter().map(|q| format!("{} {}", q.method, q.path)).collect()
+    };
+    for vars in [
+        &[][..],
+        &[("RESTACT_MCP_WRITE_SCOPE", "\"agent\"")][..],
+        &[("RESTACT_MCP_FOREIGN_ACTIONS", "read-only"), ("RESTACT_MCP_BEARER", "t0k3n")][..],
+    ] {
+        let mut b = everything(&root, ("RESTACT_MCP_HOST_URL", &h.url), vars);
+        let empty: Vec<String> = built_ins(&mut b)
+            .iter()
+            .filter(|t| takes_nothing(t))
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(empty, NO_PROPERTY);
+        for name in NO_PROPERTY {
+            let before = h.requests().len();
+            let plain = b.call(name, json!({}));
+            let plain_sent = sent(before);
+            let before = h.requests().len();
+            let filled = b.call(name, json!({"random_string": CANARY}));
+            assert!(!refused(&filled), "{filled}");
+            assert_eq!(filled["result"], plain["result"]);
+            assert_eq!(sent(before), plain_sent);
+            let echoed = h.requests()[before..]
+                .iter()
+                .any(|q| q.path.contains(CANARY) || String::from_utf8_lossy(&q.body).contains(CANARY));
+            assert!(!echoed, "the value reached the host");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_with_no_property_refuses_every_other_name() {
+    let h = host(FEATURES).await;
+    let root = file_root();
+    let mut b = single(&root, &h);
+    for name in NO_PROPERTY {
+        for other in [EXTRA, "Random_String", "random_string2", "host"] {
+            for args in [json!({other: CANARY}), json!({other: CANARY, "random_string": CANARY})] {
+                let before = h.requests().len();
+                let r = b.call(name, args);
+                assert_eq!(not_the_refusal(&r, other), None, "{name}");
+                assert_eq!(h.requests().len(), before, "a request was sent");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_that_takes_arguments_refuses_random_string() {
+    let h = host(FEATURES).await;
+    let root = file_root();
+    let hosts = format!("a={url},b={url}", url = h.url);
+    for (target, ignoring) in
+        [(("RESTACT_MCP_HOST_URL", h.url.as_str()), NO_PROPERTY.len()), (("RESTACT_MCP_HOSTS", hosts.as_str()), 0)]
+    {
+        let mut b = everything(&root, target, &[]);
+        let all = built_ins(&mut b);
+        let taking: Vec<Value> = all.iter().filter(|t| !takes_nothing(t)).cloned().collect();
+        assert_eq!(all.len() - taking.len(), ignoring);
+        assert_refused_by(&h, &mut b, &taking, "random_string", json!(CANARY));
+    }
 }
 
 /// The write scope and the foreign-action default both read discovery before a call; neither may

@@ -702,6 +702,47 @@ async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
     assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
 }
 
+/// `list_verbs` is the one tool whose schema lists no property.
+#[tokio::test]
+async fn a_tool_with_no_property_ignores_random_string() {
+    let h = host(false, false);
+    let plain = tool(&h.st, None, "list_verbs", json!({})).await;
+    ok(&plain, "list_verbs");
+    let filled = tool(&h.st, None, "list_verbs", json!({"random_string": MARKER})).await;
+    ok(&filled, "list_verbs with random_string");
+    assert_eq!(filled, plain);
+    ok(&tool_2026(&h.st, "list_verbs", json!({"random_string": MARKER})).await, "2026-07-28");
+}
+
+#[tokio::test]
+async fn a_tool_with_no_property_refuses_every_other_name() {
+    let h = host(false, false);
+    for other in ["notAnArgument", "Random_String", "random_string2", "route"] {
+        let alone = json!({other: MARKER});
+        refused_argument(&tool(&h.st, None, "list_verbs", alone).await, "list_verbs", other);
+        let beside = json!({other: MARKER, "random_string": MARKER});
+        refused_argument(&tool(&h.st, None, "list_verbs", beside).await, "list_verbs", other);
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_takes_arguments_refuses_random_string() {
+    let h = host(false, false);
+    let mut checked = 0;
+    for t in &list_tools(&h.st, None).await {
+        if listed_arguments(t).is_empty() {
+            continue;
+        }
+        let name = t["name"].as_str().unwrap();
+        let mut args = required_arguments(t);
+        args.insert("random_string".into(), json!(MARKER));
+        refused_argument(&tool(&h.st, None, name, Value::Object(args)).await, name, "random_string");
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
+}
+
 /// The check comes before the route is resolved, so no other answer about the route replaces it.
 #[tokio::test]
 async fn an_unlisted_argument_is_refused_whatever_the_route_would_answer() {

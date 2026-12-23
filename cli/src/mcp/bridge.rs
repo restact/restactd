@@ -457,7 +457,9 @@ impl BridgeServer {
     /// order. `None` for a discovered verb's tool, whose extra members are the verb's input.
     fn unlisted_argument<'a>(&self, tool: &str, arguments: Option<&'a rmcp::model::JsonObject>) -> Option<&'a str> {
         let accepted = self.accepted_names.get_or_init(|| self.built_in_argument_names()).get(tool)?;
-        arguments?.keys().filter(|key| !accepted.contains(*key)).map(String::as_str).min()
+        // A client may show a model a made-up `random_string` parameter on a tool that takes none, so it is ignored there.
+        let filler = |key: &str| accepted.is_empty() && key == "random_string";
+        arguments?.keys().filter(|key| !accepted.contains(*key) && !filler(key)).map(String::as_str).min()
     }
 
     fn built_in_argument_names(&self) -> HashMap<String, HashSet<String>> {

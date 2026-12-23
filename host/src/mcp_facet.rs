@@ -367,7 +367,10 @@ fn unlisted_argument(tool: &str, args: &JsonObject) -> Option<CallToolResult> {
     // The published schema is the list, so it and this check cannot disagree; a tool without one takes nothing.
     let schema = tool_catalog().into_iter().find(|t| t.name == tool).map(|t| t.input_schema);
     let listed = schema.as_ref().and_then(|s| s.get("properties")).and_then(Value::as_object);
-    let extra = args.keys().find(|k| !listed.is_some_and(|l| l.contains_key(*k)))?;
+    // A client may show a model a made-up `random_string` parameter on a tool that takes none, so it is ignored there.
+    let takes_nothing = listed.is_some_and(serde_json::Map::is_empty);
+    let filler = |k: &str| takes_nothing && k == "random_string";
+    let extra = args.keys().find(|k| !filler(k) && !listed.is_some_and(|l| l.contains_key(*k)))?;
     // The name is client text: escaped and cut.
     let extra: String = extra.chars().flat_map(char::escape_default).take(64).collect();
     let detail = format!("{tool} does not take the argument '{extra}'");

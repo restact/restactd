@@ -1965,6 +1965,16 @@ run_invoke_loop_round() {
     bad "put_object with an unlisted argument should be refused unsent (GET $after / $BODY)"
   fi
 
+  # -- a tool with no property ignores the filler argument ----------------------------------------
+  mcp_req tools/call '{"name":"host_features","arguments":{"random_string":"canary-4b7e"}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and (.result.structuredContent.features | type == "array")
+    ' >/dev/null 2>&1 && ! printf '%s' "$BODY" | grep -q canary-4b7e; then
+    ok "host_features ignores random_string and does not echo it"
+  else
+    bad "host_features with random_string should answer as without it ($MCP_ERR / $BODY)"
+  fi
+
   # -- the wrong kind is a tool error naming the other tool ---------------------------------------
   mcp_req tools/call '{"name":"call_action","arguments":{"route":"demo:tally"}}'
   if [ -z "$MCP_ERR" ] && refused_as tool 'call_function'; then
@@ -2038,5 +2048,5 @@ run_gated_bridge_round
 
 force_stop_host
 MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
-MCP_EXPECT_ROWS=130
+MCP_EXPECT_ROWS=131
 summary
