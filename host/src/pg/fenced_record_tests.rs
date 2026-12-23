@@ -81,8 +81,9 @@ fn pg_fr_a_worker_with_an_undecodable_deployments_row_answers_busy_not_supersede
                 !matches!(e, InvokeError::Superseded(_)),
                 "failed: delivery {n}: a store fault answered as a redeploy: {e:?}"
             );
-            let (status, _detail, retry) = served(e);
+            let (status, detail, retry) = served(e);
             assert_eq!(status, 503, "failed: delivery {n}: expected 503");
+            assert_eq!(detail, crate::wasm_exec::LIST_FAULT_DETAIL, "failed: delivery {n}: names the list");
             assert_eq!(retry.as_deref(), Some("1"), "failed: delivery {n}: the fault is retryable");
         }
     });

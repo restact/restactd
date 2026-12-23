@@ -43,19 +43,19 @@ fn a_synthetic_frame_sees_the_kinds_method_and_no_header_fields() {
 fn an_accessor_entry_carries_the_data_plane_method_and_its_own_kind() {
     for m in ["PUT", "PATCH", "DELETE", "POST", "GET"] {
         let e = HttpEntry::accessor(m);
-        assert!(e.is_accessor(), "{m}");
+        assert!(e.kind() == EntryKind::Accessor, "{m}");
         assert_eq!(e.wire_kind(), "accessor");
         assert_eq!(HttpFrame::root(&e).method(), m);
     }
-    assert!(!HttpEntry::new("POST").is_accessor());
+    assert!(HttpEntry::new("POST").kind() != EntryKind::Accessor);
     assert_eq!(HttpEntry::new("POST").wire_kind(), "http");
 }
 
 /// The worker rebuilds the entry from the wire's kind, so an accessor stays one under isolation.
 #[test]
 fn the_wire_kind_round_trips_to_the_entry_kind() {
-    assert!(HttpEntry::from_wire("PUT", "accessor", &[]).unwrap().is_accessor());
-    assert!(!HttpEntry::from_wire("PUT", "http", &[]).unwrap().is_accessor());
+    assert!(HttpEntry::from_wire("PUT", "accessor", &[]).unwrap().kind() == EntryKind::Accessor);
+    assert!(HttpEntry::from_wire("PUT", "http", &[]).unwrap().kind() != EntryKind::Accessor);
     assert_eq!(HttpEntry::from_wire("PUT", "accessor", &[]).unwrap().method(), "PUT");
     assert_eq!(HttpEntry::from_wire("GET", "facet", &[]).unwrap().kind(), EntryKind::Facet);
 }

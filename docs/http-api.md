@@ -108,9 +108,40 @@ decoded value is not UTF-8 is `400`. The order matters: `access_token` and `_` n
 request is authenticated; every other refusal comes after the execute, kind and per-tenant quota checks, so a
 caller who may not run the verb gets the `403`, `404`, `405` or `429` it would get without the parameter, and learns
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
-delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. The bare
-object path (`GET /act/<obj>`) still drops an unlisted name; a dispatched HTTP accessor reads
-the names it declared.
+delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. An object path
+has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
+
+#### Query parameters on an object path
+
+A request to an object path or to `GET /act` takes only the names below. Any other name is refused `400`
+`invalid-input`, with `errors[0].source.parameter` naming it, and nothing is read back, written or deleted.
+
+| Request | Names it takes |
+|---|---|
+| `GET`, `PUT` or `DELETE` of an object, answered by the server itself | none |
+| `GET /act` (the listing) | `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`, `read_mask` |
+| `GET ?meta=policy` | `meta`, `raw` |
+| any other `GET ?meta=` | `meta` |
+| a `GET` that opens an event stream | `scope`, `after` |
+| served by a function accessor (`:get`, `:list`) | `input`, and the names the verb declares in `request_query` |
+| served by an action accessor (`:update`, `:set`, `:create`, `:delete`) | the names the verb declares in `request_query` |
+
+Only an [HTTP verb](#http-verbs) declares names, and a `*` in its `request_query` accepts and drops the rest
+(`input` on an action accessor stays refused). `access_token` and every name that starts with `_` are refused
+on every request here. A name used outside its row, such as `meta` on a `PUT` or `after` without a stream, is
+an unknown name. `HEAD` is judged as `GET`. With no accessor, `PATCH` and `POST` are `405`
+whatever the other names are. `OPTIONS` does not read the query. A repeated name is accepted: the server's own
+handling reads the last value and `request.query` the first.
+
+What the request alone decides (`access_token`, `_` names, and every name on a `?meta=` read, a stream or the
+listing) is refused after authentication and the caller-level refusals, before the object is read. Everything
+else is refused only after authorization: for a plain `GET`, `PUT` or `DELETE` after the read, write or delete
+check and before `If-Match` and `If-None-Match`, and for an accessor after the execute, kind and quota checks.
+So a caller with no authority for the request gets the same answer with or without the parameter.
+
+A shared link to a stored page or image that has gained a tracking or cache-busting parameter, such as
+`utm_source` or `?v=2`, is refused too. To accept such links, serve the object with a `:get` accessor that is
+an HTTP verb and declares `*` in `request_query`.
 
 ### Run an action
 
@@ -493,6 +524,7 @@ PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`tex
 index, and path order is byte order, the same as on the in-memory and file stores.
 
 `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
+Any other parameter is `400` `invalid-input`.
 
 The `filter=`/`readMask=` refinement is the **`object-query`** feature (a `filter` that is not
 `key=value` is `400 invalid-filter`; a key or value holding U+0000 matches nothing, an empty page on every store); `GET /act` itself
@@ -513,6 +545,7 @@ object's events instead of its representation:
 curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
 ```
 
+- **Query:** `?after=` and `?scope=` are the only names a stream takes ([Query parameters on an object path](#query-parameters-on-an-object-path)).
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream. Each
   event is checked again as it is delivered, so a reader who loses access stops receiving the topic's events, and an
   event published before a later change to who may read the object is withheld.
@@ -554,7 +587,9 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   judges each event when it gets to it, so a client that pauses reading, a server under load, or the shared log on
   PostgreSQL can leave an event waiting past a change. An isolated verb's events are held back whenever its run
   overlapped the change. An isolated verb that itself changes a property a `prop:` matcher reads loses its
-  events on that object and on the objects whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame
+  events on that object and on the objects whose floor it governs, its own `onChange` included. The `onDelete` the
+  server publishes for an object an isolated verb deleted is the exception: it is never held back this way, and goes
+  to those who could read the object just before it was deleted. An exact-topic stream gets one `gap` frame
   for a run of events withheld that way,
   and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb
   subscription skips them as `not-readable`.
@@ -567,7 +602,8 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, `503` when the retained replay does not fit `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
-  request falls through to the normal data-plane representation (the complete kill-switch). A delete still
+  request falls through to the normal data-plane representation (the complete kill-switch), which refuses
+  `after` and `scope`. A delete still
   records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL) and is
   refused `503` if it cannot, so the object's earlier events never replay after re-enabling.
 
@@ -1201,7 +1237,8 @@ curl -i -X GET -H 'If-None-Match: *' localhost:8080/act/docs:summarize/code   # 
 The object tag covers the object's own stored `$owner` and `$policy` as well as its members (a governing anchor's policy is not included), so an `If-Match` also fails when the policy or owner changed since the read. The tag is opaque and keyed to the store and the path: do not derive it from content. A failed `If-Match` precondition returns `412`. On the object data plane (`GET` and `PUT /act/<obj>`) both
 headers go through one parser: repeated header lines combine as one comma list, `*` cannot be mixed with
 entity-tags, and a value that is not a quoted entity-tag or contains bytes outside visible ASCII is
-`400 invalid-input`. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
+`400 invalid-input`. An undeclared [query parameter](#query-parameters-on-an-object-path) is refused at the
+point where a malformed header is, and before it. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
 compares weakly.
 
 Preconditions apply only where the response without them would be a success or a `412` (RFC 9110 section

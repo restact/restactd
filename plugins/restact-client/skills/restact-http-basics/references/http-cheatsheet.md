@@ -55,7 +55,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
   declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
-- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks. Object paths follow the same rule (below).
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
   resolved to a path). Resolve it against the request URL; a client never auto-follows.
@@ -94,6 +94,9 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
+- A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
+  a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names.
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
