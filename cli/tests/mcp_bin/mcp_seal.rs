@@ -119,6 +119,25 @@ async fn a_malformed_input_is_refused_without_repeating_it() {
     assert!(sent(&h).is_empty(), "{:?}", sent(&h));
 }
 
+/// An unlisted argument: a name that only starts like `seal` sends nothing, and a real seal route
+/// still gets the seal refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_verb_name_seal_reads_discovery_before_the_unlisted_argument_refusal() {
+    let h = host(true, mount_verbs()).await;
+    let mut b = Bridge::start(&h.url);
+    for tool in ["call_action", "call_function"] {
+        let before = h.requests().len();
+        let r = b.call(tool, json!({"route": "demo:sealed", "zzz_unlisted": CANARY}));
+        assert_eq!(r["error"]["code"], json!(-32602), "{tool}: {r}");
+        assert!(said(&r).contains("unexpected argument 'zzz_unlisted'"), "{tool}: {r}");
+        assert_eq!(h.requests().len(), before, "{tool}: a request was sent");
+
+        let r = b.call(tool, json!({"route": SLOT_SEAL, "zzz_unlisted": CANARY}));
+        assert_seal_refusal(&r, tool);
+        assert!(sent(&h).is_empty(), "{tool}: {:?}", sent(&h));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_templated_tool_cannot_reach_a_mount_seal() {
     // An upload of the same shape is a tool, and its `__path` can name a mount slot.

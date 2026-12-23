@@ -15,6 +15,7 @@ mod mcp_listen_guard;
 mod mcp_openapi_no_ambient_proxy;
 mod mcp_seal;
 mod mcp_target_token;
+mod mcp_unlisted_args;
 mod mcp_verb_tools;
 mod mcp_write_scope;
 mod public_text_425;
