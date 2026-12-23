@@ -46,11 +46,11 @@ fn push_raw(path: &Path, bytes: &[u8]) {
 }
 
 fn add_line(paths: &[&str]) -> Vec<u8> {
-    encode_line(&Change::Add(paths)).unwrap()
+    encode_line(&Change::add(paths)).unwrap()
 }
 
 fn del_line(paths: &[&str]) -> Vec<u8> {
-    encode_line(&Change::Del(paths)).unwrap()
+    encode_line(&Change::del(paths)).unwrap()
 }
 
 /// CRC-32 (IEEE), written out here so the format is pinned without the module's own helper.
@@ -128,7 +128,7 @@ fn a_hand_built_file_is_read() {
 fn what_is_written_has_the_fixed_bytes() {
     let (_dir, path) = scratch();
     let mut view = LogView::default();
-    let written = write_change(&path, &mut view, Change::Add(&["a", "b"]));
+    let written = write_change(&path, &mut view, Change::add(&["a", "b"]));
     let created = fs::read(&path).unwrap();
     assert_eq!(written, created.len() as u64, "creating the file writes all of it");
     let epoch = epoch_of(&created);
@@ -136,7 +136,7 @@ fn what_is_written_has_the_fixed_bytes() {
     let add = r#"{"add":["a","b"]}"#;
     assert_eq!(records(&created), [header_json(&epoch, framed(add).len()), add.to_string()]);
 
-    let written = write_change(&path, &mut view, Change::Del(&["a"]));
+    let written = write_change(&path, &mut view, Change::del(&["a"]));
     let after = fs::read(&path).unwrap();
     assert_eq!(&after[..created.len()], &created[..], "an append leaves what is there");
     assert_eq!(&after[created.len()..], framed(r#"{"del":["a"]}"#).as_bytes());
@@ -176,7 +176,7 @@ fn a_missing_file_is_the_empty_view() {
     assert!(view.paths.is_empty() && !got.torn);
     assert!(!path.exists(), "reading creates nothing");
 
-    write_change(&path, &mut view, Change::Add(&["a"]));
+    write_change(&path, &mut view, Change::add(&["a"]));
     fs::remove_file(&path).unwrap();
     catch_up(&path, &mut view).unwrap();
     assert!(view.paths.is_empty());
@@ -188,12 +188,12 @@ fn round_trip() {
     let mut writer = LogView::default();
     let mut follower = LogView::default();
     let steps: [(Change<'_>, &[&str]); 5] = [
-        (Change::Add(&["a", "b"]), &["a", "b"]),
-        (Change::Add(&["c/d"]), &["a", "b", "c/d"]),
-        (Change::Del(&["a", "c/d"]), &["b"]),
-        (Change::Add(&["a"]), &["a", "b"]),
+        (Change::add(&["a", "b"]), &["a", "b"]),
+        (Change::add(&["c/d"]), &["a", "b", "c/d"]),
+        (Change::del(&["a", "c/d"]), &["b"]),
+        (Change::add(&["a"]), &["a", "b"]),
         // Naming a path twice, or one already present or absent, leaves it listed once or not at all.
-        (Change::Add(&["a", "e", "e"]), &["a", "b", "e"]),
+        (Change::add(&["a", "e", "e"]), &["a", "b", "e"]),
     ];
     for (change, want) in steps {
         write_change(&path, &mut writer, change);
@@ -202,7 +202,7 @@ fn round_trip() {
         assert_eq!(*follower.paths, set(want));
         assert_eq!(fresh(&path), set(want));
     }
-    write_change(&path, &mut writer, Change::Del(&["zz", "e"]));
+    write_change(&path, &mut writer, Change::del(&["zz", "e"]));
     catch_up(&path, &mut follower).unwrap();
     assert_eq!(*follower.paths, set(&["a", "b"]));
     assert_eq!(fresh(&path), set(&["a", "b"]));
@@ -228,7 +228,7 @@ fn escapes() {
     ];
     let mut view = LogView::default();
     for p in paths {
-        write_change(&path, &mut view, Change::Add(&[p]));
+        write_change(&path, &mut view, Change::add(&[p]));
     }
     let bytes = fs::read(&path).unwrap();
     assert_eq!(records(&bytes).len(), paths.len() + 1, "one line each, after the header");
@@ -240,7 +240,7 @@ fn escapes() {
     assert_eq!(fresh(&path), set(&paths));
 
     let mut view = LogView::default();
-    write_change(&path, &mut view, Change::Del(&paths));
+    write_change(&path, &mut view, Change::del(&paths));
     assert_eq!(records(&fs::read(&path).unwrap()).len(), 3);
     assert!(fresh(&path).is_empty());
 }
@@ -269,7 +269,7 @@ fn every_cut_of_the_last_line_is_torn() {
         assert_eq!(got.torn, n > 0, "cut at {n}, following");
         assert_eq!(fs::read(&path).unwrap(), bytes, "reading repairs nothing");
 
-        append(&path, view.tail(), &Change::Add(&["e"])).expect("append over a torn line");
+        append(&path, view.tail(), &Change::add(&["e"])).expect("append over a torn line");
         let (after, got) = load(&path);
         assert_eq!(*after.paths, set(&["a", "b", "e"]), "cut at {n}");
         assert!(!got.torn, "cut at {n}: the partial line is gone");
@@ -356,12 +356,18 @@ fn a_file_cut_inside_the_base_at_a_line_boundary_refuses() {
 }
 
 #[test]
-fn a_whole_line_that_is_not_one_add_or_del_refuses() {
+fn a_whole_line_that_is_not_a_record_refuses() {
     let (_dir, path) = scratch();
     for json in [
         "{}",
+        r#"{"add":[]}"#,
+        r#"{"add":[],"del":[]}"#,
+        r#"[["b"]]"#,
         r#"{"put":["b"]}"#,
-        r#"{"add":["b"],"del":["a"]}"#,
+        r#"{"add":["b"],"del":["b"]}"#,
+        r#"{"add":["b","a"],"del":["c","a"]}"#,
+        r#"{"add":["b"],"put":["c"]}"#,
+        r#"{"del":["a"],"put":["c"]}"#,
         r#"{"add":"b"}"#,
         r#"{"add":[1]}"#,
         r#"["b"]"#,
@@ -425,10 +431,10 @@ fn a_replaced_last_line_is_noticed() {
 fn a_fold_is_noticed() {
     let (_dir, path) = scratch();
     let mut writer = LogView::default();
-    write_change(&path, &mut writer, Change::Add(&["a", "b"]));
-    write_change(&path, &mut writer, Change::Add(&["c"]));
+    write_change(&path, &mut writer, Change::add(&["a", "b"]));
+    write_change(&path, &mut writer, Change::add(&["c"]));
     let mut old = writer.clone();
-    write_change(&path, &mut writer, Change::Del(&["a"]));
+    write_change(&path, &mut writer, Change::del(&["a"]));
 
     let old_epoch = epoch_of(&fs::read(&path).unwrap());
     let written = fold(&path, &writer).expect("fold");
@@ -445,7 +451,7 @@ fn a_fold_is_noticed() {
     fold(&path, &old).unwrap();
     assert!(catch_up(&path, &mut same).unwrap().reloaded);
     assert_eq!(*same.paths, set(&["b", "c"]));
-    write_change(&path, &mut same, Change::Add(&["d"]));
+    write_change(&path, &mut same, Change::add(&["d"]));
     assert_eq!(fresh(&path), set(&["b", "c", "d"]));
 }
 
@@ -456,7 +462,7 @@ fn appending_reads_and_writes_only_the_tail() {
         let paths = numbered(n);
         fs::write(&path, encode(&refs(&paths)).unwrap()).unwrap();
         let (mut view, _) = load(&path);
-        let written = append(&path, view.tail(), &Change::Add(&["obj/again"])).unwrap();
+        let written = append(&path, view.tail(), &Change::add(&["obj/again"])).unwrap();
         let got = catch_up(&path, &mut view).unwrap();
         assert!(!got.reloaded, "{n} paths: an append must not force a reload");
         assert_eq!(view.paths.len(), n + 1);
@@ -509,7 +515,7 @@ fn an_idle_catch_up_after_a_fold_reads_no_base_line() {
     let (_dir, path) = scratch();
     let long: Vec<String> = (0..1000).map(|i| format!("obj/{i:0>1000}")).collect();
     let mut view = LogView::default();
-    write_change(&path, &mut view, Change::Add(&refs(&long)));
+    write_change(&path, &mut view, Change::add(&refs(&long)));
     fold(&path, &view).unwrap();
     catch_up(&path, &mut view).unwrap();
     let got = catch_up(&path, &mut view).unwrap();
@@ -537,7 +543,7 @@ fn a_reload_counts_what_the_failed_resume_read() {
     let (_dir, path) = scratch();
     let mut view = LogView::default();
     // Long enough that the header probe stops short of the end.
-    write_change(&path, &mut view, Change::Add(&[&"a".repeat(64)]));
+    write_change(&path, &mut view, Change::add(&[&"a".repeat(64)]));
     let len = fold(&path, &view).unwrap();
     let got = catch_up(&path, &mut view).unwrap();
     assert!(got.reloaded);
@@ -619,6 +625,131 @@ fn folding_is_for_deletes() {
 fn an_ordinary_failure_is_not_in_doubt() {
     let (dir, _) = scratch();
     let path = dir.path().join("no-such-dir").join(OBJECT_LOG_FILE);
-    let e = append(&path, LogView::default().tail(), &Change::Add(&["a"])).expect_err("no directory to write into");
+    let e = append(&path, LogView::default().tail(), &Change::add(&["a"])).expect_err("no directory to write into");
     assert!(!is_append_in_doubt(&e), "nothing was written: {e}");
+}
+
+fn mixed_line(add: &[&str], del: &[&str]) -> Vec<u8> {
+    encode_line(&Change { add, del }).unwrap()
+}
+
+#[test]
+fn a_mixed_line_has_fixed_bytes() {
+    let json = r#"{"add":["c","d"],"del":["a","b"]}"#;
+    assert_eq!(mixed_line(&["c", "d"], &["a", "b"]), framed(json).into_bytes());
+    // A record with one list leaves the other out, so it keeps the bytes it always had.
+    assert_eq!(mixed_line(&["a"], &[]), framed(r#"{"add":["a"]}"#).into_bytes());
+    assert_eq!(mixed_line(&[], &["a"]), framed(r#"{"del":["a"]}"#).into_bytes());
+
+    let (_dir, path) = scratch();
+    let mut view = LogView::default();
+    write_change(&path, &mut view, Change::add(&["a", "b"]));
+    let before = fs::read(&path).unwrap();
+    let written = write_change(&path, &mut view, Change { add: &["c", "d"], del: &["a", "b"] });
+    let after = fs::read(&path).unwrap();
+    assert_eq!(&after[..before.len()], &before[..]);
+    assert_eq!(&after[before.len()..], framed(json).as_bytes());
+    assert_eq!(written, (after.len() - before.len()) as u64);
+}
+
+#[test]
+fn a_mixed_change_creates_a_file_holding_its_adds() {
+    let (_dir, path) = scratch();
+    let mut view = LogView::default();
+    write_change(&path, &mut view, Change { add: &["a"], del: &["b"] });
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(records(&bytes)[1..], [r#"{"add":["a"]}"#.to_string()]);
+    assert_eq!(fresh(&path), set(&["a"]));
+}
+
+#[test]
+fn a_hand_built_mixed_record_is_read() {
+    let (_dir, path) = scratch();
+    let base = framed(r#"{"add":["a","b"]}"#);
+    let header = framed(&header_json("0123456789abcdef0123456789abcdef", base.len()));
+    fs::write(&path, format!("{header}{base}")).unwrap();
+    let (mut follower, _) = load(&path);
+    push_raw(&path, framed(r#"{"add":["c"],"del":["a","zz"]}"#).as_bytes());
+    catch_up(&path, &mut follower).expect("following a mixed record");
+    assert_eq!(*follower.paths, set(&["b", "c"]));
+    assert_eq!(fresh(&path), set(&["b", "c"]));
+    // One empty list beside a full one is read, though no writer sends it.
+    push_raw(&path, framed(r#"{"add":[],"del":["b"]}"#).as_bytes());
+    catch_up(&path, &mut follower).expect("an empty list beside a full one");
+    assert_eq!(*follower.paths, set(&["c"]));
+    assert_eq!(fresh(&path), set(&["c"]));
+}
+
+#[test]
+fn mixed_records_round_trip() {
+    let (_dir, path) = scratch();
+    let mut writer = LogView::default();
+    let mut follower = LogView::default();
+    let steps: [(Change<'_>, &[&str]); 4] = [
+        (Change::add(&["a", "b"]), &["a", "b"]),
+        (Change { add: &["c"], del: &["a"] }, &["b", "c"]),
+        (Change { add: &["a", "d"], del: &["b", "c"] }, &["a", "d"]),
+        // Adding a listed path and deleting an absent one change nothing.
+        (Change { add: &["a"], del: &["zz"] }, &["a", "d"]),
+    ];
+    for (change, want) in steps {
+        write_change(&path, &mut writer, change);
+        catch_up(&path, &mut follower).unwrap();
+        assert_eq!(*writer.paths, set(want));
+        assert_eq!(*follower.paths, set(want));
+        assert_eq!(fresh(&path), set(want));
+    }
+}
+
+#[test]
+fn every_cut_of_a_mixed_last_line_loses_all_of_it() {
+    let (_dir, path) = scratch();
+    let head = encode(&["a", "b"]).unwrap();
+    let last = mixed_line(&["cc", "dd"], &["a"]);
+    let without = set(&["a", "b"]);
+    fs::write(&path, &head).unwrap();
+    let (at_head, _) = load(&path);
+
+    for n in 0..last.len() {
+        let bytes = [&head[..], &last[..n]].concat();
+        fs::write(&path, &bytes).unwrap();
+        let (view, got) = load(&path);
+        assert_eq!(*view.paths, without, "cut at {n}");
+        assert_eq!(got.torn, n > 0, "cut at {n}");
+        let mut follower = at_head.clone();
+        catch_up(&path, &mut follower).unwrap();
+        assert_eq!(*follower.paths, without, "cut at {n}, following");
+    }
+    fs::write(&path, [&head[..], &last[..]].concat()).unwrap();
+    assert_eq!(fresh(&path), set(&["b", "cc", "dd"]), "the whole line applies all of it");
+}
+
+/// The count of live paths decides folding, and shows only there.
+#[test]
+fn the_live_count_follows_mixed_records() {
+    let long = |prefix: &str, n: usize| -> Vec<String> { (0..n).map(|i| format!("{prefix}/{i:0>40}")).collect() };
+    let follow = |base: &[String], tail: Vec<u8>| {
+        let (_dir, path) = scratch();
+        fs::write(&path, encode(&refs(base)).unwrap()).unwrap();
+        let (mut view, _) = load(&path);
+        push_raw(&path, &tail);
+        assert!(!catch_up(&path, &mut view).unwrap().reloaded);
+        let loaded = load(&path).0;
+        assert_eq!(view.paths, loaded.paths);
+        (view.paths.len(), wants_fold(&view), wants_fold(&loaded))
+    };
+
+    // The deletes of mixed records are counted out, leaving the file mostly dead.
+    let old = long("old", 20_000);
+    let new = long("new", 20);
+    let tail: Vec<u8> =
+        refs(&old).chunks(1000).zip(refs(&new)).flat_map(|(gone, added)| mixed_line(&[added], gone)).collect();
+    assert_eq!(follow(&old, tail), (20, true, true), "deletes in mixed records");
+
+    // Their adds are counted in: left out, this file would look mostly dead.
+    let added = long("new", 40_000);
+    let gone = long("old", 40);
+    let tail: Vec<u8> =
+        refs(&added).chunks(1000).zip(refs(&gone)).flat_map(|(adds, del)| mixed_line(adds, &[del])).collect();
+    assert_eq!(follow(&gone, tail), (40_000, false, false), "adds in mixed records");
 }

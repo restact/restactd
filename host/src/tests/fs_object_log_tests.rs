@@ -61,7 +61,7 @@ fn last_record(bytes: &[u8]) -> serde_json::Value {
 
 /// Half of an append, as a writer that stopped part-way leaves it.
 fn push_half_line(root: &Path, path: &str) {
-    let line = encode_line(&Change::Add(&[path])).unwrap();
+    let line = encode_line(&Change::add(&[path])).unwrap();
     let mut file = fs::OpenOptions::new().append(true).open(root.join(OBJECT_LOG_FILE)).unwrap();
     file.write_all(&line[..line.len() / 2]).unwrap();
 }
@@ -470,6 +470,25 @@ fn a_listing_that_reads_damage_tries_again_under_the_lock() {
         let listed = listing.join().unwrap().expect("the listing was refused without waiting for the writer");
         assert_eq!(listed, ["a"]);
     });
+}
+
+/// The copy's lock is let go before the reclaim hold takes it exclusively.
+#[test]
+fn a_failed_copy_of_the_log_ends_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(open(dir.path()));
+    s.put_attrs("a", &row("1")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let snap = out.path().join("snap");
+    // In the way of the copy.
+    fs::create_dir_all(snap.join("store").join(OBJECT_LOG_FILE)).unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    let copying = s.clone();
+    // Not joined: a checkpoint that waits on its own lock never returns.
+    std::thread::spawn(move || done.send(copying.checkpoint(&snap).is_err()));
+    assert!(ended.recv_timeout(Duration::from_secs(30)).expect("the failed checkpoint never ended"));
+    s.put_attrs("b", &row("1")).unwrap();
+    assert_lists(&s, &["a", "b"], "after the failed checkpoint");
 }
 
 #[test]

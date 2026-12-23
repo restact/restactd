@@ -4136,19 +4136,17 @@ impl FsStore {
     /// Append the part of `change` that changes the set, if any. Caller holds the exclusive index lock and
     /// has called [`Self::index_for_write`] under it.
     fn index_record(&self, change: Change<'_>) -> io::Result<()> {
-        let (named, add) = match change {
-            Change::Add(paths) => (paths, true),
-            Change::Del(paths) => (paths, false),
-        };
-        let (tail, paths) = {
+        let (tail, add, del) = {
             let view = self.index.lock_safe();
-            let paths: Vec<&str> = named.iter().copied().filter(|p| view.log.paths.contains(*p) != add).collect();
-            (view.log.tail(), paths)
+            let listed = |p: &&str| view.log.paths.contains(*p);
+            let add: Vec<&str> = change.add.iter().copied().filter(|p| !listed(p)).collect();
+            let del: Vec<&str> = change.del.iter().copied().filter(listed).collect();
+            (view.log.tail(), add, del)
         };
-        if paths.is_empty() {
+        if add.is_empty() && del.is_empty() {
             return Ok(());
         }
-        let change = if add { Change::Add(&paths) } else { Change::Del(&paths) };
+        let change = Change { add: &add, del: &del };
         #[cfg(test)]
         object_log::set_append_fault(
             self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed),
@@ -4646,7 +4644,7 @@ impl FsStore {
             }
             return Err(e);
         }
-        let indexed = self.index_record(Change::Add(&[object_path]));
+        let indexed = self.index_record(Change::add(&[object_path]));
         self.drop_refs_locked(&net);
         // With no falls the image written before the state file is already final.
         if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
@@ -5367,7 +5365,7 @@ impl Store for FsStore {
         };
         // The one index record is the commit point when the batch creates a path.
         let keys: Vec<&str> = rows.iter().map(|(k, _)| *k).collect();
-        let result = self.write_batch_rows(&rows, || self.index_record(Change::Add(&keys)));
+        let result = self.write_batch_rows(&rows, || self.index_record(Change::add(&keys)));
         if let Err(e) = result {
             // A batch put back whole gives back the references it raised; one in doubt leaves them high,
             // never low, until the next rebuild.
@@ -5430,7 +5428,7 @@ impl Store for FsStore {
             self.write_counts(&counts)?;
         }
         // The state filename is a hash of the path, so without this record the path would stay listed.
-        self.index_record(Change::Del(&[object_path]))
+        self.index_record(Change::del(&[object_path]))
     }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap

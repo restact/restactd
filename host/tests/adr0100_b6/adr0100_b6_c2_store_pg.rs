@@ -155,7 +155,7 @@ struct HostProc {
 impl HostProc {
     /// Spawn against a CALLER-PREPARED data dir — the store.rs pins below
     /// pre-populate `store/objects.log`/`store/format.json` before boot, since
-    /// The index read and the pre-stamp-adoption check both run inside
+    /// the index read and the pre-stamp-adoption check both run inside
     /// `FsStore::open`, which happens at process startup (`lib.rs`'s
     /// `data_dir` branch), not lazily.
     fn start_with_data(data: tempfile::TempDir, runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {

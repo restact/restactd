@@ -2,7 +2,7 @@
 //! naming the file's epoch and how many bytes were written with it.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -24,11 +24,24 @@ const HEADER_PROBE: u64 = 128;
 const FRAME: usize = 9;
 const FOLD_SLACK: u64 = 1024 * 1024;
 
+/// One record: paths added and paths deleted, applied together. An empty list is left out, and a writer
+/// never sends two or a path in both.
 #[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Change<'a> {
-    Add(&'a [&'a str]),
-    Del(&'a [&'a str]),
+pub(crate) struct Change<'a> {
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub add: &'a [&'a str],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub del: &'a [&'a str],
+}
+
+impl<'a> Change<'a> {
+    pub(crate) fn add(paths: &'a [&'a str]) -> Self {
+        Change { add: paths, del: &[] }
+    }
+
+    pub(crate) fn del(paths: &'a [&'a str]) -> Self {
+        Change { add: &[], del: paths }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,12 +57,31 @@ struct Header {
 struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Record<'a> {
-    #[serde(borrow)]
-    Add(Vec<Str<'a>>),
-    #[serde(borrow)]
-    Del(Vec<Str<'a>>),
+#[serde(deny_unknown_fields)]
+struct Record<'a> {
+    #[serde(borrow, default)]
+    add: Vec<Str<'a>>,
+    #[serde(borrow, default)]
+    del: Vec<Str<'a>>,
+}
+
+/// The record in `json`; `None` if it is not an object naming at least one path, none both ways.
+fn parse_record(json: &[u8]) -> Option<Record<'_>> {
+    // The derived impl would also read an array.
+    if json.first() != Some(&b'{') {
+        return None;
+    }
+    let record: Record<'_> = serde_json::from_slice(json).ok()?;
+    if record.add.is_empty() && record.del.is_empty() {
+        return None;
+    }
+    if !record.add.is_empty() && !record.del.is_empty() {
+        let added: HashSet<&str> = record.add.iter().map(|p| p.0.as_ref()).collect();
+        if record.del.iter().any(|p| added.contains(p.0.as_ref())) {
+            return None;
+        }
+    }
+    Some(record)
 }
 
 /// One path named by a record, and whether it was added.
@@ -178,10 +210,9 @@ fn scan<'a>(
             return Err(damaged(path, at));
         };
         // A right checksum means the line was written whole, so bad JSON is never a torn write.
-        match serde_json::from_slice::<Record<'a>>(json).map_err(|_| damaged(path, at))? {
-            Record::Add(paths) => ops.extend(paths.into_iter().map(|p| (p.0, true))),
-            Record::Del(paths) => ops.extend(paths.into_iter().map(|p| (p.0, false))),
-        }
+        let record = parse_record(json).ok_or_else(|| damaged(path, at))?;
+        ops.extend(record.add.into_iter().map(|p| (p.0, true)));
+        ops.extend(record.del.into_iter().map(|p| (p.0, false)));
         if at >= base_end {
             last = Some((at, line));
         }
@@ -335,7 +366,7 @@ pub(crate) fn encode_line(change: &Change<'_>) -> io::Result<Vec<u8>> {
 pub(crate) fn encode(paths: &[&str]) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     for chunk in paths.chunks(PATHS_PER_LINE) {
-        body.extend(encode_line(&Change::Add(chunk))?);
+        body.extend(encode_line(&Change::add(chunk))?);
     }
     let mut epoch = [0u8; 16];
     getrandom::fill(&mut epoch).map_err(|e| io::Error::other(format!("no randomness for the object index: {e}")))?;
@@ -400,11 +431,8 @@ fn cut_back(file: &fs::File, end: u64) -> io::Result<()> {
 /// lock and has just caught up; the view is not touched.
 pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Result<u64> {
     if !tail.exists {
-        let paths: &[&str] = match change {
-            Change::Add(paths) => paths,
-            Change::Del(_) => &[],
-        };
-        let bytes = encode(paths)?;
+        // There is nothing to delete from a file that is not there.
+        let bytes = encode(change.add)?;
         #[cfg(test)]
         if APPEND_FAULT.get().0 {
             return Err(io::Error::other("injected index write failure"));
