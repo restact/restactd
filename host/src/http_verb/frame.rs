@@ -100,7 +100,7 @@ impl HttpEntry {
         }
     }
 
-    /// The request's decoded query, for `extracted` to admit (a route entry) or select from (an accessor).
+    /// The request's decoded query, for `extracted` to admit (a route or accessor entry).
     /// Any other entry sees no query, whatever the caller passes.
     pub(crate) fn with_query(mut self, q: std::sync::Arc<crate::query_params::ParsedQuery>) -> Self {
         if matches!(self.kind, EntryKind::Route | EntryKind::Accessor) {
@@ -163,6 +163,7 @@ impl HttpEntry {
         self.kind
     }
 
+    #[cfg(test)]
     pub(crate) fn is_accessor(&self) -> bool {
         self.kind == EntryKind::Accessor
     }
@@ -181,22 +182,17 @@ impl HttpEntry {
     }
 
     /// A copy with the declared header fields selected from the raw request (ADR-0161 D12) and the query
-    /// admitted against the record: a route entry refuses an undeclared name, an accessor entry only selects
-    /// what it declared. `kind` is the record's. The copy never holds the raw map or the raw query, so
-    /// neither travels further.
+    /// admitted against the record, which refuses an undeclared name. `kind` is the record's. The copy never
+    /// holds the raw map or the raw query, so neither travels further.
     pub(crate) fn extracted(&self, decl: &super::HttpDecl, kind: VerbKind) -> Result<Self, InvokeError> {
         let fields = match (self.kind, &self.request) {
             (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
             _ => self.fields.clone(),
         };
-        let bad = |r: crate::query_params::QueryRefusal| InvokeError::BadParameter {
-            parameter: r.parameter,
-            detail: r.detail,
-        };
-        let query = match (self.kind, &self.raw_query) {
-            (EntryKind::Route, Some(q)) => crate::query_params::admit(kind, Some(decl), q).map_err(bad)?,
-            (EntryKind::Accessor, Some(q)) => crate::query_params::select(decl, q).map_err(bad)?,
-            _ => self.query.clone(),
+        let query = match &self.raw_query {
+            Some(q) => crate::query_params::admit(kind, Some(decl), q)
+                .map_err(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail })?,
+            None => self.query.clone(),
         };
         Ok(Self { fields, query, ..self.unextracted() })
     }

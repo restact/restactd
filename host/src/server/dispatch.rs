@@ -1,7 +1,22 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
-use crate::query_params::ParsedQuery;
+use crate::query_params::{builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal};
 use crate::*;
+
+/// The query names `GET /act` takes.
+const LISTING_PARAMS: [&str; 6] = ["prefix", "pageSize", "pageToken", "filter", "readMask", "read_mask"];
+
+/// The part of an object path's query refusal that needs no look at what is there, so every path answers
+/// alike (ADR-0216). An event stream and a `?meta=` read take only their own names; anything else is
+/// judged later, apart from `access_token` and `_` names.
+fn object_query_refusal(stream: bool, facet: Option<&str>, query: &ParsedQuery) -> Option<QueryRefusal> {
+    match (stream, facet) {
+        (true, _) => builtin_refusal(&["scope", "after"], "an event stream takes only scope and after", query),
+        (false, Some("policy")) => builtin_refusal(&["meta", "raw"], "?meta=policy takes only meta and raw", query),
+        (false, Some(_)) => builtin_refusal(&["meta"], "this ?meta= read takes only meta", query),
+        (false, None) => request_only_refusal(query),
+    }
+}
 
 /// `GET /act`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
@@ -16,16 +31,18 @@ use crate::*;
 pub(crate) async fn list_objects_handler(
     state: State<Arc<AppState>>,
     params: Query<HashMap<String, String>>,
+    raw_query: axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
-    list_objects_handler_inner(state, params, headers).instrument(auth_span).await
+    list_objects_handler_inner(state, params, raw_query, headers).instrument(auth_span).await
 }
 
 async fn list_objects_handler_inner(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> Response {
     // ADR-0109 D5: the listing is a read, allowed to a read-only grant.
@@ -40,13 +57,21 @@ async fn list_objects_handler_inner(
     if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/act") {
         return resp;
     }
+    let who = principal.label().to_string();
+    // Refused before any value is read and before the read permit (ADR-0216).
+    let query = ParsedQuery::parse(raw_query.as_deref().unwrap_or(""));
+    let takes = "the listing takes prefix, pageSize, pageToken, filter and readMask";
+    if let Some(r) = builtin_refusal(&LISTING_PARAMS, takes, &query) {
+        let resp = http_util::query_param_problem("", &r);
+        access_log("GET", "/act", &who, resp.status());
+        return resp;
+    }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
     // One leading '/' is not part of the prefix, so the page token is bound to the value without it.
     let prefix = params.get("prefix").map(|p| crate::wasm_exec::without_leading_slash(p).to_string());
     // AIP-160 `filter=` and AIP-161 `readMask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
-    let who = principal.label().to_string();
     // `read_mask` is an accepted alias. Two different values have no safe winner, so the request is refused.
     let read_mask = match (params.get("readMask"), params.get("read_mask")) {
         (Some(mask), Some(alias)) if mask != alias => {
@@ -329,6 +354,14 @@ async fn handle_act_inner(
                     return resp;
                 }
             }
+            let query = Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
+            // The facet the meta branch below serves, so a repeated `meta` is judged by that value.
+            let facet = params.get("meta").filter(|_| method == Method::GET);
+            if let Some(r) = object_query_refusal(wants_sse, facet.map(String::as_str), &query) {
+                let resp = http_util::query_param_problem(&path, &r);
+                access_log(method.as_str(), &format!("/act/{path}"), principal.label(), resp.status());
+                return resp;
+            }
             // Event subscription (ADR-0039): a GET on the bare object path with
             // `Accept: text/event-stream` tails that topic's events over SSE
             // instead of returning the JSON representation — content negotiation
@@ -450,9 +483,6 @@ async fn handle_act_inner(
                         state.exec.resolve_kind(&route).map(|_| route)
                     });
                     if let Some(route) = resolved {
-                        // An HTTP accessor reads the parameters it declared; no undeclared name is refused on a bare
-                        // path, and a non-HTTP accessor is handed no query, so only the HTTP branches parse it.
-                        let query = || Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
@@ -482,7 +512,7 @@ async fn handle_act_inner(
                                         &state,
                                         &route,
                                         crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query()),
+                                            .with_query(query.clone()),
                                         principal,
                                         input,
                                         pre,
@@ -504,7 +534,7 @@ async fn handle_act_inner(
                                         deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
-                                        Arc::default(),
+                                        query.clone(),
                                     )
                                     .await
                                 }
@@ -522,7 +552,7 @@ async fn handle_act_inner(
                                         &state,
                                         &route,
                                         crate::http_verb::frame::HttpEntry::accessor(method.as_str())
-                                            .with_query(query()),
+                                            .with_query(query.clone()),
                                         principal,
                                         idem,
                                         body,
@@ -543,7 +573,7 @@ async fn handle_act_inner(
                                         deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
-                                        Arc::default(),
+                                        query.clone(),
                                     )
                                     .await
                                 }
@@ -576,7 +606,14 @@ async fn handle_act_inner(
             // the caller's authority is established (RFC 9110 13.2.1), so a
             // caller without authority gets the 403/404 it would get anyway.
             let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
-                Preconditions::from_headers_deferred(&headers)
+                let mut pre = Preconditions::from_headers_deferred(&headers);
+                // These take no parameter at all. Carried with the headers, so the refusal waits for the
+                // caller's authority and a hidden object answers as an absent one (ADR-0216).
+                if let Some(r) = builtin_refusal(&[], "an object takes no query parameters", &query) {
+                    pre.invalid = Some(r.detail);
+                    pre.refused_parameter = Some(r.parameter);
+                }
+                pre
             } else {
                 Preconditions::default()
             };

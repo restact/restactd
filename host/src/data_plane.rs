@@ -124,7 +124,8 @@ pub(crate) fn data_plane_op(
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
-                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
+                            let e = pre.refusal().unwrap_or(InvokeError::BadRequest(m));
+                            return write_error_to_problem(object_path, e);
                         }
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {
@@ -168,7 +169,8 @@ pub(crate) fn data_plane_op(
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
-                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
+                            let e = pre.refusal().unwrap_or(InvokeError::BadRequest(m));
+                            return write_error_to_problem(object_path, e);
                         }
                         Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
                         Err(ReadPrecondition::NotModified) => {

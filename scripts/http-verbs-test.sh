@@ -620,9 +620,9 @@ query_matrix() { # query_matrix <label> [KEY=VAL...]
   r="$(call GET '/act/qs/1?zz=1&raw=1')"; expect "[$p] * drops names, and reading one is an error inside the verb" 422 'request_query' 'saw=' "$r"
   r="$(call GET '/act/qs/1?_x=1')"; expect "[$p] * does not admit a _ name on a bare path" 400 'reserved for the protocol' '' "$r"
   r="$(call GET '/act/qs/1?meta=policy')"; expect "[$p] meta is the facet, not the accessor" 404 '' 'saw=' "$r"
-  r="$(qdep 'qu2/%7Bid%7D:update' action '&request_query=*' 'function handle(i){ return {body: "upd"}; }')"; expect "[$p] deploy a * :update accessor" 201 '' '' "$r"
-  r="$(call PUT '/act/qu2/1?zz=1' -d '{"k":"v"}')"; expect "[$p] * drops an unknown name on a write" 200 'upd' '' "$r"
-  r="$(call PUT '/act/qu2/1?input=x' -d '{"k":"v"}')"; expect "[$p] * does not admit input on a write" 400 "'input'" 'upd' "$r"
+  r="$(qdep 'qu2/%7Bid%7D:update' action '&request_query=*' 'function handle(i){ return {body: "wrote"}; }')"; expect "[$p] deploy a * :update accessor" 201 '' '' "$r"
+  r="$(call PUT '/act/qu2/1?zz=1' -d '{"k":"v"}')"; expect "[$p] * drops an unknown name on a write" 200 'wrote' '' "$r"
+  r="$(call PUT '/act/qu2/1?input=x' -d '{"k":"v"}')"; expect "[$p] * does not admit input on a write" 400 "'input'" 'wrote' "$r"
 
   # Deployment.
   r="$(qndep q:plain action '&request_query=tag')"; expect "[$p] request_query without http=true is 400" 400 'request_query' '' "$r"
