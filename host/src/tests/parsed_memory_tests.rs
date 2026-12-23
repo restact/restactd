@@ -1,4 +1,5 @@
 //! The parsed-size estimate against resident memory (restactd#2360). Each shape is measured in its own process.
+#![cfg(target_os = "linux")]
 
 use std::process::Command;
 
