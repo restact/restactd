@@ -35,7 +35,7 @@ A verb is deployed at a route, and the route decides which objects it answers fo
 | Collection | `docs:bulkImport` | `docs:bulkImport`, and by the lookup below any object under `docs` |
 | Unbound | `:ping` | the service root, `/act/:ping` |
 
-When you invoke `docs/42:wordCount`, the verb runs bound to the concrete object `docs/42`. Resolution also walks up the path: `:ping` invoked on `docs/42` looks at `docs/42`, then `docs`, then the root, and runs the first match, still bound to `docs/42`. If two routes both match at one level, they are compared segment by segment from the left, and at the first segment where one has a literal and the other a `{id}`, the literal one wins, regardless of deploy order (`ws/1/{id}` beats `ws/{id}/pages`).
+When you invoke `docs/42:wordCount`, the verb runs bound to the concrete object `docs/42`. Resolution also walks up the path: `:ping` invoked on `docs/42` looks at `docs/42`, then `docs`, then the root, and runs the first match, still bound to `docs/42`. If two routes both match at one level, they are compared segment by segment from the left, and at the first segment where one has a literal and the other a `{id}`, the literal one wins, regardless of deploy order (`ws/1/{id}` beats `ws/{id}/pages`). To change an inherited verb for one object, save code at that object's route: you get [your own definition](../http-api.md#overriding-an-inherited-verb) there.
 
 A verb can read the concrete path of the object it is bound to, so it can address itself without being told its own name. See the `path` function in [`wit/object.wit`](../../wit/object.wit).
 

@@ -86,7 +86,7 @@ parameter.
 - An HTTP verb may not declare a call to a deployed action or a `*:` pattern (`invalid-call-graph`),
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.
 
-A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
+A code replacement and a rollback copy `http` from the registration (`replace_options`), as does an override of an inherited verb (`override_options`, which refuses a verify-gated one); a profile
 deployment states it again, so omitting the parameters declares none and draws a warning.
 
 `verify` and `verify_secret` are parsed by `http_verb::parse_verify` and resolved against the stored

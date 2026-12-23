@@ -126,7 +126,7 @@ Resolution picks the most specific definition that matches the object's path. A 
 
 By default, invoking a verb on someone else's object runs code the object's owner chose with the caller's own authority. If the owner deployed the shadow with `runs_as=owner`, it runs with the owner's authority instead, and the caller has still asked for something other than they expected. What limits this:
 
-- A new verb is private to its deployer. A shadow reaches other callers only after its owner grants them `execute`.
+- A deployed verb is private to its deployer. One made by [saving code over an inherited verb](../http-api.md#overriding-an-inherited-verb) keeps that verb's audience and is reachable at once. Any other shadow reaches other callers only after its owner grants them `execute`.
 - On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own, or may not write. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
 - A read-only delegated grant admits only function invocations, so a shadow it reaches can return false output but cannot change state. A path-scoped sub-token runs no verb and no accessor: it reads the stored representation of an object directly.
 
