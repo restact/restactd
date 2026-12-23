@@ -3619,6 +3619,11 @@ pub struct FsStore {
 // read-merge-write that keeps a parent and a worker from clobbering each other's
 // index entries is untouched.
 
+/// Where a parse failed, without serde's own text: a type error there quotes the offending value.
+fn parse_position(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
+}
+
 /// Read the on-disk object-path index (`objects.json`) — an unconditional parse,
 /// never cached. Disk is authoritative (review OPS-1); every write's
 /// read-merge-write comes straight here, and a read reaches it only on a cache
@@ -3634,8 +3639,9 @@ fn read_object_index(path: &Path) -> io::Result<BTreeSet<String>> {
             object_index_error(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{} is corrupt ({e}); the object index cannot be read and the file was left untouched",
-                    path.display()
+                    "{} is corrupt ({}); the object index cannot be read and the file was left untouched",
+                    path.display(),
+                    parse_position(&e)
                 ),
             )
         }),
@@ -3853,13 +3859,11 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{kind} manifest at {} is corrupt ({:?} error at line {} column {}); \
+                    "{kind} manifest at {} is corrupt ({}); \
                      refusing to load — restore {kind} from a backup, or move the file aside \
                      to start with no {kind}",
                     path.display(),
-                    e.classify(),
-                    e.line(),
-                    e.column(),
+                    parse_position(&e),
                 ),
             )
         }),
@@ -6227,7 +6231,8 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
     read_manifest_or_refuse::<GrantRecord>(&dir.join("grants.json"), "grants").map_err(|e| e.to_string())?;
     match fs::read(dir.join("objects.json")) {
         Ok(b) => {
-            serde_json::from_slice::<BTreeSet<String>>(&b).map_err(|e| at("objects.json is corrupt", &e))?;
+            serde_json::from_slice::<BTreeSet<String>>(&b)
+                .map_err(|e| at("objects.json is corrupt", &parse_position(&e)))?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(at("objects.json", &e)),

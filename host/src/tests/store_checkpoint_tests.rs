@@ -557,3 +557,41 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
         assert!(!leaked, "{kind}: the symlink target's bytes were copied into the snapshot");
     }
 }
+
+/// A wrongly typed `objects.json` makes serde quote the offending value, which no log line may
+/// carry (ADR-0100 D10). The read path and the snapshot check report the parse position only.
+#[test]
+fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
+    // (the damaged bytes, the sentinel serde would echo)
+    let cases = [(r#""SENTINEL-745""#, "SENTINEL-745"), ("[7450745745]", "7450745745")];
+    for (garbage, sentinel) in cases {
+        let serde = serde_json::from_slice::<std::collections::BTreeSet<String>>(garbage.as_bytes()).unwrap_err();
+        assert!(serde.to_string().contains(sentinel), "control: serde's own text quotes the value");
+        let position = format!("{:?} error at line {} column {}", serde.classify(), serde.line(), serde.column());
+
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let index = root.path().join("objects.json");
+        fs::write(&index, garbage).unwrap();
+
+        let read = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
+        assert!(!read.contains(sentinel), "the read error echoes the value");
+        let expected = format!(
+            "{} is corrupt ({position}); the object index cannot be read and the file was left untouched",
+            index.display()
+        );
+        assert!(read == expected, "the read error is not the path, the position and the fixed sentence");
+
+        let check = verify_store_root(root.path()).expect_err("a damaged index fails the check");
+        assert!(!check.contains(sentinel), "the snapshot check echoes the value");
+        let prefix = format!("{}: objects.json is corrupt", root.path().display());
+        assert!(check.starts_with(&prefix), "the check does not name the store and the file");
+        assert!(check.contains(&position), "the check does not name the position");
+
+        drop(store);
+        let open = FsStore::open(root.path()).err().expect("the boot open refuses").to_string();
+        assert!(!open.contains(sentinel), "the open refusal echoes the value");
+        assert!(open.contains(&position), "the open refusal does not name the position");
+        assert!(open.ends_with("then start the host again"), "the open refusal lost its remedy");
+    }
+}
