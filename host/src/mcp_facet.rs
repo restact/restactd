@@ -362,6 +362,18 @@ fn scope_refusal(detail: &'static str) -> CallToolResult {
     CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ""))
 }
 
+/// The `400 invalid-input` tool error of an argument `tool` does not list; one such name, never a value.
+fn unlisted_argument(tool: &str, args: &JsonObject) -> Option<CallToolResult> {
+    // The published schema is the list, so it and this check cannot disagree; a tool without one takes nothing.
+    let schema = tool_catalog().into_iter().find(|t| t.name == tool).map(|t| t.input_schema);
+    let listed = schema.as_ref().and_then(|s| s.get("properties")).and_then(Value::as_object);
+    let extra = args.keys().find(|k| !listed.is_some_and(|l| l.contains_key(*k)))?;
+    // The name is client text: escaped and cut.
+    let extra: String = extra.chars().flat_map(char::escape_default).take(64).collect();
+    let detail = format!("{tool} does not take the argument '{extra}'");
+    Some(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, "")))
+}
+
 /// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
 fn cancelled() -> McpError {
     McpError::internal_error("the request was cancelled", None)
@@ -909,6 +921,10 @@ impl RestactMcpServer {
         // A tool with no class, or an arm whose class differs from the tool's, is refused (ADR-0188 D9).
         let unknown = || McpError::invalid_params(format!("unknown tool '{name}'"), None);
         let Some(class) = tool_class(name) else { return Err(unknown()) };
+        // Ahead of every arm, so a refused call resolves, reads and charges nothing.
+        if let Some(refusal) = unlisted_argument(name, &args) {
+            return Ok(refusal);
+        }
         match (class, name) {
             (ToolClass::Invocation, CALL_FUNCTION_TOOL | CALL_ACTION_TOOL) => {
                 let tool_kind = if name == CALL_FUNCTION_TOOL { VerbKind::Function } else { VerbKind::Action };
