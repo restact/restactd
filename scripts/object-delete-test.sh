@@ -101,6 +101,8 @@ if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS
 
 # probe TOKEN OBJECT OPS: run the Wasm probe's script on OBJECT as TOKEN's subject (one command per line).
 probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/act/$2:wrun"; }
+# wait_line PATTERN FILE: up to 3 s; the cell that reads the file reports a line that never came.
+wait_line() { for _ in $(seq 1 30); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 put() { curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $1" -H "$JA" -d "$3" "$B/act/$2"; }
 OPEN='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
 PUBREAD='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
@@ -225,13 +227,16 @@ delete_matrix() {
   say "[$p] a deleted child's onDelete skips a reader who lost access"
   put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
   put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-  curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
+  curl -gsN -D "$RUN_DIR/sse-$p-ga.hdr" -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
   sse_ga=$!
-  curl -gsN -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
+  curl -gsN -D "$RUN_DIR/sse-$p-gb.hdr" -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
   sse_gb=$!
-  sleep 1
+  # The response headers follow the subscribe, so an event published after them reaches the stream.
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-ga.hdr"
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-gb.hdr"
   put "$A" "$p/gcta/k3" '{"k":"w","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-  sleep 0.5
+  # Delivered before the policy narrows, or the read gate withholds it.
+  wait_line '^event: onChange' "$RUN_DIR/sse-$p-gb.txt"
   put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
   eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
   wait "$sse_ga" "$sse_gb" 2>/dev/null

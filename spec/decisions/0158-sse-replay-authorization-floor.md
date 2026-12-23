@@ -298,8 +298,8 @@ predicate holds both (D8).
   stream's gate.
 
   This includes the run's own commit. A worker's `pending` mark (D11) reads as above `S0`, so a run that changes
-  a property a `prop:` matcher reads loses its events on every topic that mark governs, its own `onChange` among
-  them. The in-process executor dates each event by its own seq instead (D10).
+  a property a `prop:` matcher reads loses its events, the host's own `onDelete` aside, on every topic that mark
+  governs, its own `onChange` among them. The in-process executor dates each event by its own seq instead (D10).
 
 ### D8. Composing with ADR-0143 and ADR-0156
 

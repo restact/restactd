@@ -7199,6 +7199,68 @@ mod tests {
             let replay = replay_names(&pe, "wk/pol");
             assert!(replay.iter().all(|n| n == "onDelete"), "a withheld event was retained: {replay:?}");
         }
+        /// A failed sequence reservation dates the run at 0 (ADR-0158 D7): every marked topic withholds the run's
+        /// other events, and its onDelete still goes to the readers it carries.
+        fn odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails() {
+            type Published = (String, Option<(bool, bool)>);
+            struct Reserving {
+                reserved: Option<u64>,
+                asked: Arc<std::sync::atomic::AtomicBool>,
+                log: Arc<std::sync::Mutex<Vec<Published>>>,
+            }
+            impl crate::events::EventTransport for Reserving {
+                fn publish(&self, _t: &str, n: &str, _d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    let readers = p.map(|s| (s.admits(&alice()), s.admits(&bob())));
+                    self.log.lock().unwrap().push((n.to_string(), readers));
+                    20
+                }
+                fn reserve_seq(&self) -> Option<u64> {
+                    self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.reserved
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 5))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
+            }
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()]
+            ]));
+            // With a reservation past the mark the onChange goes out too, so only the failure can withhold it.
+            for reserved in [Some(9), None] {
+                let (pe, _dir) = stub_worker(&reply);
+                let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let bus = pe.inner.event_bus();
+                bus.set_transport(Arc::new(Reserving { reserved, asked: asked.clone(), log: log.clone() }));
+                let mut attrs = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut attrs, &bus.replay_mark().expect("the transport's mark"));
+                pe.inner.store().put_attrs("wk/pol", &attrs).unwrap();
+                let (_, mut rx) = bus.subscribe("wk/pol", 0);
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no reservation");
+                let got = log.lock().unwrap().clone();
+                let delete = ("onDelete".to_string(), Some((true, false)));
+                let gaps = live_events(&mut rx).iter().filter(|e| e.floor_gap).count();
+                if reserved.is_some() {
+                    assert_eq!(got, [("onChange".to_string(), None), delete], "control: a reserved run");
+                    assert_eq!(gaps, 0, "control: a reserved run");
+                } else {
+                    assert_eq!(got, [delete], "an undated run");
+                    assert_eq!(gaps, 1, "one gap for the withheld onChange");
+                }
+            }
+        }
         /// Neither a verb's own event named onDelete nor a host onDelete on a topic no object can have gets past a
         /// floor: the name alone decides nothing.
         fn odi_only_the_hosts_ondelete_of_an_object_passes_a_floor() {
@@ -7502,6 +7564,7 @@ mod tests {
             odi_children_then_anchor_records_both_boundaries,
             odi_a_childs_ondelete_reaches_the_global_tap,
             odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change,
+            odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails,
             odi_the_runs_other_events_stay_withheld_beside_its_ondelete,
             odi_only_the_hosts_ondelete_of_an_object_passes_a_floor,
             odi_a_bad_read_set_admits_no_one_with_one_gap,
