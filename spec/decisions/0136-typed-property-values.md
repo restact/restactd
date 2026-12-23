@@ -392,7 +392,7 @@ Accepted by Christopher Byrd.
 
 The byte cap and the count ceilings do not bound what a document takes in memory once parsed, which depends on how its values are shaped. One object now also has a limit of 24 MiB parsed, over its merged properties. The host computes an estimate of the parsed size in the same walk that counts values, and every write path that runs the object-size check refuses a write whose result is over it: `413` `object-too-large`. The count ceilings are reported first and stay. A stored object already over the limit stays readable, refuses a write that leaves it over and accepts one that brings it under. A seed over it refuses boot.
 
-The estimate is not a measurement. The allocator can keep the buffers an array outgrows while it is parsed, so a process can hold up to about 1.5 times the estimate for a large array of numbers.
+The estimate is not a measurement. The allocator can keep the buffers an array outgrows while it is parsed, so a process can hold more than the estimate.
 
 The `413` is the check at the write. A verb's write is checked again at commit, and one that is over only then, because another write grew the object, follows the rule for policy discards at commit: it is not stored, the host logs it, and the call answers as it would without it (under atomic invocation the whole set is discarded). This is how the 1 MiB cap already behaves.
 

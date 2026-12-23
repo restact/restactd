@@ -289,7 +289,7 @@ Boundaries:
 - **Per-object caps:** at most 1024 properties, 1 MiB of data and 24 MiB once parsed per object
   (`413` `object-too-large` beyond), and data-plane writes are metered against the per-tenant quota
   (`RESTACT_QUOTA_CALLS`). The parsed size is the host's estimate of the memory the object takes; a
-  process can hold up to about 1.5 times the estimate for a large array of numbers. A stored object
+  process can hold more, because the allocator may keep buffers it has freed. A stored object
   already over a cap stays readable; a write that leaves it over is refused and one that brings it
   under is accepted. The `413` is the check at the write: a verb's write that goes over a cap only at
   commit, because another write grew the object first, follows
