@@ -652,9 +652,11 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   b="$(oc "$A" POST '/act/kq:act?zz=1' -H 'Idempotency-Key: k1' -d x)"; expect "[$p] the key's replay with an added parameter is 400, not the stored answer" 400 "'zz'" 'ran' "$b"
   b="$(oc "$A" POST /act/kq:act -H 'Idempotency-Key: k1' -d x)"; expect "[$p] control: the same key without the parameter is the replay" 200 'ran' '' "$b"
   a="$(oc "$A" POST /act/kq:act -H 'Prefer: respond-async' -d x)"; expect "[$p] control: respond-async starts an operation" 202 '' '' "$a"
-  seen="$(oc "$A" GET /operations)"
+  # Names only: the control operation may finish between the two reads, which changes its entry but not the list of names.
+  opnames() { oc "$A" GET /operations | grep -oE '"name": *"operations/[^"]+"' | sort; }
+  seen="$(opnames)"; [ -n "$seen" ] && ok "[$p] ... which the operation list names" || bad "[$p] the control operation is not in the list"
   b="$(oc "$A" POST '/act/kq:act?zz=1' -H 'Prefer: respond-async' -d x)"; expect "[$p] respond-async with an undeclared parameter is a synchronous 400" 400 "'zz'" '' "$b"
-  r="$(oc "$A" GET /operations)"; [ "$r" = "$seen" ] && ok "[$p] ... and created no operation" || bad "[$p] the refused async start changed the operation list: '$seen' vs '$r'"
+  r="$(opnames)"; [ "$r" = "$seen" ] && ok "[$p] ... and created no operation" || bad "[$p] the refused async start changed the operation list: '$seen' vs '$r'"
 
   # The same answers for an HTTP verb: private HTTP function and action, a public HTTP action, a bare-path accessor.
   r="$(ohdep ph:fn function '' 'function handle(i){ return {body: "hf"}; } function invoke(i){ return "hf"; }')"; expect "[$p] deploy alice's private HTTP function" 201 '' '' "$r"
