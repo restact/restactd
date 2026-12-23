@@ -3627,6 +3627,77 @@ mod parse_props_tests {
         assert_eq!(parse_props_body(br#"{"dataProperties":[{"name":"x"}]}"#).expect("one").len(), 1);
     }
 
+    /// The record structs derive `Deserialize`, which also reads a struct from an array by position, so
+    /// a declaration or `acl` that is not an object has to be refused on the raw JSON.
+    #[test]
+    fn an_array_in_place_of_an_object_is_refused() {
+        for (body, named) in [
+            (r#"{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}"#, true),
+            (r#"{"dataProperties":[{"name":"p","acl":[]}]}"#, true),
+            (r#"{"dataProperties":[["q","instance",true]]}"#, false),
+            (r#"{"dataProperties":[{"name":"ok"},["q"]]}"#, false),
+        ] {
+            let err = parse_props_body(body.as_bytes()).expect_err(body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+            if named {
+                assert!(err.contains("property 'p'") && err.contains("acl"), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scalar_in_place_of_an_object_is_refused_naming_the_shape() {
+        for decl in [r#""x""#, "1", "true", "null"] {
+            let body = format!(r#"{{"dataProperties":[{decl}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+        }
+        for acl in [r#""public""#, "1", "true"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","acl":{acl}}}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("property 'p'") && err.contains("acl") && err.contains("object"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_non_object_is_refused_whatever_the_detail() {
+        for body in [
+            r#"{"dataProperties":["x"]}"#,
+            r#"{"dataProperties":[1]}"#,
+            r#"{"dataProperties":[null]}"#,
+            r#"{"dataProperties":[{"name":"p","acl":"public"}]}"#,
+            r#"{"dataProperties":[{"name":"p","acl":1}]}"#,
+            r#"{"dataProperties":[{"name":"p","acl":null}]}"#,
+        ] {
+            assert!(parse_props_body(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    /// The name is the caller's text, so the refusal echoes it escaped and cut.
+    #[test]
+    fn a_non_object_acl_refusal_escapes_and_cuts_the_name() {
+        let body = format!(r#"{{"dataProperties":[{{"name":"a\n\t{}","acl":[]}}]}}"#, "x".repeat(200));
+        let err = parse_props_body(body.as_bytes()).expect_err("an array acl");
+        assert!(err.contains(r"property 'a\n\t"), "{err}");
+        assert!(!err.contains(char::is_control), "{err:?}");
+        assert!(!err.contains(&"x".repeat(65)) && err.len() < 300, "the name is not cut: {} bytes", err.len());
+    }
+
+    #[test]
+    fn the_object_forms_of_a_declaration_and_its_acl_parse() {
+        let got = parse_props_body(
+            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"read":[],"write":["owner"]}}]}"#,
+        )
+        .expect("object forms");
+        assert_eq!(got.len(), 4);
+        for p in &got[..2] {
+            assert!(p.acl.read.is_empty() && p.acl.write.is_empty(), "{}", p.name);
+        }
+        assert_eq!(got[2].acl.read, ["sub:alice"]);
+        assert_eq!(got[3].acl.write, ["owner"]);
+        assert_eq!(got[3].default, Some(serde_json::json!([1, [2]])));
+    }
+
     #[test]
     fn ordinary_names_still_parse() {
         let got = parse_props_body(br#"{"dataProperties":[{"name":"count","scope":"shared"},{"name":"a$b"}]}"#)

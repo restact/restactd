@@ -8356,6 +8356,12 @@ mod tests {
             let r: PropertyDefRecord = serde_json::from_str(r#"{"name":"x","scope":"instance"}"#).unwrap();
             assert!(!r.inherit);
         }
+        fn a_stored_declaration_loads_leniently() {
+            // The request parser is strict; loading a stored record is not.
+            let r: PropertyDefRecord =
+                serde_json::from_str(r#"{"name":"x","acl":{"read":["owner"]},"later":1}"#).unwrap();
+            assert_eq!((r.scope.as_str(), r.acl.read.len(), r.acl.write.len()), ("instance", 1, 0));
+        }
         fn object_policy_record_parses_and_fails_closed() {
             // A full, valid policy resolves to its matchers.
             let rec: ObjectPolicyRecord =
@@ -8419,6 +8425,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             property_def_record_round_trips_through_def,
             inherit_defaults_false_in_older_manifests,
+            a_stored_declaration_loads_leniently,
             object_policy_record_parses_and_fails_closed,
             inherit_marker_parse_and_round_trip_compat,
         );
