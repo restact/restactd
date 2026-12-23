@@ -864,6 +864,37 @@ if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep 
   ok "atomic commit: both keys committed together, visible on B (bank=$bankb vault=$vaultb)"
 else bad "atomic commit: bank=$bankb vault=$vaultb (want gold:10 + holder:alice)"; fi
 
+# Each verb of a call tree commits or discards its own writes, on both executor backends: calls on A, reads on B.
+tree_deploy() { # tree_deploy LABEL VERB SOURCE [EXTRA_QUERY]
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$3" \
+    "$A/act/modules?verb=$2&kind=action&lang=text/javascript&$WALL${4:-}"
+  setup_ok "[$1] Phase E setup: deploy $2" || exit 2
+}
+tree_reads() { # tree_reads LABEL WHAT OBJECT WANT
+  local g; g=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/act/$3")
+  case "$g" in *"\"v\":\"$4\""*) ok "[$1] $2";; *) bad "[$1] $2: $3 is '$g' (want v:$4)";; esac
+}
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  if [ -n "$mode" ]; then truncate_all; start_two "$mode" RESTACT_CONSISTENCY=atomic-invocation || exit 2; fi
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"v":"old"}' "$A/act/tree/$o"
+    setup_ok "[$lbl] Phase E setup: create tree/$o" || exit 2
+  done
+  tree_deploy "$lbl" tree:kid 'function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+  tree_deploy "$lbl" tree:kidfail 'function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+  tree_deploy "$lbl" tree:top 'function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }' '&calls=tree:kid'
+  tree_deploy "$lbl" tree:catch 'function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return "caught"; } }' '&calls=tree:kidfail'
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:top"
+  case "$HBODY" in *"after new"*) ok "[$lbl] the caller fails after its callee committed";; *) bad "[$lbl] tree:top: curl=$HRC HTTP $HCODE body='$HBODY'";; esac
+  tree_reads "$lbl" "the failed caller's own write is discarded" tree/caller-discarded old
+  tree_reads "$lbl" "the callee's write outlives its caller's failure" tree/callee-kept new
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:catch"
+  [ "$HBODY" = caught ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
+  tree_reads "$lbl" "the surviving caller's write is committed" tree/caller-kept new
+  tree_reads "$lbl" "the failed callee's write is discarded" tree/callee-discarded old
+done
+
 # ============================================================================
 # Phase F: DB-aware readiness probe (review 4B-H3). /readyz pings the store (SELECT 1 on
 # PG), so an orchestrator drains a node whose DB link is down instead of fail-opening.

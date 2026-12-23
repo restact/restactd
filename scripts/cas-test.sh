@@ -10,7 +10,8 @@
 # across both executor backends (in-process and RESTACT_ISOLATION=process) and consistency levels:
 #   Group 1 (open, conditional):        ADR-0061 CAS + If-Match/If-None-Match + concurrent obj.setAtIf +
 #                                       ADR-0080 obj.path() self-path matrix;
-#   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused;
+#   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused,
+#                                       per-verb commit in a call tree;
 #   Group 3 (HS256, conditional):       policy-inheritance flag-off, self-path runs_as=owner,
 #                                       ADR-0127 put-null-removes + object-remove (Wasm/JS/Py) + restart persistence,
 #                                       object-parity (prop: check, inherited bound get, read-set holder,
@@ -356,6 +357,29 @@ TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","a
 RESV='function invoke(i){ obj.set("a","1"); try { obj.setAt("o/2","@x","v"); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 
+# Each verb of a call tree commits or discards its own writes: tree:top fails after its callee committed, tree:catch
+# survives a callee that failed. Every written object starts at "old", so a discard and a lost callee commit read apart.
+KID='function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+KID_FAIL='function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+TOP='function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }'
+CATCH='function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return "caught"; } }'
+composed_commit_matrix() {
+  local p="$1" o
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    code "[$p] create tree/$o" 201 -X PUT -H "$JA" --data '{"v":"old"}' "$B/act/tree/$o"
+  done
+  code "[$p] deploy tree:kid" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID" "$B/act/modules?verb=tree:kid&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:kidfail" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID_FAIL" "$B/act/modules?verb=tree:kidfail&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:top" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$TOP" "$B/act/modules?verb=tree:top&kind=action&lang=text/javascript&calls=tree:kid&$WALL"
+  code "[$p] deploy tree:catch" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CATCH" "$B/act/modules?verb=tree:catch&kind=action&lang=text/javascript&calls=tree:kidfail&$WALL"
+  body "[$p] the caller fails after its callee committed" "after new" -X POST --data-binary 'go' "$B/act/tree:top"
+  body "[$p] the failed caller's own write is discarded" '"v":"old"' "$B/act/tree/caller-discarded"
+  body "[$p] the callee's write outlives its caller's failure" '"v":"new"' "$B/act/tree/callee-kept"
+  exact "[$p] the caller catches its callee's failure" "caught" -X POST --data-binary 'go' "$B/act/tree:catch"
+  body "[$p] the surviving caller's write is committed" '"v":"new"' "$B/act/tree/caller-kept"
+  body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
+}
+
 atomic_open_matrix() {
   local p="$1" c g
   g="$(curl -gs "$B/.well-known/restact")"
@@ -382,6 +406,8 @@ atomic_open_matrix() {
   body "[$p] the guest sees forbidden" "forbidden" -X POST --data-binary 'go' "$B/act/resv:probe"
   body "[$p] the bound write committed" '"a":"1"' "$B/act/resv"
   code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
+
+  composed_commit_matrix "$p"
 }
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
