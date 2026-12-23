@@ -65,15 +65,27 @@ fn origin_site(origin: CreateOrigin) -> &'static str {
 }
 
 /// ADR-0087 D8: a coarse, metadata-safe outcome label for an audit record —
-/// distinguishes an authorization denial from a backend-unreachable failure
-/// from a plain host fault, WITHOUT ever including the error's own detail
+/// tells apart an authorization denial, another refusal of the caller's
+/// request, a backend-unreachable failure and a plain host fault, WITHOUT ever including the error's own detail
 /// string (which is safe today — no `InvokeError` message this mediation
 /// produces ever carries the value — but this keeps the audit surface immune
 /// to that becoming true by accident in some future edit).
 fn audit_outcome(e: &InvokeError) -> &'static str {
     match e {
-        InvokeError::Forbidden(_) => "denied",
+        InvokeError::Forbidden(_) | InvokeError::Unauthorized => "denied",
         InvokeError::NotFound => "not-found",
+        // The cascade of a delete reports a store that refused as a `503` of this variant.
+        InvokeError::Refused { code, .. } if crate::http_util::restact_status_for(code).is_server_error() => {
+            "backend-error"
+        }
+        InvokeError::PreconditionFailed(_)
+        | InvokeError::BadRequest(_)
+        | InvokeError::BadParameter { .. }
+        | InvokeError::TooLarge(_)
+        | InvokeError::PropertyFinal(_)
+        | InvokeError::Quota(_)
+        | InvokeError::BlockedByVerbs { .. }
+        | InvokeError::Refused { .. } => "refused",
         InvokeError::Unavailable(m) if m.starts_with(crate::wasm_exec::EVENT_LOG_REFUSAL) => "event-log-error",
         InvokeError::Unavailable(_) => "backend-error",
         _ => "error",
@@ -11870,10 +11882,44 @@ mod tests {
             assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the backend still holds the value");
             assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "the reference stays");
         }
+
+        /// The audit label separates a refusal of the caller's request and a denial from a host fault.
+        fn audit_outcome_separates_refusals_and_denials_from_faults() {
+            let text = || "d".to_string();
+            let refused = |code: &str| InvokeError::Refused { code: code.into(), detail: text() };
+            let cases = [
+                (InvokeError::PreconditionFailed(text()), "refused"),
+                (InvokeError::BadRequest(text()), "refused"),
+                (InvokeError::BadParameter { parameter: text(), detail: text() }, "refused"),
+                (InvokeError::TooLarge(text()), "refused"),
+                (InvokeError::PropertyFinal(text()), "refused"),
+                (InvokeError::Quota(crate::quota::QuotaHit::objects()), "refused"),
+                (InvokeError::BlockedByVerbs { detail: text(), verbs: Vec::new() }, "refused"),
+                (refused("conflict"), "refused"),
+                (refused("governing-anchor"), "refused"),
+                (refused("ancestor-claim"), "refused"),
+                (refused(MALFORMED_PRECONDITION), "refused"),
+                (refused("unavailable"), "backend-error"),
+                (InvokeError::Forbidden(text()), "denied"),
+                (InvokeError::Unauthorized, "denied"),
+                (InvokeError::NotFound, "not-found"),
+                (InvokeError::Unavailable(format!("{}: d", crate::wasm_exec::EVENT_LOG_REFUSAL)), "event-log-error"),
+                (InvokeError::Unavailable(text()), "backend-error"),
+                (InvokeError::Internal(text()), "error"),
+                (InvokeError::Trap(text()), "error"),
+                (InvokeError::Busy { detail: text(), retry_after_secs: 1 }, "error"),
+                (InvokeError::Timeout, "error"),
+                (InvokeError::OutOfFuel, "error"),
+            ];
+            for (e, want) in cases {
+                assert_eq!(audit_outcome(&e), want, "{e:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
             issue_1020_disabled_events_with_an_in_memory_bus_record_nothing,
             cascade_delete_keeps_the_anchored_verb_when_the_boundary_cannot_be_published,
             secret_mount_delete_keeps_the_value_when_the_boundary_cannot_be_published,
+            audit_outcome_separates_refusals_and_denials_from_faults,
         );
     }
 

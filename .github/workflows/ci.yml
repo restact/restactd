@@ -52,7 +52,7 @@
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
-#   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
+#   otel                       heavy, needs gate: only what the `otel` and `openbao` features add, i.e. the lib tests only they have and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
 # few minutes against lint-test's 13 to 31, and catches most clippy failures before the 36 to 54 minutes of heavy jobs
@@ -988,9 +988,10 @@ jobs:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      # Only what the feature adds: the otel-only lib tests (diff of two --list runs) and the host/tests
+      # Only what the features add: the lib tests only they have (diff of two --list runs) and the host/tests
       # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
-      - name: host tests (--features otel, narrowed, JS required)
+      # The script builds with openbao too: no other job runs those tests.
+      - name: host tests (--features otel,openbao, narrowed, JS required)
         run: scripts/ci/otel-tests.sh
       - name: cpu probe (end)
         if: always()
