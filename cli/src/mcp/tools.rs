@@ -1684,10 +1684,18 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 /// `delete_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
 fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool) -> Tool {
-    // Never point the model at a tool this bridge does not list.
-    let remove = if allow_deploy { "remove each with `delete_verb` first" } else { "a person must remove those first" };
-    // RESTACT_MCP_ALLOW_DEPLOY=false hides `delete_verb` but does not stop the host's cascade.
-    let still = if allow_deploy { "" } else { ", although this bridge has no tool that deletes a verb directly" };
+    // With deploys off the bridge asks the host to remove no verb, and never points the model at a tool
+    // it does not list.
+    let verbs = if allow_deploy {
+        "On a host with strict object binding this also deletes every verb stored on the object, with its \
+         shared state. It is refused while the object has a verb that runs as its owner or has the invoker \
+         grant; `restact_blocking_verbs` lists them: remove each with `delete_verb` first."
+    } else {
+        "On a host with strict object binding it is refused while any verb is stored on the object, and \
+         refused altogether where the host cannot be asked to keep verbs; nothing is deleted then. \
+         `restact_blocking_verbs` lists the verbs in the way. This bridge has no tool that deletes a verb \
+         directly: a person must remove those first."
+    };
     let mut properties = serde_json::Map::new();
     properties.insert(
         "path".to_string(),
@@ -1705,10 +1713,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool)
         DELETE_OBJECT_TOOL_NAME,
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
-             /act/<path>). On a host with strict object binding this also deletes every verb \
-             stored on the object, with its shared state{still}. It is \
-             refused while the object has a verb that runs as its owner or has the invoker grant; \
-             `restact_blocking_verbs` lists them: {remove}. This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
+             /act/<path>). {verbs} This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
         ),
         exact_schema(properties, &["path"]),
@@ -2625,8 +2630,13 @@ mod tests {
             let description = find_tool(&catalog, "delete_object").description.clone().unwrap_or_default();
             assert!(description.contains("restact_blocking_verbs"), "{description}");
             assert_eq!(description.contains("delete_verb"), allow_deploy, "{description}");
-            assert!(description.contains("also deletes every verb"), "{description}");
+            // With deploys off the delete is refused instead of taking the verbs with it.
+            assert_eq!(description.contains("also deletes every verb"), allow_deploy, "{description}");
+            assert_eq!(description.to_lowercase().contains("any verb"), !allow_deploy, "{description}");
             assert_eq!(description.contains("no tool that deletes a verb directly"), !allow_deploy, "{description}");
+            if !allow_deploy {
+                assert!(description.to_lowercase().contains("refused"), "{description}");
+            }
         }
     }
 

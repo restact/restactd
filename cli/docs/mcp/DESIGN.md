@@ -1229,11 +1229,19 @@ independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator running a read-only demo 
 want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
 want agents mutating seeded data directly), so the two knobs don't imply each other either way.
 
-They overlap in one place. Under strict object binding the host deletes an object's verbs with the object, so
-`delete_object` can delete a verb while `RESTACT_MCP_ALLOW_DEPLOY` is off. The host still asks for the authority a direct
-delete of each verb needs, and refuses while one of them runs as its owner or has the invoker grant. The bridge does not
-close the rest itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete, so
-only the host can decide it (restactd#2336).
+They overlap in one place. Under strict object binding the host deletes an object's verbs with the object, so with
+`RESTACT_MCP_ALLOW_DEPLOY` off `delete_object` asks the host to remove none (ADR-0219, restactd#2336). The bridge cannot
+check for verbs itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete.
+So `bridge::keep_verbs_on_delete` reads discovery for every such call, with the caller's bearer and from the addressed
+host, and picks one of three:
+
+| Discovery | Sent |
+|---|---|
+| advertises `delete-refuse-cascade` | `DELETE ...?_cascade=refuse` |
+| no token, `objectBinding` `implicit` or absent | a plain `DELETE`, which removes no verb |
+| no token, any other mode, or unreadable | nothing: a tool error |
+
+The tool has no argument for the parameter, and with deploys on the delete is plain and discovery is not read for it.
 
 A data write (`put_object`, `delete_object`, `put_blob`) treats any 2xx as success, because an object's accessor verb may
 serve it and answer in plain text or HTML. When that body is not empty and not JSON, the result carries one more text
