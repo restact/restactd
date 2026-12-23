@@ -287,21 +287,23 @@ The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end 
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
-and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
-`feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
+and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"`,
+`feature = "openbao"` (the otel job runs those tests too) or `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
 
-The otel job runs only what the feature adds, not the whole suite a second time.
+The otel job builds with the `otel` and `openbao` features and runs only what they add, not the whole suite a
+second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
 
-- the lib tests that exist with `--features otel` and not without it (the diff of two
-  `--lib -- --list` runs, computed each time, so a new otel-only test is picked up by construction and
+- the lib tests that exist with `--features otel,openbao` and not without them (the diff of two
+  `--lib -- --list` runs, computed each time, so a new feature-only test is picked up by construction and
   an empty diff fails the job), plus the `telemetry::` and `spans_tests::` modules whole;
 - each `host/tests` binary (about 69) whose source mentions `otel` in any case, every `adr0100_*`
   binary, and every binary that uses a helper module (a dir with no `main.rs`, such as `support/`)
-  that mentions it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
+  that mentions it. A module gated on `feature = "openbao"` must be in the script's table too, or the job fails and
+  names it. Binaries in `scripts/ci/thread-pins.sh` keep their thread pin.
 
-Every other test already runs without the feature in `host-tests.sh`, and `clippy --features otel
+Every other test already runs without the features in `host-tests.sh`, and `clippy --features otel
 --all-targets` compiles every target under it. `make ci-otel` runs the same script, and
 `make otel-tests-test` (a static gate) self-tests the binary selection.
 

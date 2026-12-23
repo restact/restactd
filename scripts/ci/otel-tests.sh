@@ -253,7 +253,7 @@ off=$(list)
 on=$(list --features otel,openbao)
 only=$(comm -13 <(printf '%s\n' "$off") <(printf '%s\n' "$on"))
 [ -n "$only" ] || { echo "otel-tests: no lib test is feature-only; the features gate nothing or the listing broke" >&2; exit 2; }
-echo "otel-only lib tests: $(echo "$only" | wc -l | tr -d ' ')"
+echo "feature-only lib tests: $(echo "$only" | wc -l | tr -d ' ')"
 echo "otel integration binaries: $(echo "$sel" | wc -l | tr -d ' ')"
 
 rc=0

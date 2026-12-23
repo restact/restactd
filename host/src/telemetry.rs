@@ -293,12 +293,11 @@ pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::C
 /// Unlike [`redact_url_in`], this always returns an owned `String`: the
 /// second pass rescans the ALREADY-stripped text (which may itself be a
 /// fresh allocation), so there is no lifetime `text` and the result could
-/// still borrow from — and `map_ureq_err`'s sole caller immediately
-/// `format!`s the result into an `io::Error` anyway, so zero-copy buys
-/// nothing here.
+/// still borrow from — and its callers immediately `format!` the result into
+/// an `io::Error` anyway, so zero-copy buys nothing here.
 ///
-/// Its only non-test caller (`secrets_openbao.rs`'s `map_ureq_err` Transport
-/// arm) is itself `#[cfg(feature = "openbao")]`-gated, so a default-features
+/// Its only non-test callers are in `secrets_openbao.rs`, itself
+/// `#[cfg(feature = "openbao")]`-gated, so a default-features
 /// build sees this as dead code from the plain (non-`cfg(test)`) lib target
 /// even though the unit tests just above exercise it directly — same
 /// `cfg_attr` shape as [`export_filter`]'s (hardening fix round 1, I-1).

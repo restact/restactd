@@ -65,8 +65,8 @@ fn origin_site(origin: CreateOrigin) -> &'static str {
 }
 
 /// ADR-0087 D8: a coarse, metadata-safe outcome label for an audit record —
-/// distinguishes an authorization denial and any other refusal of the caller's
-/// request from a backend-unreachable failure and a plain host fault, WITHOUT ever including the error's own detail
+/// tells apart an authorization denial, another refusal of the caller's
+/// request, a backend-unreachable failure and a plain host fault, WITHOUT ever including the error's own detail
 /// string (which is safe today — no `InvokeError` message this mediation
 /// produces ever carries the value — but this keeps the audit surface immune
 /// to that becoming true by accident in some future edit).
@@ -11800,6 +11800,7 @@ mod tests {
             assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the backend still holds the value");
             assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "the reference stays");
         }
+
         /// The audit label separates a refusal of the caller's request and a denial from a host fault.
         fn audit_outcome_separates_refusals_and_denials_from_faults() {
             let text = || "d".to_string();

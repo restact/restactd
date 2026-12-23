@@ -563,7 +563,7 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
 #[test]
 fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
     // (the damaged bytes, the sentinel serde would echo)
-    let cases = [(r#""SENTINEL-745""#, "SENTINEL-745"), ("[7450745745]", "7450745745")];
+    let cases = [(r#""SENTINEL-index""#, "SENTINEL-index"), ("[8675309867]", "8675309867")];
     for (garbage, sentinel) in cases {
         let serde = serde_json::from_slice::<std::collections::BTreeSet<String>>(garbage.as_bytes()).unwrap_err();
         assert!(serde.to_string().contains(sentinel), "control: serde's own text quotes the value");
