@@ -2514,6 +2514,43 @@ fn checks(r: &mut Runner, disc: &Resp) {
             c.send("PUT", "/act/conf-things/2", &[("content-type", "application/json")], Some(br#""not-an-object""#))?;
         status(&r, 400)
     });
+    // A built-in object method takes no query parameter it did not name (draft §Object data).
+    r.run("OPT/DATAPLANE-QUERY-01", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/a{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("control, no query: {e}"))?;
+        let zz = format!("{path}?zz=1");
+        let got = c.send("GET", &zz, &[], None)?;
+        vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("GET: {e}"))?;
+        detail_names(&got, "zz")?;
+        let put = c.send("PUT", &zz, j, Some(br#"{"v":"new"}"#))?;
+        vnd_problem(&put, 400, "invalid-input").map_err(|e| format!("PUT: {e}"))?;
+        let now = c.send("GET", &path, &[], None)?;
+        status(&now, 200).and_then(|_| contains(&now.body, "old")).map_err(|e| format!("a refused PUT stored: {e}"))?;
+        vnd_problem(&c.send("DELETE", &zz, &[], None)?, 400, "invalid-input").map_err(|e| format!("DELETE: {e}"))?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("a refused DELETE removed the object: {e}"))
+    });
+    // `access_token` and `_` names are refused however they are spelled, and the value is never echoed.
+    r.run("OPT/DATAPLANE-QUERY-02", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/b{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        for q in ["access_token=sekrit9", "access%5Ftoken=sekrit9", "_x=sekrit9", "%5Fx=sekrit9"] {
+            for (method, body) in [("GET", None), ("PUT", Some(&br#"{"v":"new"}"#[..]))] {
+                let headers: &[(&str, &str)] = if body.is_some() { j } else { &[] };
+                let got = c.send(method, &format!("{path}?{q}"), headers, body)?;
+                vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("{method} ?{q}: {e}"))?;
+                if got.body.contains("sekrit9") {
+                    return Err(format!("{method} ?{q}: the value is echoed"));
+                }
+            }
+        }
+        Ok(())
+    });
+    r.run("OPT/DATAPLANE-QUERY-03", Optional("data-plane"), |c| {
+        status(&c.send("GET", &format!("/act/conf-query/absent{}?zz=1", run_uid()), &[], None)?, 404)
+    });
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
     // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
     // members beside it.
@@ -2559,6 +2596,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Object collection listing (draft §Object collection listing): GET /act lists
     // the objects with stored data that the caller may read — each as a path +
     // readable-property count — so the object just written shows up.
+    r.run("OPT/OBJLIST-QUERY-01", Optional("object-listing"), |c| {
+        status(&c.send("GET", "/act?pageSize=1", &[], None)?, 200).map_err(|e| format!("control: {e}"))?;
+        let got = c.send("GET", "/act?zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
+    });
     r.run("OPT/OBJLIST-01", Optional("object-listing"), |c| {
         let put = c.send("PUT", "/act/conf-list/1", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?;
         stored(&put)?;
@@ -3468,6 +3511,29 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
+    });
+
+    r.run("OPT/ACCESSOR-QUERY-01", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/act/confqp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send(
+            "POST",
+            "/act/modules?verb=confqp:get&kind=function",
+            &[("content-type", "application/wasm")],
+            Some(&wc),
+        )?;
+        if dep.status != 201 {
+            return Err(format!(
+                "{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}",
+                dep.status,
+                truncate(&dep.body)
+            ));
+        }
+        let ok = c.send("GET", "/act/confqp?input=alpha%20beta%20gamma", &[], None)?;
+        status(&ok, 200).and_then(|_| contains(&ok.body, "3")).map_err(|e| format!("control, input only: {e}"))?;
+        let got = c.send("GET", "/act/confqp?input=alpha%20beta&zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
     });
 
     // Preconditions on a function's output are a plain requirement (RFC 9110 13, draft Verb
@@ -6279,6 +6345,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
+                "AUTHZ/DATAPLANE-QUERY",
                 "AUTHZ/MCP-BADTOKEN-401",
                 "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
@@ -10755,6 +10822,31 @@ fn authz_checks(
         }
         // alice (both grants) succeeds through the same verb.
         status(&c.send("POST", "/act/cnarv/1:setter", &[("authorization", ah.as_str())], Some(b"x"))?, 200)
+    });
+    // A parameter never tells a non-reader whether an object exists: hidden and absent answer alike.
+    r.run("AUTHZ/DATAPLANE-QUERY", Level::Optional("data-plane"), |c| {
+        let owner = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let other = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let id = run_uid();
+        let (hidden, absent) = (format!("/act/conf-qh/h{id}"), format!("/act/conf-qh/a{id}"));
+        let policy = br#"{"v":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        stored(&c.send("PUT", &hidden, &owner, Some(policy))?)?;
+        let get = |p: &str| c.send("GET", &format!("{p}?zz=1"), &[("authorization", bh.as_str())], None);
+        let (gh, ga) = (get(&hidden)?, get(&absent)?);
+        status(&gh, 404).map_err(|e| format!("GET of a hidden object: {e}"))?;
+        status(&ga, 404).map_err(|e| format!("GET of an absent object: {e}"))?;
+        let put = |p: &str| c.send("PUT", &format!("{p}?zz=1"), &other, Some(br#"{"v":"2"}"#));
+        let (ph, pa) = (put(&hidden)?, put(&absent)?);
+        if (ph.status, problem_code(&ph)) != (pa.status, problem_code(&pa)) {
+            return Err(format!(
+                "PUT tells a hidden object from an absent one: {} {} vs {} {}",
+                ph.status,
+                truncate(&ph.body),
+                pa.status,
+                truncate(&pa.body)
+            ));
+        }
+        Ok(())
     });
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /act` (listing ⊆

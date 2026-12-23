@@ -597,9 +597,25 @@ query_matrix() { # query_matrix <label> [KEY=VAL...]
   r="$(call POST '/act/q:parent?tag=x' -d '{}')"; expect "[$p] the root frame reads the value" 200 'p=x' '' "$r"
   case "$r" in *';c=x'*) bad "[$p] the composed child saw the request's parameter: $r";; *';c=null'*) ok "[$p] the composed child reads none";; *) bad "[$p] unexpected parent answer: $r";; esac
 
-  # A bare path dispatched to an HTTP accessor reads its declared parameter (nothing is asserted about undeclared names there).
+  # A bare path dispatched to an HTTP accessor reads its declared parameter.
   r="$(qdep 'qacc/%7Bid%7D:update' action '&request_query=tag' 'function handle(i){ return {body: "acc=" + request.query("tag")}; }')"; expect "[$p] deploy the HTTP accessor" 201 '' '' "$r"
   r="$(call PUT '/act/qacc/1?tag=v' -d '{"k":"v"}')"; expect "[$p] the accessor reads its declared parameter" 200 'acc=v' '' "$r"
+
+  # Accessor cells (ADR-0216): the accessor's own declaration decides what a bare path takes.
+  local g='function handle(i){ return {body: "g=" + request.query("tag") + ";all=" + JSON.stringify(request.queryAll("tag"))}; }'
+  r="$(qdep 'qg/%7Bid%7D:get' function '&request_query=tag' "$g function invoke(i){ return 'x'; }")"; expect "[$p] deploy an HTTP :get accessor" 201 '' '' "$r"
+  r="$(call GET '/act/qg/1?tag=a&tag=b')"; expect "[$p] :get reads every declared value" 200 'all=["a","b"]' '' "$r"
+  r="$(call GET '/act/qg/1?tag=a&zz=1')"; expect "[$p] :get refuses an undeclared name" 400 "'zz'" 'g=a' "$r"
+  r="$(call GET '/act/qg/1?tag=%FF')"; expect "[$p] :get refuses a declared value that is not UTF-8" 400 "'tag'" 'g=' "$r"
+  r="$(qdep 'ql2/%7Bid%7D:list' function '&request_query=pageSize,pageToken' 'function handle(i){ return {body: "s=" + request.query("pageSize") + ";t=" + request.query("pageToken")}; } function invoke(i){ return "x"; }')"; expect "[$p] deploy an HTTP :list accessor" 201 '' '' "$r"
+  r="$(call GET '/act/ql2/1?pageSize=5&pageToken=t')"; expect "[$p] :list reads the listing names it declares" 200 's=5;t=t' '' "$r"
+  r="$(qdep 'qs/%7Bid%7D:get' function '&request_query=*' 'function handle(i){ return {body: "saw=" + request.query("zz")}; } function invoke(i){ return "x"; }')"; expect "[$p] deploy a * :get accessor" 201 '' '' "$r"
+  r="$(call GET '/act/qs/1?zz=1&raw=1')"; expect "[$p] * drops names, and reading one is an error inside the verb" 422 'request_query' 'saw=' "$r"
+  r="$(call GET '/act/qs/1?_x=1')"; expect "[$p] * does not admit a _ name on a bare path" 400 'reserved for the protocol' '' "$r"
+  r="$(call GET '/act/qs/1?meta=policy')"; expect "[$p] meta is the facet, not the accessor" 404 '' 'saw=' "$r"
+  r="$(qdep 'qu2/%7Bid%7D:update' action '&request_query=*' 'function handle(i){ return {body: "upd"}; }')"; expect "[$p] deploy a * :update accessor" 201 '' '' "$r"
+  r="$(call PUT '/act/qu2/1?zz=1' -d '{"k":"v"}')"; expect "[$p] * drops an unknown name on a write" 200 'upd' '' "$r"
+  r="$(call PUT '/act/qu2/1?input=x' -d '{"k":"v"}')"; expect "[$p] * does not admit input on a write" 400 "'input'" 'upd' "$r"
 
   # Deployment.
   r="$(qndep q:plain action '&request_query=tag')"; expect "[$p] request_query without http=true is 400" 400 'request_query' '' "$r"
@@ -672,15 +688,32 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   b="$(oc "$A" POST '/act/kq:hact?zz=1' -H 'Idempotency-Key: h1' -d x)"; expect "[$p] the HTTP key's replay with an added parameter is 400, not the stored answer" 400 "'zz'" 'kh' "$b"
   b="$(oc "$A" POST /act/kq:hact -H 'Idempotency-Key: h1' -d x)"; expect "[$p] control: the same HTTP key without the parameter is the replay" 200 'kh' '' "$b"
 
-  # A bare path dispatched to an HTTP accessor refuses no undeclared name (that rule belongs to the object data plane),
-  # so a keyed write gets the answer the unkeyed one does.
+  # A bare path dispatched to an HTTP accessor refuses an undeclared name, keyed or not (ADR-0216).
   r="$(ohdep 'qacc/%7Bid%7D:update' action '&exec=public' 'function handle(i){ return {body: "acc"}; }')"; expect "[$p] deploy an HTTP accessor that declares nothing" 201 '' '' "$r"
-  a="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an unkeyed accessor write with an undeclared name runs" 200 'acc' '' "$a"
-  b="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -H 'Idempotency-Key: a1' -d '{"k":"v"}')"
-  [ "$a" = "$b" ] && ok "[$p] a keyed accessor write with an undeclared name gets the unkeyed answer" || bad "[$p] keyed and unkeyed accessor writes differ: '$a' vs '$b'"
-  a="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an unkeyed accessor write with ?input=x runs" 200 'acc' '' "$a"
-  b="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -H 'Idempotency-Key: a2' -d '{"k":"v"}')"
-  [ "$a" = "$b" ] && ok "[$p] ... and with ?input=x" || bad "[$p] keyed and unkeyed accessor writes with input differ: '$a' vs '$b'"
+  r="$(oc "$A" PUT /act/qacc/1 -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] control: an accessor write with no parameter runs" 200 'acc' '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] an unkeyed accessor write with an undeclared name is 400" 400 "'zz'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?zz=1' -H 'Content-Type: application/json' -H 'Idempotency-Key: a1' -d '{"k":"v"}')"; expect "[$p] ... and the keyed one" 400 "'zz'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -d '{"k":"v"}')"; expect "[$p] an unkeyed accessor write with ?input=x is 400" 400 "'input'" '' "$r"
+  r="$(oc "$A" PUT '/act/qacc/1?input=x' -H 'Content-Type: application/json' -H 'Idempotency-Key: a2' -d '{"k":"v"}')"; expect "[$p] ... and the keyed one" 400 "'input'" '' "$r"
+
+  # A refused call claims no key, and a replay is not served to one that adds a parameter.
+  r="$(odep 'kc/%7Bid%7D:create' action '&exec=public')"; expect "[$p] deploy a plain :create accessor" 201 '' '' "$r"
+  r="$(ohdep 'kh/%7Bid%7D:create' action '&exec=public' 'function handle(i){ return {body: "made"}; }')"; expect "[$p] deploy an HTTP :create accessor" 201 '' '' "$r"
+  local obj out
+  for obj in kc:ran kh:made; do
+    out="${obj#*:}"; obj="${obj%:*}"
+    r="$(oc "$A" POST "/act/$obj/1?zz=1" -H "Idempotency-Key: c-$obj-0" -d x)"; expect "[$p] a refused keyed :create on $obj is 400" 400 "'zz'" "$out" "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-0" -d y)"; expect "[$p] ... and claimed nothing: the key is free for another body" 200 "$out" '' "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] a keyed :create on $obj runs" 200 "$out" '' "$r"
+    r="$(oc "$A" POST "/act/$obj/1?zz=1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] its replay with an added parameter is 400, not the stored answer" 400 "'zz'" "$out" "$r"
+    r="$(oc "$A" POST "/act/$obj/1" -H "Idempotency-Key: c-$obj-1" -d x)"; expect "[$p] control: the replay without it is the stored answer" 200 "$out" '' "$r"
+  done
+
+  # A caller who may not execute learns nothing from a parameter.
+  r="$(odep 'kp/%7Bid%7D:get' function '')"; expect "[$p] deploy alice's private :get accessor" 201 '' '' "$r"
+  a="$(oc "$Bo" GET /act/kp/1)"; b="$(oc "$Bo" GET '/act/kp/1?zz=1')"
+  case "$(status_of "$a")" in 2??|400) bad "[$p] control: bob must be refused: $a";; *) ok "[$p] control: bob is refused the accessor ($(status_of "$a"))";; esac
+  [ "$a" = "$b" ] && ok "[$p] the execute refusal is the same with an undeclared parameter" || bad "[$p] accessor execute-refused answers differ: '$a' vs '$b'"
   stop_host
 
   fresh_data
