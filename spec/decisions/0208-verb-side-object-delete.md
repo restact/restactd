@@ -135,8 +135,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - The host's own worker `onDelete` is never dropped (ADR-0143 D2): withheld, over budget or with a bad read set, it
     is recorded with a deny-all read set and one gap. A gap on a deleted topic reaches only principals the delete's
     read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
-    ADR-0156 D8). A run's own `pending` mark still withholds its events, so children-then-anchor under isolation
-    tells readers with a gap, not live events.
+    ADR-0156 D8). A run's own `pending` mark withholds its other events, not its `onDelete` (ADR-0158, amended
+    2026-12-23).
   - `RESTACT_OBJECT_BINDING` reaches a worker as its resolved value, and a worker without a valid one refuses to
     start.
 - **D11. Native verbs.** `object-binding` joins `HOST_TRACKED_CODES`, so a native verb cannot forge it.
@@ -220,7 +220,6 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     the `onDelete`.
   - Worker-made property writes already carry the same class of loss.
   - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus), and `worker_stdout_limit` does not count lifecycle events.
-- **A run's own pending marks withhold its own `onDelete` events** (ADR-0158 D11): children-then-anchor under isolation tells readers with a gap, not live events. An exemption is offered in restactd#2294 (https://github.com/restact/restactd/issues/2294).
 - **Native commits and the ADR-0152 ledger.** The native commit path settles no in-flight ledger entry: restactd#2291 (https://github.com/restact/restactd/issues/2291).
 - **Test gap.** No test covers the ADR-0152 put-back after a bound delete committed and a later shared merge failed: restactd#2295 (https://github.com/restact/restactd/issues/2295).
 - **ABI goldens.** The cargo-component goldens drift on WASI clock imports; `obj-remove-probe`'s was trimmed by hand: restactd#2292 (https://github.com/restact/restactd/issues/2292).

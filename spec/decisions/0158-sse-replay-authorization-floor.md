@@ -9,7 +9,9 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: withheld, over budget or with a bad read set it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits. A run's own `pending` mark still withholds its events (D11), so children-then-anchor under isolation tells readers with a gap.
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: withheld, over budget or with a bad read set it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits.
+
+**Amended 2026-12-23 (restactd#2294): a worker's own `onDelete` is not held to the floor at the republish.** D7's republish check applies to every event of a run except the host's own `onDelete` on an addressable object. That event carries the read set computed under the delete lock (ADR-0159 D1), which says who could read the object just before it was removed, so the set alone decides who receives it, as at the delivery gate. The parent still records it with a set that admits no one, and sends one gap, when the set is missing, oversized or undecodable, when the reply is over its lifecycle budget, or when its events are not allowed. Every other event of the run stays held to the floor, its own `onCreate`, `onChange` and verb events included: a worker's `pending` mark replaces whatever mark was stored, so the parent cannot tell the run's own change from another principal's.
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
 
@@ -286,7 +288,8 @@ predicate holds both (D8).
   value. Marks are read from the same counter (D2), so a mark stamped before the dispatch is below `S0` and one
   stamped after it is at or above `S0`. After the run, the parent reads `floor(topic)` for each topic the run's
   events name. When that floor is at or above `S0`, or cannot be read, every event of the run on that topic is
-  dropped. The topic's exact-topic subscribers on this node that can read it get one seq-0 `gap`. Subtree
+  dropped, except the host's own `onDelete`, which its read set decides. The topic's exact-topic
+  subscribers on this node that can read it get one seq-0 `gap`. Subtree
   streams get nothing, and verb subscriptions never see the events. If the reservation fails, `S0` is 0, which
   drops the run's events on every marked topic.
 
@@ -332,7 +335,8 @@ The in-process and isolation backends apply the same floor:
 They differ, on purpose, in what an event is dated by. The in-process executor dates each event by its seq, so a
 delivery gate that judges it before a later change delivers it, and one that judges it after withholds it. An
 isolated run's events are delivered after the run and are dated by `S0`, its dispatch, so an authorization change
-the run itself commits drops all of its events, its own `onChange` included, while in-process the events published
+the run itself commits drops all of its events except the host's own `onDelete`, its own `onChange`
+included, while in-process the events published
 before that commit reach the streams that judge them before it. ADR-0156 D8 makes the same trade for a deletion
 during a run. The difference only ever withholds more.
 
@@ -350,8 +354,8 @@ committed write that changes such a property is an authorization change under D1
   (D2). On the default bus a crash costs one boot; under a durable or PostgreSQL epoch a stale one holds until
   the next real mark. After the run, the parent replaces exactly the reported paths by compare-and-set under the object's
   lock, never over a newer real mark, with events disabled too. The replacing mark is read then, after the
-  commit, so it bounds every event accepted before the commit. D7 has already dropped the run's events on the
-  topics the `pending` mark governs.
+  commit, so it bounds every event accepted before the commit. D7 has already dropped the run's events, except the host's own
+  `onDelete`, on the topics the `pending` mark governs.
 
 ## Threat model
 
@@ -361,7 +365,8 @@ committed write that changes such a property is an authorization change under D1
 - **A verb author** cannot write `$replay-floor` (verbs refuse `$` names) or a tombstone (`@` paths are
   not addressable), and cannot forge the lifecycle events (ADR-0120).
 - **A verb author under isolation** gains nothing by ordering its publishes around its own commit. Every event of
-  a run whose topic's floor reached `S0`, including through the run's own `pending`, is dropped. A run whose
+  a run whose topic's floor reached `S0` except the host's own `onDelete`, including through the run's
+  own `pending`, is dropped. A run whose
   `prop:` write stores `pending` also drops concurrent isolated runs' events on that object until it ends. That
   needs write authority over a property that already decides who reads the object.
 - **A caller who controls a request** that names `$replay-floor` gets `400`. Moving an object's floor

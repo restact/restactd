@@ -547,7 +547,9 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/act/rooms/lobby
   judges each event when it gets to it, so a client that pauses reading, a server under load, or the shared log on
   PostgreSQL can leave an event waiting past a change. An isolated verb's events are held back whenever its run
   overlapped the change. An isolated verb that itself changes a property a `prop:` matcher reads loses its
-  events on that object and on the objects whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame
+  events on that object and on the objects whose floor it governs, its own `onChange` included. The `onDelete` the
+  server publishes for an object an isolated verb deleted is the exception: it is never held back this way, and goes
+  to those who could read the object just before it was deleted. An exact-topic stream gets one `gap` frame
   for a run of events withheld that way,
   and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb
   subscription skips them as `not-readable`.
