@@ -505,6 +505,8 @@ impl CompileCache {
                 gate.pass();
             }
             if self.bound_seams().take_abandon() {
+                // A dead writer holds no lock, whatever child another test is starting.
+                let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
                 drop(file);
                 return Ok(());
             }

@@ -1646,6 +1646,7 @@ mod bound {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
+                    let f = HeldFlock(f);
                     let sum = dir_sum(&dir);
                     checks.fetch_add(1, Ordering::SeqCst);
                     if sum > cap {
