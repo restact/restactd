@@ -168,7 +168,7 @@ pub struct BridgeServer {
     // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
     // nothing leaves that bridge without the grant's token. The per-caller fetch still does.
     skip_shared_openapi: bool,
-    // Each built-in's argument names, read from its published schema on first use.
+    // Each built-in's argument names, read on first use from its schema with every gate and feature on.
     accepted_names: std::sync::OnceLock<HashMap<String, HashSet<String>>>,
 }
 
@@ -453,7 +453,7 @@ impl BridgeServer {
         }
     }
 
-    /// One argument of a built-in's call that its published schema does not list, chosen by name
+    /// One argument of a built-in's call that its schema does not list even with every gate and feature on, chosen by name
     /// order. `None` for a discovered verb's tool, whose extra members are the verb's input.
     fn unlisted_argument<'a>(&self, tool: &str, arguments: Option<&'a rmcp::model::JsonObject>) -> Option<&'a str> {
         let accepted = self.accepted_names.get_or_init(|| self.built_in_argument_names()).get(tool)?;
