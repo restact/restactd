@@ -151,6 +151,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
+- `restact mcp`'s `put_object`, `delete_object` and `put_blob` add a note to their success result when a `2xx` answer has a body that is not JSON, naming its content type: an accessor verb of the object or something in between, such as a proxy, may have answered.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
 - `OPTIONS` and a `405` on a function's path or a plain object's path list `HEAD` in `Allow` beside `GET`. The paths already served it.
 - A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.

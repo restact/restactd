@@ -150,8 +150,7 @@ async fn a_relative_redirect_after_a_followed_one_resolves_against_the_url_that_
 // Control: a refused connection is "unreachable".
 #[tokio::test]
 async fn a_refused_connection_is_unreachable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let stderr = bounded(stderr_of(format!("http://127.0.0.1:{port}"), "30", Some(BEARER))).await;
+    let stderr = bounded(stderr_of("http://127.0.0.1:1".to_string(), "30", Some(BEARER))).await;
     assert!(source_line(&stderr).contains("unreachable"), "the line does not say unreachable");
 }
 
