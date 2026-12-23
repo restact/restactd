@@ -9,7 +9,7 @@
 #   in-process, implicit binding, conditional | in-process, strict binding, conditional |
 #   in-process, implicit binding, atomic-invocation | RESTACT_ISOLATION=process, implicit | process, strict |
 #   process, implicit, atomic-invocation |
-#   PostgreSQL (when RESTACT_DATABASE_URL, an admin URL, is set; each leg gets a fresh database).
+#   PostgreSQL, in process and isolated (when RESTACT_DATABASE_URL, an admin URL, is set; a fresh database per leg).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
 # anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
@@ -101,6 +101,8 @@ if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS
 
 # probe TOKEN OBJECT OPS: run the Wasm probe's script on OBJECT as TOKEN's subject (one command per line).
 probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/act/$2:wrun"; }
+# wait_line PATTERN FILE: up to 3 s; the cell that reads the file reports a line that never came.
+wait_line() { for _ in $(seq 1 30); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 put() { curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $1" -H "$JA" -d "$3" "$B/act/$2"; }
 OPEN='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
 PUBREAD='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
@@ -209,39 +211,40 @@ delete_matrix() {
   eq "[$p] children then anchor all delete" "ok${NL}ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/cta/k1${NL}delat $p/cta/k2${NL}delat $p/cta")"
   wait "$sse_k1" "$sse_k2" 2>/dev/null
   for k in k1 k2; do
-    case "$p" in
-      iso*)
-        # The run's own pending anchor mark holds the child's onDelete back (ADR-0158): readers get a gap, never the event.
-        eq "[$p] a subscriber on $k is handed no live onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
-        eq "[$p] ...and is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-$k.txt")" ;;
-      *)
-        eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")" ;;
-    esac
+    eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
+    eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-$k.txt")"
   done
   case "$p" in
-    iso*)
+    iso*|pg-iso*)
       put "$A" "$p/cta" '{"k":"again","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
       put "$A" "$p/cta/k1" '{"k":"again"}' >/dev/null
       replay="$(curl -gsN -m 3 -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
       hasnt "[$p] a re-creator's replay holds nothing of the deleted incarnation" "event: onDelete" "$replay"
-
-      # The gap on a deleted child reaches only those its delete's read set admits: bob lost read before the delete.
-      say "[$p] a gap on a deleted child skips a reader who lost access"
-      put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
-      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-      curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
-      sse_ga=$!
-      curl -gsN -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
-      sse_gb=$!
-      sleep 1
-      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-      eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
-      wait "$sse_ga" "$sse_gb" 2>/dev/null
-      eq "[$p] the intercept fired: the owner's stream is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-ga.txt")"
-      eq "[$p] a reader who lost access gets no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-gb.txt")"
-      eq "[$p] ...and no onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-gb.txt")"
       ;;
   esac
+
+  # A deleted child's onDelete reaches only those its delete's read set admits: bob lost read before the delete.
+  say "[$p] a deleted child's onDelete skips a reader who lost access"
+  put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+  put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  curl -gsN -D "$RUN_DIR/sse-$p-ga.hdr" -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
+  sse_ga=$!
+  curl -gsN -D "$RUN_DIR/sse-$p-gb.hdr" -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
+  sse_gb=$!
+  # The response headers follow the subscribe, so an event published after them reaches the stream.
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-ga.hdr"
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-gb.hdr"
+  put "$A" "$p/gcta/k3" '{"k":"w","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  # Delivered before the policy narrows, or the read gate withholds it.
+  wait_line '^event: onChange' "$RUN_DIR/sse-$p-gb.txt"
+  put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
+  wait "$sse_ga" "$sse_gb" 2>/dev/null
+  eq "[$p] the owner's stream sees one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-ga.txt")"
+  eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-ga.txt")"
+  eq "[$p] control: the other reader's stream was live" "1" "$(grep -c '^event: onChange' "$RUN_DIR/sse-$p-gb.txt")"
+  eq "[$p] a reader who lost access gets no onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-gb.txt")"
+  eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-gb.txt")"
 
   if [ "$HAVE_JS" = 1 ]; then
     say "[$p] onDelete hook fires once"
@@ -405,6 +408,8 @@ if [ -n "$PG_ADMIN_URL" ]; then
   pg_fresh_db || { echo "create database failed"; exit 2; }
   # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
   run_leg "pg-implicit" conditional implicit RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
+  pg_fresh_db || { echo "create database failed"; exit 2; }
+  run_leg "pg-iso" conditional implicit RESTACT_ISOLATION=process RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
   pg_fresh_db || { echo "create database failed"; exit 2; }
   ledger_checks "ledger-pg" conditional RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
 else
