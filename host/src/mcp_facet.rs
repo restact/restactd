@@ -364,7 +364,7 @@ fn scope_refusal(detail: &'static str) -> CallToolResult {
 
 /// The `400 invalid-input` tool error of an argument `tool` does not list; one such name, never a value.
 fn unlisted_argument(tool: &str, args: &JsonObject) -> Option<CallToolResult> {
-    // The published schema is the list, so it and this check cannot disagree; a tool without one takes nothing.
+    // The published schema is the list, so it and this check cannot disagree; a tool without one has every name refused.
     let schema = tool_catalog().into_iter().find(|t| t.name == tool).map(|t| t.input_schema);
     let listed = schema.as_ref().and_then(|s| s.get("properties")).and_then(Value::as_object);
     // A client may show a model a made-up `random_string` parameter on a tool that takes none, so it is ignored there.
