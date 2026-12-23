@@ -350,6 +350,8 @@ pub enum Invocation {
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// True when a `Content-Type` came but its bytes are not a readable string, so `content_type` is `None`.
+        content_type_unreadable: bool,
         /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
         location: Option<String>,
         /// The response's `Restact-Write-Scope` header, verbatim: the host's echo of the scope it
@@ -901,8 +903,9 @@ impl HostClient {
 
         let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let content_type =
-            response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let sent_type = response.headers().get(reqwest::header::CONTENT_TYPE);
+        let content_type = sent_type.and_then(|v| v.to_str().ok()).map(str::to_string);
+        let content_type_unreadable = sent_type.is_some() && content_type.is_none();
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let warnings = crate::warning::parse_restact_warnings(
             response.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
@@ -954,6 +957,7 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                content_type_unreadable,
                 location,
                 write_scope,
             })

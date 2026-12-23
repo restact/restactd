@@ -315,7 +315,7 @@ pub(crate) async fn call(
             ));
         }
         return match call.put_blob(&args.path, bytes, &args.content_type).await {
-            Ok(Invocation::Ok { status, .. }) => {
+            Ok(reply @ Invocation::Ok { status, .. }) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
                     "Uploaded {size} bytes to '{}' as {}.",
                     args.path, args.content_type
@@ -326,6 +326,7 @@ pub(crate) async fn call(
                     "contentType": args.content_type,
                     "status": status,
                 }));
+                result.content.extend(crate::mcp::tools::non_json_write_note(&reply));
                 Ok(result)
             }
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),

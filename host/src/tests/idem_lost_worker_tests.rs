@@ -252,6 +252,34 @@ async fn a_worker_that_finds_the_code_gone_releases_the_key() {
     );
 }
 
+/// A worker that cannot start its executor ran nothing: the call answers `503` with `Retry-After` and the key is
+/// released, so it runs, once, when the store is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_cannot_start_releases_the_key() {
+    let (Some(wasm), real) = (guest(CLOCK), real_worker()) else { return };
+    let h = Host::isolated(30_000, |d| {
+        script(d, "counted.sh", &format!("echo x >> '{{count}}'\nexec '{}' \"$@\"", real.display()))
+    });
+    deploy(&h.st, "ws/{id}:run", 30_000, &wasm).await;
+    let key = crate::store::fs_store_root(&h.dir).join("page-token.key");
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).expect("the key is where the test removes it");
+
+    for attempt in 1..=2 {
+        let (status, headers, body) = call_with(&h.st, "POST", "/act/ws/1:run", Some("k-start"), &[], "sleep:10").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "attempt {attempt}: {body}");
+        assert_eq!(headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "attempt {attempt}");
+        assert_eq!(h.spawns(), attempt, "each attempt reached a worker: the claim was released");
+    }
+
+    std::fs::rename(&aside, &key).unwrap();
+    let ran = call(&h.st, "POST", "/act/ws/1:run", Some("k-start"), "sleep:10").await;
+    assert_eq!(ran, (StatusCode::OK, "slept:10".to_string()), "the same key runs once the store is back");
+    let replay = call(&h.st, "POST", "/act/ws/1:run", Some("k-start"), "sleep:10").await;
+    assert_eq!(replay, ran, "a further resend is the stored answer");
+    assert_eq!(h.spawns(), 3, "and runs nothing: exactly one execution");
+}
+
 // ---- the write scope on the replay of a lost run (ADR-0187) ---------------------------------------------
 
 const SCOPE: &str = "restact-write-scope";
