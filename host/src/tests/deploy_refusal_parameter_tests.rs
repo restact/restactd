@@ -352,34 +352,34 @@ async fn send(
     Answer { status, json: serde_json::from_str(&text).unwrap_or(Value::Null), text }
 }
 
-async fn setup_step(st: &Arc<AppState>, method: &str, uri: &str, body: Vec<u8>) {
+async fn setup_step(st: &Arc<AppState>, label: &str, method: &str, uri: &str, body: Vec<u8>) {
     let a = send(st, Some("alice"), method, uri, None, body).await;
-    assert!(a.status.is_success(), "setup {method} {uri}: {} {}", a.status, a.text);
+    assert!(a.status.is_success(), "setup for {label:?}, {method}: {} {}", a.status, a.text);
 }
 
-async fn set_up(st: &Arc<AppState>, setup: Setup, route: &str) {
+async fn set_up(st: &Arc<AppState>, label: &str, setup: Setup, route: &str) {
     let deploy = |q: &str| format!("/act/modules?verb={route}:v&{q}");
     match setup {
         Setup::Nothing => {}
-        Setup::Deploy(q) => setup_step(st, "POST", &deploy(q), verb_component("")).await,
+        Setup::Deploy(q) => setup_step(st, label, "POST", &deploy(q), verb_component("")).await,
         Setup::Action => {
             let uri = format!("/act/modules?verb={route}:act&kind=action");
-            setup_step(st, "POST", &uri, verb_component("")).await;
+            setup_step(st, label, "POST", &uri, verb_component("")).await;
         }
         Setup::Granted => {
-            setup_step(st, "POST", &deploy("kind=action"), verb_component("")).await;
+            setup_step(st, label, "POST", &deploy("kind=action"), verb_component("")).await;
             let policy = json!({"read": "owner", "execute": "owner", "write": ["owner", "sub:bob"]});
-            setup_step(st, "PUT", &format!("/act/{route}:v/policy"), policy.to_string().into_bytes()).await;
+            setup_step(st, label, "PUT", &format!("/act/{route}:v/policy"), policy.to_string().into_bytes()).await;
         }
         Setup::OwnerGated => {
             let secret = format!("ws/1/secrets/{route}");
             let listed = json!([{"route": format!("{route}:v"), "owner": "alice"}]).to_string();
             let record = json!({ "verifiers": listed }).to_string().into_bytes();
-            setup_step(st, "PUT", &format!("/act/{secret}"), record).await;
+            setup_step(st, label, "PUT", &format!("/act/{secret}"), record).await;
             let (status, text) = seal(st, Some(&token("alice")), &secret, &"k".repeat(32)).await;
             assert!(status.is_success(), "setup: the secret is written: {status} {text}");
             let q = format!("kind=action&exec=public&http=true&verify=github&verify_secret={secret}&runs_as=owner");
-            setup_step(st, "POST", &deploy(&q), verb_component("")).await;
+            setup_step(st, label, "POST", &deploy(&q), verb_component("")).await;
         }
     }
 }
@@ -401,7 +401,7 @@ async fn faults(full: &Arc<AppState>, bare: &Arc<AppState>, case: &Case<'_>) -> 
         Host::Bare => bare,
     };
     let route = uniq("e2274");
-    set_up(st, case.setup, &route).await;
+    set_up(st, case.label, case.setup, &route).await;
     let uri = case.uri.replace(R, &route);
     let a = send(st, case.who, case.method, &uri, case.header, upload(case.body)).await;
     let mut out = Vec::new();
