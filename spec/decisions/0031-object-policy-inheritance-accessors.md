@@ -108,6 +108,11 @@ separate map, and the bound `get` falls back to the gated default as before. Whe
 `inherited_value_for` or snapshot seeding (here, Rationale, Consequences), it describes the code
 before that amendment.*
 
+**Amendment (2026-12-23, restactd#2360):** the values one read inherits, with the declared defaults it
+uses, may take at most 32 MiB once parsed (the host's estimate). Past that the read answers `507`
+`memory-limit`. See the amendment of the same date in [ADR-0112](0112-property-acl-only-narrows.md).
+Accepted by Christopher Byrd, 2026-12-23.
+
 **Existence is "has its own stored data"; inheritance only *enriches* an existing object.** An object
 exists on the data plane iff it has its own stored attributes (the same notion as `GET /v1`).
 Inheritance fills unset declared properties on objects that already exist; it must **never** make a

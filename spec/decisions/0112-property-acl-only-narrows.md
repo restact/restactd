@@ -183,6 +183,29 @@ is needed. restact-specs#14 proposes a clarifying sentence.
 
 **Residual.** None open. restact#448, #449, #450 and #451 are fixed.
 
+## Amendment (2026-12-23, restactd#2360)
+
+A read resolves all of an object's inherited members in one pass over its ancestors, nearest first.
+The three conditions of A1 and the rules A2 and A3 are unchanged.
+
+- Each ancestor's record is read and its policy parsed once per read, and one record is held at a
+  time. Only the admitted values are kept.
+- The values admitted, with the declared defaults the read uses, may take at most 32 MiB once parsed
+  (the host's estimate, a fixed limit with no setting). Past that the read is refused `507`
+  `memory-limit`: a `GET` or `HEAD`, a write whose `If-Match`, or `If-None-Match` other than
+  `*`, needs the object's entity tag, and a verb bound to the object, which does not run.
+- Only a value the caller may read counts toward a refusal. A holder with no `$policy` of its own
+  is decided by the anchor above it, so until the pass reaches that anchor it counts what the two
+  verdicts would return separately, and only the one that comes true can refuse. A refused caller
+  gets the answer a small object gives.
+- `?meta=access` and `If-None-Match: *` read no values and never answer it. Listings and queries
+  are not held to the bound.
+
+**Consequences.** A read that returned more than the bound now fails. Smaller values on the
+ancestors bring the object back; a write without a tag precondition is unaffected.
+
+Accepted by Christopher Byrd, 2026-12-23.
+
 ## References
 
 restact#284; restact#407, #295; ADR-0020, ADR-0023, ADR-0031, ADR-0033, ADR-0042, ADR-0083, ADR-0111,
