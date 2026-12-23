@@ -255,8 +255,8 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
   With deploys off, `delete_object` removes no verb. It reads discovery first and, on a server that advertises
-  `delete-refuse-cascade`, sends `_cascade=refuse`, so the server refuses to delete an object while any verb is
-  stored on it. Without the token it sends a plain `DELETE` to a server with `implicit` object binding (or one that
+  `delete-refuse-cascade`, sends `_cascade=refuse`, so under strict object binding the server refuses to delete an object while any verb is
+  stored on it (under `implicit` the object goes and its verbs stay). Without the token it sends a plain `DELETE` to a server with `implicit` object binding (or one that
   names no mode), which removes no verb, and sends nothing to any other. It also sends nothing when discovery cannot
   be read.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds

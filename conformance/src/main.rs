@@ -16089,6 +16089,7 @@ mod tests {
         assert!(super::Runner::anchoring("OPT/DATAPLANE-04"));
         for id in [
             "OPT/OBJBIND-STRICT",
+            "OPT/DELETE-REFUSE-CASCADE",
             "AUTHZ/FRESHKEY-01",
             "AUTHZ/CASCADE-FAILCLOSED",
             "AUTHZ/CASCADE-PARITY",

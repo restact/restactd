@@ -1436,8 +1436,9 @@ run_deploys_off_delete_round() {
 
   call delete_object '{"path":"kept"}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true
-      and .result.structuredContent.restact_blocking_verbs == ["kept:note"]' >/dev/null 2>&1; then
-    ok "delete_object is a tool error naming the stored verb"
+      and .result.structuredContent.restact_blocking_verbs == ["kept:note"]
+      and ([.result.content[].text // ""] | join(" ") | contains("Do not delete the verbs another way"))' >/dev/null 2>&1; then
+    ok "delete_object is a tool error naming the stored verb, and says not to delete it another way"
   else
     bad "delete_object should be refused naming kept:note: $BODY"
   fi

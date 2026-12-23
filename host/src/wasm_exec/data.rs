@@ -4520,6 +4520,9 @@ impl ExecCtx {
         if let Some(e) = pre.refusal() {
             return Err(e);
         }
+        if pre.if_match.is_none() && pre.if_none_match.is_none() {
+            return Ok(());
+        }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
             // A caller who may not read the object holds no tag, so `If-Match` (`*`
@@ -5985,7 +5988,7 @@ fn blocked_cascade_refusal(
     };
     tracing::warn!(
         target: TARGET_MGMT,
-        "object-binding: refused delete of '{x}' by {who}: {total} verbs {which}, first {first:?}"
+        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
     );
     let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
     let why = match (asked, total) {

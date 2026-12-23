@@ -1257,7 +1257,11 @@ impl BridgeServer {
                 Ok(call) => call,
                 Err(refused) => return Ok(refused),
             };
-            tools::delete_object_impl(&call, args).await
+            let mut result = tools::delete_object_impl(&call, args).await?;
+            if !self.allow_deploy && is_binding_refusal(&result) {
+                result.content.push(ContentBlock::text(KEEP_VERBS_NOTE));
+            }
+            Ok(result)
         }
     }
 
@@ -1295,9 +1299,10 @@ impl BridgeServer {
             return Ok(Ok(call));
         }
         Ok(Err(CallToolResult::error(vec![ContentBlock::text(
-            "Nothing was deleted. Under strict object binding this host deletes the verbs stored on an object \
-             along with it, it cannot be asked not to (it does not advertise delete-refuse-cascade), and verb \
-             deploys are off on this bridge. Tell the person you are working for that the object was not deleted.",
+            "Nothing was deleted. This host's object binding mode is not implicit, so it may delete the verbs stored \
+             on an object along with it; it cannot be asked not to (it does not advertise delete-refuse-cascade), \
+             and verb deploys are off on this bridge. Tell the person you are working for that the object was not \
+             deleted.",
         )])))
     }
 
@@ -2048,6 +2053,17 @@ fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
          — omitting its template",
         restact::output::sanitize_line(err_text)
     )
+}
+
+/// Follows the host's own advice, which is to delete the verbs first (ADR-0219).
+const KEEP_VERBS_NOTE: &str = "Verb deploys are off on this bridge, so removing those verbs is a person's decision. \
+                               Do not delete the verbs another way: tell the person you are working for which verbs \
+                               are in the way.";
+
+/// The host refused an object delete because of the verbs stored on the object.
+fn is_binding_refusal(result: &CallToolResult) -> bool {
+    let code = result.structured_content.as_ref().and_then(|v| v.get("restact_code")).and_then(|c| c.as_str());
+    result.is_error == Some(true) && code == Some("object-binding")
 }
 
 #[cfg(test)]
@@ -12113,6 +12129,7 @@ mod delete_refuse_cascade_tests {
         let mock = advertising(false, "owned").await;
         let result = delete(&deploys_off(&mock), json!({"path": PATH}), None).await.unwrap();
         assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        assert!(!text(&result).contains("strict"), "the host named another mode: {}", text(&result));
         assert_eq!(deletes(&mock), Vec::<String>::new());
     }
 
@@ -12202,6 +12219,22 @@ mod delete_refuse_cascade_tests {
         let shown = format!("{} {}", text(&result), result.structured_content.unwrap_or_default());
         for verb in ["library/book/1:lend", "library/book/1:note"] {
             assert!(shown.contains(verb), "{verb} is not named: {shown}");
+        }
+        assert!(shown.contains("Do not delete the verbs another way"), "{shown}");
+    }
+
+    // Any other refusal says nothing about verbs, and with deploys on the host's own advice stands.
+    #[tokio::test]
+    async fn only_a_binding_refusal_with_deploys_off_gets_the_note() {
+        for (code, allow_deploy) in [("conflict", false), ("object-binding", true)] {
+            let problem = json!({"status": 409, "restact_code": code, "detail": "no"});
+            let conflict =
+                (409, "content-type: application/problem+json\r\n".to_string(), problem.to_string().into_bytes());
+            let mock = host(json_reply(200, &discovery(true, "strict")), conflict).await;
+            let server = server(&[&mock.url], allow_deploy, crate::mcp::foreign::ForeignActions::Allow);
+            let result = delete(&server, json!({"path": PATH}), None).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{}", text(&result));
+            assert!(!text(&result).contains("another way"), "{code}: {}", text(&result));
         }
     }
 

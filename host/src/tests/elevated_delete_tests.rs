@@ -1029,6 +1029,25 @@ async fn a_refusing_delete_of_an_object_without_verbs_succeeds() {
     }
 }
 
+// The parameter alone is no precondition: it adds no store read, so no fault a plain DELETE could not meet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parameter_adds_no_store_read() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let top = fx.object("top").await;
+        fx.put(&fx.alice, &top, json!({"$policy": {"inherit": true, "read": ["owner"], "delete": ["owner"]}})).await;
+        let mut reads = Vec::new();
+        for (name, query) in [("top/plain", ""), ("top/asked", REFUSE)] {
+            let o = fx.object(name).await;
+            let before = fx.fault.get_attrs_log().len();
+            assert_status(n, &fx.delete(&fx.alice, &format!("{o}{query}")).await, StatusCode::NO_CONTENT);
+            reads.push(fx.fault.get_attrs_log().len() - before);
+        }
+        assert_eq!(reads[0], reads[1], "[{n}] store reads without and with the parameter");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn implicit_binding_accepts_the_parameter_and_keeps_the_verb() {
     for b in backends() {

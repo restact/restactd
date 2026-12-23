@@ -143,7 +143,7 @@ fn request_only(name: &str) -> Option<QueryRefusal> {
         refusal(
             name,
             format!(
-                "query parameter '{}' is refused: names that start with '_' are reserved for the protocol, and this server defines none",
+                "query parameter '{}' is refused: names that start with '_' are reserved for the protocol, and this request takes none",
                 shown(name)
             ),
         )
