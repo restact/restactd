@@ -6253,6 +6253,9 @@ mod hook_gate_carried_tests;
 mod inherit_get_reads_tests;
 
 #[cfg(test)]
+mod long_key_tests;
+
+#[cfg(test)]
 mod page_end_tests;
 
 #[cfg(test)]
