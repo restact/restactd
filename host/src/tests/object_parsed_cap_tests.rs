@@ -52,6 +52,7 @@ pub(super) struct R {
     pub(super) status: StatusCode,
     json: Value,
     pub(super) text: String,
+    pub(super) text_full: String,
 }
 
 pub(super) async fn rq(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, tok: &str, body: Vec<u8>) -> R {
@@ -69,8 +70,9 @@ pub(super) async fn rq(st: &Arc<crate::app_state::AppState>, method: &str, uri: 
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let text = String::from_utf8_lossy(&bytes).chars().take(400).collect();
-    R { status, json, text }
+    let text_full = String::from_utf8_lossy(&bytes).into_owned();
+    let text = text_full.chars().take(400).collect();
+    R { status, json, text, text_full }
 }
 
 fn assert_413(r: &R, what: &str) {

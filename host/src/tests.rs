@@ -306,6 +306,9 @@ pub(crate) mod accessor_name_warning_tests;
 pub(crate) mod blob_gc_tests;
 #[cfg(test)]
 pub(crate) mod cron_tests;
+/// The parsed size of a verb's declarations is capped when they are written (restactd#2360).
+#[cfg(test)]
+mod declaration_cap_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
 /// A document's value and non-empty-object counts are bounded.
