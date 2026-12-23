@@ -500,7 +500,7 @@ package-test: ## package.sh (names, layout, modes, determinism, fail-closed), ch
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev, or a nightly label)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
 	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
 

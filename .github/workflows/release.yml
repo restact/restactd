@@ -11,8 +11,9 @@
 # images, no docs site, no CHANGELOG checks. Nightlies publish while the repository is private or the
 # NIGHTLY_PRERELEASE repository variable is 'true' (any case); any other value, or none, leaves them off in a public
 # repository. The nightly shape follows the preflight channel, not the visibility, so a public nightly is x86_64
-# only too. Its tag is nightly-YYYYMMDD[.N] and its version is <workspace version>-nightly.YYYYMMDD[.N]. Only a run
-# on refs/heads/main publishes it; any other ref builds and stops.
+# only too. Its tag is nightly-YYYYMMDD[.N] and its version is <workspace version>-nightly.YYYYMMDD[.N], or
+# <workspace version>.nightly.YYYYMMDD[.N] when the workspace version is X.Y.Z-rc.N. Only a run on refs/heads/main
+# publishes it; any other ref builds and stops.
 #
 # Thin workflow, fat scripts: every step calls scripts/release/*.sh (or scripts/ci/*.sh), so a local
 # run (make release-local) executes the same code.
