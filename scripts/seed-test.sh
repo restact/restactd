@@ -263,13 +263,14 @@ for d in dirs:
                 bad.append("%s: kind %s" % (route, v["kind"]))
             for opt, iface in (("compose", "plugin/compose"), ("object", "plugin/object"), ("event", "plugin/event")):
                 # An allow on a component shows only when it imports the interface, so the expectation is read from the
-                # component's own imports.
-                if e.get(opt) == "allow":
+                # component's own imports. A function never holds event, whatever its entry says.
+                want = "deny" if opt == "event" and e.get("kind") == "function" else e.get(opt, "deny")
+                if want == "allow":
                     mismatch = (iface not in caps) if imports is None else (iface in imports and iface not in caps)
                 else:
                     mismatch = iface in caps
                 if mismatch:
-                    bad.append("%s: %s=%s but capabilities are %s" % (route, opt, e.get(opt, "deny"), caps))
+                    bad.append("%s: %s=%s but capabilities are %s" % (route, opt, want, caps))
             if e.get("produces") and v.get("produces") != e["produces"]:
                 bad.append("%s: produces %s" % (route, v.get("produces")))
             elif not e.get("produces") and e["module"].endswith((".js", ".py")) and v.get("produces") != "application/json":

@@ -735,7 +735,7 @@ fn plant_examples_bundle(cwd: &Path) {
     std::fs::write(dir.join("hello.js"), HELLO_JS).unwrap();
     std::fs::write(
         dir.join("restact-seed.json"),
-        r#"{"restact_seed":1,"entries":[{"verb":"hello:greet","kind":"function","module":"hello.js","compose":"deny","object":"allow","event":"allow","llm":"allow","optional":true}]}"#,
+        r#"{"restact_seed":1,"entries":[{"verb":"hello:greet","kind":"function","module":"hello.js","compose":"deny","object":"allow","llm":"allow","optional":true}]}"#,
     )
     .unwrap();
 }
