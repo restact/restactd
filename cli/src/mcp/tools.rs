@@ -2202,17 +2202,32 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
+/// The `type/subtype` of a `Content-Type` value, when both halves are RFC 9110 tokens and it is short. Parameters
+/// are dropped: they are the server's free text, which must not read as part of the bridge's own message.
+fn media_type(value: &str) -> Option<&str> {
+    const MAX_LEN: usize = 100;
+    let token =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    let essence = value.split(';').next()?.trim_matches([' ', '\t']);
+    let (kind, subtype) = essence.split_once('/')?;
+    (essence.len() <= MAX_LEN && token(kind) && token(subtype)).then_some(essence)
+}
+
 /// What a 2xx whose body is not JSON was labelled, fit to print; `None` for a JSON body, and for an empty
 /// one under `empty_ok`.
 fn non_json_label(empty_ok: bool, invocation: &Invocation) -> Option<String> {
-    let Invocation::Ok { is_json: false, bytes, content_type, .. } = invocation else { return None };
+    let Invocation::Ok { is_json: false, bytes, content_type, content_type_unreadable, .. } = invocation else {
+        return None;
+    };
     if empty_ok && bytes.is_empty() {
         return None;
     }
-    Some(content_type.as_deref().map_or_else(
-        || "no content type".to_string(),
-        |c| format!("content type {}", restact::output::sanitize_line(c)),
-    ))
+    const UNREADABLE: &str = "an unreadable content type";
+    Some(match content_type.as_deref() {
+        Some(value) => media_type(value).map_or_else(|| UNREADABLE.to_string(), |t| format!("content type {t}")),
+        None if *content_type_unreadable => UNREADABLE.to_string(),
+        None => "no content type".to_string(),
+    })
 }
 
 /// Why a management endpoint's 2xx cannot be used: its body is not JSON. `empty_ok` marks a write whose
