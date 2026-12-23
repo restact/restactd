@@ -20,7 +20,7 @@ pub(super) const OVER: usize = 50_000;
 /// Records well under the cap.
 pub(super) const UNDER: usize = 18_000;
 /// Records under the cap alone and over it twice.
-const HALF: usize = 22_000;
+pub(super) const HALF: usize = 22_000;
 /// A string that no refusal may echo.
 const MARKER: &str = "q7marker";
 

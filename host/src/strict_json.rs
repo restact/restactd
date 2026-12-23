@@ -427,13 +427,17 @@ mod tests {
     #[test]
     fn a_stored_object_held_to_the_ceiling_parses_back() {
         // The property map counts as one value and one object, so what check_held admits is a document the parsers admit.
-        let at = vec![serde_json::json!({"a": 0}); MAX_JSON_OBJECTS - 1];
-        let held = Value::Array(at);
+        // The parsed-size cap decides first below the count ceiling (restactd#2360).
+        let held = Value::Array(vec![serde_json::json!({"a": 0}); 18_000]);
         assert!(check_held([&held]).is_ok());
         let body = serde_json::to_vec(&serde_json::json!({ "k": held })).unwrap();
         assert!(from_slice(&body).is_ok());
         let over = Value::Array(vec![serde_json::json!({"a": 0}); MAX_JSON_OBJECTS]);
-        assert!(check_held([&over]).is_err());
+        let refusal = check_held([&over]).unwrap_err();
+        assert!(refusal.contains("non-empty objects"), "past both limits the count is named: {refusal}");
+        let zeros = Value::Array(vec![Value::from(0); MAX_JSON_VALUES]);
+        let refusal = check_held([&zeros]).unwrap_err();
+        assert!(refusal.contains("values"), "{refusal}");
         assert!(from_slice(&serde_json::to_vec(&serde_json::json!({ "k": over })).unwrap()).is_err());
         assert!(check_held(std::iter::empty()).is_ok());
     }

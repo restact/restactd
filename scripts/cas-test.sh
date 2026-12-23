@@ -871,19 +871,20 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
       { printf 'cas tp/32 kbig '; objs $((CEIL+1)); printf ' -'; } >"$IN"
       vref "[$p] probe set-at-if 65537 objects -> 422" "$B/act/tp/31:probe" --data-binary @"$IN"
     fi
-    { printf 'setj kok '; objs $((CEIL-1)); } >"$IN"
+    # The parsed-size cap is met well below the count ceiling, so the controls stay under it.
+    { printf 'setj kok '; objs 18000; } >"$IN"
     out="$(curl -gs "${AH[@]}" -X POST --data-binary @"$IN" "$B/act/tp/33:probe")"
-    [ "$out" = ok ] && ok "[$p] control: probe stores 65535 objects" || bad "[$p] control: probe wanted ok, got '${out:0:300}'"
+    [ "$out" = ok ] && ok "[$p] control: probe stores 18000 objects" || bad "[$p] control: probe wanted ok, got '${out:0:300}'"
   fi
   vref "[$p] js obj.set 65537 objects -> 422" "$B/act/ty/31:big" --data '{"k":"kbig","n":65537}'
   vref "[$p] js obj.setAt 65537 objects -> 422" "$B/act/ty/31:big" --data '{"path":"ty/32","k":"kbig","n":65537}'
   for o in tp/31 tp/32 ty/31 ty/32; do nbody "[$p] nothing named kbig on $o" '"kbig"' "${AH[@]}" "$B/act/$o"; done
-  code "[$p] js obj.set 40000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":40000}' "$B/act/ty/33:big"
-  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":40000}' "$B/act/ty/33:big")"
-  case "$c" in 413|422) ok "[$p] second 40000 objects refused (HTTP $c)";; *) bad "[$p] second 40000 wanted 413/422, got $c";; esac
+  code "[$p] js obj.set 22000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":22000}' "$B/act/ty/33:big"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":22000}' "$B/act/ty/33:big")"
+  case "$c" in 413) ok "[$p] second 22000 objects refused (HTTP $c)";; *) bad "[$p] second 22000 wanted 413, got $c";; esac
   nbody "[$p] refused second property not stored" '"tb"' "${AH[@]}" "$B/act/ty/33"
-  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":65535}' "$B/act/ty/34:big")"
-  [ "$out" = ok ] && ok "[$p] control: js stores 65535 objects" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
+  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":18000}' "$B/act/ty/34:big")"
+  [ "$out" = ok ] && ok "[$p] control: js stores 18000 objects" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
 
   # (9) set-at-if for writer who may not read (conditional only)
   if [ "$cas_ok" = 1 ]; then
