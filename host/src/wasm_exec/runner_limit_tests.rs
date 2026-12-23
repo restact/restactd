@@ -12,7 +12,7 @@ use crate::http_verb::frame_tests::entry;
 use crate::http_verb::response::RedirectGrant;
 use crate::http_verb::{HttpDecl, Redirects};
 use crate::store::{FsStore, MemStore, Store};
-use crate::telemetry::facade::{invoke_outcome, InvokeOutcome};
+use crate::telemetry::facade::{self, invoke_outcome, InvokeOutcome};
 use crate::tests::require_artifact::{missing, Artifact};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -141,10 +141,10 @@ fn run(exec: &Arc<dyn Executor>, route: &str, http: bool) -> Ran {
         (s, c, d)
     });
     let outcomes = layer
-        .spans_named("restact.invoke")
+        .spans_named(facade::SPAN_INVOKE)
         .into_iter()
         .filter_map(|s| {
-            Some((s.fields.get("restact.invoke.depth")?.clone(), s.fields.get("restact.invoke.outcome")?.clone()))
+            Some((s.fields.get(facade::INVOKE_DEPTH)?.clone(), s.fields.get(facade::INVOKE_OUTCOME)?.clone()))
         })
         .collect();
     Ran { served, outcomes }
