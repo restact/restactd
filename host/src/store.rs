@@ -1191,6 +1191,22 @@ fn query_path_ordered_resume(
     Ok(finish_query(rows, q))
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREFIX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many passes over a whole prefix this thread has made.
+#[cfg(test)]
+pub(crate) fn prefix_passes() -> usize {
+    PREFIX_PASSES.with(std::cell::Cell::get)
+}
+
+fn note_prefix_pass() {
+    #[cfg(test)]
+    PREFIX_PASSES.with(|c| c.set(c.get() + 1));
+}
+
 /// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
 /// block is read, in ascending index order. Used for the property-ordered
 /// (`order_by: Some`) case (the documented O(collection) read cost — see
@@ -1207,6 +1223,7 @@ fn query_full_prefix_scan(
     let mut rows: Vec<QueryRow> = Vec::new();
     let mut page = (q.limit > 0).then(|| PageSelector::new(q));
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
+    note_prefix_pass();
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done

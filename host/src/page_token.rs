@@ -24,6 +24,9 @@ use crate::store::{Cursor, Store};
 const VERSION: u8 = 0x02;
 const VERSION_V1: u8 = 0x01;
 const NONCE_LEN: usize = 12;
+/// The plaintext length of a token at a page's cap, in path order and in property order.
+pub(crate) const CAPPED_TOKEN_PATH: usize = 1088;
+pub(crate) const CAPPED_TOKEN_ORDERED: usize = 2112;
 const TAG_LEN: usize = 16;
 const BUCKET: usize = 64;
 

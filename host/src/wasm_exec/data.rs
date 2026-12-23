@@ -1501,6 +1501,7 @@ impl ExecCtx {
             token,
             principal,
             max_scan,
+            &ReadLimits::default(),
             MAX_QUERY_ANCESTOR_READS,
             None,
         )
@@ -1533,6 +1534,7 @@ impl ExecCtx {
             token,
             principal,
             max_scan,
+            &ReadLimits::default(),
             max_ancestor_reads,
             deadline,
         )
@@ -1559,6 +1561,7 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
+        _limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
@@ -3504,6 +3507,17 @@ impl ExecCtx {
         object_path: &str,
         principal: &Principal,
         deadline: Option<std::time::Instant>,
+    ) -> std::result::Result<ObjShape, InvokeError> {
+        self.object_shape_bounded(object_path, principal, deadline, &ReadLimits::default())
+    }
+
+    /// [`object_shape_checked_until`](Self::object_shape_checked_until) under `limits`.
+    pub(crate) fn object_shape_bounded(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+        _limits: &ReadLimits,
     ) -> std::result::Result<ObjShape, InvokeError> {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
@@ -5534,6 +5548,52 @@ const MAX_QUERY_SCAN: usize = 10_000;
 /// Most ancestor store reads one listing page may spend before it ends short with a cursor, like the
 /// scan cap. The memo shares reads between rows with common ancestors; this bounds rows that share none.
 const MAX_QUERY_ANCESTOR_READS: usize = 20_000;
+
+/// Most parsed bytes of ancestor records the memo holds.
+const ANCESTOR_MEMO_BYTES: usize = 8 << 20;
+/// Most parsed bytes one load of a page reads, in path order and in property order.
+const PATH_BATCH_BYTES: usize = 4 << 20;
+const ORDERED_BATCH_BYTES: usize = 16 << 20;
+/// Most bytes of readable content in one page.
+const PAGE_BYTES: usize = 64 << 20;
+/// Most parsed bytes the window of a placed query holds.
+const PLACED_WINDOW_BYTES: usize = 64 << 20;
+/// Most parsed bytes one chunk of a shape's children loads.
+const SHAPE_CHUNK_BYTES: usize = 4 << 20;
+
+/// The byte limits of one read, as a parameter so a test can make them small.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadLimits {
+    pub(crate) path_batch: usize,
+    pub(crate) ordered_batch: usize,
+    pub(crate) page: usize,
+    pub(crate) window: usize,
+    pub(crate) shape_chunk: usize,
+    pub(crate) memo: usize,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        ReadLimits {
+            path_batch: PATH_BATCH_BYTES,
+            ordered_batch: ORDERED_BATCH_BYTES,
+            page: PAGE_BYTES,
+            window: PLACED_WINDOW_BYTES,
+            shape_chunk: SHAPE_CHUNK_BYTES,
+            memo: ANCESTOR_MEMO_BYTES,
+        }
+    }
+}
+
+/// The most parsed bytes the loads, page, window and memo held at once on this thread since the last reset.
+/// Nothing is counted yet.
+#[cfg(test)]
+fn held_bytes_peak() -> usize {
+    0
+}
+
+#[cfg(test)]
+fn reset_held_bytes_peak() {}
 
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
