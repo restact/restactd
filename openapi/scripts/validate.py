@@ -234,17 +234,18 @@ def check_http_fixture(validator: Draft202012Validator) -> bool:
         doc = copy.deepcopy(base)
         mutate(doc)
         # Match the whole message: a "contains" error lists every feature token before the text it is checked for.
+        # That list also names tokens the error is not about, so a second error could stand in for the rule under test.
         msgs = [e.message for e in validator.iter_errors(doc)]
         if not base_ok:
             # Refused only because the baseline already is; proves nothing.
             print(f"FAIL refused: {name}")
             fail("unproven: the valid fixture is itself refused")
             ok = False
-        elif any(token in m for m in msgs):
+        elif len(msgs) == 1 and token in msgs[0]:
             print(f"OK   refused: {name}")
         else:
             print(f"FAIL refused: {name}")
-            fail(f"no error names '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
+            fail(f"want one error, naming '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
             ok = False
     return ok
 
