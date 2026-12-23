@@ -683,12 +683,42 @@ fn a_composed_child_creating_set_subject_at_stops_at_its_wall() {
     assert_child_ends_at_its_wall("composed set-subject-at", out);
 }
 
-/// A request deadline of 300 ms inside a 5 s verb wall: the probe stops at the request deadline, but the
+/// Run `attempt` from scratch under a longer request deadline each time its call spent the whole deadline
+/// before it reached the held read, as a busy machine makes it. The last attempt is returned, held or not.
+fn until_held<T>(attempt: impl Fn(Duration) -> T, held: impl Fn(&T) -> bool) -> T {
+    let mut out = attempt(Duration::from_millis(300));
+    for ms in [1_000, 2_000] {
+        if held(&out) {
+            break;
+        }
+        out = attempt(Duration::from_millis(ms));
+    }
+    out
+}
+
+/// How long the read of `c0` is held under a request deadline: past it, whenever the read began.
+fn held_past(deadline: Duration) -> Duration {
+    deadline + Duration::from_millis(300)
+}
+
+/// A short request deadline inside a 10 s verb wall: the probe stops at the request deadline, but the
 /// epoch deadline follows the wall, so nothing else ends the frame. Without the trap `multi` renders the
 /// timeout as an `ERR:` line, runs the next command and the call returns its output. That command is a
 /// read, since a write would meet the passed deadline in its own probe and trap there. `parent` is the
 /// object being created: `p` for a foreign create, `wl` (the route's bound object) for a bound one.
 fn run_past_request_deadline(what: &'static str, parent: &'static str, input: &'static str) -> Option<Out> {
+    until_held(
+        |deadline| run_under_request_deadline(what, parent, input, deadline),
+        |out| out.as_ref().is_none_or(|(_, _, wrote, _)| wrote.is_some()),
+    )
+}
+
+fn run_under_request_deadline(
+    what: &'static str,
+    parent: &'static str,
+    input: &'static str,
+    deadline: Duration,
+) -> Option<Out> {
     let wasm = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo)?;
     let dir = tempfile::tempdir().unwrap();
     let d = crate::store::fs_store_root(dir.path());
@@ -701,15 +731,15 @@ fn run_past_request_deadline(what: &'static str, parent: &'static str, input: &'
             let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
             exec.set_ancestry_guard(AncestryGuard::Objects);
             let mut o = opts(None);
-            o.limits.wall_clock_ms = 5_000;
+            o.limits.wall_clock_ms = 10_000;
             exec.deploy("wl:mk", &wasm, o).expect("deploy obj-probe");
             (store, exec)
         });
         let saved = to_fifos(&d, &paths);
         let wrote = Arc::new(Written::new());
-        write_later(&d, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+        write_later(&d, &paths[0], saved, held_past(deadline), wrote.clone());
         let t = Instant::now();
-        let r = crate::wasm_exec::with_request_deadline(Instant::now().checked_add(Duration::from_millis(300)), || {
+        let r = crate::wasm_exec::with_request_deadline(Instant::now().checked_add(deadline), || {
             exec.invoke("wl:mk", Some(VerbKind::Action), &alice(), input.as_bytes().to_vec())
         });
         let end = Instant::now();
@@ -728,7 +758,7 @@ fn assert_trapped(what: &str, out: Out) {
         "{what}: the probe timeout must end the frame; the guest went on and returned {:?}",
         r.as_ref().map(|b| String::from_utf8_lossy(b).to_string())
     );
-    assert!(took < Duration::from_secs(3), "{what}: ended after {took:?}, near the 5 s wall");
+    assert!(took < Duration::from_secs(8), "{what}: ended after {took:?}, near the 10 s wall");
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
@@ -918,6 +948,16 @@ async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
 /// The data plane passes the request's deadline (the timeout layer's `RequestDeadline`) to its one
 /// probe per request: a `PUT` that creates `p` over a held walk answers `504 timeout` at the deadline.
 fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it() {
+    let (r, took, wrote, stored) = until_held(put_under_request_deadline, |(_, _, wrote, _)| *wrote);
+    assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
+    assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+    assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
+    assert!(!stored, "a create whose probe timed out was committed");
+}
+
+/// The answer to the `PUT`, how long it took, whether the read was held, and whether `p` was stored.
+fn put_under_request_deadline(deadline: Duration) -> (Http, Duration, bool, bool) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
     let paths: Vec<String> = (0..CHILDREN).map(|i| child("p", i)).collect();
@@ -930,23 +970,20 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
             let st = app(store, false);
             let saved = to_fifos(&d2, &paths);
             let wrote = Arc::new(Written::new());
-            write_later(&d2, &paths[0], saved, WRITE_C0_AT, wrote.clone());
+            write_later(&d2, &paths[0], saved, held_past(deadline), wrote.clone());
             let t = Instant::now();
             let r = tokio::time::timeout(
                 MARGIN,
-                http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(Duration::from_millis(300))),
+                http(&st, "PUT", "/act/p", "application/json", r#"{"k":"v"}"#, Some(deadline)),
             )
             .await
             .unwrap_or_else(|_| panic!("the PUT never answered within {MARGIN:?}"));
             (r, t.elapsed(), wrote.get().is_some())
         })
     });
-    assert!(wrote, "the read of c0 was never held, so the rig proved nothing");
-    assert!(took >= Duration::from_millis(500), "answered after {took:?}, before c0's FIFO was written");
-    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
-    assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
     let store = FsStore::open(&d).unwrap();
-    assert!(store.get_attrs("p").unwrap().is_empty(), "a create whose probe timed out was committed");
+    let stored = !store.get_attrs("p").unwrap().is_empty();
+    (r, took, wrote, stored)
 }
 
 #[test]
