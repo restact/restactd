@@ -63,7 +63,9 @@ state: `object.set`/`set-at`/`remove`/`remove-at`/`delete`/`delete-at`/`remove-b
 
 The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
-property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
+property ACLs and `$policy`. Verb policy also has `readers:<path>`, so a verb-policy check answers one of
+admits, refuses or could not tell (`policy::Decision`): the last is a store read that failed, is never an
+admission, and is answered `503` when no other matcher admits. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.
 
 **Identity is per frame and pairwise by default (ADR-0173).** The ambient `identity` interface answers from the

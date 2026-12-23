@@ -2023,7 +2023,7 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
     }
 }
 
-/// Green before and after: a webhook's execute list always holds `public`, so a failed `readers:` read in it
+/// A webhook's execute list always holds `public`, so a failed `readers:` read in it
 /// never refuses a delivery, adds no store read, and the delivery claims its replay identity as usual.
 async fn a_delivery_runs_when_a_readers_read_fails_beside_public() {
     for be in BOTH {

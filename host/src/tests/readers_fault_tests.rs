@@ -1,7 +1,7 @@
 //! A `readers:` matcher whose store read failed (ADR-0108 D7): a decision that depended on it is `503`
 //! `unavailable` with `Retry-After`, never the `401`/`403` of a caller who may not. A listing keeps hiding the verb.
 //!
-//! A read is failed by damaging the record on disk, so the parent and an isolation worker fail alike.
+//! The fault is injected below the store, so the parent and an isolation worker fail alike.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,7 +40,14 @@ struct R {
     json: Value,
 }
 
-/// A record damaged on disk, and what was there before.
+/// Composes each comma-separated route and reports each outcome.
+const COMPOSER: &str = r#"function invoke(i) {
+    return i.split(",").map(function (r) {
+        try { compose(r); return "ran"; } catch (e) { return "refused:" + String(e.message).split(String.fromCharCode(1))[2]; }
+    }).join(",");
+}"#;
+
+/// An injected fault, with what to put back.
 struct Broken {
     file: PathBuf,
     saved: Option<Vec<u8>>,
@@ -81,7 +88,10 @@ impl Fx {
         st.store = store;
         st.policy_inheritance = inherit;
         st.mcp_enabled = true;
-        Fx { st: Arc::new(st), fault, dir, composer: tokio::sync::OnceCell::new() }
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-a"], &[], false));
+        let st = Arc::new(st);
+        crate::discovery::refresh_advertised_features(&st);
+        Fx { st, fault, dir, composer: tokio::sync::OnceCell::new() }
     }
 
     async fn send(
@@ -166,6 +176,27 @@ impl Fx {
         assert!(r.status.is_success(), "setup: policy: {} {}", r.status, r.text);
     }
 
+    /// Deploy a JavaScript action, open to everyone until a test sets its policy.
+    async fn deploy_js(&self, route: &str, extra: &str, src: &str) {
+        let uri = format!("/act/modules?verb={route}&kind=action&exec=public&lang=text/javascript{extra}");
+        let r = self.send(Some("alice"), "POST", &uri, "text/javascript", src.as_bytes().to_vec(), &[]).await;
+        assert_eq!(r.status, StatusCode::CREATED, "setup: deploy: {}", r.text);
+    }
+
+    /// Store `path` afresh, writable by everyone, so a run's mark on it can be told from the last one's.
+    async fn run_log(&self, path: &str) {
+        let policy = json!({"read": ["public"], "write": ["public"], "delete": ["owner"]});
+        let body = json!({"ran": "no", "$policy": policy}).to_string().into_bytes();
+        let r = self.send(Some("alice"), "PUT", &format!("/act/{path}"), "application/json", body, &[]).await;
+        assert!(r.status.is_success(), "setup: run log: {} {}", r.status, r.text);
+    }
+
+    async fn ran(&self, log: &str) -> bool {
+        let r = self.get(Some("alice"), &format!("/act/{log}")).await;
+        assert_eq!(r.status, StatusCode::OK, "setup: the run log: {}", r.text);
+        r.json["ran"] == "yes"
+    }
+
     /// Call `route` with the method its `kind` takes.
     async fn call(&self, who: Option<&str>, route: &str, kind: &str) -> R {
         let method = if kind == "function" { "GET" } else { "POST" };
@@ -175,29 +206,18 @@ impl Fx {
     /// Call each comma-separated route from a verb and report each outcome. A JavaScript verb, since a worker
     /// has no native verb a test registers.
     async fn compose(&self, who: Option<&str>, routes: &str) -> R {
-        self.composer
-            .get_or_init(|| async {
-                let uri = "/act/modules?verb=t2352x:compose&kind=action&exec=public&calls=*:a&lang=text/javascript";
-                let src = br#"function invoke(i) {
-                    return i.split(",").map(function (r) {
-                        try { compose(r); return "ran"; } catch (e) { return "refused:" + String(e.message).split(String.fromCharCode(1))[2]; }
-                    }).join(",");
-                }"#;
-                let r = self.send(Some("alice"), "POST", uri, "text/javascript", src.to_vec(), &[]).await;
-                assert_eq!(r.status, StatusCode::CREATED, "setup: the composer: {}", r.text);
-            })
-            .await;
+        self.composer.get_or_init(|| self.deploy_js("t2352x:compose", "&calls=*:a", COMPOSER)).await;
         let body = routes.as_bytes().to_vec();
         self.send(who, "POST", "/act/t2352x:compose", "application/octet-stream", body, &[]).await
     }
 
-    /// Damage the record at `path` (stored or not), so every read of it fails.
+    /// Inject the fault below the store: every read of `path`, stored or not, fails.
     fn break_record(&self, path: &str) -> Broken {
         let name = format!("{}.json", crate::store::sha256_hex(path.as_bytes()));
         let file = crate::store::fs_store_root(self.dir.path()).join("state").join(name);
         let saved = std::fs::read(&file).ok();
-        std::fs::write(&file, b"{").expect("damage the record");
-        assert!(self.st.store.get_attrs(path).is_err(), "setup: the damaged record must fail to read");
+        std::fs::write(&file, b"{").expect("inject the fault");
+        assert!(self.st.store.get_attrs(path).is_err(), "setup: the read must fail");
         Broken { file, saved }
     }
 
@@ -224,6 +244,14 @@ fn assert_unavailable(r: &R, what: &str) {
         r.retry_after
     );
     assert!(!r.text.contains("readers") && !r.text.contains("t2352acl"), "{what}: the body names the rule: {}", r.text);
+}
+
+/// The whole answer of a decision that could not be made, the same on both backends.
+#[track_caller]
+fn assert_undecided(r: &R, what: &str) {
+    assert_unavailable(r, what);
+    assert_eq!(r.retry_after.as_deref(), Some("1"), "{what}: Retry-After");
+    assert_eq!(r.json["detail"], crate::wasm_exec::UNDECIDED_DETAIL, "{what}: {}", r.text);
 }
 
 /// What a caller who may not run a verb gets.
@@ -288,7 +316,7 @@ async fn a_composed_call_whose_readers_read_failed_is_unavailable() {
     }
 }
 
-/// Green before and after: a matcher that admits wins wherever it stands.
+/// A matcher that admits wins wherever it stands.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_matcher_that_admits_still_admits_in_either_order() {
     for be in BOTH {
@@ -361,7 +389,7 @@ async fn a_failing_ancestor_is_503_only_for_an_object_that_takes_its_policy_from
     }
 }
 
-/// Green before and after: a malformed ancestor policy is lasting damage, so it stays a refusal.
+/// A malformed ancestor policy is lasting damage, so it stays a refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_ancestor_policy_stays_a_refusal() {
     for be in BOTH {
@@ -381,7 +409,7 @@ async fn a_malformed_ancestor_policy_stays_a_refusal() {
     }
 }
 
-/// Green before and after: a `readers:` rule costs one read of the object it names, and one of the anchor only
+/// A `readers:` rule costs one read of the object it names, and one of the anchor only
 /// when the object takes its policy from there. In process only: a worker's reads are not visible to the
 /// recording store.
 #[tokio::test(flavor = "multi_thread")]
@@ -429,7 +457,7 @@ async fn a_failing_read_of_the_objects_own_record_is_503() {
     }
 }
 
-/// Green before and after: a matcher that answered "no" stays a `401`/`403`.
+/// A matcher that answered "no" stays a `401`/`403`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_matcher_that_answered_no_stays_a_refusal() {
     for be in BOTH {
@@ -450,7 +478,7 @@ async fn a_readers_matcher_that_answered_no_stays_a_refusal() {
     }
 }
 
-/// Green before and after: a sub-token whose scope excludes the object never reads it, failing or not.
+/// A sub-token whose scope excludes the object never reads it, failing or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_object_outside_a_sub_tokens_scope_stays_forbidden() {
     for be in BOTH {
@@ -581,7 +609,7 @@ async fn a_registration_create_whose_readers_read_failed_is_503() {
     }
 }
 
-/// Green before and after: a listing hides a verb whose matcher could not be read.
+/// A listing hides a verb whose matcher could not be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn listings_keep_hiding_the_verb() {
     for be in BOTH {
@@ -690,5 +718,177 @@ async fn a_keyed_action_refused_for_a_failed_read_runs_on_retry_with_the_same_ke
         let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
         assert_eq!(again.status, StatusCode::OK, "[{be:?}] the retry: {}", again.text);
         assert!(!again.replay, "[{be:?}] the retry runs; it replays nothing");
+    }
+}
+
+/// The fault is injected in the parent alone. Under process isolation the call gets the in-process answer and nothing
+/// runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_parent_read_alone_failed_is_503_and_runs_nothing() {
+    for be in BOTH {
+        let fx = Fx::new(be);
+        let (acl, v) = (acl_name(), uniq("t2352v"));
+        fx.acl(&acl, &["public"]).await;
+        let (log, http, plain) = (format!("{v}/log"), format!("{v}:h"), format!("{v}:p"));
+        fx.run_log(&log).await;
+        let mark = format!(r#"obj.setAt("{log}", "ran", "yes");"#);
+        let src = format!(
+            r#"function handle(i){{ {mark} return {{body: "q=" + request.query("tag") + ";h=" + request.header("x-a")}}; }}"#
+        );
+        fx.deploy_js(&http, "&http=true&request_query=tag&request_headers=x-a", &src).await;
+        fx.deploy_js(&plain, "", &format!(r#"function invoke(i){{ {mark} return "ran"; }}"#)).await;
+        for route in [&http, &plain] {
+            fx.set_policy(route, only(&[format!("readers:{acl}")])).await;
+        }
+        let header: &[(&str, &str)] = &[("x-a", "alpha")];
+        // (case, uri, header fields, the healthy answer: its status and a part of its body)
+        let cases = [
+            ("a query and a header field", format!("/act/{http}?tag=blue"), header, StatusCode::OK, "q=blue;h=alpha"),
+            ("a header field alone", format!("/act/{http}"), header, StatusCode::OK, ";h=alpha"),
+            (
+                "a query to a verb without http=true",
+                format!("/act/{plain}?tag=blue"),
+                &[],
+                StatusCode::BAD_REQUEST,
+                "tag",
+            ),
+        ];
+        for (what, uri, fields, status, body) in cases {
+            let case = format!("[{be:?}] {what}");
+            fx.run_log(&log).await;
+            let healthy = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), fields).await;
+            assert_eq!(healthy.status, status, "{case}: control: {}", healthy.text);
+            assert!(healthy.text.contains(body), "{case}: control: {}", healthy.text);
+            assert_eq!(fx.ran(&log).await, status == StatusCode::OK, "{case}: control: the run");
+
+            fx.run_log(&log).await;
+            let before = fx.fault.injected();
+            fx.fault.fail_get_attrs(&acl);
+            let r = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), fields).await;
+            fx.fault.heal();
+            assert!(fx.fault.injected() > before, "{case}: the fault fired");
+            assert_undecided(&r, &case);
+            assert!(!fx.ran(&log).await, "{case}: the verb ran");
+        }
+    }
+}
+
+/// A JavaScript action that marks `{v}/log`, runnable by whoever may read a fresh public object.
+async fn guarded_marker(fx: &Fx) -> (String, String, String) {
+    let (acl, v) = (acl_name(), uniq("t2352v"));
+    fx.acl(&acl, &["public"]).await;
+    let (log, route) = (format!("{v}/log"), format!("{v}:a"));
+    fx.run_log(&log).await;
+    let src = format!(r#"function invoke(i){{ obj.setAt("{log}", "ran", "yes"); return "ran"; }}"#);
+    fx.deploy_js(&route, "", &src).await;
+    fx.set_policy(&route, only(&[format!("readers:{acl}")])).await;
+    (acl, log, route)
+}
+
+/// A start with a query is refused before anything is claimed or created; one without is accepted, and its operation
+/// records the refusal of the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_async_start_whose_readers_read_failed() {
+    for be in BOTH {
+        let fx = Fx::new(be);
+        let (acl, log, route) = guarded_marker(&fx).await;
+        let (uri, key) = (format!("/act/{route}"), uniq("key"));
+        let keyed = [("prefer", "respond-async"), ("idempotency-key", key.as_str())];
+
+        let broken = fx.break_record(&acl);
+        let r = fx.send(Some("bob"), "POST", &format!("{uri}?tag=1"), "application/json", Vec::new(), &keyed).await;
+        fx.heal(broken);
+        assert_undecided(&r, &format!("[{be:?}] a start with a query"));
+        let ops = fx.get(Some("bob"), "/operations").await;
+        assert_eq!(ops.status, StatusCode::OK, "[{be:?}] {}", ops.text);
+        assert!(!ops.text.contains("operations/"), "[{be:?}] an operation exists: {}", ops.text);
+        let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
+        assert_eq!(again.status, StatusCode::ACCEPTED, "[{be:?}] the key was left claimed: {}", again.text);
+        assert!(!again.replay, "[{be:?}] nothing was stored under the key");
+        let op = settled(&fx, &again).await;
+        assert!(op.get("error").is_none() && fx.ran(&log).await, "[{be:?}] control: {op}");
+
+        fx.run_log(&log).await;
+        let broken = fx.break_record(&acl);
+        let r =
+            fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &[("prefer", "respond-async")]).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "[{be:?}] a start with no query: {}", r.text);
+        let op = settled(&fx, &r).await;
+        fx.heal(broken);
+        assert_eq!(op["error"]["status"], 503, "[{be:?}] {op}");
+        assert_eq!(op["error"]["restact_code"], "unavailable", "[{be:?}] {op}");
+        assert_eq!(op["error"]["detail"], crate::wasm_exec::UNDECIDED_DETAIL, "[{be:?}] {op}");
+        assert!(!fx.ran(&log).await, "[{be:?}] the verb ran");
+    }
+}
+
+/// The operation a `202` named, once it is done.
+async fn settled(fx: &Fx, accepted: &R) -> Value {
+    let uri = format!("/{}", accepted.json["name"].as_str().expect("an operation name"));
+    for _ in 0..1000 {
+        let op = fx.get(Some("bob"), &uri).await;
+        assert_eq!(op.status, StatusCode::OK, "{}", op.text);
+        if op.json["done"] == true {
+            return op.json;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the operation never settled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_firing_whose_readers_read_failed_records_unavailable() {
+    for be in BOTH {
+        let fx = Fx::new(be);
+        let (acl, log, route) = guarded_marker(&fx).await;
+        let body = json!({"target": route, "intervalSeconds": 3600}).to_string().into_bytes();
+        let made = fx.send(Some("bob"), "POST", "/act/schedules", "application/json", body, &[]).await;
+        assert_eq!(made.status, StatusCode::CREATED, "[{be:?}] setup: {}", made.text);
+        let item = format!("/act/schedules/{}", made.json["id"].as_str().expect("an id"));
+        let now = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs();
+
+        let broken = fx.break_record(&acl);
+        crate::registrations::fire_due_schedules(&fx.st, now + 3601).await;
+        fx.st.regs.firings_idle().await;
+        fx.heal(broken);
+        let rec = fx.get(Some("bob"), &item).await.json;
+        assert_eq!(rec["lastOutcome"], "error", "[{be:?}] {rec}");
+        assert_eq!(rec["lastError"]["code"], "unavailable", "[{be:?}] {rec}");
+        assert!(!fx.ran(&log).await, "[{be:?}] the target ran");
+
+        crate::registrations::fire_due_schedules(&fx.st, now + 7300).await;
+        fx.st.regs.firings_idle().await;
+        let rec = fx.get(Some("bob"), &item).await.json;
+        assert_eq!(rec["lastOutcome"], "ok", "[{be:?}] control: {rec}");
+        assert!(fx.ran(&log).await, "[{be:?}] control: the target ran");
+    }
+}
+
+/// Under `runs_as=owner` the hop is decided for the owner, and a decision that could not be made is `unavailable` there
+/// too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_under_runs_as_owner_whose_readers_read_failed_is_unavailable() {
+    for be in BOTH {
+        let fx = Fx::new(be);
+        let (acl, v) = (acl_name(), uniq("t2352v"));
+        fx.acl(&acl, &["owner"]).await;
+        let (child, root) = (format!("{v}:a"), format!("{v}:root"));
+        fx.deploy(&child, "action", only(&[format!("readers:{acl}")])).await;
+        fx.deploy_js(&root, &format!("&runs_as=owner&calls={child}"), COMPOSER).await;
+        let call = |route: String| {
+            let body = child.clone().into_bytes();
+            let fx = &fx;
+            async move {
+                fx.send(Some("bob"), "POST", &format!("/act/{route}"), "application/octet-stream", body, &[]).await
+            }
+        };
+        let direct = fx.call(Some("bob"), &child, "action").await;
+        assert_eq!(direct.status, StatusCode::FORBIDDEN, "[{be:?}] control: bob alone: {}", direct.text);
+        let healthy = call(root.clone()).await;
+        assert_eq!(healthy.text, "ran", "[{be:?}] control: {}", healthy.status);
+        let broken = fx.break_record(&acl);
+        let r = call(root.clone()).await;
+        fx.heal(broken);
+        assert_eq!(r.text, "refused:unavailable", "[{be:?}] {}", r.status);
     }
 }

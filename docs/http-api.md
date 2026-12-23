@@ -865,10 +865,10 @@ Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subje
 same vocabulary as per-property ACLs and object `$policy`), plus, in verb policy only,
 `readers:<path>` (feature `readers-matchers`): it admits whoever may currently `read` the
 object at `<path>`, checked on every request, so sharing or unsharing that object shares or unshares
-the verb. An object that is absent, that the caller may not read or whose `$policy` is malformed
-admits no one. When the host cannot read what the rule needs and no other matcher admits the caller,
-the answer is `503` `unavailable` with `Retry-After` in place of `401` or `403`, and listings leave
-the verb out. `readers:` in object `$policy` or a property ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
+the verb. The matcher does not admit a caller who may not read the object, and an object that is
+absent or whose `$policy` is malformed admits no one. When the host cannot read what the rule needs and
+no other matcher admits the caller, the answer is `503` `unavailable` with `Retry-After` in place of
+`401` or `403`, and listings leave the verb out. `readers:` in object `$policy` or a property ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
 publicly readable by default, so `readers:` pointing at it admits every caller, anonymous included.
 Point `readers:` at an object with its own `$policy` or under a governing anchor.
 
@@ -905,7 +905,8 @@ A policy write also checks the stored code. Where that check fails, the write an
 that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
 `…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
 could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
-backup) is a `503` with no `Retry-After`; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
+backup) is a `503` with no `Retry-After`, except that one refused because a `readers:` rule could not be
+checked carries it; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
 `GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
 of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
 code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.

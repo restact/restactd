@@ -19152,7 +19152,7 @@ async fn readers_on_a_public_cases() {
     }
     /// A store error while resolving the governing ANCHOR leaves the matcher undecided
     /// (`503`), never a fall-through to the default `read=[public]`. FsStore, inheritance
-    /// on, only the anchor's state file corrupted.
+    /// on, the fault injected below the store at the anchor only.
     async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let data = tempfile::tempdir().unwrap();
@@ -19205,11 +19205,10 @@ async fn readers_on_a_public_cases() {
     );
 }
 
-/// N-1/N-6: no failure inside the `readers:` resolver admits, and each writes ONE
-/// path-only `warn` (no principal, no record content). An error on the named
-/// object, on an intermediate ancestor or on a mode-000 record is `Unknown`; a
-/// readable record whose `$policy` value is corrupt (own, or on an ancestor the
-/// walk visits) refuses.
+/// No failure inside the `readers:` resolver admits, and each writes ONE path-only
+/// `warn` (no principal, no record content). A failed read, of the named object or an
+/// ancestor, is `Unknown`; a readable record with a malformed `$policy` value (own,
+/// or on an ancestor the walk visits) refuses.
 #[test]
 fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_fault() {
     use crate::auth::Principal;

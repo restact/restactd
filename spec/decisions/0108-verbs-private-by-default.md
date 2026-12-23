@@ -133,9 +133,9 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
   or `403`; listings keep hiding the verb. This covers every store read the decision makes,
   including each record on the governing-anchor walk: an unreadable anchor never falls through to
   the default `read=[public]`.
-  A `readers:` rule costs the store reads of one read check on the named object, and a refusal adds
-  none. While an ancestor cannot be read, a named object that takes its policy from above gives
-  `503` and an absent one is a non-match, the limit ADR-0062 records for `GET`.
+  Each time it is evaluated, a `readers:` rule costs the store reads of one read check on the named
+  object, and a refusal adds none. While an ancestor cannot be read, a named object that takes its
+  policy from above gives `503` and an absent one is a non-match, the limit ADR-0062 records for `GET`.
 - **Cost.** *Amended 2026-12-08:* a request's invocation gates (the root pre-check and the execute check at
   each hop) and a webhook delivery's execute check ask for each distinct `readers:` path once per
   principal, however many entries or policies name it. A walk that could not tell is remembered as that, so a

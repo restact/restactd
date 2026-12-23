@@ -22,7 +22,7 @@ use crate::executors::Executor;
 use crate::failure::Failure;
 pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
-use crate::policy::{Action, Policy};
+use crate::policy::{Action, Decision, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
@@ -275,8 +275,8 @@ impl HttpRun {
     /// The declared header fields are selected only for a caller the pinned record's execute policy
     /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
     /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
-    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
-    /// the order the in-process backend uses.
+    /// one pinned record. A refusal, a policy that could not be decided among them, is held in `refusal` for
+    /// the caller to answer after the quota check, the order the in-process backend uses.
     pub(crate) fn new(
         exec: &WasmtimeExecutor,
         route: &str,
@@ -288,13 +288,14 @@ impl HttpRun {
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let exec_readers = crate::executors::ExecutorReaders(exec);
         let readers = crate::request::RequestScopedReaders(&exec_readers);
-        // `Unknown` selects nothing and skips nothing: the run's own gate answers it.
-        let may_execute =
-            pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers).admits());
+        let may_execute = pinned.as_ref().map(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => {
-                entry.extracted(decl, VerbKind::from_str(&p.rec.kind))
-            }
+            Some((p, decl)) if required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => match may_execute {
+                Some(Decision::Admits) => entry.extracted(decl, VerbKind::from_str(&p.rec.kind)),
+                // The worker's own check may admit, and would run without the declared fields.
+                Some(Decision::Unknown) => Err(crate::wasm_exec::undecided_error()),
+                Some(Decision::Refuses) | None => Ok(entry.unextracted()),
+            },
             _ => Ok(entry.unextracted()),
         };
         let (entry, refusal) = match selected {
