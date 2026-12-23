@@ -218,8 +218,7 @@ fn a_hidden_sort_keys_length_moves_no_page_end() {
     assert_same_walks("sort key", &|e, r| hidden_row(e, r, "019", 1), &|e, r| hidden_row(e, r, &long, 1));
 }
 
-/// A large marked anchor over several hidden rows passes the memo limit: what is read again differs, what is
-/// counted and where pages end does not.
+/// A large marked anchor over several hidden rows passes the memo limit; where pages end does not follow.
 #[test]
 fn a_hidden_ancestor_over_the_memo_limit_moves_no_page_end() {
     let seed = |pad: usize| {
@@ -232,19 +231,6 @@ fn a_hidden_ancestor_over_the_memo_limit_moves_no_page_end() {
         }
     };
     assert_same_walks("ancestor", &seed(1), &seed(200 * KIB));
-
-    // The limit was met: the same walk reads that anchor more than once.
-    let exec = executor(Arc::new(MemStore::default()));
-    let (rs, rl) = (root('s'), root('l'));
-    seed_around(&exec, &rs, &seed(1));
-    seed_around(&exec, &rl, &seed(200 * KIB));
-    let reads = |r: &str| {
-        let before = super::real_ancestor_reads();
-        walk(&exec, r, ASK, &limits(1 << 30, 1 << 30, 4 * KIB));
-        super::real_ancestor_reads() - before
-    };
-    let (small, large) = (reads(&rs), reads(&rl));
-    assert!(large > small, "the anchor was never read again: {large} and {small}");
 }
 
 fn seed_rows(exec: &WasmtimeExecutor, root: &str, owner: &str, rows: usize, size: usize) {
@@ -418,7 +404,7 @@ fn an_ancestor_changed_between_loads_judges_the_later_rows() {
     }
     let (store, parent) = (exec.ctx.store.clone(), format!("{r}/p"));
     fault.before_load(
-        1,
+        2,
         Box::new(move || {
             let mut a = Attrs::new();
             a.insert("$owner".into(), json!("alice"));

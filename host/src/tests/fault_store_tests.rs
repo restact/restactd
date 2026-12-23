@@ -468,10 +468,7 @@ impl FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::new(io::ErrorKind::TimedOut, "injected query deadline"));
         }
-        if self.empty_query.load(Ordering::SeqCst) {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.empty_query.load(Ordering::SeqCst))
     }
 }
 
