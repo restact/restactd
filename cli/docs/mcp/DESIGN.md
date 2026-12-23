@@ -1898,11 +1898,12 @@ redirect, because a verb can choose a `3xx` and its `Location`, and following wo
 bearer and, on 307/308, the body. The other keeps the https-to-http refusal and the hop cap for
 a discovery request that carries no bearer. A discovery request that does carry one, the route
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
-failure naming the status and `Location`, with the "configure the https URL" advice when an
+failure naming the status and the target, without userinfo, query or fragment, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
 `call_function`, `call_action` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
 contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/act/` target, no
-`resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
+`resource_link`); any other `3xx` is a tool error naming the status and the target, without userinfo, query or
+fragment. The hint is
 given only for a `Location` on the host's own origin under `<base path>/act/` that `get_object`
 accepts.
 
@@ -1951,7 +1952,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   it. A same-origin `/act/` `Location` adds the `get_object` hint of D30. The status, `Location` and
   content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
 - **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
-  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and the stripped target, as D30 describes for a plain verb.
 - **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
   envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
   and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a

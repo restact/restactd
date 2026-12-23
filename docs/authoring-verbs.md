@@ -691,7 +691,7 @@ component that imports `request` or `response` is refused `403` `disallowed-impo
 | Parameter | Meaning |
 |---|---|
 | `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery; the operator widens it with [`RESTACT_VERB_HTTP_REQUEST_HEADERS`](configuration.md). A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
-| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
+| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. An accessor also answers requests to the bare object path, so its `request_query` decides what such a request may carry; a `:list` that pages declares `pageSize,pageToken`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
 | `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
 | `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). Accessor verbs take only `none`. |
 
@@ -955,7 +955,9 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor's `request_query`
+  also decides which [query parameters](http-api.md#query-parameters-on-an-object-path) such a request may carry:
+  declare `pageSize,pageToken` on a `:list` that pages. An accessor is not a
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
   object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
   answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
