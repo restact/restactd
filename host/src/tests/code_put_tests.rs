@@ -28,6 +28,21 @@ const JS: &str = "text/javascript";
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const VERB: &str = "codeput/a:run";
 
+/// Whether the JavaScript runner is built; without it the cases skip, unless `RESTACT_REQUIRE_JS=1`.
+fn runner_built() -> bool {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL);
+    if p.exists() {
+        return true;
+    }
+    assert!(
+        std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+        "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}",
+        p.display()
+    );
+    eprintln!("  (skip) runner unavailable: {}", p.display());
+    false
+}
+
 #[derive(Clone, Copy)]
 enum Backend {
     InProcess,
@@ -105,7 +120,6 @@ impl Fx {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL);
-        assert!(runner.exists(), "build the JS runner first (scripts/build-js-runner.sh)");
         crate::bootstrap::bootstrap_js_runner(&st, runner.to_str().unwrap());
         Fx { st: Arc::new(st), who: token("alice") }
     }
@@ -277,6 +291,9 @@ fn short(s: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_over_the_module_ceiling_is_413_with_the_deploy_detail() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -315,6 +332,9 @@ async fn code_put_over_the_module_ceiling_is_413_with_the_deploy_detail() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_authorization_answers_before_the_size() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -340,6 +360,9 @@ async fn code_put_authorization_answers_before_the_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_of_exactly_the_ceiling_is_accepted() {
+    if !runner_built() {
+        return;
+    }
     for backend in Backend::ALL {
         let n = backend.name();
         let dir = tempfile::tempdir().unwrap();
@@ -355,6 +378,9 @@ async fn code_put_of_exactly_the_ceiling_is_accepted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_of_an_oversized_script_answers_as_a_deploy_does() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -423,6 +449,9 @@ async fn expect_script(fx: &Fx, c: &mut Check, at: &str, answers: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_of_a_component_over_a_script_names_application_wasm() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -440,6 +469,9 @@ async fn code_put_of_a_component_over_a_script_names_application_wasm() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_of_a_component_over_a_script_rolls_back_both_ways() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -475,6 +507,9 @@ async fn code_put_of_a_component_over_a_script_rolls_back_both_ways() {
 /// Control for the other direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_of_a_script_over_a_component_names_the_script() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let n = backend.name();
@@ -539,6 +574,9 @@ async fn if_match_cell(c: &mut Check, backend: Backend, from: [Upload; 2], to: U
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_if_match_component_over_script() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let from = [script("one"), script("two")];
@@ -549,6 +587,9 @@ async fn code_put_if_match_component_over_script() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_if_match_script_over_component() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let from = [component(1), component(2)];
@@ -559,12 +600,65 @@ async fn code_put_if_match_script_over_component() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_put_if_match_same_kind() {
+    if !runner_built() {
+        return;
+    }
     let mut c = Check::default();
     for backend in Backend::ALL {
         let from = [component(1), component(2)];
         if_match_cell(&mut c, backend, from, component(3), "component over component").await;
         let from = [script("one"), script("two")];
         if_match_cell(&mut c, backend, from, script("new"), "script over script").await;
+    }
+    c.done();
+}
+
+/// With its source lost, a script verb's `GET code` serves the runner, so that is the tag a guarded write names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_put_if_match_over_a_lost_source_follows_the_served_tag() {
+    if !runner_built() {
+        return;
+    }
+    let mut c = Check::default();
+    for backend in Backend::ALL {
+        let n = backend.name();
+        for up in [script("new"), component(1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let fx = Fx::on(backend, dir.path());
+            fx.deploy(&script("old")).await;
+            let source_tag = fx.code_tag().await;
+            let sha = source_tag.trim_matches('"');
+            let blobs = crate::store::fs_store_root(dir.path()).join("blobs");
+            let lost: Vec<_> = std::fs::read_dir(&blobs)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(sha)))
+                .collect();
+            assert!(!lost.is_empty(), "[{n}] control: the source is where the test removes it");
+            for p in lost {
+                std::fs::remove_file(p).unwrap();
+            }
+            let served = fx.code_tag().await;
+            assert_ne!(served, source_tag, "[{n}] control: GET no longer serves the source");
+
+            let r = fx.put(&up, Some(&source_tag)).await;
+            c.that(r.status == StatusCode::PRECONDITION_FAILED, || {
+                format!(
+                    "[{n}] {} with the lost source's tag: want 412, got {} {}",
+                    up.media,
+                    r.status,
+                    short(&r.text())
+                )
+            });
+            let r = fx.put(&up, Some(&served)).await;
+            c.that(r.status == StatusCode::NO_CONTENT, || {
+                format!("[{n}] {} with the served tag: want 204, got {} {}", up.media, r.status, short(&r.text()))
+            });
+            let ran = fx.run().await;
+            c.that(ran == (StatusCode::OK, up.answers.to_string()), || {
+                format!("[{n}] {}: the new code does not run: {ran:?}", up.media)
+            });
+        }
     }
     c.done();
 }

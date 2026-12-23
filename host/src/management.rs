@@ -2718,7 +2718,7 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            // Optimistic concurrency (F-2): If-Match compares the tag `GET …/code` serves
+            // Optimistic concurrency: If-Match compares the tag `GET …/code` serves
             // for the stored code, whatever kind is being uploaded over it.
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
