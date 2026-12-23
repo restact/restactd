@@ -45,6 +45,7 @@
 #               child), while a slot file under the cache root's slots/<instance>/ is locked by the parent, and the entry
 #               comes back; four workers asking for the same cold component cause one compile; a boot removes a dead
 #               host's slot directories and leaves a live or a fresh one's
+#   isolation busy  a cold component that finds the only compile slot taken answers 503 with Retry-After under isolation
 #   isolation 500  a stored component that breaches a lowered ceiling answers 500 with the stored-component detail under
 #               isolation, the parent remembers the refusal, and a second use spawns no compile child
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
@@ -962,6 +963,40 @@ iso_sweep_row() {
 }
 
 
+# One cold component's compile is parked in the only slot, so another cold component's call is refused as busy. The
+# refusal happens in the parent and the worker answers it, so its Retry-After has to cross the worker's reply (ADR-0164 D4).
+iso_busy_row() {
+  [ -n "${ISO:-}" ] || return 0
+  [ -z "${PGLEG:-}" ] || return 0
+  say "isolation: a cold component that finds no compile slot answers 503 with Retry-After"
+  AUTH=0
+  local pause pid t=0 r f
+  start_host ib || { bad "busy host did not boot: $(tail -3 "$LOG")"; return; }
+  pause="$CACHE/busypause"; mkdir -p "$pause"
+  [ "$(st "$(dep "$DEMO" ib:a)")" = 201 ] && [ "$(st "$(dep "$ALT" ib:b)")" = 201 ] || { bad "setup deploys: $(body ib:a) $(body ib:b)"; return; }
+  stop_host
+  for f in "$DEMO" "$ALT"; do
+    find "$CACHE" -name "$(sha256sum "$f" | cut -d' ' -f1).cwasm" -delete
+    [ -z "$(entry_of "$f")" ] || { bad "could not delete a cache entry"; return; }
+  done
+  REUSE=1 start_host ib RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR="$pause" || { REUSE=; bad "busy host did not restart"; return; }
+  REUSE=
+  touch "$pause/arm"
+  ( curl -gs -o /dev/null -w '%{http_code}' --max-time 90 -X POST --data-binary 'echo hi' "$B/act/ib:a" >"$RUN_DIR/ib.a.code" ) & pid=$!
+  while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
+  if [ -e "$pause/reached" ]; then
+    r=$(curl -gs -o "$RUN_DIR/ib.body" -D "$RUN_DIR/ib.hdr" -w '%{http_code}' --max-time 60 -X POST --data-binary 'x' "$B/act/ib:b")
+    [ "$r" = 503 ] && grep -q 'the host is busy compiling; retry later' "$RUN_DIR/ib.body" && ok "the second cold component answers the busy 503" || bad "wanted the busy 503, got $r: $(cat "$RUN_DIR/ib.body")"
+    tr -d '\r' <"$RUN_DIR/ib.hdr" | grep -qiE '^retry-after: [1-9][0-9]*$' && ok "the busy 503 carries Retry-After" || bad "the busy 503 has no Retry-After"
+  else
+    bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired: the row proves nothing"
+  fi
+  touch "$pause/release"; wait "$pid"
+  [ "$(cat "$RUN_DIR/ib.a.code" 2>/dev/null)" = 200 ] && ok "the parked call answers 200 once released" || bad "the parked call answered $(cat "$RUN_DIR/ib.a.code" 2>/dev/null)"
+  no_core "isolation busy"
+  stop_host
+}
+
 # A stored component that breaches a lowered ceiling. rr2's shapes never reach storage (a deploy needs an `invoke` export),
 # and the demo compiles inside the 128 MiB floor. verb_live_4k is a real verb that carries one function costly to compile:
 # it deploys at the default ceiling and breaches 128 MiB. Staged under isolation: deploy at the defaults, restart at 128 MiB
@@ -1020,7 +1055,7 @@ if [ -z "$PG_ONLY" ]; then
     want charge && charge_rows
     want core && core_rows
     want lazy && lazy_rows
-    want isocompile && { iso_compile_rows; iso_once_row; iso_sweep_row; iso_500_row; }
+    want isocompile && { iso_compile_rows; iso_once_row; iso_sweep_row; iso_busy_row; iso_500_row; }
   done
   ISO=
   if backend process; then

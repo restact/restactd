@@ -172,6 +172,13 @@ fi
 
 B=localhost:$RESTACT_TEST_PORT
 
+# secondary_env NAME : set SECONDARY_ENV to what a second host needs beside the primary one. A data directory serves one
+# host (ADR-0125 D1), so when the suite runs with RESTACT_DATA_DIR each further host gets its own.
+secondary_env() {
+  SECONDARY_ENV=()
+  if [ -n "${RESTACT_DATA_DIR:-}" ]; then SECONDARY_ENV=(RESTACT_DATA_DIR="$RUN_DIR/$1-data"); fi
+}
+
 # restact#478: --version prints one build line and exits 0 without booting; the host prints the
 # identical line first on stdout (the log merges stderr, whose `telemetry:` line precedes it).
 VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
@@ -329,6 +336,7 @@ UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/
 case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *'"parameter":"frobnicate"'*) ok "unknown deploy parameter is named in errors[].source.parameter";; *) bad "unknown deploy parameter wanted errors[].source.parameter frobnicate, got: $UNK_BODY";; esac
 check_code "the refused deploy left nothing deployed" 404 "$B/act/sp1153:unk/meta"
 check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&run_as=owner&$WALL"
 check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/act/sp1153:typo/meta"
@@ -564,6 +572,14 @@ check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-bin
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/act/modules?verb=slow:op&fuel=50000000000&wall_ms=500"
 check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/act/slow:op"
+# A verb that returns its own error: any body makes it wait past its wall first, so the error comes back late.
+# The WAT is in host/src/tests/late_guest_error_tests.rs.
+# The in-time case has its own route with a wall it cannot miss under load.
+check_code "upload slow:errintime"  201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:errintime&wall_ms=30000"
+check_code "its error inside the wall keeps its code" 422 -X POST "$B/act/slow:errintime"
+check_code "upload slow:err"        201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:err&wall_ms=500"
+check_code "its error past the wall -> 504"           504 -X POST --data-binary 'wait' "$B/act/slow:err"
+check_body "its error past the wall is a timeout" '"restact_code":"timeout"' -X POST --data-binary 'wait' "$B/act/slow:err"
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/act/demo:run"
@@ -1433,7 +1449,8 @@ else
   DLOG="$RUN_DIR/deleg.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
   test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
-  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
+  secondary_env deleg
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   d_json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
@@ -1591,7 +1608,8 @@ else
       ;;
   esac
   HLOG="$RUN_DIR/http.log"
-  RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
+  secondary_env http
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
   HHOST=$!
   HB="localhost:$HPORT"
   for _ in $(seq 1 3000); do curl -sf "$HB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

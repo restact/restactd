@@ -1094,7 +1094,7 @@ impl WasmtimeExecutor {
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
-        let data_properties: Vec<PropertyDef> = rec
+        let data_properties: Vec<std::sync::Arc<PropertyDef>> = rec
             .data_properties
             .iter()
             .filter(|p| {
@@ -1109,7 +1109,7 @@ impl WasmtimeExecutor {
                 }
                 !reserved
             })
-            .map(|p| p.to_def())
+            .map(|p| std::sync::Arc::new(p.to_def()))
             .collect();
         let (object_path, verb) = split_route(&rec.route);
         let gone = self.ctx.registry.insert(

@@ -60,11 +60,6 @@ impl InheritedDefinition {
         &self.dv.policy
     }
 
-    /// The hash a default `GET …/code` tags the inherited code with.
-    pub fn code_sha(&self) -> &str {
-        self.dv.source_sha256.as_ref().unwrap_or(&self.dv.sha256)
-    }
-
     /// The authority the inherited verb has that a copy of it cannot be given; `None` when it has none.
     pub fn special_authority(&self) -> Option<String> {
         let mut why = owner_only_reasons(
@@ -363,7 +358,7 @@ impl WasmtimeExecutor {
     }
 
     /// The options a replacement of `dv`'s code is deployed with: everything the registration
-    /// carries is preserved, and only the code (and the stamp) change.
+    /// carries is preserved, and only the code, its media type and the stamp change.
     fn replace_options(
         dv: &DeployedVerb,
         source_media_type: String,
@@ -412,7 +407,7 @@ impl WasmtimeExecutor {
         let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            dv.source_media_type.clone(),
+            "application/wasm".to_string(),
             deployed_by,
             crate::store::StampCtx { via, rollback_of: None, authored: crate::store::Authored::Code },
         );
@@ -467,7 +462,7 @@ impl WasmtimeExecutor {
         let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
-            media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
+            media_type.unwrap_or("application/wasm").to_string(),
             None,
             crate::store::StampCtx { via: None, rollback_of: None, authored: crate::store::Authored::Code },
         );
@@ -881,7 +876,10 @@ impl WasmtimeExecutor {
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
+        self.ctx
+            .registry
+            .resolve(op, v)
+            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::from_def(p)).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

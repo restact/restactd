@@ -69,7 +69,10 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
   credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
-  `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`.
+  `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
+  schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
+  bridge. `idempotency_key` is an argument of the bridge's `call_action` only. A tool that takes no arguments ignores
+  `random_string`.
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409` `request-in-flight` (`Retry-After: 1`); an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
@@ -100,7 +103,7 @@ Rules that bite:
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - Without an accessor, `POST` and `PATCH` return `405`. A successful `DELETE` returns `204`.
-- Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
+- Per-object caps: ~1024 properties / 1 MiB / 24 MiB once parsed (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
 

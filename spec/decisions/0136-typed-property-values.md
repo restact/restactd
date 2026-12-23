@@ -385,3 +385,15 @@ The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of sing
 Properties are checked one at a time as they arrive, so a merged object can pass each check and still hold more than the ceiling in total. The object-size check that enforces the 1 MiB and 1024-property caps therefore counts the values and non-empty objects across every property the merged object would hold, and a write that would exceed either is refused `413` like the existing caps. The object's own property map counts as one value and, when it holds any property, one non-empty object, so a stored object stays within the ceiling as a document: a read that parses it never meets one it would refuse, and a body read back and written again is admitted.
 
 The `/mcp` facet's parse charge is in ADR-0165's amendment of the same date.
+
+## Amendment 2026-12-23: a limit on the parsed size of an object and of a verb's declarations (restactd#2360)
+
+Accepted by Christopher Byrd.
+
+The byte cap and the count ceilings do not bound what a document takes in memory once parsed, which depends on how its values are shaped. One object now also has a limit of 24 MiB parsed, over its merged properties. The host computes an estimate of the parsed size in the same walk that counts values, and every write path that runs the object-size check refuses a write whose result is over it: `413` `object-too-large`. The count ceilings are reported first and stay. A stored object already over the limit stays readable, refuses a write that leaves it over and accepts one that brings it under. A seed over it refuses boot.
+
+The estimate is not a measurement. The allocator can keep the buffers an array outgrows while it is parsed, so a process can hold more than the estimate.
+
+The `413` is the check at the write. A verb's write is checked again at commit, and one that is over only then, because another write grew the object, follows the rule for policy discards at commit: it is not stored, the host logs it, and the call answers as it would without it (under atomic invocation the whole set is discarded). This is how the 1 MiB cap already behaves. A removal that a verb holds until commit is likewise checked only there, and a binary `PUT`, or a `set-bytes-at` or `remove-bytes-at` that writes another object at the call, is not checked at all, as for that cap.
+
+One verb's declarations (the `dataProperties` array of `PUT …/props`) have a limit of 2 MiB parsed by the same estimate: `400` `invalid-input`, and the old declarations stay. A stored set over it still loads. Readers of a declaration share one copy of it, and a `default` is copied only where it is returned. Both limits are constants, not configuration.

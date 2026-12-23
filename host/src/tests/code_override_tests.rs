@@ -36,7 +36,11 @@ fn world_on(
     setup(&mut exec);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state_bound(exec.clone(), Some(SECRET.to_vec()), Default::default(), binding);
-    Some((W::from(finish(st, &store), store, None), exec))
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-note"], &[], false));
+    let st = finish(Arc::new(st), &store);
+    crate::discovery::refresh_advertised_features(&st);
+    Some((W::from(st, store, None), exec))
 }
 
 macro_rules! each_world {
@@ -91,7 +95,8 @@ async fn send_req(
         rq = rq.header(header::CONTENT_TYPE, c);
     }
     for (k, v) in extra {
-        rq = rq.header(*k, *v);
+        // Bytes, so a test can send a field value outside visible ASCII.
+        rq = rq.header(*k, axum::http::HeaderValue::from_bytes(v.as_bytes()).expect("field value"));
     }
     let resp = crate::grants::test_router(&w.st).oneshot(rq.body(Body::from(body)).expect("request")).await;
     let resp = resp.expect("response");
@@ -783,6 +788,82 @@ async fn if_match_compares_the_inherited_code_and_refusals_come_first() {
         let r = send_req(&w, "PUT", &uri, Some(&bt), Some(JS), stale, label("b").into_bytes()).await;
         status(&r, StatusCode::FORBIDDEN, "no read on the inherited verb");
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_over_the_module_ceiling_is_refused_as_a_deploy_is() {
+    each_world!(w, exec, {
+        let (_a, at) = person("alice");
+        let (_b, bt) = person("bob");
+        let o = uniq("co");
+        parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
+        let big = " ".repeat(crate::MAX_MODULE_BYTES + 1);
+        let route = format!("{o}/42:view");
+        let r = save(&w, &bt, &route, &big).await;
+        status(&r, StatusCode::PAYLOAD_TOO_LARGE, "override");
+        let post = w.deploy(&bt, &format!("{}:view", uniq("cobig")), "kind=action", &big).await;
+        assert_eq!(
+            (&r.json["restact_code"], &r.json["detail"]),
+            (&post.json["restact_code"], &post.json["detail"]),
+            "{}",
+            r.text
+        );
+        no_record(&w, &route, "over the ceiling");
+        // Authority answers first.
+        let closed = uniq("co");
+        w.must_deploy(&at, &format!("{closed}/{{id}}:view"), "kind=action&exec=public", &label("v")).await;
+        status(&save(&w, &bt, &format!("{closed}/1:view"), &big).await, StatusCode::FORBIDDEN, "no read");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if_match_takes_the_served_tag_when_the_override_changes_language() {
+    each_world!(w, exec, {
+        let (alice, at) = person("alice");
+        let (_b, bt) = person("bob");
+        let (s, c) = (uniq("cos"), uniq("coc"));
+        parent(&w, &at, &s, "kind=action", &label("alice-v1")).await;
+        let mut opt = opts(VerbKind::Action, true, true);
+        opt.policy = Policy::default_for(&alice);
+        exec.deploy(&format!("{c}/{{id}}:view"), &comp(1), opt).expect("component parent");
+        set_policy(&w, &at, &format!("{c}/{{id}}:view"), json!({"read": ["public"]})).await;
+        for (o, ct, body) in [(&s, WASM, comp(2)), (&c, JS, label("bob").into_bytes())] {
+            let route = format!("{o}/42:view");
+            let tag = header_of(&get_code(&w, &bt, &route).await.headers, header::ETAG);
+            let uri = format!("/act/{route}/code");
+            let r = send_req(&w, "PUT", &uri, Some(&bt), Some(ct), &[("if-match", &tag)], body).await;
+            created(&r, ct);
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if_match_over_an_inherited_source_that_cannot_be_read_follows_the_get() {
+    let fault = FaultStore::new(Arc::new(crate::store::MemStore::new()));
+    let store: Arc<dyn Store> = fault.clone();
+    let Some((w, _exec)) = world_on(store, ObjectBinding::Implicit, |_| {}) else { return };
+    let (_a, at) = person("alice");
+    let (_b, bt) = person("bob");
+    let o = uniq("co");
+    let def = parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
+    let route = format!("{o}/42:view");
+    let uri = format!("/act/{route}/code");
+    let source = record(&w, &def).expect("parent").source_sha256.expect("a script");
+    let source_tag = format!("\"{source}\"");
+    let put = |tag: String| {
+        let (w, uri, bt) = (&w, &uri, &bt);
+        async move { send_req(w, "PUT", uri, Some(bt), Some(JS), &[("if-match", &tag)], label("b").into_bytes()).await }
+    };
+    fault.fail_get_blob(&source);
+    status(&put(source_tag.clone()).await, StatusCode::SERVICE_UNAVAILABLE, "the inherited source cannot be read");
+    assert!(fault.injected() > 0, "the fault fired");
+    no_record(&w, &route, "after a read fault");
+    fault.heal();
+    fault.hide_blob(&source);
+    let served = header_of(&get_code(&w, &bt, &route).await.headers, header::ETAG);
+    assert_ne!(served, source_tag, "control: GET no longer serves the source");
+    status(&put(source_tag).await, StatusCode::PRECONDITION_FAILED, "the lost source's tag");
+    created(&put(served).await, "the served tag");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -125,8 +125,8 @@ status) inside a tool call is a tool error, never a protocol error: `list_object
 any tool given request options, `host_features`, the admin, registration and blob tools,
 `deploy_verb`, `call_function`, `call_action` and a discovered-verb tool alike. A problem body comes back as the
 problem; anything else as the usual `HTTP <status>` problem line. The client core reports the answer
-as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body) and the bridge
-decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
+as the typed `host::DiscoveryHttpFailure` (status, content type, size-capped body, and a redirect's `Location` resolved and without userinfo,
+query or fragment) and the bridge decides by that type, never by message text. A failure with no HTTP answer (connection refused, DNS,
 TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
 discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads a
 non-success body to at most 64 KiB (128 KiB for a verb call or an object read, whose problem may carry `restact_failure`) and a discovery document to at most 8 MiB, stopping at the cap
@@ -210,10 +210,9 @@ special-case failure, it forwards it.
 ### The URI is the object's real URL
 
 A resource's `uri` is exactly `{RESTACT_MCP_HOST_URL}/act/{path}` — the same URL a caller would `curl`
-directly, not an opaque or bridge-invented identifier. This mirrors the M0 tool-name encoding
-decision in spirit (encode as little as possible) but goes further: there's nothing *to* encode,
-because MCP resource URIs are arbitrary strings, not a constrained identifier space like tool
-names. Three consequences fall out of this for free:
+directly, not an opaque or bridge-invented identifier. Only what a URL path cannot carry raw is
+percent-encoded, once, with the set the server's own MCP endpoint uses (`/` and `:` stay as they
+are), so a listed URI reads back the object it names. Three consequences fall out of this for free:
 
 - **Self-describing.** An agent (or a human reading a transcript) can tell what a resource is and
   which host it came from just by looking at the URI, with no bridge-side lookup table.
@@ -1336,7 +1335,7 @@ Both use the invocation surface the route's own dynamic tool uses (`HostClient::
 ### D18 — arguments: the RAW route, exactly as discovery spells it
 
 `call_function` takes `{route, input?, query?}` and `call_action` `{route, input?, idempotency_key?, query?}` (`query`
-with `verb-http-query`; plus the shared multi-host `host?` — see D21). `call_function` refuses an `idempotency_key` as an unexpected argument. `route` is
+with `verb-http-query`; plus the shared multi-host `host?` — see D21). Every built-in tool refuses an argument its schema does not list with `-32602`, sending nothing, so `call_function` refuses an `idempotency_key`. The one exception is `random_string` on a tool whose schema lists no property, a filler parameter that a client may show a model there: it is ignored. The check reads the schema built with every gate and feature on, so an option the host lacks still gets the refusal that names the feature. A discovered verb's own tool is not checked: its arguments are the verb's. The host's `/mcp` facet answers the same call with a `400` `invalid-input` tool error instead; the bridge keeps the protocol error it gives for every other bad argument. `route` is
 the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
 `task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
 the identifier space REST:ACT itself declares stable (M0's own contested-name residual says encoded
@@ -1921,7 +1920,10 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
-tools that read the host's own JSON endpoints, are unchanged.
+tools that read the host's own JSON endpoints, keep their shapes. A `2xx` from one of those endpoints
+(the object listing behind `list_objects` and `resources/list` included) whose body is not JSON is an
+error naming the method, path and content type; a write whose answer is not needed may answer an empty
+body.
 
 ### D32 — HTTP verbs: the result envelope, whose error it is, deploy parameters (ADR-0161 Channel reach)
 

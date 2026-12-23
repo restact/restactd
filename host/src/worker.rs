@@ -519,7 +519,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        let resp = match result {
+        let mut resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -537,6 +537,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 superseded: false,
                 unknown_outcome,
                 store_fault: None,
+                busy_retry_after: None,
                 failure: None,
             },
             Err(e) => {
@@ -546,6 +547,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     InvokeError::VerbFailed(f) => Some(f.to_wire()),
                     _ => None,
                 };
+                let busy_retry_after = process_exec::busy_to_wire(&e);
                 let (status, code, detail) = invoke_error_parts(e);
                 // A guest picks both strings; the parent reads only a bounded reply.
                 let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);
@@ -567,6 +569,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     superseded,
                     unknown_outcome,
                     store_fault,
+                    busy_retry_after,
                     failure,
                 }
             }
@@ -575,7 +578,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
-        let json = serde_json::to_vec(&resp)?;
+        let json = process_exec::fit_reply(&mut resp, process_exec::reply_limit())?;
         frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })

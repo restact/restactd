@@ -216,14 +216,9 @@ async fn a_store_fault_on_a_policy_write_stays_503() {
     }
 }
 
-/// The host no longer offers an import the stored code has (the llm connector was withdrawn, or the HTTP handlers
-/// were switched off): a policy write answers as a deploy of that code does there.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_policy_write_on_code_whose_llm_connector_was_withdrawn_answers_as_its_deploy_does() {
-    let Some(js) = runner() else { return };
-    let code = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
-    let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+/// A host over `store` that offers the `llm` connector.
+fn open_with_llm(store: Arc<dyn Store>) -> Arc<AppState> {
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("executor");
     let egress = crate::egress::decide_egress_boot(
         Some("api.example.com:443"),
         Some("ws/{ws}/connectors"),
@@ -233,7 +228,40 @@ async fn a_policy_write_on_code_whose_llm_connector_was_withdrawn_answers_as_its
     );
     let crate::egress::EgressBoot::On { config, .. } = egress else { panic!("egress did not configure: {egress:?}") };
     exec.set_egress_config(config);
-    let with = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default())
+}
+
+/// A stored record that a deploy rule of this host refuses for another reason than its calls or its host: the
+/// answer is still the deploy's.
+#[tokio::test]
+async fn a_policy_write_on_a_function_that_imports_llm_answers_as_its_deploy_does() {
+    let code = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let q = "/act/modules?verb=fl:a&kind=action&llm=deny";
+    let r = send(&open_with_llm(store.clone()), "POST", q, "application/wasm", &code).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let mut rec = store.deployments().expect("records").pop().expect("one record");
+    rec.kind = "function".to_string();
+    store.put_deployment(&rec).expect("write the record");
+
+    let st = open_with_llm(store);
+    let q = "/act/modules?verb=fl:b&kind=function&llm=deny";
+    let as_deploy = send(&st, "POST", q, "application/wasm", &code).await;
+    assert_eq!(as_deploy.json["restact_code"], "forbidden-side-effect", "{}", as_deploy.text);
+    let r = put_policy(&st, "fl:a").await;
+    assert_eq!((r.status, &r.json["detail"]), (as_deploy.status, &as_deploy.json["detail"]), "{}", r.text);
+    assert_eq!(r.json["restact_code"], "forbidden-side-effect", "{}", r.text);
+    assert!(!r.retry_after, "{}", r.text);
+}
+
+/// The host no longer offers an import the stored code has (the llm connector was withdrawn, or the HTTP handlers
+/// were switched off): a policy write answers as a deploy of that code does there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_write_on_code_whose_llm_connector_was_withdrawn_answers_as_its_deploy_does() {
+    let Some(js) = runner() else { return };
+    let code = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let with = open_with_llm(store.clone());
     let q = "/act/modules?verb=lw:a&kind=action&llm=deny";
     let r = send(&with, "POST", q, "application/wasm", &code).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);

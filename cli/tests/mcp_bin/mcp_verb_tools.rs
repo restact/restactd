@@ -17,6 +17,8 @@ pub(crate) struct Bridge {
     rx: Receiver<Value>,
     next: u64,
     pub(crate) instructions: String,
+    /// The methods of the server's notifications seen while waiting for an answer.
+    notified: Vec<String>,
 }
 
 impl Drop for Bridge {
@@ -33,12 +35,17 @@ impl Bridge {
 
     /// A bridge whose target comes from one variable (`RESTACT_MCP_HOST_URL` or `_HOSTS`).
     pub(crate) fn start_env(var: &str, value: &str) -> Bridge {
+        Bridge::start_vars(&[(var, value)])
+    }
+
+    /// A bridge with exactly these variables; a `RESTACT_MCP_FOREIGN_ACTIONS` among them wins.
+    pub(crate) fn start_vars(vars: &[(&str, &str)]) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
             .arg("mcp")
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env(var, value)
             .env("RESTACT_MCP_FOREIGN_ACTIONS", "allow")
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -56,7 +63,7 @@ impl Bridge {
                 }
             }
         });
-        let mut b = Bridge { child, stdin, rx, next: 0, instructions: String::new() };
+        let mut b = Bridge { child, stdin, rx, next: 0, instructions: String::new(), notified: Vec::new() };
         let init = b.rpc(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
@@ -77,6 +84,7 @@ impl Bridge {
             if v.get("id").and_then(Value::as_u64) == Some(id) {
                 return v;
             }
+            self.notified.extend(v["method"].as_str().map(str::to_string));
         }
     }
 
@@ -285,4 +293,30 @@ async fn tools_call_arguments_may_be_omitted_but_not_null() {
 
     let r = b.rpc("tools/call", json!({"name": "host_features"}));
     assert!(!refused(&r), "{r}");
+}
+
+/// The rollback is in place whatever the host says about it, so the tool list must be re-read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_with_an_unreadable_answer_still_announces_the_tool_list() {
+    for (status, announced) in [(200, true), (409, false)] {
+        let h = mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return json_reply(200, &json!({"service": {"features": []}, "verbs": [entry("demo:act", "action")]}));
+            }
+            if req.method == "POST" && path.ends_with("/rollback") {
+                if status == 409 {
+                    return problem_reply(409, "no such version");
+                }
+                return (status, "content-type: text/html\r\n".to_string(), b"<html></html>".to_vec());
+            }
+            problem_reply(404, "none")
+        })
+        .await;
+        let mut b = Bridge::start(&h.url);
+        let r = b.call("rollback_verb", json!({"object": "demo", "verb": "act", "sha256": "sha-v1"}));
+        assert!(refused(&r), "{r}");
+        let got = b.notified.iter().any(|m| m == "notifications/tools/list_changed");
+        assert_eq!(got, announced, "{status}: {:?}", b.notified);
+    }
 }

@@ -444,17 +444,31 @@ fn reown_off_including_advertises_credential_401_cases() {
 async fn reown_sub_token_is_403() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
+        let ws = format!("ws{}", new_tag());
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
-        let mk = raw(&st, "PUT", "/act/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let mk = raw(&st, "PUT", &format!("/act/{ws}/1"), Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
-        let mint =
-            raw(&st, "POST", "/act/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#)
-                .await;
+        let mint = raw(
+            &st,
+            "POST",
+            "/act/tokens/sub",
+            Some(&token("op")),
+            Some("application/json"),
+            &format!(r#"{{"prefix":"{ws}/1"}}"#),
+        )
+        .await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
-        let r =
-            raw(&st, "POST", "/admin/reown", Some(&sub), Some("application/json"), &valid_body("ws/1/a").to_string())
-                .await;
+        let r = raw(
+            &st,
+            "POST",
+            "/admin/reown",
+            Some(&sub),
+            Some("application/json"),
+            &valid_body(&format!("{ws}/1/a")).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
     }
 }

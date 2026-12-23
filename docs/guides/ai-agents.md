@@ -67,7 +67,8 @@ Every tool but `call_action` is marked read-only, so a client can ask you before
 wrong kind is refused and names the other tool. A call always returns the verb's final result; `get_operation` is
 for an operation you started over HTTP with `Prefer: respond-async`. Only `call_function` and `call_action` accept
 the [`Restact-Write-Scope` header](../http-api.md#write-scope-invocation-write-scope). Any other message carrying it
-gets `400`.
+gets `400`. An argument the tool's schema doesn't list is refused with `invalid-input`, and nothing runs; only
+`list_verbs`, which takes none, ignores one named `random_string`.
 
 When a call fails, the tool error holds the same problem object the HTTP API would answer. If you may replace
 the failed verb's code, that object includes `restact_failure` with the runtime's message and position, and so does

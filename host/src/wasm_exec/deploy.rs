@@ -642,8 +642,9 @@ impl WasmtimeExecutor {
             }
             // The imports do not make a verb an HTTP one; its deployment does.
             if opts.http.is_none() {
-                return Err(DeployError::InvalidInput(format!(
-                    "the component imports {bad} but is deployed without the http parameter (http=true)"
+                return Err(DeployError::InvalidInput(InputRefusal::new(
+                    ParamCause::Always("http"),
+                    format!("the component imports {bad} but is deployed without the http parameter (http=true)"),
                 )));
             }
         }
@@ -927,7 +928,7 @@ impl WasmtimeExecutor {
                 description,
                 requires,
                 schemas,
-                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),
@@ -1329,7 +1330,7 @@ impl WasmtimeExecutor {
                 description,
                 requires,
                 schemas,
-                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),

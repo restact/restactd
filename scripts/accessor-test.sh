@@ -59,6 +59,8 @@ start_host() {
   bad "host failed to start (see $LOG)"; return 1
 }
 
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
+
 # allow_is <label> <want> <path> [refused method...]: OPTIONS and each 405 name exactly <want>.
 allow_is() {
   local d="$1" w="$2" u="$B/act/$3" g m; shift 3
@@ -156,6 +158,24 @@ suite() {
   body "[$m] REST: committed cfg/7 holds its own member"      '"note":"x"' -X GET "$B/act/cfg/7"
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/act/cfg/2:probe"
   code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '{"dataProperties":[{"name":"g","scope":"shared","inherit":true}]}' "$B/act/cfg:init/props"
+
+  say "[$m] An array in place of a declaration or its acl is refused and stores nothing"
+  local PU="$B/act/pshape:init/props" bad_body tag before n=0
+  local DECL='{"dataProperties":[{"name":"p","acl":{"read":["owner"],"write":["owner"]}}]}'
+  code "[$m] deploy pshape:init (action)"       201 -X POST --data-binary @"$OP" "$B/act/modules?verb=pshape:init&kind=action&$WALL"
+  for bad_body in \
+    '{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}' \
+    '{"dataProperties":[{"name":"p","acl":[]}]}' \
+    '{"dataProperties":[["q","instance",true]]}'; do
+    n=$((n+1))
+    code "[$m] shape $n: the object form is accepted"  204 -X PUT -H "$JA" -d "$DECL" "$PU"
+    tag="$(etag_of "$PU")"; before="$(curl -gs "$PU")"
+    case "$tag|$before" in '"'*'|'*'"name":"p"'*) ok "[$m] shape $n: control: declarations and ETag read back";; *) bad "[$m] shape $n: control read: tag '$tag' body '$before'";; esac
+    body "[$m] shape $n: refused invalid-input"        'invalid-input' -X PUT -H "$JA" -d "$bad_body" "$PU"
+    code "[$m] shape $n: refused 400"                  400 -X PUT -H "$JA" -d "$bad_body" "$PU"
+    [ "$(curl -gs "$PU")" = "$before" ] && ok "[$m] shape $n: declarations unchanged" || bad "[$m] shape $n: declarations now '$(curl -gs "$PU")'"
+    [ "$(etag_of "$PU")" = "$tag" ] && ok "[$m] shape $n: ETag unchanged" || bad "[$m] shape $n: ETag $tag became '$(etag_of "$PU")'"
+  done
 
   # ADR-0033: object capability shape (properties+children+verbs) + cross-object
   # set-at on BOTH backends — under process isolation these run in the worker,
@@ -396,7 +416,6 @@ suite_manage_inherit() {
 # suite_manage <label>: `$policy` is the object's owner's alone (the `manage` action) and a
 # writer who may not read gets no entity tag. alice owns, bob may write and not read (a drop
 # box), carol may read and not write. Every negative cell has a control on the same path.
-etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
 no_etag() { local d="$1"; shift; local t; t="$(curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')"; [ -z "$t" ] && ok "$d" || bad "$d — an ETag was sent: $t"; }
 suite_manage() {
   local m="$1"

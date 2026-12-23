@@ -20,7 +20,7 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::store::{DeploymentRecord, Store};
-use crate::tests::grants_tests::{backends, token, uniq};
+use crate::tests::grants_tests::{backends, backends_own_db, token, uniq};
 use crate::tests::sec_principal_tests::{build, Cfg};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -951,7 +951,7 @@ async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
 
 /// A scheme-qualified entry names no verb on this host: it is refused whole and nothing is deployed.
 async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing() {
-    for be in backends() {
+    for be in backends_own_db().await {
         let st = open(be.store.clone(), None);
         let tok = token("alice");
         let ns = ns();
@@ -1007,7 +1007,7 @@ async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() 
 
 /// The `verb=` route is decoded strictly like `calls`: an invalid byte is refused, not turned into U+FFFD.
 async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing() {
-    for be in backends() {
+    for be in backends_own_db().await {
         let st = open(be.store.clone(), None);
         let tok = token("alice");
         let n = ns();
@@ -1145,7 +1145,7 @@ async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
 
 /// The `verb=` route of a deploy is judged as the other route sites are.
 async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
-    for be in backends() {
+    for be in backends_own_db().await {
         let st = open(be.store.clone(), None);
         let tok = token("alice");
         for form in SCHEME_FORMS {

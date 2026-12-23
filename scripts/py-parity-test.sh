@@ -466,20 +466,19 @@ typed_matrix() {
   body "[$p] and it is typed"                         '"fresh":1' "$B/act/pty/1"
   pyc "[$p] set_at_if expected=None on a present member is 412" 412 '{"op":"cas","path":"pty/1","k":"n","v":9}'
 
-  # A JSON document holds at most 65536 non-empty objects, and the properties of one object count together: two obj.set of 40000
-  # objects each (monty's CPU budget does not reach a single value of 65537) leave the second refused, 422 or 413, and not stored.
-  # Controls: the first fits, and 40000 plus 20000 stays under the ceiling.
+  # The properties of one object count together against its parsed-size cap: two obj.set of 22000 objects each leave
+  # the second refused 413 and not stored. Controls: the first fits, and 12000 plus 6000 stays under the cap.
   dep "[$p] deploy pty/{id}:big with extra fuel" 'pty/%7Bid%7D:big' action "$PBIG" '&fuel=50000000000'
   code "[$p] seed pty/32" 201 -X PUT -H 'Content-Type: application/json' --data '{"x":"1"}' "$B/act/pty/32"
   code "[$p] seed pty/33" 201 -X PUT -H 'Content-Type: application/json' --data '{"x":"1"}' "$B/act/pty/33"
   big() { curl -gs -w '\n%{http_code}' -X POST --data "$2" "$B/act/$1:big"; }
-  g="$(big pty/32 '{"k":"ta","n":40000}')"
-  case "$g" in ok*) ok "[$p] obj.set of 40000 objects fits";; *) bad "[$p] obj.set of 40000 objects wanted ok, got '${g:0:300}'";; esac
-  g="$(big pty/32 '{"k":"tb","n":40000}')"
-  case "$g" in *$'\n'413|*$'\n'422) ok "[$p] a second 40000 objects on the same object is refused";; *) bad "[$p] the second 40000 objects wanted 413 or 422, got '${g:0:300}'";; esac
+  g="$(big pty/32 '{"k":"ta","n":22000}')"
+  case "$g" in ok*) ok "[$p] obj.set of 22000 objects fits";; *) bad "[$p] obj.set of 22000 objects wanted ok, got '${g:0:300}'";; esac
+  g="$(big pty/32 '{"k":"tb","n":22000}')"
+  case "$g" in *$'\n'413) ok "[$p] a second 22000 objects on the same object is refused";; *) bad "[$p] the second 22000 objects wanted 413, got '${g:0:300}'";; esac
   nbody "[$p] and the refused second property was not stored" '"tb"' "$B/act/pty/32"
-  g="$(big pty/33 '{"k":"ta","n":40000}')"; g2="$(big pty/33 '{"k":"tb","n":20000}')"
-  case "$g$g2" in ok*ok*) ok "[$p] control: 40000 plus 20000 objects stay under the ceiling";; *) bad "[$p] control: wanted ok and ok, got '${g:0:100}' '${g2:0:100}'";; esac
+  g="$(big pty/33 '{"k":"ta","n":12000}')"; g2="$(big pty/33 '{"k":"tb","n":6000}')"
+  case "$g$g2" in ok*ok*) ok "[$p] control: 12000 plus 6000 objects stay under the cap";; *) bad "[$p] control: wanted ok and ok, got '${g:0:100}' '${g2:0:100}'";; esac
 }
 
 validation_matrix() {

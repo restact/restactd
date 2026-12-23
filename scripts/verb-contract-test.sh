@@ -1376,6 +1376,68 @@ secret_seal_cells() { # <label> [KEY=VAL...]
   done
 }
 
+# ---- PUT <verb>/code --------------------------------------------------------------------------------
+# leb N: N as an unsigned LEB128, written as printf escapes.
+leb() {
+  local n="$1" b out=
+  while :; do
+    b=$((n & 127)); n=$((n >> 7)); [ "$n" != 0 ] && b=$((b | 128))
+    out="$out$(printf '\\x%02x' "$b")"; [ "$n" = 0 ] && break
+  done
+  printf '%s' "$out"
+}
+# pad_to OUT LEN: a valid component of exactly LEN bytes, $WC plus one custom section.
+pad_to() {
+  local room w p l
+  room=$(($2 - $(wc -c < "$WC") - 1))
+  for w in 1 2 3 4 5; do p=$((room - w)); l="$(leb "$p")"; [ $((${#l} / 4)) = "$w" ] && break; done
+  { cat "$WC"; printf '\x00'; printf '%b' "$l"; printf '\x03pad'; head -c $((p - 4)) /dev/zero; } > "$1"
+}
+# code_tag ROUTE [CURL-ARGS...]: the ETag GET <verb>/code answers.
+code_tag() { local r="$1"; shift; curl -gs -D - -o /dev/null "$@" "$B/act/$r/code" | tr -d '\r' | awk 'tolower($1)=="etag:" {print $2}'; }
+# cp_run DESC ROUTE WANT: a call of the verb answers a body holding WANT.
+cp_run() { body "$1" "$3" -X POST -H 'Content-Type: text/plain' --data-binary 'two words' "$B/act/$2"; }
+cp_cells() { # <label> [the host's boot variables, for the restart]
+  local p="$1"; shift
+  local a="codeput-$p/a:run" b="codeput-$p/b:run" big="$RUN_DIR/over.wasm" bigjs="$RUN_DIR/over.js" tag runner
+  local W=(-H 'Content-Type: application/wasm' --data-binary "@$WC") S=(-H "$JSCT" --data-binary 'function invoke(i){ return "new" }')
+  if [ ! -f "$WC" ]; then bad "[$p] $WC is not built (scripts/build-examples.sh)"; return; fi
+  pad_to "$big" 10485761
+  [ "$(wc -c < "$big")" = 10485761 ] && ok "[$p] the oversized component is one byte over" || bad "[$p] the padded component has the wrong size"
+  { printf 'function invoke(i){ return "big" }\n//'; head -c 10485760 /dev/zero | tr '\0' a; } > "$bigjs"
+  for r in "$a" "$b"; do
+    code "[$p] deploy a script verb $r" 201 -X POST -H "$JSCT" --data-binary 'function invoke(i){ return "old" }' "$B/act/modules?verb=$r&kind=action&lang=text/javascript&$WALL"
+  done
+  tag="$(code_tag "$a")"
+
+  body "[$p] an oversized component is refused with the deploy's detail" 'limit is 10485760' -X PUT -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] an oversized component is 413" 413 -X PUT -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] the size answers before a stale If-Match" 413 -X PUT -H 'If-Match: "deadbeef"' -H 'Content-Type: application/wasm' --data-binary "@$big" "$B/act/$a/code"
+  code "[$p] an oversized script is 413, as on deploy" 413 -X PUT -H "$JSCT" --data-binary "@$bigjs" "$B/act/$a/code"
+  [ "$(code_tag "$a")" = "$tag" ] && ok "[$p] the refused uploads left the code alone" || bad "[$p] the stored code changed"
+  cp_run "[$p] the script still runs" "$a" old
+
+  runner="$(code_tag "$a" -H 'Accept: application/wasm')"
+  { [ -n "$runner" ] && [ "$runner" != "$tag" ]; } && ok "[$p] control: the runner's hash is another tag" || bad "[$p] control: runner tag '$runner', code tag '$tag'"
+  code "[$p] If-Match with the runner's hash is refused" 412 -X PUT -H "If-Match: $runner" "${W[@]}" "$B/act/$b/code"
+  cp_run "[$p] nothing was replaced" "$b" old
+  code "[$p] If-Match with the current tag admits a component over a script" 204 -X PUT -H "If-Match: $tag" "${W[@]}" "$B/act/$a/code"
+
+  # b gets an unconditional replacement, so the media type cells do not depend on If-Match.
+  code "[$p] a component replaces a script" 204 -X PUT "${W[@]}" "$B/act/$b/code"
+  nbody "[$p] meta no longer names JavaScript" 'text/javascript' "$B/act/$b/meta"
+  body "[$p] meta names application/wasm" '"sourceMediaType":"application/wasm"' "$B/act/$b/meta"
+  boot_same "$@" || return
+  nbody "[$p] after a restart meta does not name JavaScript" 'text/javascript' "$B/act/$b/meta"
+  cp_run "[$p] after a restart the component runs" "$b" '2'
+
+  tag="$(code_tag "$b")"
+  code "[$p] If-Match with a stale tag refuses a script over a component" 412 -X PUT -H 'If-Match: "deadbeef"' "${S[@]}" "$B/act/$b/code"
+  code "[$p] If-Match with the current tag admits a script over a component" 204 -X PUT -H "If-Match: $tag" "${S[@]}" "$B/act/$b/code"
+  cp_run "[$p] the new script runs" "$b" new
+  rm -f "$big" "$bigjs"
+}
+
 # ---- drivers ---------------------------------------------------------------------------------------
 # The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
 # so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
@@ -1388,9 +1450,9 @@ noauth_cells() { # <label>
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 
 say "Unauthenticated host, in-process"
-boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" && noauth_cells inproc
+boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" && noauth_cells inproc && { [ "$HAVE_JS" = 0 ] || cp_cells inproc RESTACT_CORS_ALLOW_ORIGIN="$PRESET"; }
 say "Unauthenticated host, under process isolation"
-boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process && noauth_cells isolation
+boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process && noauth_cells isolation && { [ "$HAVE_JS" = 0 ] || cp_cells isolation RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process; }
 if [ "$HAVE_JS" = 1 ]; then
   say "Unauthenticated host, under atomic-invocation (a failed call's writes are discarded)"
   if boot RESTACT_CONSISTENCY=atomic-invocation && js_up atomic; then

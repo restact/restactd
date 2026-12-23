@@ -389,6 +389,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_principal_inflight_sync = restactd.host.principal_inflight -> restactd.host.sync "uses" "" "Minor"
         r_process_exec_auth = restactd.host.process_exec -> restactd.host.auth "uses" "" "Minor"
         r_process_exec_compile_cache = restactd.host.process_exec -> restactd.host.compile_cache "uses" "" "Minor"
+        r_process_exec_events = restactd.host.process_exec -> restactd.host.events "uses" "" "Minor"
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
         r_process_exec_failure = restactd.host.process_exec -> restactd.host.failure "uses" "" "Minor"
         r_process_exec_frames = restactd.host.process_exec -> restactd.host.frames "uses" "" "Minor"

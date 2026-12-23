@@ -356,7 +356,9 @@ An HTTP verb's tool reports a `302` from a function or a `303` from an action it
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
 error naming the status and `Location`. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
-With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
+With a bearer, a discovery `3xx` is a failure naming the status and the `Location`, which is shown
+without userinfo, query or fragment. A relative `Location` is resolved against the URL of the
+request that returned it.
 
 ## Troubleshooting
 
@@ -364,6 +366,13 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
 `--verbose` line `* target …` is the exception). stdout is the MCP connection.
 
 - **It exits 2 at startup.** A setting is invalid. The message names the variable.
+- **The log says discovery failed at startup.** The line names the cause: a redirect (configure the
+  URL it names), an HTTP status, an invalid discovery document, or an unreachable server (which includes a redirect target that did
+  not answer). The bridge
+  keeps running and tries again on the next `tools/list`.
+- **A tool or `resources/list` says the answer is not JSON.** Something answered `2xx` in the
+  server's place, such as a proxy's sign-in page. After a write, check what changed before sending
+  it again.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.
@@ -373,6 +382,10 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `call_function` or `call_action` can still call it, and the server decides whether the caller may.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
+- **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema
+  does not list and sends the server nothing. The message names the argument. `idempotency_key` is an
+  argument of `call_action` only, and `host` exists only with `RESTACT_MCP_HOSTS`. A tool that takes
+  no arguments ignores one named `random_string`, a filler parameter that a client may show a model.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
   `verb-conditional-requests` (verbs), so the bridge refuses the option rather than send a write
   that would not be checked.
