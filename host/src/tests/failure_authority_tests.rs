@@ -659,7 +659,6 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
 
 // ---- permitted callers -------------------------------------------------------------------------
 
-/// The message, the failed verb's route, the position and the frames, as the runner reports them.
 /// A refused query parameter answers before the verb runs, so the owner reads which parameter it was and
 /// nothing of a failure.
 #[tokio::test]
@@ -678,6 +677,7 @@ async fn a_refused_query_parameter_of_a_failing_verb_carries_no_member() {
     }
 }
 
+/// The message, the failed verb's route, the position and the frames, as the runner reports them.
 #[tokio::test]
 async fn the_owner_reads_the_message_and_the_source_position() {
     if js_runner().is_none() {
