@@ -537,6 +537,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 superseded: false,
                 unknown_outcome,
                 store_fault: None,
+                busy_retry_after: None,
                 failure: None,
             },
             Err(e) => {
@@ -544,6 +545,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 // ADR-0214: taken from the typed value, before the error is flattened to strings.
                 let failure = match &e {
                     InvokeError::VerbFailed(f) => Some(f.to_wire()),
+                    _ => None,
+                };
+                let busy_retry_after = match &e {
+                    InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
                     _ => None,
                 };
                 let (status, code, detail) = invoke_error_parts(e);
@@ -567,6 +572,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     superseded,
                     unknown_outcome,
                     store_fault,
+                    busy_retry_after,
                     failure,
                 }
             }

@@ -501,6 +501,10 @@ pub struct WireResponse {
     /// ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
+    /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
+    /// worker host's typed error, never from a verb's code or text, so no verb can add the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_retry_after: Option<u64>,
     /// The failed frame, when a verb failed to run. Set by the worker's host code from its typed error,
     /// and checked again by the parent (ADR-0214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1894,6 +1898,15 @@ impl ProcessExecutor {
                 None => {
                     let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
                     let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
+                    // The header rides the typed value, so the caller is told when to retry as in-process.
+                    if let (Some(secs), "unavailable") = (resp.busy_retry_after, code.as_str()) {
+                        return (
+                            Err(InvokeError::Busy { detail, retry_after_secs: secs.max(1) }),
+                            consumed,
+                            WorkerExit::Ok,
+                            wire_outcome,
+                        );
+                    }
                     InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
                 }
             };
@@ -5526,6 +5539,7 @@ mod tests {
             superseded: false,
             unknown_outcome: false,
             store_fault: None,
+            busy_retry_after: None,
             failure,
         }
     }
@@ -5547,6 +5561,23 @@ mod tests {
         }
         let (_, code, detail) = crate::http_util::invoke_error_parts(e);
         assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+    }
+
+    /// A busy host's answer keeps its `Retry-After` across the worker reply, and a verb's own `unavailable` gains none.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_reply_carries_the_retry_time_of_a_busy_host_only() {
+        for (typed, want) in [(Some(7), Some("7")), (Some(0), Some("1")), (None, None)] {
+            let mut reply = failed_reply("unavailable", None);
+            reply.status = Some(503);
+            reply.detail = Some("the host is busy compiling; retry later".into());
+            reply.busy_retry_after = typed;
+            let err = invoke_stub(&reply).expect_err("an error reply");
+            let resp = crate::http_util::invoke_error_to_problem("any:thing", err);
+            assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{typed:?}");
+            let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+            assert_eq!(got, want, "{typed:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -7506,6 +7537,7 @@ mod tests {
                 superseded: false,
                 unknown_outcome: false,
                 store_fault: None,
+                busy_retry_after: None,
                 failure: Some(WireFailure {
                     kind: "script-error".into(),
                     message: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
