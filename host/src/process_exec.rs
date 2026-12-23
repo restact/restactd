@@ -5716,6 +5716,25 @@ mod tests {
         }
     }
 
+    /// A worker that could not list the deployments says so by kind, and the parent answers in its own words.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_could_not_list_deployments_is_answered_about_the_list() {
+        let mut reply = serde_json::to_value(failed_reply("unavailable", None)).unwrap();
+        reply["store_fault"] = "list-error".into();
+        reply["detail"] = R14_MARK.into();
+        let (pe, _dir) = stub_worker(&reply.to_string());
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a store fault");
+        assert!(matches!(err, InvokeError::Busy { retry_after_secs: 1, .. }), "Retry-After: 1: {err:?}");
+        let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+        assert_eq!(
+            (status.as_u16(), code.as_str(), detail.as_str()),
+            (503, "unavailable", "the list of deployed verbs could not be read; retry")
+        );
+    }
+
     #[test]
     fn only_a_busy_host_sends_a_retry_time_from_a_worker() {
         let detail = || "the host is busy compiling; retry later".to_string();
