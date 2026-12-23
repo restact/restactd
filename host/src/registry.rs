@@ -229,7 +229,8 @@ pub struct DeployedVerb {
     /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
     pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
-    pub data_properties: Vec<PropertyDef>,
+    /// Shared with every reader, so an unused `default` is never copied.
+    pub data_properties: Vec<Arc<PropertyDef>>,
     /// Runs-as-owner (ADR-0044): the verb executes with its OWNER's authority
     /// (setuid-style; the owner opted in at deploy with `?runs_as=owner`). The
     /// execute policy is still checked against the real caller, and billing
@@ -332,7 +333,7 @@ pub struct VerbInfo {
     pub requires: Vec<String>,
     /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
     pub schemas: VerbSchemas,
-    pub data_properties: Vec<PropertyDef>,
+    pub data_properties: Vec<Arc<PropertyDef>>,
     /// Runs-as-owner (ADR-0044), surfaced in discovery as `runsAs: "owner"`.
     pub runs_as_owner: bool,
     /// The invoker grant (ADR-0084), surfaced in discovery as `invoker: true`.
@@ -1012,7 +1013,7 @@ impl Registry {
     /// to apply per-property ACLs without running the declaring verb (ADR-0023).
     /// `None` → undeclared (the caller applies the instance-scoped, public-read
     /// default).
-    pub fn resolve_property(&self, object_path: &str, name: &str) -> Option<(PropertyDef, String, String)> {
+    pub fn resolve_property(&self, object_path: &str, name: &str) -> Option<(Arc<PropertyDef>, String, String)> {
         // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
         if crate::wasm_exec::props::is_reserved_property(name) {
@@ -1037,7 +1038,7 @@ impl Registry {
     /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
     /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
     /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
-    pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<PropertyDef> {
+    pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<Arc<PropertyDef>> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
@@ -1065,7 +1066,7 @@ impl Registry {
     /// Returns `(def, declaring_owner, def_path)` per distinct name. Lets the data
     /// plane and the snapshot loader apply value inheritance (ADR-0031) without
     /// knowing in advance which names a path declares.
-    pub fn effective_properties(&self, object_path: &str) -> Vec<(PropertyDef, String, String)> {
+    pub fn effective_properties(&self, object_path: &str) -> Vec<(Arc<PropertyDef>, String, String)> {
         let concrete = split_segments(object_path);
         // Gather candidate names: any property declared by an entry whose pattern
         // matches some ancestor level of the concrete path.
@@ -1809,7 +1810,7 @@ mod tests {
     }
 
     fn dv_with_props(kind: VerbKind, props: Vec<PropertyDef>) -> DeployedVerb {
-        DeployedVerb { data_properties: props, ..dv(kind) }
+        DeployedVerb { data_properties: props.into_iter().map(Arc::new).collect(), ..dv(kind) }
     }
 
     fn pdef(name: &str) -> PropertyDef {
@@ -1892,11 +1893,12 @@ mod tests {
             r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
             r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
             let mut names: Vec<String> =
-                r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name).collect();
+                r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name.clone()).collect();
             names.sort();
             // On the bare collection, only the collection-level declaration is in effect.
             assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
-            let names: Vec<String> = r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name).collect();
+            let names: Vec<String> =
+                r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name.clone()).collect();
             assert_eq!(names, vec!["theme".to_string()]);
             // A path with no declarations resolves to nothing.
             assert!(r.effective_properties("widgets/9").is_empty());

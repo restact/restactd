@@ -647,7 +647,10 @@ impl WasmtimeExecutor {
     /// Read a verb's declared data properties (the `props` property).
     pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
+        self.ctx
+            .registry
+            .resolve(op, v)
+            .map(|dv| dv.data_properties.iter().map(|p| PropertyDefRecord::from_def(p)).collect())
     }
 
     /// Replace a verb's declared data properties (the `props` property), keeping

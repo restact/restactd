@@ -30,6 +30,9 @@ pub(crate) const MAX_JSON_VALUES: usize = 1 << 20;
 pub(crate) const MAX_JSON_OBJECTS: usize = 1 << 16;
 /// The most bytes one object's properties may take once parsed, as the estimate below counts them (ADR-0136).
 pub(crate) const MAX_OBJECT_PARSED_BYTES: usize = 24 << 20;
+/// The most bytes one verb's `dataProperties` may take once parsed: they are held for as long as the verb is, and
+/// reads copy its defaults (ADR-0136).
+pub(crate) const MAX_DECLARATION_PARSED_BYTES: usize = 2 << 20;
 
 /// The bytes counted for one node of a JSON object's member map, with its allocator header.
 const NODE_BYTES: usize = 640;
@@ -206,6 +209,16 @@ fn visit<'a>(v: &'a Value, stack: &mut Vec<&'a Value>) -> usize {
         }
         _ => 0,
     }
+}
+
+/// An estimate of the bytes `v` takes in memory once parsed, the measure both caps above are in.
+pub(crate) fn parsed_size(v: &Value) -> usize {
+    let mut stack = vec![v];
+    let mut size = size_of::<Value>();
+    while let Some(v) = stack.pop() {
+        size = size.saturating_add(visit(v, &mut stack));
+    }
+    size
 }
 
 /// Refuse `members`, the properties one object would hold, when the object's JSON form would hold more than

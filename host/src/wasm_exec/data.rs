@@ -3714,7 +3714,10 @@ impl ExecCtx {
                             v
                         })
                         .or_else(|| {
-                            p.default.clone().filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
+                            p.default
+                                .as_ref()
+                                .filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
+                                .cloned()
                         }),
                     None => None,
                 }
@@ -6285,7 +6288,7 @@ mod tests {
             description: None,
             requires: Vec::new(),
             schemas: Default::default(),
-            data_properties: vec![prop],
+            data_properties: vec![prop.into()],
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
@@ -13659,7 +13662,7 @@ mod tests {
     fn verb_with(owner: &str, props: Vec<PropertyDef>) -> DeployedVerb {
         let first = props.first().cloned().expect("at least one property");
         let mut dv = verb_owned_by(owner, first);
-        dv.data_properties = props;
+        dv.data_properties = props.into_iter().map(Into::into).collect();
         dv
     }
 
