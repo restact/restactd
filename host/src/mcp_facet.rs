@@ -2298,6 +2298,24 @@ mod tests {
         assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
     }
 
+    #[tokio::test]
+    async fn a_cancelled_call_with_an_unlisted_argument_is_answered_as_cancelled() {
+        let server = RestactMcpServer { state: with_mcp_enabled(fresh_state()) };
+        let request = CallRequest {
+            identity: FacetIdentity { principal: Principal::anonymous(), deleg: None },
+            headers: axum::http::HeaderMap::new(),
+            version: Some(ProtocolVersion::V_2025_11_25),
+            deadline: None,
+            echo: None,
+        };
+        let args = json!({"notAnArgument": 1}).as_object().unwrap().clone();
+        let params = CallToolRequestParams::new("list_verbs").with_arguments(args);
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let r = server.call_tool_core(params, request, &ct).await;
+        assert!(matches!(&r, Err(e) if e.message == "the request was cancelled"), "got {r:?}");
+    }
+
     /// A request the layer never saw is an internal error, never the anonymous caller.
     #[test]
     fn a_tool_call_without_an_identity_is_an_internal_error() {
