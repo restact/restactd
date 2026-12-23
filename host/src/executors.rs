@@ -51,6 +51,8 @@ pub enum ObjectRepr {
     Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
+    /// The read is refused with a registry problem, such as `memory-limit` past the bound on inherited values.
+    Refused(crate::wasm_exec::InvokeError),
     /// The object store failed (own record unreadable, or the governing-policy
     /// walk could not complete, restact#205): the handler answers a 5xx, never a
     /// `404` that would misreport a fault as absence.

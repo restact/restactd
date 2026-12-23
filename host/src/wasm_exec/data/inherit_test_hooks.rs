@@ -11,7 +11,6 @@ thread_local! {
 }
 
 /// The inherited-values bound set for this thread, read by the pass in place of its constant.
-#[allow(dead_code)]
 pub(crate) fn limit_override() -> Option<usize> {
     LIMIT.get()
 }
@@ -36,7 +35,6 @@ impl Drop for LimitOverride {
 pub(crate) struct LiveRecord(());
 
 impl LiveRecord {
-    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
         LIVE.set(LIVE.get() + 1);
         LOADED.set(LOADED.get() + 1);
