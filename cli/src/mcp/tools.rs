@@ -383,6 +383,12 @@ fn is_mount_seal(verb: &restact::discovery::VerbDescriptor) -> bool {
     verb.name == "seal" && verb.source_media_type.as_deref() == Some("application/x-native")
 }
 
+/// The object of a route whose verb name is exactly `seal`.
+pub(crate) fn seal_object(route: &str) -> Option<&str> {
+    let (object, verb) = route.rsplit_once(':')?;
+    (verb.split('/').next().map(str::trim) == Some("seal")).then_some(object)
+}
+
 /// The answer to a refused seal. Fixed text: nothing of the call is repeated.
 const SEAL_REFUSAL: &str = "This bridge does not call the secrets mount's seal action, because a secret value must \
      not pass through a model. Nothing was sent. A person sets a secret outside the model's context, with \
@@ -432,8 +438,8 @@ impl Catalog {
     /// be the mount's `seal` on `host`. An unlisted route counts, since a caller's discovery can
     /// omit the mount's entry. A courtesy to the user, not a boundary: any bearer can POST.
     pub fn seal_refusal(&self, host: usize, route: &str) -> Option<CallToolResult> {
-        let (object, verb) = route.rsplit_once(':')?;
-        if verb.split('/').next().map(str::trim) != Some("seal") || !self.secrets_hosts.contains(&host) {
+        let object = seal_object(route)?;
+        if !self.secrets_hosts.contains(&host) {
             return None;
         }
         let route = format!("{}:seal", restact::route::drop_empty_segments(object));

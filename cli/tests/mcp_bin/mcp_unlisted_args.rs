@@ -5,8 +5,10 @@
 
 use restact::testing::{json_reply, mock_router, problem_reply, MockHost};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mcp_verb_tools::{refused, said, Bridge};
+use crate::mcp_write_scope::{temp_root, TempRoot};
 
 const DISCOVERY: &str = "/.well-known/restact";
 const CANARY: &str = "canary-value-4b7e";
@@ -74,28 +76,27 @@ async fn host(features: &'static [&'static str]) -> MockHost {
     .await
 }
 
-/// A directory for `RESTACT_MCP_FILE_ROOT`, which lists the blob tools.
-fn file_root() -> String {
-    let dir = std::env::temp_dir().join(format!("restact-unlisted-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.to_str().unwrap().to_string()
+/// A directory for `RESTACT_MCP_FILE_ROOT`, which lists the blob tools. One per caller, since each
+/// is removed when it drops and the tests run in parallel.
+fn file_root() -> TempRoot {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    temp_root(&format!("unlisted-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Every gated tool and property switched on.
-fn everything(target: (&str, &str), more: &[(&str, &str)]) -> Bridge {
-    let root = file_root();
+fn everything(root: &TempRoot, target: (&str, &str), more: &[(&str, &str)]) -> Bridge {
     let mut vars = vec![
         target,
         ("RESTACT_MCP_ALLOW_VERB_ADMIN", "true"),
         ("RESTACT_MCP_ALLOW_REGISTRATIONS", "true"),
-        ("RESTACT_MCP_FILE_ROOT", root.as_str()),
+        ("RESTACT_MCP_FILE_ROOT", root.to_str().unwrap()),
     ];
     vars.extend_from_slice(more);
     Bridge::start_vars(&vars)
 }
 
-fn single(h: &MockHost) -> Bridge {
-    everything(("RESTACT_MCP_HOST_URL", &h.url), &[])
+fn single(root: &TempRoot, h: &MockHost) -> Bridge {
+    everything(root, ("RESTACT_MCP_HOST_URL", &h.url), &[])
 }
 
 /// A value of the property's declared shape.
@@ -180,7 +181,8 @@ fn assert_all_refuse(h: &MockHost, b: &mut Bridge, extra: &str, value: Value) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_built_in_tool_refuses_an_argument_it_does_not_list() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     assert_all_refuse(&h, &mut b, EXTRA, json!(CANARY));
 }
 
@@ -188,7 +190,8 @@ async fn every_built_in_tool_refuses_an_argument_it_does_not_list() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_null_unlisted_argument_is_refused_too() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     assert_all_refuse(&h, &mut b, EXTRA, Value::Null);
 }
 
@@ -196,15 +199,17 @@ async fn a_null_unlisted_argument_is_refused_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn host_is_unlisted_on_a_single_host_bridge() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     assert_all_refuse(&h, &mut b, "host", json!(CANARY));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_multi_host_bridge_refuses_an_unlisted_argument_beside_host() {
     let h = host(FEATURES).await;
+    let root = file_root();
     let hosts = format!("a={url},b={url}", url = h.url);
-    let mut b = everything(("RESTACT_MCP_HOSTS", &hosts), &[]);
+    let mut b = everything(&root, ("RESTACT_MCP_HOSTS", &hosts), &[]);
     assert_all_refuse(&h, &mut b, EXTRA, json!(CANARY));
 }
 
@@ -213,11 +218,12 @@ async fn a_multi_host_bridge_refuses_an_unlisted_argument_beside_host() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_refusal_comes_before_the_write_scope_and_ownership_reads() {
     let h = host(FEATURES).await;
+    let root = file_root();
     for vars in [
         &[("RESTACT_MCP_WRITE_SCOPE", "\"agent\"")][..],
         &[("RESTACT_MCP_FOREIGN_ACTIONS", "read-only"), ("RESTACT_MCP_BEARER", "t0k3n")][..],
     ] {
-        let mut b = everything(("RESTACT_MCP_HOST_URL", &h.url), vars);
+        let mut b = everything(&root, ("RESTACT_MCP_HOST_URL", &h.url), vars);
         assert_all_refuse(&h, &mut b, EXTRA, json!(CANARY));
     }
 }
@@ -225,7 +231,8 @@ async fn the_refusal_comes_before_the_write_scope_and_ownership_reads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_refused_name_is_bounded_and_clean() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     let name = format!("bad\n\u{1b}[31m\u{202e}{}", "x".repeat(10_000));
     let before = h.requests().len();
     let r = b.call("call_action", json!({"route": "demo:act", name: CANARY}));
@@ -243,9 +250,10 @@ async fn the_refused_name_is_bounded_and_clean() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_listed_argument_is_still_accepted() {
     let h = host(FEATURES).await;
+    let root = file_root();
     let hosts = format!("a={url},b={url}", url = h.url);
     for target in [("RESTACT_MCP_HOST_URL", h.url.as_str()), ("RESTACT_MCP_HOSTS", hosts.as_str())] {
-        let mut b = everything(target, &[]);
+        let mut b = everything(&root, target, &[]);
         for tool in built_ins(&mut b) {
             let name = tool["name"].as_str().unwrap().to_string();
             let properties = tool["inputSchema"]["properties"].as_object().cloned().unwrap_or_default();
@@ -265,7 +273,8 @@ async fn every_listed_argument_is_still_accepted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listed_call_still_reaches_the_host() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     let r = b.call("call_action", json!({"route": "demo:act", "input": {"n": 1}, "idempotency_key": "k-1"}));
     assert!(!refused(&r), "{r}");
     assert!(h.requests().iter().any(|q| q.method == "POST" && q.path == "/act/demo:act"), "{:?}", h.requests());
@@ -275,7 +284,8 @@ async fn a_listed_call_still_reaches_the_host() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_discovered_verb_tool_still_takes_any_member() {
     let h = host(FEATURES).await;
-    let mut b = single(&h);
+    let root = file_root();
+    let mut b = single(&root, &h);
     let r = b.call("demo__act", json!({EXTRA: CANARY}));
     assert!(!refused(&r), "{r}");
     let posted = h.requests().into_iter().find(|q| q.method == "POST" && q.path == "/act/demo:act");

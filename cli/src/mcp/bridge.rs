@@ -3,6 +3,8 @@
 //! is built dynamically from host discovery, which those macros have no way to
 //! express, since they expect a fixed set of Rust-defined tool functions.
 
+use std::collections::{HashMap, HashSet};
+
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
@@ -166,6 +168,8 @@ pub struct BridgeServer {
     // On a grant context the bearer-free shared OpenAPI resolve (probe and lazy retry) never runs:
     // nothing leaves that bridge without the grant's token. The per-caller fetch still does.
     skip_shared_openapi: bool,
+    // Each built-in's argument names, read from its published schema on first use.
+    accepted_names: std::sync::OnceLock<HashMap<String, HashSet<String>>>,
 }
 
 impl BridgeServer {
@@ -203,6 +207,7 @@ impl BridgeServer {
             write_scope: None,
             bearer_source: crate::mcp::bearer::BearerSource::Static,
             skip_shared_openapi: false,
+            accepted_names: Default::default(),
         }
     }
 
@@ -451,6 +456,11 @@ impl BridgeServer {
     /// One argument of a built-in's call that its published schema does not list, chosen by name
     /// order. `None` for a discovered verb's tool, whose extra members are the verb's input.
     fn unlisted_argument<'a>(&self, tool: &str, arguments: Option<&'a rmcp::model::JsonObject>) -> Option<&'a str> {
+        let accepted = self.accepted_names.get_or_init(|| self.built_in_argument_names()).get(tool)?;
+        arguments?.keys().filter(|key| !accepted.contains(*key)).map(String::as_str).min()
+    }
+
+    fn built_in_argument_names(&self) -> HashMap<String, HashSet<String>> {
         // Everything on, so an argument a gate or a missing feature hides keeps its own refusal.
         let gates = Gates {
             allow_deploy: true,
@@ -460,12 +470,17 @@ impl BridgeServer {
             file_root: true,
         };
         let host_names: Vec<&str> = self.host_names.iter().map(String::as_str).collect();
-        let built_ins = tools::built_in_tools(&gates, &|_| true, self.multi_host(), &host_names);
-        let listed = built_ins.iter().find(|t| t.name == tool)?.input_schema.get("properties")?.as_object()?;
-        arguments?.keys().filter(|key| !listed.contains_key(*key)).map(String::as_str).min()
+        tools::built_in_tools(&gates, &|_| true, self.multi_host(), &host_names)
+            .iter()
+            .filter_map(|t| {
+                let properties = t.input_schema.get("properties")?.as_object()?;
+                Some((t.name.to_string(), properties.keys().cloned().collect()))
+            })
+            .collect()
     }
 
-    /// The refusal for such an argument. Every built-in dispatcher asks this before it sends anything.
+    /// The refusal for such an argument. Every built-in dispatcher asks this before it sends anything,
+    /// except that a call naming `seal` reads discovery first, so the seal refusal can win.
     fn refuse_unlisted(&self, tool: &str, arguments: Option<&rmcp::model::JsonObject>) -> Result<(), McpError> {
         let Some(name) = self.unlisted_argument(tool, arguments) else {
             return Ok(());
@@ -550,7 +565,7 @@ impl BridgeServer {
         bearer: Option<&str>,
     ) -> Result<Option<CallToolResult>, McpError> {
         use crate::mcp::write_scope::{self, Class};
-        // Such a call is refused unsent by its dispatcher, so discovery is not read for it either.
+        // Its dispatcher refuses such a call, so this gate reads nothing for it.
         if self.write_scope.is_none() || self.unlisted_argument(name, arguments).is_some() {
             return Ok(None);
         }
@@ -785,10 +800,8 @@ impl BridgeServer {
     /// `delete_verb` only — see `tools::insert_host_property`) to a host index.
     /// Unset/absent => the first configured host (`RESTACT_MCP_HOSTS` declaration
     /// order); an unknown name is a clean `invalid_params` naming every valid host,
-    /// never a panic or a silent fallback. Single-host mode ignores `requested`
-    /// entirely — there both is only ever one host AND the schema never offers a
-    /// `host` property in the first place (see `tools::deploy_verb_tool`), so a
-    /// well-behaved client never sends one.
+    /// never a panic or a silent fallback. Single-host mode ignores `requested`: no
+    /// schema offers a `host` there, and the built-ins refuse one as unlisted.
     fn resolve_host(&self, requested: Option<&str>) -> Result<usize, McpError> {
         let Some(requested) = requested.filter(|_| self.multi_host()) else {
             return Ok(0);
@@ -1395,7 +1408,7 @@ impl BridgeServer {
         // secret from a malformed input.
         let route = arguments.as_ref().and_then(|args| args.get("route")).and_then(serde_json::Value::as_str);
         let mut fetched = None;
-        if let Some(route) = route.filter(|r| r.contains(":seal")) {
+        if let Some(route) = route.filter(|r| tools::seal_object(r).is_some()) {
             let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
                 Ok(catalog) => catalog,
                 Err(result) => return Ok(result),
