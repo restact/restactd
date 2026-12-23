@@ -1330,6 +1330,7 @@ impl ProcessExecutor {
         let member =
             |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
         let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        let Some(left_ms) = body.get("left_ms").and_then(serde_json::Value::as_u64) else { return fault() };
         if fp != self.engine_fp_hex {
             // Once per executor: a worker of another engine would otherwise log on every ask.
             if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1361,6 +1362,8 @@ impl ProcessExecutor {
         }
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        // The worker is untrusted: its time left can only bring the deadline closer.
+        let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
         // A component past the upload cap is never held: the store bounds the read itself. A store error
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the

@@ -243,6 +243,14 @@ fn query_round_trips_with_its_kind_and_arguments() {
     }
 }
 
+/// The widest artifact question there can be is far inside the query's byte cap.
+fn the_longest_artifact_question_fits_in_256_bytes() {
+    let body = json!({"sha": "f".repeat(64), "fp": "f".repeat(64), "left_ms": u64::MAX});
+    let bytes = encode_query(u64::MAX, QueryKind::Artifact, &body).unwrap();
+    assert!(bytes.len() <= 256, "{} bytes", bytes.len());
+    assert_eq!(decode_query(&bytes).unwrap().body["left_ms"].as_u64(), Some(u64::MAX));
+}
+
 fn query_json_over_4_kib_is_refused_both_ways() {
     let big = json!({"pad": "x".repeat(4096)});
     assert!(matches!(encode_query(1, QueryKind::Artifact, &big), Err(FrameError::TooLarge { .. })), "encode");
@@ -276,6 +284,7 @@ fn truncated_length_error_before_frame_back_cases() {
         two_frames_back_to_back_read_in_order,
         query_round_trips_with_its_kind_and_arguments,
         query_json_over_4_kib_is_refused_both_ways,
+        the_longest_artifact_question_fits_in_256_bytes,
         query_json_of_exactly_4_kib_is_accepted_and_one_more_byte_is_refused,
     );
 }

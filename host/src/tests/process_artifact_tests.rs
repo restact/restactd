@@ -98,15 +98,20 @@ impl Rig {
     }
 
     fn build(slots: usize, cache: bool, ceiling: Option<u64>) -> Rig {
-        Rig::build_over(slots, cache, ceiling, false)
+        Rig::build_over(slots, cache, ceiling, false, 2)
+    }
+
+    /// A parent whose compile CPU limit is `cpu_seconds`.
+    fn with_cpu(cpu_seconds: u32) -> Rig {
+        Rig::build_over(1, true, None, false, cpu_seconds)
     }
 
     /// The parent's executor reads blobs through a [`FaultStore`] over the real one.
     fn faulty() -> Rig {
-        Rig::build_over(1, true, None, true)
+        Rig::build_over(1, true, None, true, 2)
     }
 
-    fn build_over(slots: usize, cache: bool, ceiling: Option<u64>, faulty: bool) -> Rig {
+    fn build_over(slots: usize, cache: bool, ceiling: Option<u64>, faulty: bool, cpu_seconds: u32) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let child_dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
@@ -120,10 +125,10 @@ impl Rig {
         let mut inner = WasmtimeExecutor::new_with_compile_cache(seen, cache.then(|| cache_cfg(dir.path()))).unwrap();
         let child = ChildConfig::new(stub_exe(child_dir.path()))
             .memory_mb(128)
-            .cpu_seconds(2)
+            .cpu_seconds(cpu_seconds)
             .deadline(Duration::from_secs(120));
         inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
-        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, 2));
+        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, cpu_seconds));
         if let Some(c) = ceiling {
             inner.set_charge_ceiling(c);
         }
@@ -159,7 +164,7 @@ impl Rig {
     }
 
     fn query(&self, id: usize, sha: &str) -> Value {
-        json!({"id": id, "kind": "artifact", "sha": sha, "fp": self.fp_hex()})
+        json!({"id": id, "kind": "artifact", "sha": sha, "fp": self.fp_hex(), "left_ms": 60_000})
     }
 
     fn scenario(&self, steps: Vec<Value>) {
@@ -298,7 +303,7 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     let good_fp = r.fp_hex();
     let mut wrong_fp = good_fp.clone();
     wrong_fp.replace_range(..1, if good_fp.starts_with('0') { "1" } else { "0" });
-    let q = |sha: Value, fp: Value| json!({"kind": "artifact", "sha": sha, "fp": fp});
+    let q = |sha: Value, fp: Value| json!({"kind": "artifact", "sha": sha, "fp": fp, "left_ms": 60_000});
     let bad = vec![
         ("a 63-digit sha", q(json!(&sha[..63]), json!(good_fp))),
         ("a 65-digit sha", q(json!(format!("{sha}0")), json!(good_fp))),
@@ -306,8 +311,8 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
         ("a non-hex sha", q(json!("g".repeat(64)), json!(good_fp))),
         ("an empty sha", q(json!(""), json!(good_fp))),
         ("a numeric sha", q(json!(7), json!(good_fp))),
-        ("no sha", json!({"kind": "artifact", "fp": good_fp})),
-        ("no fp", json!({"kind": "artifact", "sha": sha})),
+        ("no sha", json!({"kind": "artifact", "fp": good_fp, "left_ms": 60_000})),
+        ("no fp", json!({"kind": "artifact", "sha": sha, "left_ms": 60_000})),
         ("a numeric fp", q(json!(&sha), json!(7))),
         ("a short fp", q(json!(&sha), json!(&good_fp[..16]))),
         ("a fp that is not the parent's", q(json!(&sha), json!(wrong_fp))),
@@ -332,6 +337,100 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     }
     assert_eq!(r.spawned(), 0, "no fault reached the compile child");
     assert!(!r.entry_path(&sha).exists(), "and none stored an entry");
+}
+
+fn a_query_without_a_well_formed_left_ms_is_a_protocol_fault() {
+    let r = Rig::new(1);
+    let sha = r.blob(&wat_unique(303));
+    let bad = [
+        ("missing", None),
+        ("a string", Some(json!("60000"))),
+        ("negative", Some(json!(-1))),
+        ("fractional", Some(json!(1.5))),
+        ("null", Some(Value::Null)),
+    ];
+    let queries = bad
+        .iter()
+        .enumerate()
+        .map(|(i, (_, left))| {
+            let mut q = r.query(i + 1, &sha);
+            match left {
+                Some(v) => q["left_ms"] = v.clone(),
+                None => {
+                    q.as_object_mut().unwrap().remove("left_ms");
+                }
+            }
+            q
+        })
+        .collect();
+    r.sends(queries);
+    r.invoke("alice").expect("a fault is an answer, the exchange goes on");
+    let a = r.answers();
+    assert_eq!(a.len(), bad.len(), "every query was answered: {a:?}");
+    for ((what, _), ans) in bad.iter().zip(&a) {
+        assert_eq!(ans["fields"]["ok"], json!(false), "left_ms {what} is a protocol fault: {ans}");
+        assert_eq!(ans["fields"]["code"], json!("internal"), "left_ms {what}: {ans}");
+    }
+    assert_eq!(r.spawned(), 0, "no fault reached the compile child");
+}
+
+/// Holds the parent's one slot, lets the fake worker ask, and returns how long the ask waited and its answer. A wait
+/// past `give_up` frees the slot, so a parent that waits too long still ends the cell.
+fn ask_with_the_slot_held(r: Rig, left_ms: u64, deadline: Option<Duration>, give_up: Duration) -> (Duration, Value) {
+    let sha = r.blob(&wat_unique(304));
+    let mut q = r.query(1, &sha);
+    q["left_ms"] = json!(left_ms);
+    r.sends(vec![q]);
+    let sched = r.pe.compile_scheduler().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let mut lease = Some(rt.block_on(sched.acquire_lazy(None)).expect("the free slot"));
+    let r = Arc::new(r);
+    let run = {
+        let r = r.clone();
+        std::thread::spawn(move || {
+            let deadline = deadline.map(|d| Instant::now() + d);
+            crate::wasm_exec::with_request_deadline(deadline, || r.invoke("alice")).expect("the exchange completes")
+        })
+    };
+    let (mut first, mut last) = (None, None);
+    while !run.is_finished() {
+        if sched.priority_waiters() > 0 {
+            let now = Instant::now();
+            last = Some(now);
+            if now - *first.get_or_insert(now) > give_up {
+                lease.take();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.join().unwrap();
+    let waited = match (first, last) {
+        (Some(a), Some(b)) => b - a,
+        _ => Duration::ZERO,
+    };
+    let mut answers = r.answers();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    (waited, answers.remove(0))
+}
+
+fn the_parent_waits_by_the_workers_time_left_when_it_is_the_smaller() {
+    let (waited, a) = ask_with_the_slot_held(Rig::with_cpu(30), 4_000, None, Duration::from_secs(10));
+    assert!(
+        waited >= Duration::from_millis(1500) && waited < Duration::from_millis(3500),
+        "about half of the worker's 4 s, got {waited:?}: {a}"
+    );
+    assert_eq!(a["fields"]["class"], json!("busy"), "{a}");
+}
+
+/// The parent's own deadline still bounds a worker that claims more time, without an overflow.
+fn the_parent_waits_by_its_own_deadline_when_it_is_the_smaller() {
+    let (waited, a) =
+        ask_with_the_slot_held(Rig::with_cpu(30), u64::MAX, Some(Duration::from_secs(8)), Duration::from_secs(20));
+    assert!(
+        waited >= Duration::from_secs(2) && waited < Duration::from_secs(8),
+        "about half of the parent's 8 s, got {waited:?}: {a}"
+    );
+    assert_eq!(a["fields"]["class"], json!("busy"), "{a}");
 }
 
 fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
@@ -725,6 +824,60 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     assert!(!warns[0].fields.values().any(|v| v.contains("alice")), "and names no principal: {warns:?}");
 }
 
+/// The component goes away between the parent's first read and the grant of the slot it waits for.
+fn a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing() {
+    use crate::tests::compile_lazy_tests::{
+        assert_every_first_use_place_is_free, break_blob, remove_blob, replace_blob,
+    };
+    for (what, fault) in
+        [("removed", remove_blob as fn(&FaultStore, &str)), ("replaced", replace_blob), ("unreadable", break_blob)]
+    {
+        let r = Rig::build_over(1, true, None, true, 30);
+        let sha = r.blob(&wat_unique(341));
+        let fs = r.fault.clone().expect("the faulty rig");
+        let sched = r.pe.compile_scheduler().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let lease = rt.block_on(sched.acquire_lazy(None)).expect("the free slot");
+        r.sends(vec![r.query(1, &sha)]);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| r.invoke("alice").expect("the exchange completes"));
+            let end = Instant::now() + Duration::from_secs(60);
+            while sched.priority_waiters() == 0 {
+                assert!(!run.is_finished() && Instant::now() < end, "[{what}] the parent never waited for a slot");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fault(&fs, &sha);
+            drop(lease);
+            run.join().unwrap();
+        });
+        assert!(fs.injected() > 0, "[{what}] the fault never reached a read");
+        let a = r.answers();
+        assert_eq!(a.len(), 1, "[{what}] {a:?}");
+        assert_eq!(
+            (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+            (json!(true), json!("missing")),
+            "[{what}] {a:?}"
+        );
+        assert_eq!(a[0]["tail_len"], json!(0), "[{what}]");
+        assert_eq!(r.spawned(), 0, "[{what}] nothing is compiled");
+        assert!(!r.entry_path(&sha).exists(), "[{what}] nothing is stored");
+        assert_eq!((sched.running(), sched.priority_waiters()), (0, 0), "[{what}] the slot is free");
+        rt.block_on(assert_every_first_use_place_is_free(&sched));
+
+        fs.heal();
+        r.invoke("alice").expect("the exchange completes");
+        let a = r.answers();
+        assert_eq!(a.len(), 2, "[{what}] {a:?}");
+        assert_eq!(a[1]["fields"]["outcome"], json!("entry"), "[{what}] restored, the next ask succeeds: {a:?}");
+        assert_eq!(r.spawned(), 1, "[{what}]");
+    }
+}
+
+#[test]
+fn process_artifact_gone_while_waiting_cases() {
+    crate::tests::test_support::run_cases!(a_component_gone_while_the_parent_waits_answers_missing_and_leaves_nothing);
+}
+
 #[test]
 fn process_artifact_boot_key_cap_and_query_protocol_cases() {
     crate::tests::test_support::run_cases!(
@@ -734,6 +887,15 @@ fn process_artifact_boot_key_cap_and_query_protocol_cases() {
         an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open,
         a_malformed_query_is_a_protocol_fault_decided_before_any_compile,
         a_fingerprint_mismatch_fails_internal_and_logs_both_prints,
+        a_query_without_a_well_formed_left_ms_is_a_protocol_fault,
+    );
+}
+
+#[test]
+fn process_artifact_time_left_cases() {
+    crate::tests::test_support::run_cases!(
+        the_parent_waits_by_the_workers_time_left_when_it_is_the_smaller,
+        the_parent_waits_by_its_own_deadline_when_it_is_the_smaller,
     );
 }
 
