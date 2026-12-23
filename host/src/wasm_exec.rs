@@ -9884,6 +9884,9 @@ mod js_stack_overflow_tests;
 mod runner_limit_tests;
 
 #[cfg(test)]
+mod late_guest_script_tests;
+
+#[cfg(test)]
 mod pre_cache_tests;
 
 #[cfg(test)]
