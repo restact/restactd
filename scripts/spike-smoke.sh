@@ -513,6 +513,13 @@ check_code "PUT policy bad visibility -> 400 (fail-closed)" 400 -X PUT -H 'Conte
 check_code "DELETE code -> 204"          204 -X DELETE "$B/act/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/act/mgmt:op/code"
 
+say "Saving code at a path: create the definition, edit it, or 404"
+check_code "upload ovs/{id}:op"                              201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ovs/{id}:op&exec=public&$WALL"
+check_code "PUT code at an inherited path -> 201"            201 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
+check_code "PUT code there again: an edit -> 204"            204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:op/code"
+check_code "PUT code where nothing is inherited -> 404"      404 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:none/code"
+check_body "... naming the way to create one" "POST /act/modules" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/act/ovs/7:none/code"
+
 say "#862: the deployed route is at most 1024 bytes"
 LONG_OBJ=$(printf 'x%.0s' $(seq 1 1022))
 check_code "upload a 1024-byte route -> 201" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=${LONG_OBJ}:v&$WALL"

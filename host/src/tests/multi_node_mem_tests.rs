@@ -234,7 +234,8 @@ fn mn_policy_control_wait_write_cases() {
 
 // ---- restact#1167: instance-path writes authorize against the store-resolved definition ----
 
-const BOB_WRITES: &str = r#"{"write":["sub:bob"]}"#;
+// `read` is what lets bob save code at an instance path; `write` is not needed there.
+const BOB_WRITES: &str = r#"{"read":["public"],"write":["sub:bob"]}"#;
 
 /// A: the generic definition `<o>/{id}:go` that bob may write; B loads it (and nothing else).
 fn generic_for_bob(a: &Node, b: &Node, o: &str) {
@@ -260,7 +261,7 @@ fn mn_instance_write_control() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnk");
     let (s, body) = bob_puts_code(&b, "mnk");
-    assert_eq!(s, StatusCode::NO_CONTENT, "control: bob may shadow-create under the generic definition: {body}");
+    assert_eq!(s, StatusCode::CREATED, "control: bob may override under the generic definition: {body}");
     assert!(instance_stored(&a, "mnk"));
 }
 
@@ -298,12 +299,32 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
         assert!(a.st.store.deployment(specific).expect("store read").is_none(), "control: the {specific} row is gone");
     }
     let (s, body) = bob_puts_code(&b, "mnr");
-    assert_eq!(s, StatusCode::NO_CONTENT, "B still enforced a removed specific definition: {body}");
+    assert_eq!(s, StatusCode::CREATED, "B still enforced a removed specific definition: {body}");
+}
+
+/// Node B has loaded neither definition: it overrides the one the store holds, and edits (here: refuses bob)
+/// an exact record a peer stored.
+fn mn_override_reads_the_store_not_the_stale_registry() {
+    let (a, b) = pair();
+    generic_for_bob(&a, &b, "mnw1");
+    let generic = "mnw2/{id}:go";
+    deploy(&a, generic);
+    assert_eq!(
+        send(&a.st, "PUT", &policy_uri(generic), "application/json", BOB_WRITES.into()).0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(b.exec.verb_registration_at(generic).is_none(), "control: B has not loaded {generic}");
+    let (s, body) = bob_puts_code(&b, "mnw2");
+    assert_eq!(s, StatusCode::CREATED, "B missed the stored definition: {body}");
+    deploy(&a, "mnw1/x/b/y:go");
+    let (s, body) = bob_puts_code(&b, "mnw1");
+    assert_eq!(s, StatusCode::FORBIDDEN, "B overrode a definition a peer stored at the exact route: {body}");
 }
 
 #[test]
 fn mn_instance_write_control_sees_peer_cases() {
     crate::tests::test_support::run_cases!(
+        mn_override_reads_the_store_not_the_stale_registry,
         mn_instance_write_control,
         mn_instance_write_sees_peer_specific_definition,
         mn_instance_write_sees_peer_removed_specific_definition,
@@ -359,8 +380,14 @@ fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
     assert!(b.exec.verb_registration_at("mnf/7:go").is_some(), "control: B holds K");
     let (s, body) = send(&a.st, "DELETE", "/act/mnf/7:go/code", "application/json", vec![]);
     assert!(s.is_success(), "a peer deletes K: {s} {body}");
-    let (s, body) = send(&a.st, "PUT", &policy_uri("mnf/{id}:go"), "application/json", r#"{"write":["owner"]}"#.into());
-    assert_eq!(s, StatusCode::NO_CONTENT, "the peer takes bob's write away on the wildcard: {body}");
+    let (s, body) = send(
+        &a.st,
+        "PUT",
+        &policy_uri("mnf/{id}:go"),
+        "application/json",
+        r#"{"write":["owner"],"read":["owner"]}"#.into(),
+    );
+    assert_eq!(s, StatusCode::NO_CONTENT, "the peer closes the wildcard to bob: {body}");
     let (s, body) = send_as(&b.st, "bob", "PUT", "/act/mnf/7:go/code", "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::FORBIDDEN, "B decided on its stale copy of the wildcard policy: {body}");
     assert!(a.st.store.deployment("mnf/7:go").expect("store read").is_none(), "a refused write stores nothing");
@@ -620,11 +647,7 @@ fn mn_unloadable_less_specific_candidate_does_not_fail_the_write() {
     a.st.store.put_deployment(&rec).expect("store write");
     generic_for_bob(&a, &b, "mnu");
     let (s, body) = bob_puts_code(&b, "mnu");
-    assert_eq!(
-        s,
-        StatusCode::NO_CONTENT,
-        "an unloadable root definition failed a write the generic one decides: {body}"
-    );
+    assert_eq!(s, StatusCode::CREATED, "an unloadable root definition failed a write the generic one decides: {body}");
 }
 
 /// The unloadable candidate IS the more specific one: the write must still fail closed (503).

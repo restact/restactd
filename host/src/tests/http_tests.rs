@@ -3833,6 +3833,16 @@ async fn hook_instance_path_denied_to_write_grantee(st: Arc<AppState>, tag: &str
     );
     let (s, b) = rollback_as(&c.st, &format!("{inst}/rollback"), &c.bob, &c.demo_sha(), None, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's rollback on a hook's instance path must be 403: {b}");
+    // A caller who may read the hook learns why its code cannot be saved here, whatever their `write`.
+    assert_eq!(
+        put_json_as(&c.st, &format!("{}/policy", c.uri), &c.alice, br#"{"read":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_code_as(&c.st, &format!("{inst}/code"), &c.bob, &c.demo).await,
+        StatusCode::CONFLICT,
+        "a reader's PUT :verb/code on a hook's instance path must be 409"
+    );
 }
 
 async fn hook_rollback_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {

@@ -72,8 +72,8 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
   # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
-    RESTACT_OBJECT_BINDING=strict \
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
+    RESTACT_OBJECT_BINDING=strict "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -93,6 +93,12 @@ body() {
   local desc="$1" want="$2"; shift 2
   local out; out="$(curl -gs "$@")"
   case "$out" in *"$want"*) ok "$desc (body ~ '$want')";; *) bad "$desc — body '$out' lacks '$want'";; esac
+}
+
+nbody() { # nbody <desc> <forbidden-substr> <curl-args...>
+  local desc="$1" nope="$2"; shift 2
+  local out; out="$(curl -gs "$@")"
+  case "$out" in *"$nope"*) bad "$desc — '$nope' unexpectedly in '$out'";; *) ok "$desc";; esac
 }
 
 B=localhost:$RESTACT_TEST_PORT
@@ -312,6 +318,42 @@ code "bob POST rollback (write-granted, non-owner, strict binding) -> 204" 204 "
 code "bob PUT code (write-granted, non-owner, strict binding) still -> 403" 403 "${BH[@]}" -X PUT \
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/act/rbstrict/one:v/code"
 stop_host
+
+say "Saving code over an inherited verb (strict binding), both backends"
+override_block() { # override_block <prefix> [KEY=VAL...]
+  local p="$1"; shift
+  start_host_strict_binding "$@" || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
+  W_CT='Content-Type: application/wasm'
+  OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+  code "alice creates $p (bob may add to it)"   201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/act/$p"
+  code "alice creates $p/1 (public read)"       201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/$p/1"
+  code "alice creates $p/2 (owner-only)"        201 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"a","$policy":{"read":["owner"],"write":["owner"]}}' "$B/act/$p/2"
+  code "bob creates $p/3, his own"              201 "${BH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"t":"b","$policy":{"read":["public"],"write":["owner"]}}' "$B/act/$p/3"
+  code "alice deploys $p/{id}:view"             201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$p/{id}:view&kind=action&exec=public&$WALL"
+  code "bob saves before he may read the code -> 403" 403 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "alice lets anyone read the code"         204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"read":["public"]}' "$B/act/$p/{id}:view/policy"
+  code "anonymous save -> 401"                   401 -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob saves on alice's object -> 403"      403 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/1:view/code"
+  code "bob saves on a hidden object -> 409"     409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/2:view/code"
+  body "... object-binding"                      '"restact_code":"object-binding"' "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/2:view/code"
+  code "bob saves on an absent object -> 409"    409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/9:view/code"
+  code "nothing defined or inherited -> 404"     404 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:nothing/code"
+  code "bob saves over the inherited verb -> 201" 201 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob saves again: an edit -> 204"         204 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "alice may not write bob's definition"    403 "${AH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:view/code"
+  code "bob's override runs as its caller: alice -> 403" 403 "${AH[@]}" -X POST --data-binary 'set k taken' "$B/act/$p/3:view"
+  nbody "bob's object was not written for her"   '"k"' "${BH[@]}" "$B/act/$p/3"
+  for spec in ro:runs_as=owner ev:event=allow; do
+    v="${spec%%:*}"
+    code "alice deploys $p/{id}:$v (${spec#*:})"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=$p/{id}:$v&kind=action&${spec#*:}&$WALL"
+    code "alice lets anyone read it"             204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' -d '{"read":["public"]}' "$B/act/$p/{id}:$v/policy"
+    code "bob save over :$v -> 409"              409 "${BH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/3:$v/code"
+    code "alice save over :$v -> 409"            409 "${AH[@]}" -X PUT -H "$W_CT" --data-binary @"$OP" "$B/act/$p/1:$v/code"
+  done
+  stop_host
+}
+override_block ovr
+override_block ovri RESTACT_ISOLATION=process
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
 start_host || { echo "host did not restart; see $LOG"; exit 2; }

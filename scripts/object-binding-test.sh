@@ -366,6 +366,24 @@ empty_write_authority() {
   stop_host
 }
 
+# override_gate <label> [extra KEY=VAL env...] — implicit binding: saving code at an inherited path creates the
+# caller's own definition and needs no object; saving again edits it.
+override_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH W='Content-Type: application/wasm'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice deploys ov/{id}:v"                201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ov/{id}:v&kind=action&wall_ms=30000"
+  code "[$L] bob saves without read -> 403"          403 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] alice lets anyone read it"              204 -H "$AH" -X PUT -H "$JA" -d '{"read":["public"]}' "$B/act/ov/{id}:v/policy"
+  code "[$L] bob saves over it, no object -> 201"    201 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] bob saves again -> 204"                 204 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] the definition's owner edits hers -> 204" 204 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/{id}:v/code"
+  code "[$L] alice may not write bob's -> 403"       403 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  stop_host
+}
+
 # write_authority_gate <mode> <label> [extra KEY=VAL env...] — a verb definition on an existing
 # object needs WRITE authority over the object, not only ownership of it. alice owns wa/obj and
 # narrows its $policy.write to a role she does not hold: the data plane then refuses her own data
@@ -780,6 +798,10 @@ say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
 say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
 store_fault_gate strict "strict/store-fault"
+
+say "Saving code over an inherited verb (implicit binding)"
+override_gate "implicit/override"
+override_gate "implicit/override/isolation" RESTACT_ISOLATION=process
 
 say "A verb definition needs write authority over the object, not only ownership"
 write_authority_gate strict "strict/write-authority"

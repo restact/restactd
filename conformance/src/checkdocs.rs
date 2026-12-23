@@ -345,6 +345,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";
     "OPT/CODE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-01" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-02" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-03" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-05" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-06" Core "Verb properties (the program itself)";
     "OPT/COMP-01" Core "Composition";
     "OPT/COMP-02" Core "Composition";
     "OPT/COMP-03" Core "Composition";

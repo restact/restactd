@@ -10,8 +10,9 @@
 //! - the count is per owner (bob is unaffected by alice), and wasm and script verbs count together;
 //! - every creation entry is checked: `POST /act/modules` for wasm and for script source (also with
 //!   `If-None-Match: *`), and `PUT :verb/code` and `PUT :verb/policy` at an instance path of a
-//!   wildcard definition, which shadow-write a NEW record at the concrete route (`:props` never
-//!   creates: it is a 404 without a stored record);
+//!   wildcard definition, which write a NEW record at the concrete route, saving code charged to the
+//!   caller and a policy write to the definition's owner (`:props` never creates: it is a 404 without a
+//!   stored record);
 //! - boot deploys (`bootstrap.rs`) are exempt, so a tiny cap never stops a host booting with its
 //!   example content;
 //! - the value parses by the `RESTACT_QUOTA_OBJECTS` rules and an unusable one names the variable.
@@ -338,7 +339,7 @@ async fn vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_c
             &format!("[{n}] control: wildcard definition"),
         );
         let r = put_code_wasm(&free, "alice", "cap/7:v", true).await;
-        assert_ok(&r, &format!("[{n}] control: the instance-path replace"));
+        assert_created(&r, &format!("[{n}] control: the instance-path override"));
         assert!(
             free.exec.verb_registration_at("cap/7:v").is_some(),
             "[{n}] control: it shadow-wrote a registration at the concrete route"
@@ -450,91 +451,56 @@ async fn vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader(
     }
 }
 
-/// A write-grantee's `:code` shadow-write at a new instance path creates a record owned by the
-/// DEFINITION's owner, so the owner's count decides, not the grantee's.
-async fn vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner() {
+/// Saving code at an inherited path creates a record the CALLER owns, so the caller's count decides,
+/// not the inherited owner's.
+async fn vq_an_override_is_charged_to_its_caller_not_the_definitions_owner() {
     for (n, store, _d) in stores() {
+        // alice (who owns the definition) is at her cap; bob has room.
         let st = state(store, Some(2), None);
-        assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
-        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:v/policy").await;
-        let mut body = pol.json.clone();
-        body["write"] = json!(["owner", "sub:bob"]);
-        let r = call(
-            &st,
-            "PUT",
-            "/act/cap/%7Bid%7D:v/policy",
-            "alice",
-            Some("application/json"),
-            &[],
-            body.to_string().into_bytes(),
-        )
-        .await;
-        assert_ok(&r, &format!("[{n}] setup: bob may write"));
-        // Bob is under his own cap (0 records); alice (the owner) holds 1 and then 2.
+        readable_definition(&st, "cap/{id}:v", &[], n).await;
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 2nd"));
         let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
-        assert_verb_quota(
-            &st,
-            &r,
-            "cap/7:v",
-            &format!("[{n}] bob's shadow-write is charged to alice, who is at the cap"),
-        );
+        assert_created(&r, &format!("[{n}] charged to bob, who is under the cap"));
     }
     for (n, store, _d) in stores() {
-        // The reverse: alice has room, bob is at his own cap; bob's shadow-write is allowed.
+        // The reverse: alice has room, bob is at his own cap.
         let st = state(store, Some(2), None);
-        assert_created(&deploy_wasm(&st, "alice", "cap/{id}:v", false, &[]).await, &format!("[{n}] definition"));
-        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:v/policy").await;
-        let mut body = pol.json.clone();
-        body["write"] = json!(["owner", "sub:bob"]);
-        assert_ok(
-            &call(
-                &st,
-                "PUT",
-                "/act/cap/%7Bid%7D:v/policy",
-                "alice",
-                Some("application/json"),
-                &[],
-                body.to_string().into_bytes(),
-            )
-            .await,
-            &format!("[{n}] setup"),
-        );
+        readable_definition(&st, "cap/{id}:v", &[], n).await;
         assert_created(&deploy_wasm(&st, "bob", "q:b1", false, &[]).await, &format!("[{n}] bob 1"));
         assert_created(&deploy_wasm(&st, "bob", "q:b2", false, &[]).await, &format!("[{n}] bob 2"));
         let r = put_code_wasm(&st, "bob", "cap/7:v", true).await;
-        assert_ok(&r, &format!("[{n}] bob is at his own cap but the record is alice's: allowed"));
-        assert!(st.exec.verb_registration_at("cap/7:v").is_some(), "[{n}] the shadow record exists");
+        assert_verb_quota(&st, &r, "cap/7:v", &format!("[{n}] bob's override is charged to bob"));
     }
 }
 
-/// Every 403 precedes the 429: a write-grantee who may not replace a runs-as-owner verb's code gets
-/// 403, not 429, while the owner is at the cap.
-async fn vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap() {
+/// alice deploys `route` and lets anyone read its code.
+async fn readable_definition(st: &Arc<AppState>, route: &str, extra: &[(&str, &str)], n: &str) {
+    assert_created(&deploy_wasm(st, "alice", route, false, extra).await, &format!("[{n}] definition"));
+    set_read_public(st, route, n).await;
+}
+
+async fn set_read_public(st: &Arc<AppState>, route: &str, n: &str) {
+    let uri = format!("/act/{}/policy", route.replace('{', "%7B").replace('}', "%7D"));
+    let body = br#"{"read":["public"]}"#.to_vec();
+    let r = call(st, "PUT", &uri, "alice", Some("application/json"), &[], body).await;
+    assert_ok(&r, &format!("[{n}] setup: anyone may read"));
+}
+
+/// Every refusal on authority or eligibility precedes the 429, for a caller who is at their cap.
+async fn vq_an_override_refused_on_authority_or_eligibility_is_never_429() {
     for (n, store, _d) in stores() {
         let st = state(store, Some(2), None);
         let uri = "/act/modules?verb=cap/{id}:ro&kind=action&exec=public&runs_as=owner";
         let r = call(&st, "POST", uri, "alice", Some("application/wasm"), &[], verb_component("")).await;
         assert_created(&r, &format!("[{n}] runs-as-owner definition"));
-        let pol = get(&st, "alice", "/act/cap/%7Bid%7D:ro/policy").await;
-        let mut body = pol.json.clone();
-        body["write"] = json!(["owner", "sub:bob"]);
-        assert_ok(
-            &call(
-                &st,
-                "PUT",
-                "/act/cap/%7Bid%7D:ro/policy",
-                "alice",
-                Some("application/json"),
-                &[],
-                body.to_string().into_bytes(),
-            )
-            .await,
-            &format!("[{n}] setup"),
-        );
-        assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice at the cap"));
+        assert_created(&deploy_wasm(&st, "bob", "q:b1", false, &[]).await, &format!("[{n}] bob 1"));
+        assert_created(&deploy_wasm(&st, "bob", "q:b2", false, &[]).await, &format!("[{n}] bob at the cap"));
         let r = put_code_wasm(&st, "bob", "cap/7:ro", true).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the 403 comes first: {}", r.text);
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] no read on the inherited verb: {}", r.text);
+        set_read_public(&st, "cap/{id}:ro", n).await;
+        let r = put_code_wasm(&st, "bob", "cap/7:ro", true).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] a runs-as-owner verb takes no override: {}", r.text);
+        assert_eq!(r.json["restact_code"], "conflict", "[{n}] {}", r.text);
     }
 }
 
@@ -611,8 +577,8 @@ async fn vq_wildcard_shadow_precedence_fault_and_seed_cases() {
         vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_checked,
         vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404,
         vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader,
-        vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner,
-        vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap,
+        vq_an_override_is_charged_to_its_caller_not_the_definitions_owner,
+        vq_an_override_refused_on_authority_or_eligibility_is_never_429,
         vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal,
         vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_content,
     );
