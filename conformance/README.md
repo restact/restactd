@@ -103,6 +103,9 @@ applies only to the table.
   (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens). The last and the wildcard check skip when
   `OPTIONS` on a verb's `policy` or `code` answers `404`, or shows no `PUT` on `policy` or no `DELETE` on `code`;
   `AUTHZ/CASCADE-PARITY` also when it shows no `GET` on `policy`.
+- **Refusing the cascade** (feature `delete-refuse-cascade`): `?_cascade=refuse` on an object `DELETE` is refused
+  while a verb would go with the object, and another value is `400` (`OPT/DELETE-REFUSE-CASCADE`); it changes no
+  answer to a caller already refused (`AUTHZ/CASCADE-REFUSE-PARITY`, with the two-subject tokens).
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
@@ -184,7 +187,7 @@ Against a server whose discovery document reports `objectBinding` `strict`, the 
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
-`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
+`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/CASCADE-REFUSE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the delegated secret-value check and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal and the owner-only birth policy).
 
