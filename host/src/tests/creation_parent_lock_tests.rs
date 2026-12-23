@@ -23,8 +23,9 @@ use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec};
 use crate::{InvokeError, VerbKind};
 
 const STEP: Duration = Duration::from_secs(30);
-/// Segments below the root in the deep cases (the path stays under the 1024-byte cap).
-const DEEP: usize = 300;
+/// Segments added to the root and one child in the deep cases: the rows have as many segments as a new
+/// object may.
+const DEEP: usize = crate::wasm_exec::MAX_NEW_OBJECT_SEGMENTS - 2;
 /// A missing parent deeper than this many segments is held as the path's prefix of this length.
 const FOLD: usize = 4;
 

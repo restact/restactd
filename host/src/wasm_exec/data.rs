@@ -291,10 +291,8 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`seed.rs`) calls this method directly and must not consume a
         // tenant's quota.
-        // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
-        // `write_object_props_pre` (below), not here — that core also backs the
-        // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
-        // both callers with one site instead of two.
+        // ADR-0100 D4: `restact.store.op` is minted inside the shared core
+        // (`write_object_props_held`), which the verb tier's writes use too.
         self.ctx.write_object_props_as(
             object_path,
             principal,
@@ -310,7 +308,7 @@ impl WasmtimeExecutor {
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
-    /// has to `write_object_props_pre`. Added for ADR-0095 amendment §8's budget
+    /// has to `write_object_props_as`. Added for ADR-0095 amendment §8's budget
     /// plane (`budget.rs`): its concurrency tests drive the embedder's
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
@@ -575,7 +573,7 @@ impl WasmtimeExecutor {
         mode: CascadeMode,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_delete_as(object_path, principal, mode, pre)
+        self.ctx.object_delete_as(object_path, principal, mode.for_request(pre), pre)
     }
 
     /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend
@@ -626,6 +624,9 @@ impl WasmtimeExecutor {
             // ADR-0111 D1 / restact#275: a birth is an ABSENT object, not an absent
             // `$owner`. A legacy ownerless slot is a rotation and must not be claimed.
             was_created = fresh.is_empty();
+            if was_created {
+                refuse_new_object_depth(object_path)?;
+            }
             let ownerless = !fresh.contains_key("$owner");
             restamp_done = false;
             // A slot with NO own `$policy` is stamped owner-only by this write
@@ -668,10 +669,12 @@ impl WasmtimeExecutor {
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a creation self-anchors (D6.1) because it
             // is ABOUT to establish its own `$policy` below.
-            let (_, missing) = self.ctx.creation_gate_anchor(object_path, &fresh, principal, ownerless)?;
+            let gated = |e: InvokeError| self.ctx.hidden_gate_refusal(object_path, &fresh, principal, false, e);
+            let (_, missing) =
+                self.ctx.creation_gate_anchor(object_path, &fresh, principal, ownerless).map_err(gated)?;
             // After the stateless refusals and the creation gate, in the JSON core's order: an
             // unresolvable policy is a store fault, not a rule the caller can be told about earlier.
-            effective.require_resolved()?;
+            effective.require_resolved().map_err(gated)?;
 
             // D6.2/D6.3: the SAME manage-tightening gate an ordinary
             // `$policy`-bearing PUT would clear — under a marked anchor this
@@ -687,7 +690,7 @@ impl WasmtimeExecutor {
             let policy_write_authorized = if gate_stamp {
                 self.ctx
                     .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, gated(e)))?
             } else {
                 false
             };
@@ -834,7 +837,7 @@ filled: delete and recreate the slot as the anchor owner"
         }
         result?;
         // The lock is released BEFORE firing hooks — the same ordering
-        // `write_object_props_pre` uses, for the same reentrancy reason.
+        // `write_object_props_row` uses, for the same reentrancy reason.
         fire_write_hook(&self.ctx, object_path, was_created, principal);
         Ok(Sealed { created: was_created, version })
     }
@@ -870,7 +873,7 @@ filled: delete and recreate the slot as the anchor owner"
         let result = self.ctx.object_delete_locked(
             object_path,
             principal,
-            CascadeMode::of_coupled(cascade),
+            CascadeMode::of_coupled(cascade).for_request(Some(pre)),
             None,
             &mut |_attrs| {
                 if *pre != crate::Preconditions::default() {
@@ -1268,10 +1271,10 @@ impl ExecCtx {
     }
 
     /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
-    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the elevated verbs (ADR-0217)
-    /// and the governing anchor. It writes nothing and publishes nothing, so a refusal leaves the store as it was.
-    /// The caller holds the object's lock; an atomic commit runs this for every delete before it writes any, with
-    /// `departing` the other paths it deletes.
+    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the verbs the cascade may not
+    /// remove (ADR-0217, ADR-0219) and the governing anchor. It writes nothing and publishes nothing, so a refusal
+    /// leaves the store as it was. The caller holds the object's lock; an atomic commit runs this for every delete
+    /// before it writes any, with `departing` the other paths it deletes.
     pub(crate) fn delete_checks_locked(
         &self,
         object_path: &str,
@@ -1291,7 +1294,7 @@ impl ExecCtx {
         }
         let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
         let mut routes: Vec<String> = Vec::new();
-        let mut elevated: Vec<String> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
         let mut span = None;
         if mode.cascades() {
             // The definitions come from the STORE (not this node's registry), so one
@@ -1311,7 +1314,10 @@ impl ExecCtx {
                 self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
                 self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
             }
-            elevated = recs.iter().filter(|r| r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
+            // The verbs this delete may not remove: the elevated ones, or every one where the request asked.
+            let asked = mode == CascadeMode::RefuseAfterAuthority;
+            kept =
+                recs.iter().filter(|r| asked || r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
         }
         // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
         // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
@@ -1320,8 +1326,8 @@ impl ExecCtx {
             self.check_http_preconditions(object_path, principal, &attrs, pre)?;
         }
         pre_check(&attrs)?;
-        if !elevated.is_empty() {
-            return Err(elevated_cascade_refusal(object_path, principal, elevated));
+        if !kept.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, kept));
         }
         // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
         if anchor {
@@ -2334,6 +2340,7 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
         check_only: bool,
+        host_row: bool,
         hold: &mut GovernorHold<'_>,
     ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         let caller = principal.label();
@@ -2356,6 +2363,9 @@ impl ExecCtx {
         // decided before authority, as the free path answers.
         if verb_remove && was_created {
             return Err(InvokeError::NotFound);
+        }
+        if was_created && !host_row {
+            refuse_new_object_depth(object_path)?;
         }
         // What the same request's precondition answers at a path with nothing stored.
         let free_check = |empty: &crate::store::Attrs| match precondition {
@@ -2403,25 +2413,22 @@ impl ExecCtx {
         // (self-anchoring). No-op when governed-tree-admitted / gate off /
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
-        let (gate_anchor, missing) =
-            self.creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
+        let gated = |e: InvokeError| self.hidden_gate_refusal(object_path, &fresh, principal, verb_remove, e);
+        let (gate_anchor, missing) = self
+            .creation_gate_anchor(object_path, &fresh, principal, incoming.contains_key("$policy"))
+            .map_err(gated)?;
         // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance;
         // ADR-0062 Q3, ADR-0200), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
-        effective.require_resolved()?;
+        effective.require_resolved().map_err(gated)?;
         // A refusal to a caller who may not read a stored object is answered as at its free path.
-        let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-        // Where a refusal for authority is answered as at a free path: a verb-tier removal's
-        // free path is `not-found`, since a removal never creates.
+        // A verb-tier removal's free path is `not-found`, since a removal never creates.
         let hide = |e: InvokeError| -> InvokeError {
+            let e = gated(e);
             if verb_remove {
-                if matches!(e, InvokeError::Forbidden(_)) && hidden {
-                    InvokeError::NotFound
-                } else {
-                    e
-                }
+                e
             } else {
                 self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, pending, e)
             }
@@ -2604,23 +2611,16 @@ impl ExecCtx {
         Ok((was_created, Some(fresh)))
     }
 
-    /// [`write_object_props`](Self::write_object_props) with an optional
-    /// **precondition** evaluated INSIDE the object's write lock, so the
-    /// check-and-write is one atomic compare-and-swap (ADR-0061, feature
-    /// `atomic-conditional`): a data-plane `If-Match` (the whole-object ETag) or a
-    /// verb-tier `set-at-if` per-property CAS. Relocating the check from the HTTP
-    /// handler into this critical section is what makes two racing conditional
-    /// writers resolve to exactly one success + one `412`, on every backend and
-    /// under process isolation (the data plane runs in the parent, so the parent's
-    /// per-key lock — or the PostgreSQL advisory lock — serializes the compare+write).
-    pub(crate) fn write_object_props_pre(
+    /// Writes one of the host's own rows (the LLM budget ledger). Such a row is not an object, so the
+    /// new-object depth limit does not apply: never write a caller's object through this.
+    pub(crate) fn write_host_row(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: crate::store::Attrs,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.write_object_props_as(
+        self.write_object_props_row(
             object_path,
             principal,
             incoming,
@@ -2629,11 +2629,16 @@ impl ExecCtx {
             precondition,
             CreateOrigin::VerbFrame,
             0,
+            false,
+            true,
         )
+        .map(|(created, _)| created)
     }
 
-    /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
-    /// native-verb write is a `VerbFrame`; only a direct request can carry an exemption.
+    /// The object write core's entry. A **precondition** (a data-plane `If-Match`, a verb's `set-at-if`) is
+    /// evaluated inside the object's write lock, so check and write are one compare-and-swap on every
+    /// backend (ADR-0061). Every verb, hook and native-verb write has `origin` `VerbFrame`; only a direct
+    /// request can carry an exemption.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_object_props_as(
         &self,
@@ -2683,6 +2688,7 @@ impl ExecCtx {
             origin,
             pending,
             check_only,
+            false,
         )
         .map(|(was_created, _)| was_created)
     }
@@ -2700,6 +2706,7 @@ impl ExecCtx {
         origin: CreateOrigin,
         pending: u64,
         check_only: bool,
+        host_row: bool,
     ) -> std::result::Result<(bool, Option<crate::store::Attrs>), InvokeError> {
         // #863: a property name holding U+0000 (a write or a removal) is refused before anything else.
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
@@ -2771,6 +2778,7 @@ impl ExecCtx {
                 origin,
                 pending,
                 check_only,
+                host_row,
                 hold,
             )?;
             if row.is_some() {
@@ -2880,13 +2888,34 @@ impl ExecCtx {
         blob_len: u64,
         inflight: InflightOf<'_>,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
+        self.blob_gate(path, principal, current, pre, buffered, pending, blob_len, inflight, false)
+    }
+
+    /// [`Self::blob_write_gate`], which `remove-bytes` also meets (`removal`).
+    #[allow(clippy::too_many_arguments)]
+    fn blob_gate(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        pre: Option<&crate::Preconditions>,
+        buffered: bool,
+        pending: u64,
+        blob_len: u64,
+        inflight: InflightOf<'_>,
+        removal: bool,
+    ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
+        if current.is_empty() {
+            refuse_new_object_depth(path)?;
+        }
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
         // ADR-0085): a first write under a marked anchor needs the anchor's
         // `write` policy. A binary write can never carry `$policy` (it has no
         // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
         // branch is structurally unavailable here. No-op when governed-tree-
         // admitted / gate off / already owned.
-        let governors = self.creation_gate_anchor(path, current, principal, false)?;
+        let gated = |e: InvokeError| self.hidden_gate_refusal(path, current, principal, removal, e);
+        let governors = self.creation_gate_anchor(path, current, principal, false).map_err(gated)?;
         // Object-level write gate on the EFFECTIVE policy (own, inherited, or
         // default) for an already-owned object; an unowned object's first
         // writer owns it (the creation gate above governs the tree case).
@@ -2894,7 +2923,7 @@ impl ExecCtx {
         // (503), answered before any span so a fault records no allow or deny.
         let existing = (!current.is_empty()).then(|| self.effective_object_policy(path, current));
         if let Some(e) = &existing {
-            e.require_resolved()?;
+            e.require_resolved().map_err(gated)?;
         }
         // A present `$owner` of any type means an owned object: a non-string one is
         // unresolvable above, so it never reads as unowned.
@@ -3096,7 +3125,7 @@ impl ExecCtx {
                 return Err(remove_bytes_absent_object());
             }
         }
-        match self.blob_write_gate(path, principal, current, None, false, 0, 0, inflight) {
+        match self.blob_gate(path, principal, current, None, false, 0, 0, inflight, true) {
             Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
             Err(e) if current.is_empty() || policy.allows_read(principal) => Err(e),
             Err(_) => Err(remove_bytes_absent_object()),
@@ -3933,9 +3962,19 @@ impl ExecCtx {
             name,
             pending_create,
         );
-        if !matches!(decided, Err(Deny::Forbidden(_)))
+        // Past the depth limit the free path answers before any gate, so every gate's refusal
+        // is re-asked, except a store fault told to the row's recorded owner.
+        let reask = match &decided {
+            Err(Deny::Forbidden(_)) => true,
+            Err(Deny::Refused { code, .. }) => {
+                past_new_object_depth(object_path)
+                    && (code == "not-found" || (code == "unavailable" && !is_recorded_owner(instance_attrs, principal)))
+            }
+            _ => false,
+        };
+        if !reask
             || pending_create
-            || !instance_attrs.contains_key("$owner")
+            || instance_attrs.is_empty()
             || self.effective_object_policy(object_path, instance_attrs).allows_read(principal)
         {
             return decided;
@@ -4107,6 +4146,10 @@ impl ExecCtx {
         let resolved = self.registry.resolve_property(object_path, name);
         // Shared state writes no object, so the mount's birth rule does not reach it.
         let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
+        // A shared row is not an object, so writing one creates none.
+        if !shared_name && pending_create && past_new_object_depth(object_path) {
+            return Err(Deny::Refused { code: "invalid-input".to_string(), detail: new_object_depth_detail() });
+        }
         if !shared_name && self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
                 "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
@@ -4299,6 +4342,7 @@ impl ExecCtx {
             CreateOrigin::VerbFrame,
             pending,
             false,
+            false,
         )
         .map(|(_, row)| row)
     }
@@ -4471,10 +4515,13 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        // A malformed header is refused here, after the caller's authority was
+        // A malformed header or a refused query is answered here, after the caller's authority was
         // established by the gates that precede this call.
-        if let Some(m) = &pre.invalid {
-            return Err(InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail: m.clone() });
+        if let Some(e) = pre.refusal() {
+            return Err(e);
+        }
+        if pre.if_match.is_none() && pre.if_none_match.is_none() {
+            return Ok(());
         }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
@@ -5020,11 +5067,43 @@ impl ExecCtx {
         eff.allows_read(principal)
     }
 
+    /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same
+    /// write is told with nothing stored: `not-found` for a removal, and past the depth limit, which a
+    /// creating write meets before any gate, the limit (ADR-0028). Everything else stands, as does a store
+    /// fault told to the row's recorded owner: their object is not new and the fault may pass.
+    pub(crate) fn hidden_gate_refusal(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        principal: &Principal,
+        removal: bool,
+        refused: InvokeError,
+    ) -> InvokeError {
+        let reshaped = match &refused {
+            InvokeError::Unavailable(_) if is_recorded_owner(current, principal) => false,
+            InvokeError::Forbidden(_) if removal => true,
+            InvokeError::NotFound | InvokeError::Forbidden(_) | InvokeError::Unavailable(_) => {
+                !removal && past_new_object_depth(object_path)
+            }
+            _ => false,
+        };
+        // The policy is resolved only for a refusal that could change, so no other write reads more.
+        if !reshaped || current.is_empty() || self.effective_object_policy(object_path, current).allows_read(principal)
+        {
+            return refused;
+        }
+        if removal {
+            InvokeError::NotFound
+        } else {
+            InvokeError::BadRequest(new_object_depth_detail())
+        }
+    }
+
     /// A write refused for authority on an EXISTING object the caller may not read is answered
     /// exactly as the same write is at that path with nothing stored (the free path): the
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
-    /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    /// Decided inside the check that refuses, so the body is the free path's.
     /// `pending` is the creations the calling verb frame has staged that the owner's count has not
     /// seen yet: the free path's count check adds them.
     #[allow(clippy::too_many_arguments)]
@@ -5082,6 +5161,9 @@ impl ExecCtx {
         pending: u64,
         blob: Option<(u64, InflightOf<'_>)>,
     ) -> InvokeError {
+        if let Err(too_deep) = refuse_new_object_depth(object_path) {
+            return too_deep;
+        }
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
         let decided = (|| {
@@ -5309,8 +5391,8 @@ fn check_if_version(
 /// the caller's authority is established.
 fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> std::result::Result<(), InvokeError> {
     let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
-    if let Some(m) = &pre.invalid {
-        return Err(refuse(m.clone()));
+    if let Some(e) = pre.refusal() {
+        return Err(e);
     }
     if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
         return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
@@ -5826,6 +5908,9 @@ pub(crate) enum CascadeMode {
     Cascade,
     /// Refuse with `object-binding` while any verb is anchored there; with none, behave as `Cascade`.
     RefuseIfAnchored,
+    /// As `RefuseIfAnchored`, but decided only once the caller holds every authority the cascade needs, so the
+    /// refusal may name the verbs (`_cascade=refuse`, ADR-0219).
+    RefuseAfterAuthority,
 }
 
 impl CascadeMode {
@@ -5835,6 +5920,14 @@ impl CascadeMode {
             CascadeMode::Cascade
         } else {
             CascadeMode::None
+        }
+    }
+
+    /// This mode for one `DELETE` request, which may ask that no verb be removed.
+    pub(crate) fn for_request(self, pre: Option<&crate::Preconditions>) -> Self {
+        match self {
+            CascadeMode::Cascade if pre.is_some_and(|p| p.refuse_cascade) => CascadeMode::RefuseAfterAuthority,
+            mode => mode,
         }
     }
 
@@ -5868,12 +5961,18 @@ struct DeleteAuthority {
 const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
     "a verb is bound to this object, so a verb may not delete it (strict object binding)";
 
-/// The most definition paths the refusal of an elevated cascade lists.
+/// The most definition paths the refusal of a cascade lists.
 const MAX_BLOCKING_VERBS: usize = 16;
 
-/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217): the refusal
-/// lists them, sorted and bounded, so the caller can delete each one.
-fn elevated_cascade_refusal(object_path: &str, principal: &Principal, mut verbs: Vec<String>) -> InvokeError {
+/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217), nor any
+/// verb where the request asked for none (ADR-0219): the refusal lists them, sorted and bounded, so the caller
+/// can delete each one.
+fn blocked_cascade_refusal(
+    object_path: &str,
+    principal: &Principal,
+    mode: CascadeMode,
+    mut verbs: Vec<String>,
+) -> InvokeError {
     verbs.sort();
     verbs.dedup();
     let total = verbs.len();
@@ -5881,22 +5980,32 @@ fn elevated_cascade_refusal(object_path: &str, principal: &Principal, mut verbs:
     let first = verbs.first().cloned().unwrap_or_default();
     let x = crate::egress::escape_field(object_path);
     let who = crate::egress::escape_field(principal.label());
+    let asked = mode == CascadeMode::RefuseAfterAuthority;
+    let which = if asked {
+        "are bound and the request asked not to remove any"
+    } else {
+        "run as their owner or have the invoker grant"
+    };
     tracing::warn!(
         target: TARGET_MGMT,
-        "object-binding: refused delete of '{x}' by {who}: {total} verbs run as their owner or have the invoker grant, first {first:?}"
+        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
     );
-    let what = match total {
-        1 => "1 verb that runs as its owner or has the invoker grant".to_string(),
-        n if n > MAX_BLOCKING_VERBS => {
-            format!("more than {MAX_BLOCKING_VERBS} verbs that run as their owner or have the invoker grant")
+    let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
+    let why = match (asked, total) {
+        (true, 1) => format!("{count} verb is bound to it and the request asked not to remove any (_cascade=refuse)"),
+        (true, _) => {
+            format!("{count} verbs are bound to it and the request asked not to remove any (_cascade=refuse)")
         }
-        n => format!("{n} verbs that run as their owner or have the invoker grant"),
+        (false, 1) => format!("{count} verb that runs as its owner or has the invoker grant would be removed with it"),
+        (false, _) => {
+            format!("{count} verbs that run as their owner or have the invoker grant would be removed with it")
+        }
     };
     InvokeError::BlockedByVerbs {
         detail: format!(
-            "object '{object_path}' was not deleted: {what} would be removed with it, '{first}' first. This is not \
-             retryable: resubmitting the request unchanged will not succeed. Delete each verb in \
-             restact_blocking_verbs (DELETE /act/<verb>/code), then delete the object."
+            "object '{object_path}' was not deleted: {why}, '{first}' first. This is not retryable: resubmitting \
+             the request unchanged will not succeed. Delete each verb in restact_blocking_verbs \
+             (DELETE /act/<verb>/code), then delete the object."
         ),
         verbs,
     }
@@ -6146,6 +6255,12 @@ pub(crate) fn remove_bytes_announces(removed: bool) -> bool {
 /// that changes anything else is always announced.
 pub(crate) fn change_announces(only_blob_removal: bool) -> bool {
     !only_blob_removal || remove_bytes_announces(true)
+}
+
+/// Whether `principal` is the subject the stored row names as its owner. A caller with no subject, or the
+/// reserved `anonymous`, never is.
+fn is_recorded_owner(current: &crate::store::Attrs, principal: &Principal) -> bool {
+    principal.subject.as_deref().is_some_and(|s| s != "anonymous" && current.str_of("$owner") == Some(s))
 }
 
 /// What `remove-bytes` answers where no object is in view: `not-found`, as a removal of a property does.
@@ -7513,7 +7628,7 @@ mod tests {
             let mut n = BTreeMap::new();
             n.insert("note".to_string(), serde_json::Value::from("y".to_string()));
             exec.ctx()
-                .write_object_props_pre("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
+                .write_host_row("bl/1", &anon, n, Some(WritePrecondition::IfMatch(tag)))
                 .expect("IfMatch on its own tag commits");
         }
         /// A matching `If-Match` commits; a stale one is refused with `PreconditionFailed`
@@ -10889,7 +11004,7 @@ mod tests {
             assert_eq!(exec.ctx.effective_object_policy("solo", &solo).source, PolicySource::Default);
         }
         /// Interaction seam: the ADR-0061 verb-tier CAS (`set-at-if`) and ADR-0062
-        /// tree governance compose in ONE lock discipline (`write_object_props_pre`:
+        /// tree governance compose in ONE lock discipline (`write_object_props_held`:
         /// precondition first, then creation gate, then the effective-policy write
         /// gate). A `set-at-if` therefore does NOT bypass governance — a create-if-
         /// absent under a marked anchor is still creation-gated, and a CAS on a
@@ -13382,7 +13497,7 @@ mod tests {
     fn issue_327_cases() {
         /// A bound `object.set` (non-atomic commit, `persist_object_data`) that would
         /// CREATE an object under the connector prefix is dropped. RED today: only
-        /// `write_object_props_pre` / `object_put_blob` call `connector_birth_refusal`.
+        /// `write_object_props_held` / `object_put_blob` call `connector_birth_refusal`.
         fn issue_327_bound_set_create_under_the_connector_prefix_is_dropped() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");

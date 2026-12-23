@@ -14,6 +14,8 @@ use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/kill_on_drop.rs"]
+mod kill_on_drop;
 #[path = "support/native_driver.rs"]
 mod native_driver;
 #[path = "common/private_tempdir.rs"]

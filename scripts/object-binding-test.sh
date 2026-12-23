@@ -129,6 +129,28 @@ gate_checks() {
   esac
 }
 
+# refuse_cascade_checks <mode> — a DELETE with `?_cascade=refuse` removes no verb: refused while one is bound
+# under strict, and the object goes alone under implicit (ADR-0219).
+refuse_cascade_checks() {
+  local m="$1" u="$B/act/rcobj"
+  body "[$m] discovery advertises delete-refuse-cascade" '"delete-refuse-cascade"' -X GET "$B/.well-known/restact"
+  code "[$m] create rcobj" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$u"
+  code "[$m] deploy rcobj:do" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
+  if [ "$m" = strict ]; then
+    code  "[$m] DELETE refusing the cascade -> 409" 409 -X DELETE "$u?_cascade=refuse"
+    body  "[$m] ... listing the verb" '"restact_blocking_verbs":["rcobj:do"]' -X DELETE "$u?_cascade=refuse"
+    nbody "[$m] ... not as an elevated verb" 'as its owner' -X DELETE "$u?_cascade=refuse"
+    code  "[$m] the object stays" 200 "$u"
+    code  "[$m] the verb stays" 200 "$u:do/code"
+    code  "[$m] delete the verb" 204 -X DELETE "$u:do/code"
+    code  "[$m] then the refusing DELETE succeeds" 204 -X DELETE "$u?_cascade=refuse"
+  else
+    code "[$m] DELETE refusing the cascade -> 204" 204 -X DELETE "$u?_cascade=refuse"
+    code "[$m] the verb stays" 200 "$u:do/code"
+  fi
+  code "[$m] the object is gone" 404 "$u"
+}
+
 # core_smoke <mode> — mode-agnostic "the rest still works" checks. Pre-creates the
 # verb's backing object so the deploy also passes under strict.
 core_smoke() {
@@ -792,6 +814,7 @@ for mode in implicit strict; do
   start_host "$mode" || continue
   gate_checks "$mode"
   core_smoke "$mode"
+  refuse_cascade_checks "$mode"
 done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
@@ -873,6 +896,7 @@ for mode in implicit strict; do
   grep -q 'per-request worker process' "$LOG" && ok "[$mode/iso] worker isolation enabled" || bad "[$mode/iso] isolation not enabled (see $LOG)"
   gate_checks "$mode"
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
+  refuse_cascade_checks "$mode"
 done
 
 # The gate itself runs parent-side, but these two legs dispatch a verb (fresh_key_gate invokes

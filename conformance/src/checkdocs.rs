@@ -159,6 +159,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
+    "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
@@ -209,6 +210,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/MCP-BADTOKEN-401" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
+    "AUTHZ/DATAPLANE-QUERY" Core "Refusing a caller who may not read";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
@@ -376,6 +378,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/BINARY-COND-02" Objects "Relationship to REST:ACT";
     "OPT/DATAPLANE-CREATE-201" Core "Object data (the noun)";
     "OPT/DATAPLANE-CREATE-201-BLOB" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-01" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-02" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-02" Core "Object data (the noun)";
     "OPT/DATAPLANE-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-04" Core "Object data (the noun)";
@@ -563,6 +568,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
     "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
     "OPT/OBJACCESS-GRANT-01" Core "Native representation";
+    "OPT/DELETE-REFUSE-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
@@ -577,6 +583,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
+    "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
     "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
@@ -614,6 +621,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-QUERY-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";

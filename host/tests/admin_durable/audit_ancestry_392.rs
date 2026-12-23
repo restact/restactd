@@ -21,6 +21,7 @@
 //! cell here.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -28,7 +29,7 @@ use crate::shared_compile_cache;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -125,7 +126,7 @@ impl Out {
 /// Run `restactd <args>`. Every variable the audit reads is cleared first.
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
     let mut c = audit_cmd(args, dir, env);
-    let mut child = c.spawn().expect("spawn restactd");
+    let mut child = c.spawn_owned().expect("spawn restactd");
     let pid = child.id();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
@@ -211,7 +212,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -300,7 +301,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         cmd.env(k, v);
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -464,7 +465,7 @@ fn clean_store_exits_zero_with_the_done_line_and_opens_no_listener() {
         let mut env: Vec<(&str, &str)> = backend.to_vec();
         env.push(("RESTACT_JWT_SECRET", SECRET));
         env.push(("RESTACT_BIND", "127.0.0.1:9318"));
-        let mut child = audit_cmd(&["audit", "ancestry"], Some(d.path()), &env).spawn().expect("spawn");
+        let mut child = audit_cmd(&["audit", "ancestry"], Some(d.path()), &env).spawn_owned().expect("spawn");
         let mut served = false;
         let end = Instant::now() + Duration::from_secs(60);
         let status = loop {

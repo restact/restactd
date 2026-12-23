@@ -10,10 +10,11 @@
 //! Run with `cargo test -p restactd --test boot_config -- database_url_without_postgres_boot::`.
 
 #![cfg(not(feature = "postgres"))]
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
-fn spawn(data: Option<&std::path::Path>, url: &str) -> Child {
+fn spawn(data: Option<&std::path::Path>, url: &str) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATABASE_URL", url)
@@ -48,7 +49,7 @@ fn spawn(data: Option<&std::path::Path>, url: &str) -> Child {
         Some(d) => c.env("RESTACT_DATA_DIR", d),
         None => c.env_remove("RESTACT_DATA_DIR"),
     };
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn assert_refuses(with_data_dir: bool) {

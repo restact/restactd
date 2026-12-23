@@ -13,12 +13,13 @@
 //! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd --test boot_config -- adr0119_compile_cache_boot::`.
 
 use crate::drained;
+use crate::kill_on_drop::SpawnOwned;
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,7 +87,7 @@ fn boot(data: &Path, env: &[(&str, &str)], remove: &[&str], stay_up: Duration) -
     for k in remove {
         cmd.env_remove(k);
     }
-    let mut child: Child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -345,7 +346,7 @@ fn a_worker_process_never_sweeps() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .expect("spawn worker");
     child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
     let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
@@ -406,7 +407,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .expect("spawn worker");
     child.stdin.take().unwrap().write_all(&request_frame(&req.to_string())).unwrap();
     let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
@@ -454,7 +455,7 @@ fn serve_and_probe(data: &Path, env: &[(&str, &str)], after_up: impl FnOnce()) -
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child: Child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut r1) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut r2) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);

@@ -67,13 +67,14 @@
 //! postgres --all-targets` must also succeed — this file imports no `sqlx`/pg
 //! type, so it compiles identically with or without the feature.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -146,7 +147,7 @@ fn strip_telemetry_env(cmd: &mut Command) {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     log: Arc<Mutex<Vec<u8>>>,
     #[allow(dead_code)]
     data: tempfile::TempDir,
@@ -172,7 +173,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -313,7 +314,7 @@ fn run_to_exit(data: &std::path::Path, runner: &PathBuf, extra_env: &[(&str, &st
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || {

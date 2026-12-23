@@ -555,7 +555,7 @@ impl WasmtimeExecutor {
     /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
     /// list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
-        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(|| code_fault_error(CodeFault::ReadError))
+        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(list_fault_error)
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -1088,7 +1088,8 @@ impl WasmtimeExecutor {
         let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = rec.granted_event && declares_event(&imports);
+        let granted_event =
+            effective_event_grant(VerbKind::from_str(&rec.kind), rec.granted_event && declares_event(&imports));
         // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
         let granted_llm = effective_llm_grant(VerbKind::from_str(&rec.kind), &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API

@@ -34,7 +34,7 @@ fn enc(route: &str) -> String {
 }
 
 /// The js-runner path, or None (skip) when it is not built; a panic under RESTACT_REQUIRE_JS=1.
-fn have_runner() -> Option<String> {
+pub(crate) fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
         .ok()
         .filter(|p| !p.is_empty())

@@ -1012,7 +1012,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .and_then(|d| restact::http_verb::find_verb(d, &route_key))
             .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
         if !admitted {
-            return Err(crate::client::redirect_error(reply.status, reply.location.as_deref()));
+            return Err(crate::client::redirect_error(reply.status, &reply.url, reply.location.as_deref()));
         }
     }
     warn_missing_echo(&reply, &scope);

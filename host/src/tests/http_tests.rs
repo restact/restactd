@@ -15340,7 +15340,7 @@ async fn secret_slot_patch_cannot_create_cases() {
 #[tokio::test]
 async fn secret_slot_probe_cases() {
     /// PROBE A2 (conditional mode): the chain — bound set leaves an OWNERLESS slot; an
-    /// editor's value-less PUT then claims `$owner` WITHOUT a stamp (write_object_props_pre's
+    /// editor's value-less PUT then claims `$owner` WITHOUT a stamp (write_object_props_as's
     /// was_created is fresh.is_empty()); the anchor owner then fills it.
     async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
         let (st, backend, alice, bob) = secret_slot_probe_state(false).await;

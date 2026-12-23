@@ -6,8 +6,9 @@
 //!
 //! Run with `umask 022 && cargo test -p restactd --test embedder_api -- adr0121_builder_seam::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,7 +38,7 @@ fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
 
-fn spawn_child(prefix: &str) -> (Child, shared_compile_cache::FirstCompile) {
+fn spawn_child(prefix: &str) -> (KillOnDrop, shared_compile_cache::FirstCompile) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "adr0121_builder_seam::host_child", "--nocapture", "--test-threads=1"])
@@ -56,7 +57,7 @@ fn spawn_child(prefix: &str) -> (Child, shared_compile_cache::FirstCompile) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    (cmd.spawn().expect("spawn child host"), warm)
+    (cmd.spawn_owned().expect("spawn child host"), warm)
 }
 
 fn put(port: u16, path: &str, subject: &str) -> u16 {
@@ -145,7 +146,7 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn");
+        let mut child = cmd.spawn_owned().expect("spawn");
         let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
         let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(90);

@@ -413,6 +413,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
         "invocation-write-scope",
+        // `DELETE /act/<obj>?_cascade=refuse` (ADR-0219): both binding modes and no off-switch, since the
+        // parameter can only refuse.
+        "delete-refuse-cascade",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

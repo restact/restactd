@@ -46,6 +46,9 @@ pub(crate) mod component_charge_w1_tests;
 /// ADR-0213: the CORS lists against a pinned copy of the header field registry.
 #[cfg(test)]
 pub(crate) mod cors_registry_tests;
+/// Query parameters on an object path and on `GET /act` (ADR-0216).
+#[cfg(test)]
+pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
@@ -354,6 +357,9 @@ mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+/// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
+#[cfg(test)]
+pub(crate) mod path_depth_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
@@ -426,6 +432,9 @@ pub(crate) mod declared_grants_1947_tests;
 #[cfg(test)]
 mod explicit_allow_2252_tests;
 mod request_in_flight_tests;
+// A representation chosen by `Accept`: `Vary` and the validator (draft §Caching and conditional requests).
+#[cfg(test)]
+mod vary_accept_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
@@ -507,6 +516,9 @@ pub(crate) mod wasm_threads_tests;
 /// A damaged object index under process isolation: the worker still opens.
 #[cfg(test)]
 pub(crate) mod worker_damaged_index_tests;
+/// A worker that cannot open the store answers a store fault; a broken spawn, or one without its write locks, does not.
+#[cfg(all(test, unix))]
+pub(crate) mod worker_start_failure_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not

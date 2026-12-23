@@ -31,6 +31,8 @@ fn host(store: Arc<dyn Store>, py: &str) -> Arc<AppState> {
     let st = open(store.clone(), py);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.regs = Arc::new(RegState::new(store, true, 1, 1000, 1000, 0));
+    // A shared database may hold other tests' registrations: fire only this test's.
+    st.regs.test_clear();
     Arc::new(st)
 }
 

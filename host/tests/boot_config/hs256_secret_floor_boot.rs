@@ -5,10 +5,11 @@
 //!
 //! Run with `cargo test -p restactd --test boot_config -- hs256_secret_floor_boot::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use bound_port::wait_for_bound_port;
 type Log = Arc<Mutex<Vec<u8>>>;
 
 /// `process` boots under `RESTACT_ISOLATION=process`, else in-process.
-fn spawn_on(data: &std::path::Path, secret: &str, process: bool) -> Child {
+fn spawn_on(data: &std::path::Path, secret: &str, process: bool) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_JWT_SECRET", secret)
         .env("RESTACT_BIND", "127.0.0.1:0")
@@ -31,7 +32,7 @@ fn spawn_on(data: &std::path::Path, secret: &str, process: bool) -> Child {
     } else {
         c.env_remove("RESTACT_ISOLATION");
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {

@@ -7,7 +7,7 @@
 
 use restact::exit;
 use restact::output::{sanitize_line, sanitize_text};
-use restact::problem::Problem;
+use restact::problem::{loggable_location, Problem};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -72,8 +72,9 @@ impl CliError {
 }
 
 /// The failure for a 3xx answer the command does not follow.
-pub fn redirect_error(status: u16, location: Option<&str>) -> CliError {
-    let to = location.map(|l| format!(" to {}", sanitize_line(l))).unwrap_or_default();
+pub fn redirect_error(status: u16, answered: &reqwest::Url, location: Option<&str>) -> CliError {
+    // A Location may carry userinfo or a signed query, so only the stripped target is shown.
+    let to = location.and_then(|l| loggable_location(answered, l)).map(|t| format!(" to {t}")).unwrap_or_default();
     let mut e = CliError::new(
         exit::for_http_status(status),
         format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
@@ -94,6 +95,8 @@ pub struct Reply {
     pub content_type: Option<String>,
     pub etag: Option<String>,
     pub location: Option<String>,
+    /// The URL that answered, which a relative `location` resolves against.
+    pub url: reqwest::Url,
     pub warnings: Vec<restact::warning::AccessorReadBoundary>,
     /// The `Restact-Write-Scope` the host says it applied.
     pub write_scope: Option<String>,
@@ -355,6 +358,7 @@ impl Client {
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
+        let url = resp.url().clone();
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
             if (body.len() + chunk.len()) as u64 > self.max_bytes {
@@ -364,10 +368,10 @@ impl Client {
         }
         let located = redirect_ok && matches!(status, 302 | 303) && location.is_some();
         if (200..300).contains(&status) || located {
-            return Ok(Reply { status, content_type, etag, location, warnings, write_scope, body });
+            return Ok(Reply { status, content_type, etag, location, url, warnings, write_scope, body });
         }
         if (300..400).contains(&status) {
-            return Err(redirect_error(status, location.as_deref()));
+            return Err(redirect_error(status, &url, location.as_deref()));
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
         let message = problem_message(&problem);

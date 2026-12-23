@@ -25,6 +25,7 @@ mod json_usage_error;
 mod no_redirect_follow;
 mod operation_follow;
 mod redirect_downgrade;
+mod redirect_location;
 mod request_query;
 mod rm_blocking_verbs;
 mod tls_provider;

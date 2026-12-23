@@ -9,6 +9,7 @@
 //! (which also exits 2). Run: `cargo test -p restactd --test cli_commands -- identity_key_cli::`.
 
 use crate::bound_port;
+use crate::kill_on_drop::SpawnOwned;
 use crate::private_tempdir;
 
 use std::os::unix::fs::MetadataExt;
@@ -228,7 +229,7 @@ fn try_boot(dir: &Path, disclose: bool) -> Result<(), String> {
     if disclose {
         c.env("RESTACT_IDENTITY_DISCLOSE_REAL", "1");
     }
-    let mut child = c.spawn().expect("spawn restactd");
+    let mut child = c.spawn_owned().expect("spawn restactd");
     let deadline = Instant::now() + Duration::from_secs(30);
     let r = loop {
         if std::fs::read_to_string(&out).unwrap_or_default().contains("REST:ACT host on http://") {

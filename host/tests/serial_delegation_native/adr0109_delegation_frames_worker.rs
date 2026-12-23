@@ -20,10 +20,11 @@
 //!
 //! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test serial_delegation_native -- adr0109_delegation_frames_worker::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,7 +86,7 @@ fn drain(mut s: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     port: u16,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -109,7 +110,7 @@ impl Host {
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn");
+        let mut child = cmd.spawn_owned().expect("spawn");
         let (out, t1) = drain(child.stdout.take().unwrap());
         let (err, t2) = drain(child.stderr.take().unwrap());
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));

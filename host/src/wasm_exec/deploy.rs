@@ -176,6 +176,12 @@ pub(crate) fn effective_llm_grant(kind: VerbKind, imports: &[String], grant_llm:
     declares_llm(imports) && grant_llm && kind != VerbKind::Function
 }
 
+/// The effective `event` grant: `held` (declared, and imported by the code) and never for a `function`, which
+/// may not publish. The stored declaration is unchanged, so a redeploy as an action gets it back.
+pub(crate) fn effective_event_grant(kind: VerbKind, held: bool) -> bool {
+    held && kind != VerbKind::Function
+}
+
 /// Validate any `*:<verbName>` compose patterns in the declared call list
 /// (ADR-0043). A token starting with `*` must be exactly the supported
 /// whole-path wildcard form, and a `function` may not declare one at all —
@@ -769,7 +775,7 @@ impl WasmtimeExecutor {
         // above (ADR-0095) already refuses a `function` that imports llm.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        let granted_event = declares_event(&imports) && grant_event;
+        let granted_event = effective_event_grant(kind, declares_event(&imports) && grant_event);
         let granted_llm = effective_llm_grant(kind, &imports, grant_llm);
         crate::http_verb::check_record(
             route,
@@ -1172,7 +1178,7 @@ impl WasmtimeExecutor {
         // `event` import. The current prebuilt runners predate it, so source
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
-        let granted_event = declares_event(&runtime.imports) && grant_event;
+        let granted_event = effective_event_grant(kind, declares_event(&runtime.imports) && grant_event);
         // `llm` (ADR-0095): D4's purity rule is an effective-grant gate here, not a deploy-time
         // refusal (see `effective_llm_grant`). The connector check is NOT here: it applies where a
         // grant is declared (the upload handler, bootstrap seeding), so a policy or code re-save

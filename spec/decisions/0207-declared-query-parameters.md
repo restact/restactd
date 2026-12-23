@@ -12,7 +12,7 @@ summary: >-
 (the HTTP verb's request interface and deployment parameters), ADR-0024 and ADR-0025 (the runners' `request` object), ADR-0036
 (the SDK `http` feature) · **Feature token:** `verb-http-query` (depends on `verb-http-handler`); the core refusal needs none ·
 **Driven by:** restactd#2206, restact/restact#289, restact/restact#337 · **Relates to:** restactd#2255 (the same rule on the
-object data plane, landing separately), ADR-0206 (`meta` carries the descriptor), ADR-0183 (claims), ADR-0193 (seeding).
+object data plane, ADR-0216), ADR-0206 (`meta` carries the descriptor), ADR-0183 (claims), ADR-0193 (seeding).
 
 ## Context
 
@@ -85,9 +85,8 @@ in `check_record`, so a later `verify` redeploy is refused too. The detail says 
 
 **D8. Accessors.** A deployed accessor may declare the listing's names but not a name the server answers before it picks an accessor
 (`meta`, `raw`, `scope`, `after`; `PRE_DISPATCH_NAMES`, shared with restactd#2255). A dispatched HTTP accessor reads its declared
-names. **Interim state:** until restactd#2255 the bare data-plane path still drops an undeclared name, because the standard's
-data-plane rule lands in its own change; this ADR adds no refusal there. `scope` and `after` are refused on an accessor name even when
-events are off.
+names. The object path's own rule is ADR-0216. *(Amended 2026-12-23 by ADR-0216.)* `scope` and `after` are refused on an accessor name
+even when events are off.
 
 **D9. Token and switch.** `verb-http-query` is advertised exactly when `verb-http-handler` is, and `RESTACT_VERB_HTTP_HANDLERS=off`
 withdraws both: with it off `request_query` is an unknown deploy parameter naming the token. There is no separate switch: it would buy nothing anyone asked for.
@@ -152,7 +151,6 @@ facet has no query channel, by design.
 - A non-HTTP verb is checked against the registry, not a pinned record; a redeploy inside the window changes nothing, since such a
   verb admits only `input`.
 - A verify-gated replay with an exhausted webhook quota gets the replay answer (D5).
-- Bare-path accessors drop undeclared names until restactd#2255.
 - The CLI refuses an undeclared `--query` against a host that might accept it (an older or non-conforming one); the server's `400` is
   the check when discovery was not read.
 

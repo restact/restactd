@@ -292,7 +292,7 @@ async fn discovery_advertises_the_guard_token_exactly_when_the_switch_is_on() {
     }
 }
 
-// ---- the data plane: write_object_props_pre and object_put_blob -----------------------------
+// ---- the data plane: write_object_props_as and object_put_blob -----------------------------
 
 async fn a_json_create_above_a_foreign_descendant_is_refused() {
     for cfg in ON {

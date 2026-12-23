@@ -4,8 +4,11 @@
 //! `pairs` is the one place that reads a `ParsedQuery`'s shape; adapt it when the accessor differs.
 
 use crate::http_verb::HttpDecl;
-use crate::query_params::{admit, request_only_refusal, ParsedQuery, QueryRefusal, PRE_DISPATCH_NAMES};
-use crate::wasm_exec::VerbKind;
+use crate::query_params::{
+    admit, builtin_refusal, request_only_refusal, ParsedQuery, QueryRefusal, PRE_DISPATCH_NAMES,
+};
+use crate::wasm_exec::{InvokeError, VerbKind};
+use crate::Preconditions;
 
 fn pairs(raw: &str) -> Vec<(String, Vec<u8>)> {
     ParsedQuery::parse(raw).params().iter().map(|p| (p.name.clone(), p.value.clone())).collect()
@@ -56,10 +59,11 @@ fn the_request_only_refusal_names_the_first_offender_in_request_order() {
     let e = r("a=1&access_token=sekrit&_x=2").expect("access_token is refused");
     assert_eq!(e.parameter, "access_token");
     assert!(e.detail.contains("Authorization header"), "{}", e.detail);
-    assert!(!e.detail.contains("sekrit"), "the credential is never echoed: {}", e.detail);
+    assert!(!e.detail.contains("sekrit"), "the credential is never echoed");
     let e = r("_x=2&access_token=s").expect("a '_' name is refused");
     assert_eq!(e.parameter, "_x");
     assert!(e.detail.contains("reserved for the protocol"), "{}", e.detail);
+    assert!(!e.detail.contains("this server defines none"), "the server defines _cascade: {}", e.detail);
     // Decoded names: an escaped underscore is still one, and so is an escaped access_token.
     assert_eq!(r("%5Fx=1").expect("refused").parameter, "_x");
     assert_eq!(r("access%5Ftoken=1").expect("refused").parameter, "access_token");
@@ -185,4 +189,68 @@ fn the_fast_path_never_waves_through_input_on_an_action() {
     assert!(ParsedQuery::parse("").is_trivial_for(VerbKind::Action));
     assert!(ParsedQuery::parse("").is_trivial_for(VerbKind::Function));
     assert!(!ParsedQuery::parse("input=x&a=1").is_trivial_for(VerbKind::Function));
+}
+
+fn builtin(allowed: &[&str], raw: &str) -> Option<QueryRefusal> {
+    builtin_refusal(allowed, "a fixed sentence", &ParsedQuery::parse(raw))
+}
+
+#[test]
+fn a_built_in_request_that_takes_nothing_refuses_every_name() {
+    for raw in ["", "&", "&&"] {
+        assert_eq!(builtin(&[], raw), None, "{raw:?}");
+    }
+    for (raw, name) in [("zz=1", "zz"), ("zz", "zz"), ("=x", ""), ("input=1", "input")] {
+        let e = builtin(&[], raw).expect("refused");
+        assert_eq!(e.parameter, name, "{raw}");
+        assert_eq!(e.detail, format!("query parameter '{name}' is not accepted: a fixed sentence"), "{raw}");
+    }
+    for (raw, name) in [("zz=1&access_token=s3cr3t", "access_token"), ("zz=1&_x=1", "_x")] {
+        let e = builtin(&[], raw).expect("refused");
+        assert_eq!(e.parameter, name, "a request-only name is reported first: {raw}");
+        assert!(!e.detail.contains("s3cr3t"), "the value is echoed");
+    }
+}
+
+#[test]
+fn a_built_in_request_takes_only_its_allowed_names() {
+    assert_eq!(builtin(&["meta", "raw"], "raw=1&meta=policy"), None);
+    assert_eq!(builtin(&["meta"], "meta=access&raw=1").expect("refused").parameter, "raw");
+    assert_eq!(builtin(&["scope", "after"], "after=1&after=2"), None, "a repeat is accepted");
+    assert_eq!(builtin(&["meta"], "Meta=1").expect("case-sensitive").parameter, "Meta");
+}
+
+#[test]
+fn a_built_in_refusal_bounds_and_escapes_the_name() {
+    let e = builtin(&[], &format!("{}=1", "k".repeat(1_000_000))).expect("refused");
+    assert_eq!(e.parameter.chars().count(), 64);
+    assert!(e.detail.len() < 200, "{}", e.detail.len());
+    let e = builtin(&[], "a%0Ab=1").expect("refused");
+    assert!(e.detail.contains("a\\nb") && !e.detail.contains('\n'), "{:?}", e.detail);
+}
+
+#[test]
+fn a_query_refusal_replaces_a_malformed_header_and_is_a_bad_parameter() {
+    let header_only = Preconditions { invalid: Some("bad header".into()), ..Preconditions::default() };
+    assert!(matches!(header_only.refusal(), Some(InvokeError::Refused { detail, .. }) if detail == "bad header"));
+
+    let query_only = Preconditions {
+        invalid: Some("bad query".into()),
+        refused_parameter: Some("zz".into()),
+        ..Preconditions::default()
+    };
+    assert!(matches!(
+        query_only.refusal(),
+        Some(InvokeError::BadParameter { parameter, detail }) if parameter == "zz" && detail == "bad query"
+    ));
+
+    let mut h = axum::http::HeaderMap::new();
+    h.insert("if-match", axum::http::HeaderValue::from_static("not-a-tag"));
+    let mut both = Preconditions::from_headers_deferred(&h);
+    assert!(both.invalid.is_some(), "control: the header is malformed");
+    both.invalid = Some("bad query".into());
+    both.refused_parameter = Some("zz".into());
+    assert!(matches!(both.refusal(), Some(InvokeError::BadParameter { detail, .. }) if detail == "bad query"));
+
+    assert!(Preconditions::default().refusal().is_none());
 }

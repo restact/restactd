@@ -111,6 +111,27 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// stay well inside their limits at this length.
 pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
 
+/// The most segments a NEW object's path may have; each segment is a level the ancestor walks read.
+/// An object already stored deeper stays usable, and rows that are not objects are not held to it.
+pub const MAX_NEW_OBJECT_SEGMENTS: usize = 32;
+
+pub(crate) fn past_new_object_depth(path: &str) -> bool {
+    path.split('/').nth(MAX_NEW_OBJECT_SEGMENTS).is_some()
+}
+
+/// The `invalid-input` detail for a new object past the limit. Names the limit, never the path.
+pub(crate) fn new_object_depth_detail() -> String {
+    format!("a new object's path may have at most {MAX_NEW_OBJECT_SEGMENTS} segments")
+}
+
+/// Call only where nothing is stored at `path`, before the first ancestor or policy walk.
+pub(crate) fn refuse_new_object_depth(path: &str) -> std::result::Result<(), InvokeError> {
+    if past_new_object_depth(path) {
+        return Err(InvokeError::BadRequest(new_object_depth_detail()));
+    }
+    Ok(())
+}
+
 /// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
 pub(crate) fn path_cap_detail() -> String {
     format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
@@ -795,6 +816,14 @@ pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be
 /// The detail of the 503 a fenced verb answers when its code blob is missing.
 pub(crate) const BLOB_MISSING_DETAIL: &str =
     "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
+
+/// The detail of the 503 every request gets while the deployments cannot be listed: no one verb is at fault.
+pub(crate) const LIST_FAULT_DETAIL: &str = "the list of deployed verbs could not be read; retry";
+
+/// The refusal over an unreadable deployment list (ADR-0016).
+pub(crate) fn list_fault_error() -> InvokeError {
+    InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
+}
 
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
