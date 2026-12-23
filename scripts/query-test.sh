@@ -382,6 +382,35 @@ fi
 # The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
 # PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
 # and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
+# A page holds at most 64 MiB of what the caller may read: rows passing that together come over several pages,
+# each row once through `GET /act?readMask=`, and a verb's query stops at the same limit. Args: label, then curl auth args.
+wide_rows_leg() {
+  local p="$1"; shift
+  local rows=5 i out tok='' seen='' pages=0 doc="$RUN_DIR/wide.json"
+  say "[$p] Rows that pass the page's byte limit together"
+  { printf '{"n":['; awk 'BEGIN{for(i=1;i<500000;i++)printf "0,"; printf "0"}'; printf ']}'; } >"$doc"
+  for i in $(seq 1 "$rows"); do
+    code "[$p] store wide/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/wide/r$i"
+  done
+  # The Rust probe, since a script's heap cannot hold such a page; it asks once, so this is the first page.
+  code "[$p] deploy q:wide" 201 "$@" -X POST --data-binary @"$PROBE" "$B/act/modules?verb=q:wide&exec=public&kind=action&mem_mb=256&fuel=1000000000000&$WALL"
+  out="$(curl -gs "$@" -X POST --data-binary 'qry wide/ - 0 50' "$B/act/q:wide" | awk '{print $1}' | paste -sd, -)"
+  case "$out" in
+    wide/r1|wide/r1,wide/r2|wide/r1,wide/r2,wide/r3|wide/r1,wide/r2,wide/r3,wide/r4) ok "[$p] the verb's first page stops short of all five rows";;
+    *) bad "[$p] the verb's first page: wanted fewer than five rows from r1, got '${out:0:200}'";;
+  esac
+  while :; do
+    out="$(curl -gs "$@" "$B/act?prefix=wide/&readMask=n&pageSize=50${tok:+&pageToken=$tok}" | grep -o '"path":"wide/r[0-9]*"\|"nextPageToken":"[^"]*"')"
+    pages=$((pages + 1))
+    seen="$seen $(printf '%s' "$out" | sed -n 's/^"path":"\(.*\)"$/\1/p' | paste -sd' ' -)"
+    tok="$(printf '%s' "$out" | pagetok_of)"
+    { [ -n "$tok" ] && [ "$pages" -lt 10 ]; } || break
+  done
+  # shellcheck disable=SC2086  # one path per word
+  [ "$(printf '%s\n' $seen | sort | paste -sd, -)" = "wide/r1,wide/r2,wide/r3,wide/r4,wide/r5" ] && ok "[$p] the listing walk returns every row once" || bad "[$p] the listing walk returned:$seen"
+  [ "$pages" -gt 1 ] && ok "[$p] the listing takes $pages pages" || bad "[$p] the listing returned every row in one page"
+}
+
 pg_legs() {
   if [ -z "$PG_ADMIN_URL" ]; then
     echo "SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset"; return 0
@@ -397,6 +426,7 @@ pg_legs() {
     # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
     start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
     order_scope_leg "$label"
+    wide_rows_leg "$label" -H "Authorization: Bearer $(mint alice)"
     row_dependent_leg "$label"
   }
   pg_leg "pg"
@@ -630,6 +660,7 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 matrix "inproc"
 typed_query_matrix "inproc"
 cap_leg
+wide_rows_leg "inproc"
 
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
@@ -700,6 +731,7 @@ say "Under process isolation (the capability runs in the worker over the same st
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
+wide_rows_leg "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/store/page-token.key"
