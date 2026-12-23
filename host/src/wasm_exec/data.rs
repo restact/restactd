@@ -316,7 +316,7 @@ impl WasmtimeExecutor {
         expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_set_at_if(path, name, value, expected, principal).map(|_| ())
+        self.ctx.object_set_at_if(path, name, value, expected, principal, 0).map(|_| ())
     }
 
     /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
@@ -674,7 +674,7 @@ impl WasmtimeExecutor {
             let policy_write_authorized = if gate_stamp {
                 self.ctx
                     .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?
             } else {
                 false
             };
@@ -688,7 +688,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -2318,7 +2318,7 @@ impl ExecCtx {
                     e
                 }
             } else {
-                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e)
+                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, pending, e)
             }
         };
         let removes_policy = removals.contains("$policy");
@@ -4121,6 +4121,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has
+    /// not seen yet: the count check adds them. A swap of the pending object itself passes 0.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
@@ -4128,6 +4130,7 @@ impl ExecCtx {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
         principal: &Principal,
+        pending: u64,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
@@ -4150,7 +4153,7 @@ impl ExecCtx {
             false,
             Some(WritePrecondition::Cas { name: name.to_string(), expected }),
             CreateOrigin::VerbFrame,
-            0,
+            pending,
             false,
         )
         .map(|(_, row)| row)
@@ -4875,6 +4878,8 @@ impl ExecCtx {
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
     /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has not
+    /// seen yet: the free path's count check adds them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable(
         &self,
@@ -4884,10 +4889,11 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         incoming: &crate::store::Attrs,
         pre: FreePre<'_>,
+        pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
+            self.free_path_answer(object_path, principal, incoming, pre, false, pending, None)
         } else {
             err
         }
@@ -6206,7 +6212,7 @@ mod tests {
                 let path = format!("cas/{i}");
                 exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
                 let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
-                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
+                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon, 0);
                 if matches {
                     assert!(r.is_ok(), "[{i}] {r:?}");
                 } else {
@@ -7266,10 +7272,10 @@ mod tests {
 
             // Create-if-absent: expected=None writes only when the property is absent.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon)
+                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon, 0)
                 .expect("create-if-absent commits on an absent property");
             // A second create-if-absent now conflicts (the property exists).
-            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::PreconditionFailed(_)),
                 "expected=None on a present property → 412, got {err:?}"
@@ -7277,7 +7283,7 @@ mod tests {
 
             // Matching expected commits the swap.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .expect("matching expected commits");
             assert_eq!(
                 exec.ctx.object_get_at("list/1", "items", &anon).as_ref().and_then(|v| v.as_str()),
@@ -7287,7 +7293,7 @@ mod tests {
             // A stale expected is refused and leaves the value untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .unwrap_err();
             assert!(matches!(err, InvokeError::PreconditionFailed(_)), "stale CAS → 412");
             assert_eq!(
@@ -7297,7 +7303,7 @@ mod tests {
             );
 
             // Reserved names are rejected exactly as `set-at`.
-            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon, 0).unwrap_err();
             assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
         }
         /// #748: `set-at` and `set-at-if` refuse a property named in either reserved
@@ -7309,11 +7315,12 @@ mod tests {
             for name in ["$x", "@x"] {
                 let err = exec.ctx.object_set_at("res/1", name, "v".into(), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at {name}: {err:?}");
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon).unwrap_err();
+                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if {name}: {err:?}");
                 // Create-if-absent is the path most likely to slip past: an expected
                 // value must not turn the refusal into a conflict either.
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon).unwrap_err();
+                let err =
+                    exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if(expected) {name}: {err:?}");
                 assert!(
                     !store.get_attrs("res/1").unwrap_or_default().contains_key(name),
@@ -7378,7 +7385,7 @@ mod tests {
             let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
             let anon = Principal::anonymous();
             // Seed the collection property as an empty JSON array.
-            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon).expect("seed empty list");
+            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon, 0).expect("seed empty list");
 
             const WRITERS: usize = 8;
             const PER_WRITER: usize = 25;
@@ -7396,7 +7403,7 @@ mod tests {
                                 serde_json::from_str(prev.as_ref().and_then(|v| v.as_str()).unwrap_or("[]")).unwrap();
                             list.push(id.clone());
                             let next = serde_json::to_string(&list).unwrap();
-                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who) {
+                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who, 0) {
                                 Ok(_) => break,
                                 Err(InvokeError::PreconditionFailed(_)) => continue,
                                 Err(e) => panic!("unexpected error: {e:?}"),
@@ -10601,7 +10608,7 @@ mod tests {
             // The CAS precondition passes (property absent), then the creation gate
             // denies read-only carol; carol may read the tree → honest Forbidden, and
             // nothing is created.
-            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol).unwrap_err();
+            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
                 "read-only carol's create-if-absent under a governed tree is creation-gated (Forbidden), got {err:?}"
@@ -10611,7 +10618,7 @@ mod tests {
             // The admitted editor bob's create-if-absent passes the same gate, becomes
             // the object's own owner, and commits the value.
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob(), 0)
                 .expect("admitted editor bob may create-if-absent under the governed tree");
             assert_eq!(exec.object_owner("ws/new").unwrap().as_deref(), Some("bob"), "creator owns it");
             assert_eq!(
@@ -10625,7 +10632,7 @@ mod tests {
             // policy still denies her, and the value is untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol)
+                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol, 0)
                 .unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
@@ -10640,7 +10647,7 @@ mod tests {
             // The admitted editor's matching CAS commits (the retry-loop happy path,
             // now proven to run through the same governed gate).
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob(), 0)
                 .expect("admitted editor's matching CAS commits");
             assert_eq!(
                 exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()),
@@ -11916,9 +11923,9 @@ mod tests {
     fn verb_tier_cases() {
         fn verb_tier_set_at_if_refuses_value_and_version_on_a_mount_path() {
             let (exec, _backend) = exec_secrets();
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
         }
         fn verb_tier_refusal_is_off_when_no_mount_is_configured() {

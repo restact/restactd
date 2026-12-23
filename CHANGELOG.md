@@ -133,6 +133,8 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A component that imports an interface whose name only begins like `request` or `response`, such as `rest-act:plugin/requests`, is refused `403` `disallowed-import` like any unknown interface, not with the HTTP-handler refusal.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
+- With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
+- When the bound object a call is about to create takes the last slot under the object cap, `set-at` and `set-at-if` on an object the caller may not read answer `quota`, as they do on an empty path. `set-at` at the default consistency level used to answer `not-found` there, which showed that the object exists.
 
 ### Compatibility
 
