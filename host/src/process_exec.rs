@@ -860,7 +860,7 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, l
         .saturating_add(1024 * 1024)
 }
 
-/// The reply as sent. Only one over `limit` bytes has its host lifecycle events reduced, by the excess (ADR-0208);
+/// The reply as sent. Only one over `limit` bytes has its host lifecycle events reduced, by the excess;
 /// one that cannot fit even with every boundary bare stays over the limit.
 pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<Vec<u8>> {
     let json = serde_json::to_vec(reply)?;
