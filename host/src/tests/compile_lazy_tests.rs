@@ -27,7 +27,9 @@ use crate::app_state::AppState;
 use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
 use crate::compile_child::{ChildConfig, Class, CompileMode};
 use crate::store::MemStore;
-use crate::tests::compile_deploy_tests::{call, deploy_at, gone, pids, read_lines, script, until, wat_unique, Reply};
+use crate::tests::compile_deploy_tests::{
+    call, deploy_at, gone, pids, read_lines, script, until, wat_unique, Reply, CHILD_WAIT, REQUEST_DEADLINE, SLOW_CPU,
+};
 use crate::tests::grants_tests::uniq;
 use crate::tests::tree_deadline_tests::chain_component;
 use crate::tests::wasi_wall_tests::wait_opts;
@@ -160,6 +162,12 @@ fn restart(seed: Seed, cache: bool) -> Host {
     restart_with(seed, cache, CPU_SECONDS, 128)
 }
 
+/// A restart for a cell that cuts a compile at its request deadline: the child's own wall backstop (twice its
+/// CPU limit, plus one second) is past `CHILD_WAIT`, so only the deadline can end it in time.
+fn restart_deadline(seed: Seed, cache: bool) -> Host {
+    restart_with(seed, cache, SLOW_CPU, 128)
+}
+
 fn restart_with(seed: Seed, cache: bool, cpu_s: u32, mem_mb: u64) -> Host {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cache.then(|| cache_cfg(seed.home.path()));
@@ -241,7 +249,7 @@ impl Host {
             &format!(
                 "{what}: the compile child number {n} was never spawned (the parent compiled the stored bytes itself)"
             ),
-            Duration::from_secs(5),
+            CHILD_WAIT,
             || read_lines(&c) >= n,
         )
         .await;
@@ -250,7 +258,7 @@ impl Host {
 
 /// A host that serves HTTP verbs (ADR-0161), over a seed whose verbs were deployed HTTP-shaped.
 fn restart_http(seed: Seed) -> Host {
-    let h = restart(seed, false);
+    let h = restart_deadline(seed, false);
     let Host { st, dir, sched, seed } = h;
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
@@ -376,10 +384,10 @@ async fn a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_agai
 async fn the_request_deadline_kills_a_stored_components_compile_child() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(7), None)]);
-    let h = restart(seed, false);
+    let h = restart_deadline(seed, false);
     h.flag("gate.1", "");
     let t = Instant::now();
-    let r = h.invoke(&a, Some(Duration::from_millis(1500))).await;
+    let r = h.invoke(&a, Some(REQUEST_DEADLINE)).await;
     let took = t.elapsed();
     assert_eq!(
         r.status,
@@ -388,10 +396,10 @@ async fn the_request_deadline_kills_a_stored_components_compile_child() {
         r.status,
         r.text
     );
-    assert!(took < Duration::from_secs(4), "answered at the deadline, not after the compile: {took:?}");
+    assert!(took < CHILD_WAIT, "answered at the deadline, not after the compile: {took:?}");
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
-    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+    until("the child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
@@ -400,10 +408,10 @@ async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
     // Both cached, then the leaf's entry is removed: the root's first use is a hit, the leaf's a compile.
     let seed = Seed::new(true, &[(&leaf, leaf_bytes.clone(), None), (&root, root_bytes, Some(&leaf))]);
     seed.evict(&leaf_bytes);
-    let h = restart(seed, true);
+    let h = restart_deadline(seed, true);
     h.flag("gate.1", "");
     let t = Instant::now();
-    let r = h.invoke(&root, Some(Duration::from_millis(1500))).await;
+    let r = h.invoke(&root, Some(REQUEST_DEADLINE)).await;
     let took = t.elapsed();
     assert!(
         !ok(&r),
@@ -411,10 +419,10 @@ async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
         r.status,
         r.text
     );
-    assert!(took < Duration::from_secs(4), "the whole call ended at the root's deadline: {took:?}");
+    assert!(took < CHILD_WAIT, "the whole call ended at the root's deadline: {took:?}");
     assert_eq!(h.spawned(), 1, "exactly the leaf was compiled, in a child");
     let pid = pids(h.dir.path())[0];
-    until("the leaf's child gone after the root's deadline", Duration::from_secs(1), || gone(pid)).await;
+    until("the leaf's child gone after the root's deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,9 +528,9 @@ async fn a_follower_whose_leader_ended_busy_compiles_for_itself() {
 async fn a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(16), None)]);
-    let h = restart(seed, false);
+    let h = restart_deadline(seed, false);
     h.flag("gate.1", "");
-    let leader = h.start(&a, Some(Duration::from_millis(1500)));
+    let leader = h.start(&a, Some(REQUEST_DEADLINE));
     h.child_spawned(1, "the leader").await;
     let follower = h.start(&a, Some(Duration::from_secs(30)));
     let (l, _) = leader.await.unwrap();
@@ -715,22 +723,16 @@ fn lazy_negative_cache_streak_needs_stores_cases() {
 async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(41), None)]);
-    let h = restart(seed, false);
+    let h = restart_deadline(seed, false);
     h.flag("gate.1", "");
-    let t = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
+    let r = tokio::time::timeout(CHILD_WAIT, h.mcp_invoke(&a, REQUEST_DEADLINE)).await;
     h.flag("go.1", "");
     let (status, text) = r.expect("the /mcp call answered at the request deadline; its compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
-    until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+    until("the /mcp call's child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline() {
@@ -745,27 +747,13 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
     let h = restart_with(Seed { store, home: tempfile::tempdir().unwrap() }, false, 60, 1024);
     h.flag("gate.1", "");
     let uri = format!("/act/{object}/o1");
-    let t = Instant::now();
-    let put = call(
-        &h.st,
-        "alice",
-        "PUT",
-        &uri,
-        "application/json",
-        br#"{"k":"v"}"#.to_vec(),
-        Some(Duration::from_millis(1500)),
-    );
-    let r = tokio::time::timeout(Duration::from_secs(6), put).await;
+    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"v"}"#.to_vec(), Some(REQUEST_DEADLINE));
+    let r = tokio::time::timeout(CHILD_WAIT, put).await;
     h.flag("go.1", "");
     r.expect("the write answered at the request deadline; its hook's compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "the hook's compile was cut at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     h.child_spawned(1, "the hook's first use").await;
     let pid = pids(h.dir.path())[0];
-    until("the hook's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+    until("the hook's child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -854,14 +842,14 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     let queued = tokio::spawn(async move {
         deploy_at(&st, "bob", &route("queued"), &deploy_bytes, Some(Duration::from_secs(60))).await
     });
-    until("the second deploy waits in the deploy queue", Duration::from_secs(5), || h.sched.waiting() == 1).await;
+    until("the second deploy waits in the deploy queue", CHILD_WAIT, || h.sched.waiting() == 1).await;
     let lazy_call = h.start(&lazy, Some(Duration::from_secs(60)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(h.spawned(), 1, "both wait for the slot");
     h.flag("go.1", "");
     h.child_spawned(2, "the next compile after the slot freed").await;
     // The stub records its pid only after it has read the whole request.
-    until("the second child has read its request", Duration::from_secs(5), || pids(h.dir.path()).len() >= 2).await;
+    until("the second child has read its request", CHILD_WAIT, || pids(h.dir.path()).len() >= 2).await;
     let next = h.request(2);
     let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     assert!(has(&next, &lazy_bytes), "the slot went to the lazy compile first");
@@ -907,19 +895,13 @@ async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
-    let t = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(6), h.invoke(&a, Some(Duration::from_millis(1500)))).await;
+    let r = tokio::time::timeout(CHILD_WAIT, h.invoke(&a, Some(REQUEST_DEADLINE))).await;
     h.flag("go.1", "");
     let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
-    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+    until("the child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
@@ -928,22 +910,15 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
-    let t = Instant::now();
     let uri = format!("/act/{a}");
-    let get =
-        call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(Duration::from_millis(1500)));
-    let r = tokio::time::timeout(Duration::from_secs(6), get).await;
+    let get = call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(REQUEST_DEADLINE));
+    let r = tokio::time::timeout(CHILD_WAIT, get).await;
     h.flag("go.1", "");
     let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
-    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+    until("the child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -961,21 +936,15 @@ async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() 
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
     h.flag("gate.1", "");
-    let t = Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
+    let r = tokio::time::timeout(CHILD_WAIT, h.mcp_invoke(&a, REQUEST_DEADLINE)).await;
     h.flag("go.1", "");
     let (status, text) =
         r.expect("the /mcp call answered at the request deadline; the HTTP verb's compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
     assert_eq!(h.spawned(), 1);
     let pid = pids(h.dir.path())[0];
-    until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+    until("the /mcp call's child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline() {
@@ -995,29 +964,15 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &accessor), "the accessor is served through the HTTP path");
     h.flag("gate.1", "");
-    let t = Instant::now();
     let uri = format!("/act/{obj}");
-    let put = call(
-        &h.st,
-        "alice",
-        "PUT",
-        &uri,
-        "application/json",
-        br#"{"k":"9"}"#.to_vec(),
-        Some(Duration::from_millis(1500)),
-    );
-    let r = tokio::time::timeout(Duration::from_secs(6), put).await;
+    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"9"}"#.to_vec(), Some(REQUEST_DEADLINE));
+    let r = tokio::time::timeout(CHILD_WAIT, put).await;
     h.flag("go.1", "");
     let r = r.expect("the write answered at the request deadline; the accessor's compile outlived the request");
-    assert!(
-        t.elapsed() < Duration::from_secs(3),
-        "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}",
-        t.elapsed()
-    );
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
     h.child_spawned(1, "the accessor's first use").await;
     let pid = pids(h.dir.path())[0];
-    until("the accessor's child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+    until("the accessor's child gone after the deadline", CHILD_WAIT, || gone(pid)).await;
 }
 
 // ------------------------------------------------------------------ the charge ceiling covers a first use

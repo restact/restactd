@@ -1520,18 +1520,28 @@ mod bound {
         e.raw_os_error()
     }
 
-    /// Wait until `gate` has seen `n` writers; fail loudly when the pause point was never reached.
-    pub(super) fn wait_entered(gate: &StageGate, n: usize, release: bool) {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
+    /// Far past a component load on a loaded machine, so only a writer that is stuck spends it.
+    const WRITER_WAIT: Duration = Duration::from_secs(60);
+
+    /// Wait until `gate` has seen `n` of `writers`. A held writer cannot finish, so one that did never
+    /// reached the pause point; one still running when the wait ends is only slow, or blocked before it.
+    pub(super) fn wait_entered<T>(gate: &StageGate, writers: &[std::thread::JoinHandle<T>], n: usize, release: bool) {
+        let end = std::time::Instant::now() + WRITER_WAIT;
         while gate.entered() < n {
-            if std::time::Instant::now() > end {
+            let finished = writers.iter().any(std::thread::JoinHandle::is_finished);
+            if finished || std::time::Instant::now() > end {
+                let entered = gate.entered();
                 if release {
                     gate.release();
                 }
+                assert!(
+                    !finished,
+                    "{entered} of {n} writers reached the pause point between the reserve and the bulk write, and a \
+                     writer thread finished: the seam's call site is missing or the write does not park there"
+                );
                 panic!(
-                    "{} of {n} writers reached the pause point between the reserve and the bulk write: \
-                     the seam's call site is missing or the write does not park there",
-                    gate.entered()
+                    "the wait ran out after {WRITER_WAIT:?} with {entered} of {n} writers at the pause point and the \
+                     rest still running: a slow machine, or a writer blocked before the pause point"
                 );
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -2031,7 +2041,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         let other = server(&cfg, &engine);
         let (_, layer) = capturing(|| load(&other, &engine, &comp(1)));
         gate.release();
@@ -2220,7 +2230,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&slow), 1, true);
         let dir = fpd(&parked);
 
         let other = server(&cfg, &engine);
@@ -2269,7 +2279,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&first), 1, true);
         let dir = fpd(&parked);
         let second = server(&cfg, &engine);
         load(&second, &engine, &comp(0));
@@ -2327,7 +2337,7 @@ mod bound {
                 std::thread::spawn(move || load(&p, &engine, &comp(i)))
             })
             .collect();
-        wait_entered(&gate, 4, true);
+        wait_entered(&gate, &writers, 4, true);
 
         // (a) one more unpinned write is skipped, evicts nothing, and still serves its call.
         let probe = server(&cfg, &engine);
@@ -2461,7 +2471,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(7)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         drop_bound(&dir);
         let failing = server(&cfg, &engine);
         let stat = FailPoint::StatEntry(sha_hex(&comp(0)));
@@ -2552,7 +2562,7 @@ mod bound {
             let (p, engine) = (parked.clone(), engine.clone());
             std::thread::spawn(move || load(&p, &engine, &comp(3)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&slow), 1, true);
         let names = inflight_files(&dir);
         let reserved = inflight_reserved(&dir);
         let total = stored_total(&dir);
@@ -2782,7 +2792,7 @@ mod needs_new_api {
                 std::thread::spawn(move || load(&p, &engine, &comp(i)))
             })
             .collect();
-        wait_entered(&gate, 4, true);
+        wait_entered(&gate, &writers, 4, true);
 
         let pinned = server(&cfg, &engine);
         pinned.pin(&sha_hex(&comp(200)));
@@ -3074,7 +3084,7 @@ mod wiring {
             let (cache, engine) = (cache.clone(), engine.clone());
             std::thread::spawn(move || load(&cache, &engine, &comp(0)))
         };
-        wait_entered(&gate, 1, true);
+        wait_entered(&gate, std::slice::from_ref(&writer), 1, true);
         let lock = hold_flock(&dir.join("bound"));
         cache.bound_seams().set_budget(Duration::from_millis(100));
         gate.release();

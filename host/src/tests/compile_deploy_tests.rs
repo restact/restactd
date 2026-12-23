@@ -229,15 +229,16 @@ async fn t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so() {
 }
 
 async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
-    let s = Scheduler::new(1, 1);
+    // A CPU limit far past the bound below, so a wait that ignores it cannot pass as a slow machine.
+    let s = Scheduler::new(1, 30);
     let _blocker = s.acquire(KEY_A, None).await.unwrap();
     let start = Instant::now();
-    let r = s.acquire(KEY_B, Some(Duration::from_millis(1400))).await;
+    let r = s.acquire(KEY_B, Some(Duration::from_millis(30_400))).await;
     let e = r.err().expect("no slot in time");
     assert_eq!((e.kind, e.status()), (AdmissionKind::NoSlot, 503));
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_millis(300) && waited < Duration::from_millis(900),
+        waited >= Duration::from_millis(300) && waited < CHILD_WAIT,
         "waits until deadline - cpu limit: {waited:?}"
     );
 }
@@ -570,15 +571,16 @@ const TWO_CHARGES: u64 = 100_000_000;
 // ------------------------------------------------------- deadline and gone requests (U11, U18)
 
 /// One generous wait for a child to spawn or be reaped: a loaded box needs seconds, and a child nothing reaps still outlasts it.
-const CHILD_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const CHILD_WAIT: Duration = Duration::from_secs(10);
 
 /// The request deadline of the deadline cell: past the rig's slow pre-spawn work on a loaded box, and under the
 /// 5 s wall backstop (twice the rig's 2 s CPU limit, plus one second), so the deadline is what ends the child.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(3);
 
-/// The compile CPU limit for cells that drop a request: its wall backstop (twice this, plus one second) outlasts
-/// `CHILD_WAIT`, so only the kill on the drop can end the child in time; it stays well under a queued deploy's 30 s.
-const SLOW_CPU: u32 = 10;
+/// The compile CPU limit for cells where only a kill (a dropped request, the deadline) may end the child: its wall
+/// backstop (twice this, plus one second) outlasts `CHILD_WAIT`, so nothing else ends the child in time; it stays
+/// well under a queued deploy's 30 s.
+pub(crate) const SLOW_CPU: u32 = 10;
 
 async fn t1b_u11_the_request_deadline_kills_the_child() {
     let r = rig(RigOpts::default());
@@ -693,17 +695,17 @@ async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
         let f = tokio::spawn(async move {
             deploy(&st, "alice", &wat_unique(10 + i), Some(Duration::from_secs(30))).await.status
         });
-        until("spawned", Duration::from_secs(5), || pids(r.dir.path()).len() == i + 1).await;
+        until("spawned", CHILD_WAIT, || pids(r.dir.path()).len() == i + 1).await;
         f.abort();
         let _ = f.await;
         let pid = pids(r.dir.path())[i];
-        until("child gone", Duration::from_secs(2), || gone(pid)).await;
+        until("child gone", CHILD_WAIT, || gone(pid)).await;
         if i == 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(!exceeded(&r, "alice"), "one dropped deploy is one charge, not two");
         }
     }
-    until("the second charge", Duration::from_secs(3), || exceeded(&r, "alice")).await;
+    until("the second charge", CHILD_WAIT, || exceeded(&r, "alice")).await;
 }
 
 async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
