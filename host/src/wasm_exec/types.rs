@@ -50,25 +50,31 @@ impl CapSet {
     }
 }
 
+/// Is `import` the interface `name`? Matched whole, less any `@version`, so a longer name is refused as the unknown
+/// interface it is.
+pub(crate) fn is_interface(import: &str, name: &str) -> bool {
+    import.split('@').next() == Some(name)
+}
+
 /// Does this import set declare the (gated) compose capability?
 pub(crate) fn declares_compose(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/compose"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/compose"))
 }
 
 /// Does this import set declare the (gated) object-data capability (ADR-0023)?
 pub(crate) fn declares_data(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/object"))
 }
 
 /// Does this import set declare the (gated) event-publish capability (ADR-0039)?
 pub(crate) fn declares_event(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/event"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/event"))
 }
 
 /// Does this import set declare the (gated) `llm` typed-connector capability
 /// (ADR-0095 D1/D3)?
 pub(crate) fn declares_llm(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/llm"))
 }
 
 /// The gated capabilities an import set declares, by grant flag (ADR-0205).
@@ -90,11 +96,9 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
     }
 }
 
-/// Is this one import the HTTP `request` or `response` interface? The name is matched whole, less any
-/// `@version`, so a longer one is refused as the unknown interface it is.
+/// Is this one import the HTTP `request` or `response` interface?
 pub(crate) fn is_http_import(import: &str) -> bool {
-    let name = import.split('@').next().unwrap_or(import);
-    matches!(name, "rest-act:plugin/request" | "rest-act:plugin/response")
+    is_interface(import, "rest-act:plugin/request") || is_interface(import, "rest-act:plugin/response")
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's

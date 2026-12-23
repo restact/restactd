@@ -589,7 +589,7 @@ pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Ve
             && !crate::secrets::is_mount_path(state, object_path)
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
-    let mut methods: Vec<&'static str> = vec!["GET"];
+    let mut methods: Vec<&'static str> = vec!["GET", "HEAD"];
     if resolves("create") {
         methods.push("POST");
     }
