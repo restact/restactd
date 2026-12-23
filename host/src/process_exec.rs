@@ -860,16 +860,18 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, l
         .saturating_add(1024 * 1024)
 }
 
-/// Reduces the host's lifecycle events in `reply` only when it is over `limit` bytes, and then only by the excess
-/// (ADR-0208). A reply that fits goes whole, so the parent applies its own budget to every read set. One that
-/// cannot fit even with every boundary bare stays over the limit.
-pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<()> {
-    let over = json_len(reply)?.saturating_sub(limit);
-    if over > 0 {
-        let held = reply.events.iter().filter(|e| !e.3).try_fold(0, |n, e| json_len(e).map(|len| n + len))?;
-        reply.events = bound_lifecycle_events(std::mem::take(&mut reply.events), held.saturating_sub(over));
+/// The reply as sent. Only one over `limit` bytes has its host lifecycle events reduced, by the excess (ADR-0208);
+/// one that cannot fit even with every boundary bare stays over the limit.
+pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<Vec<u8>> {
+    let json = serde_json::to_vec(reply)?;
+    let over = json.len().saturating_sub(limit);
+    if over == 0 {
+        return Ok(json);
     }
-    Ok(())
+    drop(json);
+    let held = reply.events.iter().filter(|e| !e.3).try_fold(0, |n, e| json_len(e).map(|len| n + len))?;
+    reply.events = bound_lifecycle_events(std::mem::take(&mut reply.events), held.saturating_sub(over));
+    serde_json::to_vec(reply)
 }
 
 /// The length of `v` as JSON, counted without building it.
@@ -888,11 +890,8 @@ fn json_len(v: &impl serde::Serialize) -> serde_json::Result<usize> {
     serde_json::to_writer(&mut n, v).map(|()| n.0)
 }
 
-/// Holds the host's lifecycle events in a worker's reply to `budget` bytes of JSON, taken in capture order; the
-/// guest's events have their own bound. A deletion boundary is never left out: past the budget it loses its
-/// body and read set. The gap for a boundary the parent narrows but holds a read set for goes to the delete's
-/// readers; the gap for one reduced here carries no set and reaches no stream while the object is gone
-/// (ADR-0159). An `onCreate` or `onChange` that does not fit is left out.
+/// Holds the host's lifecycle events to `budget` bytes of JSON, in capture order. Every deletion boundary stays, bare
+/// if need be, so the parent can still signal its gap (ADR-0159); other lifecycle events that do not fit are left out.
 pub(crate) fn bound_lifecycle_events(
     mut events: Vec<crate::events::CapturedEvent>,
     budget: usize,
@@ -1818,7 +1817,7 @@ impl ProcessExecutor {
                 };
                 let seq = bus.publish_worker_delete(topic, &payload, set);
                 own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
-                // The object is gone, so the gap's readers are those the delete's own read set admits.
+                // The object is gone, so the gap's readers are those the delete's own read set admits: with no set, none.
                 if narrowed && delete_gapped.insert(topic.as_str()) {
                     bus.signal_topic_gap_to(topic, decoded);
                 }
@@ -7549,8 +7548,8 @@ mod tests {
             let events = vec![one; lifecycle_budget() / 60_000 + 10];
             assert!(encoded_total(&events) > lifecycle_budget(), "control: past the parent's budget");
             let mut reply = a_reply(16, events.clone());
-            let len = serde_json::to_vec(&reply).unwrap().len();
-            fit_reply(&mut reply, len).unwrap();
+            let whole = serde_json::to_vec(&reply).unwrap();
+            assert!(fit_reply(&mut reply, whole.len()).unwrap() == whole);
             assert!(reply.events == events, "a reply at the limit keeps every read set");
         }
         fn a_reply_over_the_limit_is_reduced_just_enough_to_fit() {
@@ -7562,8 +7561,9 @@ mod tests {
             let full = events.last().map(encoded).unwrap();
             let mut reply = a_reply(3000, events.clone());
             let limit = serde_json::to_vec(&reply).unwrap().len() / 2;
-            fit_reply(&mut reply, limit).unwrap();
-            let len = serde_json::to_vec(&reply).unwrap().len();
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent == serde_json::to_vec(&reply).unwrap(), "what is sent is the reduced reply");
+            let len = sent.len();
             assert!(len <= limit, "{len} bytes against {limit}");
             assert!(len + full + 100 > limit, "no more is given up than it takes: {len} bytes against {limit}");
             assert_eq!(reply.events[0], guest);
@@ -7572,9 +7572,39 @@ mod tests {
             };
             assert_eq!(boundaries(&reply.events), boundaries(&events), "every boundary is kept");
         }
+        fn a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over() {
+            let events: Vec<_> = (0..20)
+                .map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(500))))
+                .chain([lifecycle("a/new", "onCreate", "{}", None)])
+                .collect();
+            let bare: Vec<_> = (0..20).map(|i| bare_delete(&format!("a/{i}"))).collect();
+            let floor = serde_json::to_vec(&a_reply(16, bare.clone())).unwrap().len();
+            for limit in [floor - 1, 0] {
+                let mut reply = a_reply(16, events.clone());
+                let sent = fit_reply(&mut reply, limit).unwrap();
+                assert_eq!(reply.events, bare);
+                // Over the limit, so the parent refuses it.
+                assert!(sent.len() > limit, "{} bytes against {limit}", sent.len());
+            }
+        }
+        fn the_rest_of_the_reply_counts_toward_the_limit() {
+            let events: Vec<_> =
+                (0..10).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(1000)))).collect();
+            let mut reply = a_reply(16, events.clone());
+            reply.pending_marks = (0..200).map(|i| format!("marked/{i:0>100}")).collect();
+            let marks = serde_json::to_vec(&reply.pending_marks).unwrap().len();
+            let excess = 3 * encoded(&events[0]);
+            assert!(marks > 4 * excess, "control: a size without the marks would be under the limit");
+            let limit = serde_json::to_vec(&reply).unwrap().len() - excess;
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent.len() <= limit, "{} bytes against {limit}", sent.len());
+            assert_eq!(reply.pending_marks.len(), 200);
+        }
         crate::tests::test_support::run_cases!(
             a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget,
             a_reply_over_the_limit_is_reduced_just_enough_to_fit,
+            a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over,
+            the_rest_of_the_reply_counts_toward_the_limit,
         );
     }
 

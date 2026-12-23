@@ -575,8 +575,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
-        process_exec::fit_reply(&mut resp, process_exec::reply_limit())?;
-        let json = serde_json::to_vec(&resp)?;
+        let json = process_exec::fit_reply(&mut resp, process_exec::reply_limit())?;
         frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))?;
         Ok(())
     })
