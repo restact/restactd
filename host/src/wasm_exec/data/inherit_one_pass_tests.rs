@@ -927,6 +927,161 @@ fn one_large_ancestor_value_is_returned() {
     assert!(r.read(&leaf, &bob()).expect("fits").expect("readable").contains_key("p"));
 }
 
+// ---- the totals behind the two verdicts ----
+
+/// The rows are (segments, fields); the last is the leaf.
+fn seeded(store: Arc<dyn Store>, rows: &[&[(&str, &str)]]) -> (Rig, String) {
+    let r = rig(store, Subject::Public);
+    for (i, fields) in rows.iter().enumerate() {
+        r.put(&r.at(i + 1), fields);
+    }
+    let leaf = r.at(rows.len());
+    (r, leaf)
+}
+
+fn read_values(r: &Rig, leaf: &str) -> crate::store::Attrs {
+    r.read(leaf, &bob()).expect("under the bound").expect("readable")
+}
+
+/// A value the anchor's verdict does not touch counts with the fallbacks that verdict brings in.
+fn a_settled_value_counts_beside_a_fallback(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, closed) = (policy_json(false, "public"), policy_json(true, "owner"));
+    for (size, over) in [(10, false), (6_000, true)] {
+        let v = part(size);
+        let (r, leaf) = seeded(
+            store(),
+            &[
+                &[("$policy", &closed)],
+                &[("$policy", &own), ("q", &v)],
+                &[("q", "u")],
+                &[("$policy", &own), ("p", &v)],
+                &[("$policy", &own)],
+            ],
+        );
+        if over {
+            assert_too_large("settled and fallback", r.read(&leaf, &bob()));
+        } else {
+            let got = read_values(&r, &leaf);
+            assert_eq!(got.get("q"), Some(&Value::from(v.as_str())), "the fallback is used");
+            assert_eq!(got.get("p"), Some(&Value::from(v.as_str())));
+        }
+    }
+}
+
+/// What an admitting anchor settles stays counted when a region above it is refused.
+fn an_admitted_region_counts_under_a_refused_one(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, open, closed) = (policy_json(false, "public"), policy_json(true, "public"), policy_json(true, "owner"));
+    let v = part(6_000);
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("q", &v)],
+            &[("q", "u")],
+            &[("$policy", &open)],
+            &[("p", &v)],
+            &[("$policy", &own)],
+        ],
+    );
+    assert_too_large("admitted then refused", r.read(&leaf, &bob()));
+}
+
+/// A fallback the admitting anchor drops counts for nothing afterwards.
+fn a_dropped_fallback_is_not_counted(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (own, open, closed) = (policy_json(false, "public"), policy_json(true, "public"), policy_json(true, "owner"));
+    let v = part(6_000);
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("r", &v)],
+            &[("q", "u")],
+            &[("$policy", &open)],
+            &[("$policy", &own), ("p", &v)],
+            &[("p", "near")],
+            &[("$policy", &own)],
+        ],
+    );
+    let got = read_values(&r, &leaf);
+    assert_eq!(got.get("p"), Some(&Value::from("near")));
+    assert_eq!(got.get("r"), Some(&Value::from(v.as_str())));
+    assert!(!got.contains_key("q"), "the refused region supplies nothing");
+}
+
+/// Of two farther holders admitted by their own `$policy`, the nearer one stands in for a refused value.
+fn the_nearer_fallback_wins(store: &dyn Fn() -> Arc<dyn Store>) {
+    let (own, closed) = (policy_json(false, "public"), policy_json(true, "owner"));
+    let (r, leaf) = seeded(
+        store(),
+        &[
+            &[("$policy", &closed)],
+            &[("$policy", &own), ("p", "farther")],
+            &[("$policy", &own), ("p", "nearer")],
+            &[("p", "hidden")],
+            &[("$policy", &own)],
+        ],
+    );
+    assert_eq!(read_values(&r, &leaf).get("p"), Some(&Value::from("nearer")));
+}
+
+fn verdict_totals(store: &dyn Fn() -> Arc<dyn Store>) {
+    a_settled_value_counts_beside_a_fallback(store);
+    an_admitted_region_counts_under_a_refused_one(store);
+    a_dropped_fallback_is_not_counted(store);
+    the_nearer_fallback_wins(store);
+}
+
+// ---- surfaces that are never refused ----
+
+/// A shape names members and a listing returns every value, so neither has a bound.
+fn shape_and_listings_are_never_too_large(store: &dyn Fn() -> Arc<dyn Store>) {
+    use crate::page_token::TokenPlane;
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    // `Owner` makes the ordered listing place each row by what the caller reads on it.
+    for read in [Subject::Public, Subject::Owner] {
+        let caller = who(if read == Subject::Public { "bob" } else { "alice" });
+        let r = rig(store(), read);
+        let v = part(PART);
+        for (i, name) in NAMES.iter().enumerate() {
+            r.put(&r.at(i + 1), &[(name, &v)]);
+        }
+        let leaf = r.at(4);
+        r.put(&leaf, &[("note", "n")]);
+        assert_too_large("control: the object itself", r.read(&leaf, &caller));
+
+        let shape = r.exec.ctx.object_shape_checked(&leaf, &caller).expect("shape");
+        assert!(NAMES.iter().all(|n| shape.properties.iter().any(|p| p == n)), "shape names");
+        let parent = r.exec.ctx.object_shape_checked(&r.at(3), &caller).expect("parent shape");
+        assert!(parent.children.contains(&leaf), "the child is listed");
+
+        let prefix = format!("{}/", r.root);
+        for order_by in [None, Some("p")] {
+            let (rows, _) = r
+                .exec
+                .ctx
+                .query_objects(TokenPlane::Listing, &prefix, order_by, false, None, 10, None, &caller)
+                .expect("listing");
+            let row = rows.iter().find(|row| row.path == leaf).expect("the leaf is listed");
+            for name in NAMES {
+                assert_eq!(row.readable.get(name), Some(&Value::from(v.as_str())), "listed {name} by {order_by:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_totals_behind_the_two_verdicts_mem() {
+    verdict_totals(&mem);
+}
+
+#[test]
+fn shape_and_listings_are_never_too_large_mem() {
+    shape_and_listings_are_never_too_large(&mem);
+}
+
 #[test]
 fn the_pass_over_the_filesystem_store() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -944,6 +1099,8 @@ fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
     a_narrowed_anchor_judges_the_whole_read(store);
     an_object_over_the_bound_stays_manageable(store);
     a_hidden_value_of_any_size_changes_no_answer(store);
+    verdict_totals(store);
+    shape_and_listings_are_never_too_large(store);
 }
 
 // ---- differential against the per-property walk ----
