@@ -400,6 +400,14 @@ token and a path-scoped sub-token are refused, and `Restact-Write-Scope` applies
 that caller may write any particular reference. A host without authentication
 [lists it to nobody](configuration.md#secrets-mount) although it answers.
 
+**A `write` grant on a reference.** A caller whom the reference's own `$policy` admits in `write` may `seal` it and
+set its members with a `PUT`, whether or not that caller may read it. This holds under a policy anchor that does not
+admit the caller too, so **a grant on a reference reaches past the anchor**. Such a caller can tell an existing
+reference from an absent one, and a refusal by the size or property-count limit, or by a `final` member, tells them
+that much about what is stored. Under a policy anchor, creating a reference and setting its `$policy` stay the anchor
+owner's act. For a caller who may not read a reference, only the reference's own `$policy` grants `write`; a caller
+who may read it can also set its members under a `write` inherited from an anchor.
+
 **`ifVersion`.** The value is compared as an exact string with the reference's `version`; `"0"` means there is no value
 yet, so it creates a reference or fills one that has none. A mismatch is `412`, and so is any `ifVersion` from a caller
 who may write the reference but not read it. The comparison, the backend write and the new `version` happen under one
@@ -856,6 +864,15 @@ code bytes); it needs `write` on the verb. The current code, and each entry whos
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
 kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
+**Store faults on the management plane.** A `:verb` request or a deploy whose store read or write fails, or
+that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
+`…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
+could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
+backup) is a `503` with no `Retry-After`; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
+`GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
+of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
+code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
+
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
 reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `PUT …/props` and
@@ -867,7 +884,7 @@ write to a verb, and every `POST /act/modules` to the same exact path pattern an
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
 facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
 holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
-if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. A write to an
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written (only the failed re-read carries `Retry-After: 1`). A write to an
 instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
 exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes a
 per-object-pattern lock on every backend, and on PostgreSQL a name that another verb of the same object already declares, on any
@@ -910,7 +927,7 @@ Clients never assume a feature; they ask.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
-OPTIONS /act/<obj>:<verb>          # 204 with Allow: the verb's method and OPTIONS
+OPTIONS /act/<obj>:<verb>          # 204 with Allow: GET, HEAD, OPTIONS (function) or POST, OPTIONS (action)
 OPTIONS /act/<obj>:<verb>/<prop>   # the Allow set for a property
 ```
 
@@ -1071,13 +1088,13 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
 | `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
-| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
+| `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
 | `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error a guest returns late keeps its own code (a native verb's late result is a `504` whatever it is); a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
@@ -1203,6 +1220,9 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
+A function's path serves `HEAD` as its `GET` without the body, so its `Allow` is `GET, HEAD, OPTIONS`; an action's is
+`POST, OPTIONS`.
+
 On the four registration paths (`/act/schedules`, `/act/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
 
 These fixed routes also answer `OPTIONS` `204` and a `405` problem whose `Allow` is that list: `/act` (`GET, HEAD, OPTIONS`), `/act/modules` (`POST, OPTIONS`), `/operations` (`GET, HEAD, OPTIONS`), `/operations/{id}` (`GET, HEAD, DELETE, OPTIONS`), `/act/tokens/sub` (`POST, OPTIONS`; present only while `RESTACT_SUB_TOKENS` is on, else `404` for every method), and the grants routes (present only while delegation is live; collection `POST, GET, HEAD, OPTIONS`, item `GET, HEAD, PATCH, DELETE, OPTIONS`, `/act/tokens/exchange` and `/act/tokens/grants/redeem` `POST, OPTIONS`, all `no-store`). `/.well-known/restact`, `/openapi.json`, `/healthz` and `/readyz` (`GET, HEAD, OPTIONS`) and `/admin/reset`, `/admin/reown` and `/admin/checkpoint` (`POST, OPTIONS`) do the same; an admin route that is not enabled answers a `404` `not-found` problem with no `Allow` to every method, `OPTIONS` included.
@@ -1268,6 +1288,14 @@ GET    /operations/{id}      # AIP-151 fields: name, done, result or error
 DELETE /operations/{id}      # cancel
 ```
 
+The `error` of a failed operation is the problem a synchronous call would have answered. Its
+[`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) member is not part of what was stored as
+`error`: each poll, listing and cancel decides again with the credential that reads, so a read-only token of the
+same owner, or an owner who has since lost the right to write the verb, does not get it. A read that carries the
+member is `Cache-Control: no-store`. Deciding takes a place under the blocking-read limit, so a read that could
+carry it gets `503` `unavailable` with `Retry-After: 1` when the limit stays full for 1 s; for `GET /operations`
+that is the whole listing. A cancel meets this only for an operation that had already failed, and changes nothing.
+
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
 absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts a settled operation past a bound of 1024, never an in-flight one (once evicted, its poll answers `404`): in memory the bound covers the whole host, which keeps at most 1024 operations, and the evicted one is the oldest settled operation of the caller holding the most, so each caller keeps about an even share among the callers holding them; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. A start that finds its caller's share of the node's start capacity full for a second is refused `429` `quota` with `Retry-After: 1`, and one that finds the whole node full for that second `503` `unavailable` with `Retry-After: 1`; no operation was created and a key on the request is free to send again. The listing can also answer `503` `unavailable` while the retention prune holds an at-cap caller's old settled rows, until that prune commits (or, if it fails, until the caller's next accepted create or the next prune tick); retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 An operation keeps the [write scope](#write-scope-invocation-write-scope) of the request that started it for its whole run, and the `202` echoes it.
@@ -1298,7 +1326,7 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /act/subscriptions`, `GET`/`DELETE /act/subscriptions/{id}` | Register an action to run on each event published to a topic object; owner-scoped like schedules (with authentication configured an anonymous caller owns none). See [Schedules and subscriptions](guides/schedules.md). |
 | `POST /act/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /act/tokens/grants`, `GET`/`PATCH`/`DELETE /act/tokens/grants/{id}`, `POST /act/tokens/grants/redeem`, `POST /act/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
-| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of a deployed `seal` there is `403` `forbidden`, answered before the wrong-kind check (with none deployed, the call is `404` `verb-not-deployed`). A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
+| `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). Every `POST` is authenticated before its message is read: a credential that fails verification is an HTTP `401` with `WWW-Authenticate: Bearer`, and a request without one is anonymous. What a policy or a tool refuses is a tool error, whose one text item serializes the same problem object as `structuredContent`. It admits a delegated token while delegation is on (feature `mcp-delegated-tokens`): each tool has the outcome of the equivalent HTTP request made with that token (except `seal` on the secrets mount, below, and `restact_failure`, which this endpoint does not send), and `call_action` of an action under a read-only grant is refused `403` `delegation-bound` once its route resolves (`call_function` of an action is the `405` below). A path-scoped sub-token is refused. Its tools are `call_function`, `call_action`, `get_operation`, `list_verbs`, `list_objects` and `get_object`. A call of the wrong kind is a `405` `method-not-allowed` tool error that names the other tool. With a secrets mount, `seal` at the mount's own depth (such as `ws/{ws}/secrets/{name}:seal`) is not listed, and a call of a deployed `seal` there is `403` `forbidden`, answered before the wrong-kind check (with none deployed, the call is `404` `verb-not-deployed`). A path below the mount, or `seal` anywhere else, is an ordinary invocation. |
 
 ### What the actor's refusal names
 
@@ -1330,6 +1358,12 @@ PostgreSQL database count against the same cap. An authenticated caller who alre
 `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
 `Retry-After: 1`; a refused `DELETE` removes nothing.
 
+A create whose store write fails is `503` `unavailable` with no `Retry-After`: the outcome is unknown and each
+create gets a new id, so list your registrations before you repeat it. With PostgreSQL the list can miss a create that
+was stored until the node's next reload (`RESTACT_PG_RESYNC_INTERVAL_SECS`, 60 seconds by default), so wait that long
+before you take an absent entry as not created. A `DELETE` whose store write fails is
+`503` with `Retry-After: 1` and is safe to repeat (no `Retry-After` when the store's registrations file is damaged).
+
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
 members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows
 both. `registration-outcomes` is advertised alongside `schedules` or `verb-subscriptions` and promises the members below.
@@ -1357,8 +1391,8 @@ its owner wrote under a delegation is `skipped` with `delegation-bound`. The own
 ends the first; the shadow case ends when the registrant deletes the registration and creates it again after checking who owns the verb the target's route reaches, or with a different route (creating it records that owner and lends it the registrant's authority). To find the code another principal wrote, see [Lent authority](#lent-authority).
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
-`forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
-its own (a guest's code, or a script runtime error), or `internal` for any other host-side failure
+`forbidden`) kept as it is, `script-error` for an exception a script did not catch, `application-error`
+for a failure that arose in the verb with a code of its own, or `internal` for any other host-side failure
 (a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
 queue is full, or because its registration was deleted while it waited, records nothing, and neither
 does a delivery refused by the read gate below. A record changes only when its outcome does: the first

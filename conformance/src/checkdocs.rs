@@ -473,6 +473,11 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-ECHO" Core "Invocation write scope";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FAILDETAIL-ASYNC" Core "Errors";
+    "OPT/FAILDETAIL-COMPOSED" Core "Errors";
+    "OPT/FAILDETAIL-JS" Core "Errors";
+    "OPT/FAILDETAIL-PY" Core "Errors";
+    "OPT/FAILDETAIL-TRAP" Core "Errors";
     "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
     "OPT/HOOK-BINARY" Objects "Binary values";

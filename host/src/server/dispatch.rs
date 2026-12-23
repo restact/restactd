@@ -485,7 +485,7 @@ async fn handle_act_inner(
                                         input,
                                         pre,
                                         collect_request_headers(&headers, &deleg),
-                                        deleg.as_ref().map(|d| d.actor.clone()),
+                                        invoke::Credential::Tested(deleg.clone()),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -499,7 +499,7 @@ async fn handle_act_inner(
                                         input,
                                         pre,
                                         collect_request_headers(&headers, &deleg),
-                                        deleg.as_ref().map(|d| d.actor.clone()),
+                                        invoke::Credential::Tested(deleg.clone()),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                         Arc::default(),
@@ -525,7 +525,7 @@ async fn handle_act_inner(
                                         idem,
                                         body,
                                         collect_request_headers(&headers, &deleg),
-                                        deleg.as_ref().map(|d| d.actor.clone()),
+                                        invoke::Credential::Tested(deleg.clone()),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                     )
@@ -538,7 +538,7 @@ async fn handle_act_inner(
                                         idem,
                                         body,
                                         collect_request_headers(&headers, &deleg),
-                                        deleg.as_ref().map(|d| d.actor.clone()),
+                                        invoke::Credential::Tested(deleg.clone()),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                         Arc::default(),
@@ -868,7 +868,7 @@ async fn handle_act_inner(
                         input,
                         pre,
                         collect_request_headers(&headers, &deleg),
-                        deleg.as_ref().map(|d| d.actor.clone()),
+                        invoke::Credential::Tested(deleg.clone()),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                     )
@@ -882,7 +882,7 @@ async fn handle_act_inner(
                         input,
                         pre,
                         collect_request_headers(&headers, &deleg),
-                        deleg.as_ref().map(|d| d.actor.clone()),
+                        invoke::Credential::Tested(deleg.clone()),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                         query.clone(),
@@ -926,13 +926,13 @@ async fn handle_act_inner(
                         idem,
                         body,
                         collect_request_headers(&headers, &deleg),
-                        deleg.as_ref().map(|d| d.actor.clone()),
+                        invoke::Credential::Tested(deleg.clone()),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                     )
                     .await;
                     log_invocation_access("POST", &route, &who, resp.status());
-                    return resp;
+                    return with_allow_on_405(&state, &route, None, resp);
                 }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
@@ -957,7 +957,7 @@ async fn handle_act_inner(
                         &route,
                         principal,
                         body,
-                        deleg.as_ref().map(|d| d.actor.clone()),
+                        invoke::Credential::Tested(deleg.clone()),
                         write_scope.clone(),
                         idem,
                         query.clone(),
@@ -974,7 +974,7 @@ async fn handle_act_inner(
                     idem,
                     body,
                     collect_request_headers(&headers, &deleg),
-                    deleg.as_ref().map(|d| d.actor.clone()),
+                    invoke::Credential::Tested(deleg.clone()),
                     write_scope.clone(),
                     deadline.map(|d| d.0),
                     query.clone(),

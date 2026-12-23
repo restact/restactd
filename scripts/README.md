@@ -20,7 +20,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   `test_host_kill_locked` stops one through `$RESTACT_DATA_DIR/locks/data-dir.lock`, only when
   `/proc/locks` shows the recorded pid holding that file's flock; that is what `make kill` falls back
   to; it prints a `note:` for every path that returns without signalling. The port is read with `ss`, else
-  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and the CI runner image has no `ss`), and the
+  `/proc/net/tcp{,6}` (lsof cannot see a non-dumpable listener, and a machine may have no `ss`), and the
   lock's `/proc/locks` key comes from `findmnt`, else a flock probe beside the lock file.
   `test_host_lock_held PID LOCK [ROWS]` takes a rows file for synthetic `/proc/locks` input in a suite.
   `scripts/ci/lanes.sh` runs each entry in its own process group and, when the entry ends, kills

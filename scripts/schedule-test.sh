@@ -608,8 +608,8 @@ outcome_check() {
   [ "$(jfield "$V" "v['lastOutcome']")" = "error" ] && ok "[$p] a throwing schedule target records lastOutcome=error" \
     || bad "[$p] lastOutcome is '$(jfield "$V" "v.get('lastOutcome')")', want error (a caller-supplied ok must not stick): $V"
   case "$(jfield "$V" "v['lastError']['code']")" in
-    application-error|trap) ok "[$p] lastError.code comes from the fixed vocabulary ($(jfield "$V" "v['lastError']['code']"))";;
-    *) bad "[$p] lastError.code is '$(jfield "$V" "v['lastError']['code']")', want application-error or trap: $V";; esac
+    script-error) ok "[$p] lastError.code comes from the fixed vocabulary (script-error)";;
+    *) bad "[$p] lastError.code is '$(jfield "$V" "v['lastError']['code']")', want script-error: $V";; esac
   [ -n "$(jfield "$V" "v['lastError']['at']")" ] && [ "$(jfield "$V" "v['lastError']['at']")" != 1 ] \
     && ok "[$p] lastError.at is the host's firing time" || bad "[$p] lastError.at missing or caller-set: $V"
   case "$V" in *SECRET-BOOM-TEXT*) bad "[$p] the guest's message text is in the schedule record: $V";; *) ok "[$p] the guest's message text is not in the record";; esac

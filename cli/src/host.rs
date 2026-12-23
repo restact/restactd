@@ -181,9 +181,14 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
-/// The most body bytes read from any non-success answer: enough for any real problem
-/// document, small enough that a proxy's error page cannot balloon an error.
+/// The most body bytes of a non-success answer: enough for any real problem document without
+/// `restact_failure`, small enough that a proxy's error page or a verb's own error body cannot
+/// balloon an error.
 pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
+
+/// The read bound of every JSON call on the shared path: a verb call or an object read may answer a
+/// host problem with `restact_failure`, and a default host's largest is 84,907 bytes.
+pub const FAILURE_BODY_CAP: usize = 128 * 1024;
 
 /// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
 /// the demo verbs, the site and both runners served when measured.
@@ -881,7 +886,7 @@ impl HostClient {
         let write_scope = response.headers().get(WRITE_SCOPE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
         ctx.note_echo(status.is_success(), write_scope.as_deref());
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
-        // is over), a problem body at PROBLEM_BODY_CAP.
+        // is over), a problem body at FAILURE_BODY_CAP.
         let mut truncated = false;
         let bytes = if status.is_success() {
             if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
@@ -895,9 +900,9 @@ impl HostClient {
             bytes
         } else {
             // One byte more than the cap proves a cut, so the answer can say so.
-            let mut b = read_capped(&mut response, PROBLEM_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
-            truncated = b.len() > PROBLEM_BODY_CAP;
-            b.truncate(PROBLEM_BODY_CAP);
+            let mut b = read_capped(&mut response, FAILURE_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
+            truncated = b.len() > FAILURE_BODY_CAP;
+            b.truncate(FAILURE_BODY_CAP);
             b
         };
 
@@ -1358,7 +1363,7 @@ impl HostCall<'_> {
         if status.is_success() && response.content_length().is_some_and(|len| len > max_bytes as u64) {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
-        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { FAILURE_BODY_CAP };
         let bytes = read_capped(&mut response, cap).await.map_err(|err| self.host.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
@@ -2110,7 +2115,7 @@ mod tests {
     }
 
     fn oversize_problem_json() -> Vec<u8> {
-        format!(r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#, "y".repeat(PROBLEM_BODY_CAP + 4 * 1024))
+        format!(r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#, "y".repeat(FAILURE_BODY_CAP + 4 * 1024))
             .into_bytes()
     }
 

@@ -262,13 +262,23 @@ pub(crate) trait Executor: Send + Sync {
     /// and the registry only. Required, so an executor cannot skip the check by omission.
     fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
-    /// The resolved verb's component bytes + content hash (`code` property).
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;
+    /// The resolved verb's component bytes + content hash (`code` property). `Err` is a store fault a retry
+    /// can clear; this and its two siblings have no default, so no executor reports a fault as absent.
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>>;
 
     /// The resolved verb's SOURCE representation — bytes, source hash, media
     /// type — for a source-language verb (ADR-0024); `None` for a wasm verb.
     /// Backs `GET …:verb/code` content negotiation on `Accept`.
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)>;
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>>;
+
+    #[cfg(test)]
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.try_verb_code(route).ok().flatten()
+    }
+    #[cfg(test)]
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.try_verb_source(route).ok().flatten()
+    }
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
@@ -389,7 +399,11 @@ pub(crate) trait Executor: Send + Sync {
     /// The full deployment record at EXACT `route` — current triple, owner,
     /// attribution, and the bounded history ring (ADR-0089 D3). Never blob
     /// bytes.
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord>;
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>>;
+    #[cfg(test)]
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        self.try_verb_history(route).ok().flatten()
+    }
 
     /// Roll `route` back to a prior deployment named by its full hash triple,
     /// which must currently appear in its history ring (ADR-0089 D4). See
@@ -452,9 +466,17 @@ pub(crate) trait Executor: Send + Sync {
     /// valid store root.
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()>;
 
-    /// Read a bare object's instance data (the noun), filtered to what
-    /// `principal` may read. `None` → the object has no stored data (ADR-0023).
+    /// [`Self::object_get_checked`] with a store fault read as absent, so only tests use it.
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs>;
+
+    /// Read a bare object's instance data (the noun), filtered to what `principal` may read
+    /// (ADR-0023). `Ok(None)` is absent or unreadable; a store fault is an `Err`, never "absent".
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
@@ -657,7 +679,7 @@ pub(crate) trait Executor: Send + Sync {
     ) -> std::result::Result<Option<ObjectAccess>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
-    /// `None` when it has none of its own. **Never** an inherited or default
+    /// `None` when it has none of its own; `Err` is a store fault. **Never** an inherited or default
     /// policy — the ancestor walk of ADR-0062 is deliberately not run, because
     /// the question this answers is "did someone write a governing policy ON
     /// this object", which is exactly what an inherited one does not answer.
@@ -670,7 +692,7 @@ pub(crate) trait Executor: Send + Sync {
     /// already-committed state, not verb execution, so a process-isolation
     /// executor answers it in-process (the `object_directly_readable`
     /// precedent).
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Delete a bare object's stored data (`DELETE /act/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound

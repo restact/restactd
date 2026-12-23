@@ -76,6 +76,10 @@ impl NativeCtx {
         ie("internal", e.to_string())
     }
 
+    pub(super) fn failed_children(&mut self) -> &mut crate::failure::ChildFailures {
+        &mut self.inner.failed_children
+    }
+
     pub(super) fn keyless_fault(&self) -> bool {
         self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
     }

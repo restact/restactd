@@ -140,11 +140,14 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<crate::registry::NativeConflict> {
         WasmtimeExecutor::native_write_conflict(self, route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        WasmtimeExecutor::verb_code(self, route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        WasmtimeExecutor::try_verb_code(self, route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        WasmtimeExecutor::verb_source(self, route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        WasmtimeExecutor::try_verb_source(self, route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        WasmtimeExecutor::try_verb_history(self, route)
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
@@ -251,9 +254,6 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
         WasmtimeExecutor::reown(self, route, from, to)
     }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        WasmtimeExecutor::verb_history(self, route)
-    }
     fn rollback(
         &self,
         route: &str,
@@ -296,8 +296,17 @@ impl Executor for WasmtimeExecutor {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
         WasmtimeExecutor::checkpoint(self, dest)
     }
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         WasmtimeExecutor::object_get(self, object_path, principal)
+    }
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.refuse_unknown_registry()?;
+        self.ctx.read_object_checked(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         if self.restore_refusal().is_some() {
@@ -392,7 +401,7 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         WasmtimeExecutor::quota_debit_egress(self, tenant, bytes, wall_ms)
     }
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {

@@ -15,6 +15,9 @@ registration representation extends this record.
 `error` firing recorded with the code the composition table maps the status to (`invalid-input`, `forbidden`,
 `not-found` or `conflict`).
 
+**Amended by [ADR-0214](0214-failure-detail-for-code-writers.md) on 2026-12-22.** D3: an exception a script does not catch
+is recorded as `script-error`, a host code since that ADR, not as `application-error`.
+
 A registrant could not tell a schedule that works from one that has failed every run since it was made.
 The record now says how the last firing went.
 

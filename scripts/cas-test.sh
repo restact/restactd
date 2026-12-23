@@ -349,6 +349,7 @@ atomic_open_matrix() {
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
 JS_RM='function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }'
+JS_RMANY='function invoke(){ var n = 0; try { for (; n < 1024; n++) obj.remove("r" + n); obj.remove("last"); return "no-error"; } catch (e) { return n + " " + (String(e.code || e.message).indexOf("object-too-large") >= 0 ? "object-too-large" : e.message); } }'
 PY_RM='def invoke(i):
     w = i.split(" ")
     if w[0] == "rm":
@@ -484,6 +485,15 @@ remove_matrix() {
     bad "[$p] $RM_PROBE is not built although $OBJ_PROBE is"
   else
     skip "[$p] Wasm obj-remove-probe cells: example verbs not built"
+  fi
+
+  # The names a call's removals hold are bounded by the object's own property limit.
+  if need_js "[$p] remove: held-name bound"; then
+    code "[$p] deploy $p/{id}:rmany" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_RMANY" "$B/act/modules?verb=$p/%7Bid%7D:rmany&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+    code "[$p] seed $p/many" 201 "${A[@]}" -X PUT -H "$JA" -d "{\"r0\":\"1\",\"last\":\"1\",$pol}" "$B/act/$p/many"
+    exact "[$p] 1,024 removed names are held and the next is object-too-large" '1024 object-too-large' "${BOB[@]}" -X POST -d '' "$B/act/$p/many:rmany"
+    nbody "[$p] ...the held removals committed" '"r0"' "${A[@]}" "$B/act/$p/many"
+    body  "[$p] ...the refused one removed nothing" '"last":"1"' "${A[@]}" "$B/act/$p/many"
   fi
 
   # Runner-tier remove cells (JS + Python)

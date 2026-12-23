@@ -22,7 +22,10 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   caps on live registrations, shared by nodes on one PostgreSQL database (`429 quota`, no `Retry-After`: delete one to free a slot). A `429 quota`
   **with** `Retry-After: 1` on a create or delete is a different refusal: too many of your own
   registration writes are running at once. Nothing was done; retry after a second. A busy host can
-  answer a create `503` + `Retry-After: 1`; nothing was registered, so retry.
+  answer a create `503` + `Retry-After: 1`; nothing was registered, so retry. A create `503` **without**
+  `Retry-After` leaves the outcome unknown: list your registrations before you repeat it. On a PostgreSQL host the
+  list can lag (60 s by default), so wait that long before you trust an absence. A delete `503` +
+  `Retry-After: 1` is safe to repeat.
 - The body is strict: an unknown or mistyped member is `400`. `PUT`/`PATCH` on an item is `405`.
 - A firing's input is `{event:"schedule", schedule, target, firedAt, dueAt}`; `lastFiredAt` is absent
   until the first firing.
@@ -55,7 +58,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
   An `onDelete` is checked against the read policy the object had when it was deleted.
   A busy host can answer the create `503` + `Retry-After: 1`; nothing was
-  registered, so retry.
+  registered, so retry. Without `Retry-After` the outcome is unknown: list your subscriptions first, after the same wait.
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 
@@ -66,7 +69,7 @@ A record shows how its last firing went; read it with `GET /act/schedules/$ID` o
 
 - `lastOutcome`: `ok` | `error` | `skipped`; absent before the first recorded firing.
 - `lastError`: `{code, at}` of the last `error` or `skipped` (`at` = the firing's start, unix
-  seconds). `code` is a registered `restact_code` (`trap`, `timeout`, `forbidden`, …) as is;
+  seconds). `code` is a registered `restact_code` (`trap`, `script-error`, `timeout`, `forbidden`, …) as is;
   a code the target chose itself reads `application-error`; other host-side failures read
   `internal`. Never any message text. It stays after a later `ok`.
 - `consecutiveFailures`: failed firings in a row; `ok` resets it, `skipped` leaves it.

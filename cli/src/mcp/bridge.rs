@@ -1037,12 +1037,13 @@ impl BridgeServer {
             // (and the M1 rounds of `m0-core.sh`) should be able to see WHY the read failed
             // from the message alone.
             Ok(Invocation::Problem(problem)) if problem.status == Some(404) => {
-                Err(McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None))
+                Err(McpError::resource_not_found(problem.with_failure(format!("{uri}: {}", problem.summary())), None))
             }
             // See `list_resources_impl`'s matching arm: same `Problem::summary` reuse,
             // same "no tool-error channel here" reasoning.
             Ok(Invocation::Problem(problem)) => {
-                Err(McpError::internal_error(format!("REST:ACT problem reading {uri}: {}", problem.summary()), None))
+                let line = format!("REST:ACT problem reading {uri}: {}", problem.summary());
+                Err(McpError::internal_error(problem.with_failure(line), None))
             }
             Err(err) => Err(McpError::internal_error(
                 format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
@@ -5363,7 +5364,7 @@ mod m9_verb_admin_tests {
     async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
         let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
-            ("OPTIONS", "/act/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
+            ("OPTIONS", "/act/demo:shout") => (200, "allow: GET, HEAD, OPTIONS\r\n".to_string(), Vec::new()),
             ("GET", "/act/demo:shout/meta") => problem_reply(403, "read denied"),
             _ => problem_reply(404, "no"),
         })
@@ -8955,6 +8956,7 @@ mod http_verb_result_tests {
             texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>()
         );
         assert_eq!(meta(&r)["truncated"], true);
+        assert_eq!(sc(&r)["body"].as_str().map(str::len), Some(restact::host::PROBLEM_BODY_CAP));
         let small = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"short")).await;
         assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
     }

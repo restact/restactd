@@ -305,6 +305,8 @@ impl FaultStore {
         self.timeout_query.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
+        self.fail_create_registration.store(false, Ordering::SeqCst);
+        self.fail_delete_registration.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);

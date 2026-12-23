@@ -88,8 +88,9 @@ impl WasmtimeExecutor {
     /// stored data, or its path is not client-addressable. `shared`-scoped
     /// declared properties live under a separate `@shared/<def>` key and are NOT
     /// part of a concrete object's representation, so they are excluded here.
+    #[cfg(test)]
     pub fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
-        // The public accessor has no error channel, so a store fault reads as absent here.
+        // A store fault reads as absent, which only a test may accept.
         self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
@@ -315,7 +316,7 @@ impl WasmtimeExecutor {
         expected: Option<serde_json::Value>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_set_at_if(path, name, value, expected, principal).map(|_| ())
+        self.ctx.object_set_at_if(path, name, value, expected, principal, 0).map(|_| ())
     }
 
     /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
@@ -340,7 +341,7 @@ impl WasmtimeExecutor {
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
     /// host-internal and deliberately does NOT resolve an inherited policy.
-    pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    pub fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.ctx.object_own_policy_raw(object_path)
     }
 
@@ -578,8 +579,9 @@ impl WasmtimeExecutor {
     /// decides on names, so `value` is not forwarded until the write is known to be authorized (R5). The comparison,
     /// the forward and the metadata write sit inside the lock that serializes every writer of this reference.
     ///
-    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may not read an
-    /// existing slot is answered `NotFound`, as for an absent one; a reader who may not write it gets `Forbidden`.
+    /// Every refusal, the object size cap included, is decided BEFORE the backend write. A caller who may neither read an
+    /// existing slot nor write it by its own `$policy` is answered `NotFound`, as for an absent one; a reader who may not
+    /// write it gets `Forbidden`.
     /// `if_version` is compared after every authorization gate; see [`check_if_version`].
     pub(crate) fn secret_seal(
         &self,
@@ -621,11 +623,11 @@ impl WasmtimeExecutor {
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
-            // A stored slot the caller may not read is judged by the creation rule a write at an
-            // absent slot meets (the manage gate below), so both paths reach the same refusal
-            // and no state of the stored slot shows through.
+            // A stored slot the caller may neither read nor write by its own `$policy` is judged by the
+            // creation rule a write at an absent slot meets (the manage gate below), so both paths
+            // reach the same refusal and no state of the stored slot shows through.
             let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-            let gate_stamp = stamp_policy || hidden;
+            let gate_stamp = stamp_policy || effective.judged_as_creation(&fresh, principal);
             // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
             // legacy policy-less slot. Otherwise the stamp would lock the real
             // owner out while a planter keeps the power to substitute the value.
@@ -664,15 +666,15 @@ impl WasmtimeExecutor {
             // Evaluated BEFORE any backend I/O so a refused create never
             // rotates the backend. Runs only when this write stamps `$policy` (a
             // birth, or a legacy policy-less slot, rule 2); a later rotation never
-            // does. A caller who may not read an existing slot is answered as at
-            // an absent one, by these gates too.
+            // does. A caller who may neither read an existing slot
+            // nor write it by its own `$policy` is answered as at an absent one, by these gates too.
             // The hidden presentation alone asks the absent-path question (empty attrs); the stored
             // slot's own owner counts only when this write stamps `$policy`.
             let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
             let policy_write_authorized = if gate_stamp {
                 self.ctx
                     .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?
             } else {
                 false
             };
@@ -686,7 +688,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -2341,7 +2343,7 @@ impl ExecCtx {
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
         effective.require_resolved()?;
-        // A stored object the caller may not read meets the gates its absent-path write meets.
+        // A refusal to a caller who may not read a stored object is answered as at its free path.
         let hidden = !fresh.is_empty() && !effective.allows_read(principal);
         // Where a refusal for authority is answered as at a free path: a verb-tier removal's
         // free path is `not-found`, since a removal never creates.
@@ -2353,13 +2355,13 @@ impl ExecCtx {
                     e
                 }
             } else {
-                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e)
+                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, pending, e)
             }
         };
         let removes_policy = removals.contains("$policy");
         let policy_write_authorized = if incoming.contains_key("$policy")
             || removes_policy
-            || (hidden && hide_incoming.contains_key("$policy"))
+            || (effective.judged_as_creation(&fresh, principal) && hide_incoming.contains_key("$policy"))
         {
             // The hidden presentation alone asks the absent-path question (empty attrs); the stored
             // object's own owner counts only when this write carries or removes `$policy`.
@@ -2654,6 +2656,13 @@ impl ExecCtx {
                         detail: format!("'{k}' must be a string"),
                     });
                 }
+                // Every writer meets the data plane's `$policy` rule, so none stores one that cannot be evaluated.
+                let v = match (k.as_str(), v.as_str()) {
+                    ("$policy", Some(t)) => {
+                        crate::write_rules::canonical_policy_text(t).map_err(InvokeError::BadRequest)?.into()
+                    }
+                    _ => v,
+                };
                 crate::canonical_json::normalize_value(v)
                     .map(|v| (k, v))
                     .map_err(|e| InvokeError::Refused { code: "invalid-input".into(), detail: e.to_string() })
@@ -3904,6 +3913,22 @@ impl ExecCtx {
         Ok(shared)
     }
 
+    /// A held write stamps no `$policy`, so it cannot pass the creation rule: on the secrets mount a caller who
+    /// may not read a reference writes it only by its own `$policy` (ADR-0087 D6). Runs before the `final`
+    /// check, on a policy the caller has already resolved, so it never hides a store fault.
+    pub(crate) fn mount_own_grant_gate(
+        &self,
+        object_path: &str,
+        current: &crate::store::Attrs,
+        effective: &EffectivePolicy<'_>,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if self.is_secret_mount_path(object_path) && effective.judged_as_creation(current, principal) {
+            return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
+        }
+        Ok(())
+    }
+
     /// A stored object whose governing policy cannot be resolved is a store fault for every
     /// caller, readers and non-readers alike, so it is answered before the hidden or forbidden
     /// rule. Only instance-scope writes reach it: shared state writes no object.
@@ -3911,6 +3936,7 @@ impl ExecCtx {
         &self,
         object_path: &str,
         instance_attrs: &'a crate::store::Attrs,
+        principal: &Principal,
         pending_create: bool,
     ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
         let stored = !pending_create && !instance_attrs.is_empty();
@@ -3921,6 +3947,8 @@ impl ExecCtx {
                 InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
                 other => Deny::Forbidden(other.to_string()),
             })?;
+            self.mount_own_grant_gate(object_path, instance_attrs, e, principal)
+                .map_err(|e| Deny::Forbidden(e.to_string()))?;
         }
         Ok(eff)
     }
@@ -4031,7 +4059,7 @@ impl ExecCtx {
                     decl_owner
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                    let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                    let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                     if !data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None) {
                         return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                     }
@@ -4056,7 +4084,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                 let write_allowed = data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
                     return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
@@ -4166,6 +4194,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has
+    /// not seen yet: the count check adds them. A swap of the pending object itself passes 0.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
@@ -4173,6 +4203,7 @@ impl ExecCtx {
         value: serde_json::Value,
         expected: Option<serde_json::Value>,
         principal: &Principal,
+        pending: u64,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         refuse_over_cap(path)?;
         if !is_addressable_object_path(path) {
@@ -4195,7 +4226,7 @@ impl ExecCtx {
             false,
             Some(WritePrecondition::Cas { name: name.to_string(), expected }),
             CreateOrigin::VerbFrame,
-            0,
+            pending,
             false,
         )
         .map(|(_, row)| row)
@@ -4913,6 +4944,8 @@ impl ExecCtx {
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
     /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has not
+    /// seen yet: the free path's count check adds them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable(
         &self,
@@ -4922,10 +4955,11 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         incoming: &crate::store::Attrs,
         pre: FreePre<'_>,
+        pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
+            self.free_path_answer(object_path, principal, incoming, pre, false, pending, None)
         } else {
             err
         }
@@ -5323,6 +5357,11 @@ impl EffectivePolicy<'_> {
     }
     pub(crate) fn allows_delete(&self, p: &Principal) -> bool {
         self.policy.allows_delete_ctx(p, &self.owner, Some(&self.ctx_attrs))
+    }
+    /// Whether a write to the stored object `current` must pass the creation rule: its writer may not
+    /// read it, and no `$policy` of its own admits them in `write` (an inherited grant does not count).
+    fn judged_as_creation(&self, current: &crate::store::Attrs, p: &Principal) -> bool {
+        !current.is_empty() && !self.allows_read(p) && !(current.contains_key("$policy") && self.allows_write(p))
     }
 }
 
@@ -6346,7 +6385,7 @@ mod tests {
                 let path = format!("cas/{i}");
                 exec.object_put(&path, &anon, BTreeMap::from([("v".to_string(), stored)]), None).expect("seed");
                 let expected = crate::wasm_exec::value_in(expected).expect("expected parses");
-                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon);
+                let r = exec.ctx.object_set_at_if(&path, "v", json!("next"), Some(expected), &anon, 0);
                 if matches {
                     assert!(r.is_ok(), "[{i}] {r:?}");
                 } else {
@@ -7406,10 +7445,10 @@ mod tests {
 
             // Create-if-absent: expected=None writes only when the property is absent.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon)
+                .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon, 0)
                 .expect("create-if-absent commits on an absent property");
             // A second create-if-absent now conflicts (the property exists).
-            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::PreconditionFailed(_)),
                 "expected=None on a present property → 412, got {err:?}"
@@ -7417,7 +7456,7 @@ mod tests {
 
             // Matching expected commits the swap.
             exec.ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .expect("matching expected commits");
             assert_eq!(
                 exec.ctx.object_get_at("list/1", "items", &anon).as_ref().and_then(|v| v.as_str()),
@@ -7427,7 +7466,7 @@ mod tests {
             // A stale expected is refused and leaves the value untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon)
+                .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon, 0)
                 .unwrap_err();
             assert!(matches!(err, InvokeError::PreconditionFailed(_)), "stale CAS → 412");
             assert_eq!(
@@ -7437,7 +7476,7 @@ mod tests {
             );
 
             // Reserved names are rejected exactly as `set-at`.
-            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon).unwrap_err();
+            let err = exec.ctx.object_set_at_if("list/1", "$policy", "{}".into(), None, &anon, 0).unwrap_err();
             assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
         }
         /// #748: `set-at` and `set-at-if` refuse a property named in either reserved
@@ -7449,11 +7488,12 @@ mod tests {
             for name in ["$x", "@x"] {
                 let err = exec.ctx.object_set_at("res/1", name, "v".into(), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at {name}: {err:?}");
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon).unwrap_err();
+                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), None, &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if {name}: {err:?}");
                 // Create-if-absent is the path most likely to slip past: an expected
                 // value must not turn the refusal into a conflict either.
-                let err = exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon).unwrap_err();
+                let err =
+                    exec.ctx.object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon, 0).unwrap_err();
                 assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if(expected) {name}: {err:?}");
                 assert!(
                     !store.get_attrs("res/1").unwrap_or_default().contains_key(name),
@@ -7518,7 +7558,7 @@ mod tests {
             let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
             let anon = Principal::anonymous();
             // Seed the collection property as an empty JSON array.
-            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon).expect("seed empty list");
+            exec.ctx.object_set_at_if("coll/1", "ids", "[]".into(), None, &anon, 0).expect("seed empty list");
 
             const WRITERS: usize = 8;
             const PER_WRITER: usize = 25;
@@ -7536,7 +7576,7 @@ mod tests {
                                 serde_json::from_str(prev.as_ref().and_then(|v| v.as_str()).unwrap_or("[]")).unwrap();
                             list.push(id.clone());
                             let next = serde_json::to_string(&list).unwrap();
-                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who) {
+                            match exec.ctx.object_set_at_if("coll/1", "ids", next.into(), prev.clone(), &who, 0) {
                                 Ok(_) => break,
                                 Err(InvokeError::PreconditionFailed(_)) => continue,
                                 Err(e) => panic!("unexpected error: {e:?}"),
@@ -10743,7 +10783,7 @@ mod tests {
             // The CAS precondition passes (property absent), then the creation gate
             // denies read-only carol; carol may read the tree → honest Forbidden, and
             // nothing is created.
-            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol).unwrap_err();
+            let err = exec.ctx.object_set_at_if("ws/new", "items", "[\"sneak\"]".into(), None, &carol, 0).unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
                 "read-only carol's create-if-absent under a governed tree is creation-gated (Forbidden), got {err:?}"
@@ -10753,7 +10793,7 @@ mod tests {
             // The admitted editor bob's create-if-absent passes the same gate, becomes
             // the object's own owner, and commits the value.
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\"]".into(), None, &bob(), 0)
                 .expect("admitted editor bob may create-if-absent under the governed tree");
             assert_eq!(exec.object_owner("ws/new").unwrap().as_deref(), Some("bob"), "creator owns it");
             assert_eq!(
@@ -10767,7 +10807,7 @@ mod tests {
             // policy still denies her, and the value is untouched.
             let err = exec
                 .ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol)
+                .object_set_at_if("ws/new", "items", "[\"a\",\"hijack\"]".into(), Some("[\"a\"]".into()), &carol, 0)
                 .unwrap_err();
             assert!(
                 matches!(err, InvokeError::Forbidden(_)),
@@ -10782,7 +10822,7 @@ mod tests {
             // The admitted editor's matching CAS commits (the retry-loop happy path,
             // now proven to run through the same governed gate).
             exec.ctx
-                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob())
+                .object_set_at_if("ws/new", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &bob(), 0)
                 .expect("admitted editor's matching CAS commits");
             assert_eq!(
                 exec.ctx.object_get_at("ws/new", "items", &bob()).as_ref().and_then(|v| v.as_str()),
@@ -12058,9 +12098,9 @@ mod tests {
     fn verb_tier_cases() {
         fn verb_tier_set_at_if_refuses_value_and_version_on_a_mount_path() {
             let (exec, _backend) = exec_secrets();
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", serde_json::json!("sneaky"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice());
+            let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", serde_json::json!("99"), None, &alice(), 0);
             assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
         }
         fn verb_tier_refusal_is_off_when_no_mount_is_configured() {
@@ -14150,7 +14190,54 @@ mod tests {
             assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "the bound object is unchanged");
             assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
         }
+        /// A write another call made first discards the atomic commit: the discard is logged, not as a
+        /// fault of the host's, the call succeeds (ADR-0046) and nothing of the write set is stored.
+        fn a_discarded_atomic_commit_is_logged_and_the_call_succeeds() {
+            use tracing_subscriber::layer::SubscriberExt;
+            let narrowed = acl_pdef("once", PropScope::Instance, Subject::Public, Subject::Public);
+            let shared = acl_pdef("big", PropScope::Shared, Subject::Public, Subject::Public);
+            // A policy another call narrowed, and a shared object another call filled.
+            for (prop, key) in [(narrowed, "m1/1"), (shared, "@shared/m1/1")] {
+                let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+                let mut exec = WasmtimeExecutor::new(store).expect("executor");
+                exec.set_atomic_invocation(true);
+                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                let name = prop.name.clone();
+                let bound_to_shared = key.starts_with('@');
+                let dv = verb_with("carol", vec![prop]);
+                let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+                if bound_to_shared {
+                    d.shared_attrs.insert(name.clone(), "b".repeat(600_000).into());
+                    d.wrote_shared.insert(name.clone());
+                } else {
+                    d.instance_attrs.insert(name.clone(), "mine".into());
+                    d.wrote_instance.insert(name.clone());
+                }
+                if bound_to_shared {
+                    let mut cur = exec.ctx.store.get_attrs(key).unwrap_or_default();
+                    cur.insert("other".into(), "o".repeat(600_000).into());
+                    exec.ctx.store.put_attrs(key, &cur).expect("concurrent write");
+                } else {
+                    put_protected(&exec, key, "alice", r#"{"write":["owner"]}"#, &[]);
+                }
+
+                let stored = |k: &str| exec.ctx.store.get_attrs(k).expect("attrs");
+                let before = (stored("m1/1"), stored("@shared/m1/1"));
+
+                let logs = crate::telemetry::test_capture::CaptureLayer::new();
+                let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+                tracing::callsite::rebuild_interest_cache();
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), true, None);
+                assert!(r.is_ok(), "{key}: {r:?}");
+                assert_eq!((stored("m1/1"), stored("@shared/m1/1")), before, "{key}: the write set was stored");
+                let lines: Vec<String> =
+                    logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+                assert!(lines.iter().any(|m| m.contains("commit DISCARDED")), "the refusal ran: {lines:?}");
+                assert!(!lines.iter().any(|m| m.contains("could not run a verb")), "{key}: {lines:?}");
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_discarded_atomic_commit_is_logged_and_the_call_succeeds,
             s450_conditional_commit_rechecks_the_size_cap_on_shared_state,
             vr784_both_commit_paths_refuse_a_reserved_tombstone,
             vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer,

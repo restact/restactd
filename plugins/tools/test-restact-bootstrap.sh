@@ -883,10 +883,11 @@ case "${PLANT:-}" in
 esac
 STUB
 chmod +x "$RACEBIN/tar"
-# late mode: mv and rm wrappers (real tools resolved from PATH, not hard-coded)
+# late mode: mv and rm wrappers (real tools resolved on the script's own PATH, since a guard
+# script on the caller's PATH would find the wrapper again and loop)
 # plant the winner's tree once, on the first call naming the slot or "<tagdir>/".
 RACELATE="$TMP/racelate"; mkdir -p "$RACELATE"
-REAL_MV="$(command -v mv)"; REAL_RM="$(command -v rm)"
+REAL_MV="$(PATH="$STUB_PATH"; command -v mv)"; REAL_RM="$(PATH="$STUB_PATH"; command -v rm)"
 for w in mv rm; do
   real="$REAL_MV"; [ "$w" = rm ] && real="$REAL_RM"
   cat >"$RACELATE/$w" <<STUB

@@ -119,7 +119,7 @@ without roles, scopes, groups or claims.
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write using the script's effective permissions |
 | `obj.delete()` / `obj.deleteAt(path)` | `obj.delete()` / `obj.delete_at(path)` | `object.delete` / `delete-at` | delete an object (feature `object-delete`), authorized as a data-plane `DELETE` by the runs-as principal; `delete` takes no arguments; `not-found`, `forbidden`, `governing-anchor`; under strict binding `object-binding` when a verb is anchored there (a verb never removes a verb); a later write to the path throws `conflict`; a discarded atomic set holding a delete answers `409` |
 | `obj.removeBytes()` / `obj.removeBytesAt(path)` | `obj.remove_bytes()` / `obj.remove_bytes_at(path)` | `object.remove-bytes` / `remove-bytes-at` | remove the binary value only (feature `object-binary-write`); succeeds where none is stored |
-| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
+| `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path`; held removals past 1,024 distinct names (or 1 MiB of names) of one object in a call throw `object-too-large` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
 | `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
@@ -153,10 +153,10 @@ scales to dozens of verbs sharing one helper file).
 - **Deploy time**: the source is parse-checked; a syntax error is rejected
   `422` (`restact_code: invalid-source`) with the engine's message + line —
   you never get a `201` that fails at first invoke.
-- **Invoke time**: an uncaught exception surfaces as `script-error`, with the
-  exception message (and source location) in the problem `detail`. That text is
-  **caller-visible** — never put secrets in error messages; do use it as your
-  debugging channel.
+- **Invoke time**: an uncaught exception is `422` `script-error` with a fixed
+  `detail`. The message and source position are in the `restact_failure` member,
+  sent only to a caller who may replace the verb's code (that is your debugging
+  channel). Never put secrets in error messages: the host log keeps those of failed hooks and firings.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
   uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's

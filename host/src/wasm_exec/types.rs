@@ -90,9 +90,11 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
     }
 }
 
-/// Is this one import the HTTP `request` or `response` interface?
+/// Is this one import the HTTP `request` or `response` interface? The name is matched whole, less any
+/// `@version`, so a longer one is refused as the unknown interface it is.
 pub(crate) fn is_http_import(import: &str) -> bool {
-    import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")
+    let name = import.split('@').next().unwrap_or(import);
+    matches!(name, "rest-act:plugin/request" | "rest-act:plugin/response")
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
@@ -246,6 +248,25 @@ pub fn is_hook_name(verb: &str) -> bool {
     verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
 }
 
+/// Whether a refusal invites the caller to send the request again. A 503 carries `Retry-After` only when the
+/// repeat is safe and can succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Invited,
+    Withheld,
+}
+
+impl Retry {
+    /// `InvalidData` is the store's verdict on what it holds (a damaged manifest), which only a restore clears.
+    pub(crate) fn of(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Retry::Withheld
+        } else {
+            Retry::Invited
+        }
+    }
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -254,12 +275,12 @@ pub enum DeployError {
     /// The component imports an interface outside the allow-list.
     DisallowedImport(String),
     /// The durable store could not persist the module or record.
-    Io(String),
+    Io(String, Retry),
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
     /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
-    Unavailable(String),
+    Unavailable(String, Retry),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -361,6 +382,11 @@ pub(crate) fn forbidden_interface_detail(name: &str) -> String {
 }
 
 impl DeployError {
+    /// The error for a refused store call.
+    pub(crate) fn store(e: &std::io::Error) -> Self {
+        DeployError::Io(e.to_string(), Retry::of(e))
+    }
+
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
     /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
@@ -386,9 +412,9 @@ impl std::fmt::Display for DeployError {
                 let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
                 write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
             }
-            DeployError::Io(m) => write!(f, "store error: {m}"),
+            DeployError::Io(m, _) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
-            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            DeployError::Unavailable(m, _) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
@@ -797,6 +823,9 @@ pub enum InvokeError {
     /// way, so a host rule with its own registered code does not need a bespoke
     /// variant per rule.
     Refused { code: String, detail: String },
+    /// A verb stopped with a trap, or a script raised an error it did not handle (ADR-0214).
+    /// `Trap` is only the host's own fault.
+    VerbFailed(Box<crate::failure::Failure>),
 }
 
 impl std::fmt::Display for InvokeError {
@@ -826,6 +855,17 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            InvokeError::VerbFailed(failure) => failure.fmt(f),
+        }
+    }
+}
+
+impl InvokeError {
+    /// The text for the operator's log, which alone may hold what the runtime said.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            InvokeError::VerbFailed(failure) => format!("{}: {}", failure.code(), failure.log_text()),
+            other => other.to_string(),
         }
     }
 }
@@ -1012,6 +1052,16 @@ mod tests {
         assert!(!is_valid_call_pattern("*accept"));
         assert!(!is_valid_call_pattern("*"));
         assert!(!is_valid_call_pattern("rooms/*:accept")); // partial-path globs unsupported
+    }
+
+    #[test]
+    fn is_http_import_matches_the_interface_name_exactly() {
+        for yes in ["rest-act:plugin/request", "rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.2.0"] {
+            assert!(is_http_import(yes), "{yes}");
+        }
+        for no in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/request-log"] {
+            assert!(!is_http_import(no), "{no}");
+        }
     }
 
     #[test]
