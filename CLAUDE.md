@@ -103,7 +103,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
-./scripts/auth-test.sh ./scripts/checkpoint-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
+./scripts/auth-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/checkpoint-test.sh  # durable store: restart persistence (ADR-0016), checkpoints (ADR-0048) and clean-reset (ADR-0047), both backends
 ./scripts/object-delete-test.sh # verb-side object delete and binary-value removal (restactd#2234): delete/delete-at, remove-bytes, strict-binding refusal, governing anchor, trap-after-delete per consistency level, one onDelete event and hook, in-process and under isolation, both binding modes
 ./scripts/cas-test.sh         # object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub (restactd#1495)
@@ -278,10 +278,12 @@ features and runs against any compliant server.
   one's approval meets every rule here that needs a maintainer's approval or ruling; a dated
   "(Chris, …)" note records a past ruling that stays in force. The person driving a session can be
   either: tell them apart by `git config user.name`, never assume.
-- The main session is the **orchestrator**: it brainstorms, plans, dispatches specialists,
-  reviews their work and integrates it. It does not implement beyond trivial single-file fixes.
-  Each specialist gets a self-contained brief, never the conversation history. Prefer subagents
-  for research, exploration, test runs and verification, so only conclusions come back.
+- The main session is the **orchestrator**: it plans, briefs specialists, reviews their work and integrates it.
+  Dispatch a specialist for a sizeable piece of work that stands on its own (a feature slice, a wide
+  multi-file investigation), and run independent pieces at the same time. Do directly what takes a handful of
+  tool calls: a few file reads, a small edit, a simple search, reading a test result. Don't split one modest
+  job across agents. Each specialist gets one self-contained brief, never the conversation history; don't
+  redo its work or re-derive its findings.
 - **TDD by dispatch order:** test-engineer writes the failing tests before an implementer is
   dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
   reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper
