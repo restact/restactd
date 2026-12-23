@@ -14,6 +14,7 @@ mod mcp_list_cache_fields;
 mod mcp_listen_guard;
 mod mcp_openapi_no_ambient_proxy;
 mod mcp_seal;
+mod mcp_startup_discovery_log;
 mod mcp_target_token;
 mod mcp_unlisted_args;
 mod mcp_verb_tools;

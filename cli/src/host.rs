@@ -258,6 +258,23 @@ pub struct DiscoveryHttpFailure {
     pub status: reqwest::StatusCode,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    /// A redirect's `Location`, resolved and without userinfo, query or fragment; `None` when the
+    /// answer had none or it is not an http(s) URL.
+    pub location: Option<String>,
+}
+
+/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
+/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
+fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
+    let mut url = answered.join(location).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
 }
 
 impl DiscoveryHttpFailure {
@@ -455,21 +472,25 @@ impl HostClient {
             Some(token) => self.client.get(&url).bearer_auth(token),
             None => self.redirecting.get(&url),
         };
-        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        // A redirect the policy refused is reported with the hop before it, a URL the server chose.
+        let mut response = request.send().await.map_err(|err| {
+            let chosen = err.url().is_some_and(|at| reqwest::Url::parse(&url).ok().as_ref() != Some(at));
+            self.classify(if chosen { err.without_url() } else { err })
+        })?;
         let status = response.status();
         let content_type =
             response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
         if status.is_redirection() {
-            let body = self.redirect_note(location.as_deref()).into_bytes();
-            return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
+            let sent = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok());
+            let location = sent.and_then(|l| loggable_location(response.url(), l));
+            let body = self.redirect_note(sent.is_some(), location.as_deref()).into_bytes();
+            return Err(DiscoveryHttpFailure { status, content_type: None, body, location }.into());
         }
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
             let body = read_capped(&mut response, PROBLEM_BODY_CAP).await.map_err(|err| self.classify(err))?;
-            return Err(DiscoveryHttpFailure { status, content_type, body }.into());
+            return Err(DiscoveryHttpFailure { status, content_type, body, location: None }.into());
         }
         let bytes = read_capped(&mut response, DISCOVERY_BODY_CAP + 1).await.map_err(|err| self.classify(err))?;
         if bytes.len() > DISCOVERY_BODY_CAP {
@@ -479,11 +500,16 @@ impl HostClient {
         Ok(doc)
     }
 
-    /// The text for a redirect that was not followed. An `https` target from an `http` base keeps
-    /// the "configure the https URL" advice, since an `http` client trusts no certificates.
-    fn redirect_note(&self, location: Option<&str>) -> String {
+    /// The text for a redirect that was not followed; `location` is the cleaned one, `sent` whether
+    /// the answer had any. An `https` target from an `http` base keeps the "configure the https URL"
+    /// advice, since an `http` client trusts no certificates.
+    fn redirect_note(&self, sent: bool, location: Option<&str>) -> String {
         let Some(location) = location else {
-            return "the host sent a redirect without a Location; it was not followed".into();
+            return match sent {
+                true => "the host redirected to a Location that is not an http(s) URL; it was not followed",
+                false => "the host sent a redirect without a Location; it was not followed",
+            }
+            .into();
         };
         let to_https = reqwest::Url::parse(&self.base_url)
             .ok()
@@ -495,10 +521,7 @@ impl HostClient {
                  certificates)",
                 to.origin().ascii_serialization()
             ),
-            None => {
-                let l: String = location.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
-                format!("the host redirected to Location: {l}; the redirect was not followed")
-            }
+            None => format!("the host redirected to Location: {location}; the redirect was not followed"),
         }
     }
 
@@ -1586,6 +1609,18 @@ mod tests {
         assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/act/docs:summarize"));
         assert_eq!((reqs[1].method.as_str(), reqs[1].path.as_str()), ("POST", "/act/:bulkImport"));
         assert_eq!(serde_json::from_slice::<Value>(&reqs[1].body).unwrap(), input);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_location_is_cleaned_and_capped_before_anything_holds_it() {
+        let header = format!("location: /{}?k=q-secret\r\n", "x".repeat(SYNTHESIZED_DETAIL_LIMIT * 2));
+        let (url, _h) = mock_once(302, Box::leak(header.into_boxed_str()), b"").await;
+        let err = HostClient::new(&url, None).unwrap().with_bearer(Some("t")).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        let location = failure.location.as_deref().expect("a location");
+        assert!(location.starts_with(&url), "resolved: {location}");
+        assert_eq!(location.chars().count(), SYNTHESIZED_DETAIL_LIMIT);
+        assert!(!err.to_string().contains("q-secret"));
     }
 
     #[tokio::test]
