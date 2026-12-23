@@ -1887,7 +1887,7 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
-/// 366b36c60): (field, binding token; `None` is every server).
+/// bff40dbe7): (field, binding token; `None` is every server).
 const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -1897,6 +1897,7 @@ const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
+    ("mcp-protocol-version", Some("mcp-facet")),
 ];
 const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
