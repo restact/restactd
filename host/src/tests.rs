@@ -266,6 +266,9 @@ pub(crate) mod etag_policy_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
+// A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
+#[cfg(test)]
+pub(crate) mod elevated_delete_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
