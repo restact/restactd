@@ -5,6 +5,7 @@
 //! registers one route (`ROOT_ROUTE_CHILD=<path>`) and runs `restactd::run`; the parent reads the
 //! `Err` it returns or drives the served route over HTTP.
 
+use crate::kill_on_drop::SpawnOwned;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -68,7 +69,7 @@ fn child_cmd(route: &str) -> Command {
 /// A route at or under the root would shadow the object plane: `run` returns an `Err` naming it.
 fn a_route_at_or_under_act_is_refused() {
     for route in ["/act", "/act/x"] {
-        let mut child = child_cmd(route).spawn().expect("spawn child host");
+        let mut child = child_cmd(route).spawn_owned().expect("spawn child host");
         let (out, t1) = drain(child.stdout.take().unwrap());
         let (err, t2) = drain(child.stderr.take().unwrap());
         // A host that accepted the route never exits, so bound the wait and fail instead of hanging.
@@ -102,7 +103,7 @@ fn a_route_off_the_api_root_is_the_embedders_own() {
     for route in ["/v1", "/v1/x", "/actx", "/actbeta/x"] {
         let mut cmd = child_cmd(route);
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn child host");
+        let mut child = cmd.spawn_owned().expect("spawn child host");
         let (out, t1) = drain(child.stdout.take().unwrap());
         let (err, t2) = drain(child.stderr.take().unwrap());
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));

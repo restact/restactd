@@ -10,6 +10,7 @@
 //!
 //! Run with `cargo test -p restactd --test serial_delegation_native -- native_identity_real_accessors::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -137,7 +138,7 @@ fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str
     (status, raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
 }
 
-fn spawn_child() -> (std::process::Child, Log, Log, u16, Vec<std::thread::JoinHandle<()>>) {
+fn spawn_child() -> (KillOnDrop, Log, Log, u16, Vec<std::thread::JoinHandle<()>>) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "native_identity_real_accessors::host_child", "--nocapture", "--test-threads=1"])
@@ -154,7 +155,7 @@ fn spawn_child() -> (std::process::Child, Log, Log, u16, Vec<std::thread::JoinHa
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn child host");
+    let mut child = cmd.spawn_owned().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));

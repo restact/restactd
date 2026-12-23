@@ -9,11 +9,12 @@
 //! failure). Run: `cargo test -p restactd --test admin_durable -- data_dir_lock_508::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::shared_compile_cache;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,7 @@ fn text(log: &Arc<Mutex<Vec<u8>>>) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -202,7 +203,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
         cmd.env(k, v);
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -701,7 +702,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stderr, _stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut base = String::new();

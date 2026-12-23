@@ -30,11 +30,12 @@
 //! waits, harness setup) exactly like the in-crate unit tests those knobs
 //! already cover.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -118,7 +119,7 @@ fn strip_telemetry_env(cmd: &mut Command) {
 }
 
 pub(crate) struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     pub(crate) base: String,
     log: Arc<Mutex<Vec<u8>>>,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -146,7 +147,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -303,7 +304,7 @@ fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let stderr = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();

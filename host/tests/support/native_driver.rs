@@ -6,6 +6,7 @@
 //! enough of libtest's command line for nextest: `--list` names the cells, `<name> --exact` runs one.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -92,7 +93,7 @@ pub fn drive(
 }
 
 pub struct Host {
-    child: std::process::Child,
+    child: KillOnDrop,
     pub port: u16,
     _dir: tempfile::TempDir,
 }
@@ -124,7 +125,7 @@ pub fn start(child_marker: &str, isolated: bool, env: &[(&str, &str)]) -> Host {
     if isolated {
         cmd.env("RESTACT_ISOLATION", "process").env("RESTACT_WORKER_CONFINEMENT", "best-effort");
     }
-    let mut child = cmd.spawn().expect("spawn the embedding host");
+    let mut child = cmd.spawn_owned().expect("spawn the embedding host");
     let (out, _t1) = bound_port::spawn_reader(child.stdout.take().unwrap());
     let (err, _t2) = bound_port::spawn_reader(child.stderr.take().unwrap());
     let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));

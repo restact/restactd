@@ -24,13 +24,14 @@
 //!   python: off (RESTACT_PY_RUNNER_WASM=off)             javascript: off (no runner at <path>)
 
 use crate::bound_port;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::shared_compile_cache;
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -191,7 +192,7 @@ fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -223,7 +224,7 @@ impl Host {
             .filter_map(|(tier, p)| p.map(|p| (tier, p)))
             .collect();
         let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = drain(child.stdout.take().unwrap());
         let stderr = drain(child.stderr.take().unwrap());
         let port = bound_port::wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(45));

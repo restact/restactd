@@ -9,6 +9,8 @@ pub(crate) mod bound_port;
 pub(crate) mod c7a_host;
 #[path = "../common/drained.rs"]
 pub(crate) mod drained;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../../src/tests/require_artifact.rs"]

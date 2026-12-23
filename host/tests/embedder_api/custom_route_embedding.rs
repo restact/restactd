@@ -7,6 +7,7 @@
 //! `current_exe() --exact host_child` with `ROUTE_EMBED_CHILD=1`; the child runs
 //! `restactd::run(builder)` on `127.0.0.1:0` and the parent drives it over HTTP.
 
+use crate::kill_on_drop::SpawnOwned;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -97,7 +98,7 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn child host");
+    let mut child = cmd.spawn_owned().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
