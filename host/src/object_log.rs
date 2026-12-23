@@ -10,7 +10,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::store::{object_index_error, write_atomic};
 
@@ -60,8 +62,8 @@ type Op<'a> = (Cow<'a, str>, bool);
 struct Seen {
     epoch: String,
     end: u64,
-    last_start: u64,
-    last_crc: u32,
+    /// The last line applied, by start and SHA-256, if it lies past the base: a base line never changes.
+    last: Option<(u64, [u8; 32])>,
 }
 
 #[derive(Clone, Default)]
@@ -99,25 +101,39 @@ fn frame(json: &[u8]) -> Vec<u8> {
     line
 }
 
-/// The JSON and checksum of a whole line, newline included; `None` if it is not one.
-fn unframe(line: &[u8]) -> Option<(&[u8], u32)> {
-    let body = line.strip_suffix(b"\n")?;
-    let (head, json) = body.split_at_checked(FRAME)?;
+/// The checksum a line claims, and what follows it.
+fn split_frame(line: &[u8]) -> Option<(u32, &[u8])> {
+    let (head, rest) = line.split_at_checked(FRAME)?;
     let hex = head.strip_suffix(b" ")?;
     if !hex.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    let crc = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-    (crc32fast::hash(json) == crc).then_some((json, crc))
+    Some((u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?, rest))
 }
 
-/// The header on the first line of `buf`, with that line's length and checksum.
-fn parse_header(buf: &[u8]) -> Option<(Header, usize, u32)> {
+/// The JSON of a whole line, newline included; `None` if it is not one.
+fn unframe(line: &[u8]) -> Option<&[u8]> {
+    let (crc, json) = split_frame(line.strip_suffix(b"\n")?)?;
+    (crc32fast::hash(json) == crc).then_some(json)
+}
+
+/// Whether a bad line starts with a whole record and goes on: no interrupted write looks like that,
+/// but a damaged newline does.
+fn runs_past_a_record(line: &[u8]) -> bool {
+    let Some((crc, rest)) = split_frame(line) else { return false };
+    let mut values = serde_json::Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+    let whole = matches!(values.next(), Some(Ok(_)));
+    let end = values.byte_offset();
+    whole && end < rest.len() && crc32fast::hash(&rest[..end]) == crc
+}
+
+/// The header on the first line of `buf`, with that line's length.
+fn parse_header(buf: &[u8]) -> Option<(Header, usize)> {
     let line = buf.split_inclusive(|b| *b == b'\n').next()?;
-    let (json, crc) = unframe(line)?;
+    let json = unframe(line)?;
     let header: Header = serde_json::from_slice(json).ok()?;
     let hex = header.epoch.len() == 32 && header.epoch.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    (header.format == FORMAT && hex).then_some((header, line.len(), crc))
+    (header.format == FORMAT && hex).then_some((header, line.len()))
 }
 
 fn damaged(path: &Path, at: u64) -> io::Error {
@@ -145,10 +161,13 @@ fn scan<'a>(
     ops: &mut Vec<Op<'a>>,
 ) -> io::Result<bool> {
     let mut lines = buf.split_inclusive(|b| *b == b'\n').peekable();
+    let mut last = None;
+    let mut torn = false;
     while let Some(line) = lines.next() {
-        let Some((json, crc)) = unframe(line) else {
-            if lines.peek().is_none() && at >= base_end {
-                return Ok(true);
+        let Some(json) = unframe(line) else {
+            if lines.peek().is_none() && at >= base_end && !runs_past_a_record(line) {
+                torn = true;
+                break;
             }
             return Err(damaged(path, at));
         };
@@ -157,12 +176,16 @@ fn scan<'a>(
             Record::Add(paths) => ops.extend(paths.into_iter().map(|p| (p.0, true))),
             Record::Del(paths) => ops.extend(paths.into_iter().map(|p| (p.0, false))),
         }
-        seen.last_start = at;
-        seen.last_crc = crc;
+        if at >= base_end {
+            last = Some((at, line));
+        }
         at += line.len() as u64;
         seen.end = at;
     }
-    Ok(false)
+    if let Some((start, line)) = last {
+        seen.last = Some((start, Sha256::digest(line).into()));
+    }
+    Ok(torn)
 }
 
 /// What a live path counts towards [`wants_fold`]: its JSON length and the rest of its own `add` line.
@@ -183,16 +206,24 @@ fn line_cost(path: &str) -> u64 {
     count.0
 }
 
+/// Read no further than `len`, taken before the read: a writer may replace the tail while it runs,
+/// and reading on would join two versions of the file.
+pub(crate) fn read_at_most(file: &mut fs::File, len: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    Read::by_ref(file).take(len).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Rebuild the view from a whole file.
 fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<CatchUp> {
-    let mut buf = Vec::new();
-    file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut buf)).map_err(|e| unreadable(path, &e))?;
-    let (header, header_len, crc) = parse_header(&buf).ok_or_else(|| damaged(path, 0))?;
+    let len = file.metadata().map_err(|e| unreadable(path, &e))?.len();
+    let buf = file.seek(SeekFrom::Start(0)).and_then(|_| read_at_most(file, len)).map_err(|e| unreadable(path, &e))?;
+    let (header, header_len) = parse_header(&buf).ok_or_else(|| damaged(path, 0))?;
     let base_end = (header_len as u64).saturating_add(header.base);
     if (buf.len() as u64) < base_end {
         return Err(damaged(path, buf.len() as u64));
     }
-    let mut seen = Seen { epoch: header.epoch, end: header_len as u64, last_start: 0, last_crc: crc };
+    let mut seen = Seen { epoch: header.epoch, end: header_len as u64, last: None };
     let mut ops = Vec::new();
     let torn = scan(path, &buf[header_len..], header_len as u64, base_end, &mut seen, &mut ops)?;
     // Stable, so the last op of each path stays last; the set is then built once from sorted input.
@@ -210,26 +241,27 @@ fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Catc
     Ok(CatchUp { bytes_read: buf.len() as u64, reloaded: true, torn })
 }
 
-/// Apply what follows the view's last line. `None` if the file no longer continues from it.
-fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Option<CatchUp>> {
-    let Some(mut seen) = view.seen.clone() else { return Ok(None) };
+/// Apply what follows the view's end. `Err` holds the bytes read before finding that the file no
+/// longer continues from the view.
+fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Result<CatchUp, u64>> {
+    let Some(mut seen) = view.seen.clone() else { return Ok(Err(0)) };
     let len = file.metadata().map_err(|e| unreadable(path, &e))?.len();
     if len < seen.end {
-        return Ok(None);
+        return Ok(Err(0));
     }
-    let mut head = Vec::new();
-    Read::by_ref(file).take(HEADER_PROBE).read_to_end(&mut head).map_err(|e| unreadable(path, &e))?;
-    if parse_header(&head).is_none_or(|(h, ..)| h.epoch != seen.epoch) {
-        return Ok(None);
+    let head = read_at_most(file, len.min(HEADER_PROBE)).map_err(|e| unreadable(path, &e))?;
+    if parse_header(&head).is_none_or(|(h, _)| h.epoch != seen.epoch) {
+        return Ok(Err(head.len() as u64));
     }
-    let mut buf = Vec::new();
-    file.seek(SeekFrom::Start(seen.last_start))
-        .and_then(|_| file.read_to_end(&mut buf))
+    let start = seen.last.map_or(seen.end, |(start, _)| start);
+    let buf = file
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| read_at_most(file, len - start))
         .map_err(|e| unreadable(path, &e))?;
-    let last_len = (seen.end - seen.last_start) as usize;
-    let Some((last, rest)) = buf.split_at_checked(last_len) else { return Ok(None) };
-    if unframe(last).is_none_or(|(_, crc)| crc != seen.last_crc) {
-        return Ok(None);
+    let read = (head.len() + buf.len()) as u64;
+    let Some((last, rest)) = buf.split_at_checked((seen.end - start) as usize) else { return Ok(Err(read)) };
+    if seen.last.is_some_and(|(_, hash)| hash != <[u8; 32]>::from(Sha256::digest(last))) {
+        return Ok(Err(read));
     }
     let mut ops = Vec::new();
     let from = seen.end;
@@ -248,10 +280,10 @@ fn resume(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Op
         }
     }
     view.seen = Some(seen);
-    Ok(Some(CatchUp { bytes_read: (head.len() + buf.len()) as u64, reloaded: false, torn }))
+    Ok(Ok(CatchUp { bytes_read: read, reloaded: false, torn }))
 }
 
-/// Bring `view` up to the file, reading from its last applied line when the file continues from it.
+/// Bring `view` up to the file, reading only what is new when the file continues from it.
 /// A damaged file is an object-index fault, and then neither it nor the view changes.
 pub(crate) fn catch_up(path: &Path, view: &mut LogView) -> io::Result<CatchUp> {
     let mut file = match fs::File::open(path) {
@@ -264,8 +296,12 @@ pub(crate) fn catch_up(path: &Path, view: &mut LogView) -> io::Result<CatchUp> {
         Err(e) => return Err(unreadable(path, &e)),
     };
     match resume(path, &mut file, view)? {
-        Some(done) => Ok(done),
-        None => load(path, &mut file, view),
+        Ok(done) => Ok(done),
+        Err(read) => {
+            let mut done = load(path, &mut file, view)?;
+            done.bytes_read += read;
+            Ok(done)
+        }
     }
 }
 

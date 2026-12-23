@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::object_log::{
-    append, catch_up, encode, encode_line, fold, is_append_in_doubt, wants_fold, CatchUp, Change, LogView,
-    OBJECT_LOG_FILE,
+    append, catch_up, encode, encode_line, fold, is_append_in_doubt, read_at_most, wants_fold, CatchUp, Change,
+    LogView, OBJECT_LOG_FILE,
 };
 use crate::store::is_object_index_fault;
 
@@ -329,6 +329,14 @@ fn damage_elsewhere_refuses() {
     appended.extend(add_line(&["y"]));
     flips(&appended, base.len(), "a middle line");
 
+    // The newline before the last line: two whole records would otherwise pass for one torn one.
+    let at = base.len() + add_line(&["x"]).len() - 1;
+    let mut bytes = appended.clone();
+    assert_eq!(bytes[at], b'\n');
+    bytes[at] = b'0';
+    fs::write(&path, &bytes).unwrap();
+    assert_refused(&path, &mut LogView::default(), "a damaged newline");
+
     // A base line was written whole or not at all, so a short one is damage.
     fs::write(&path, &base[..base.len() - 5]).unwrap();
     assert_refused(&path, &mut LogView::default(), "a cut base line");
@@ -445,17 +453,80 @@ fn appending_reads_and_writes_only_the_tail() {
         let paths = numbered(n);
         fs::write(&path, encode(&refs(&paths)).unwrap()).unwrap();
         let (mut view, _) = load(&path);
-        // One append first, so the last applied line is a single path and not a full base line.
-        write_change(&path, &mut view, Change::Add(&["obj/first"]));
         let written = append(&path, view.tail(), &Change::Add(&["obj/again"])).unwrap();
         let got = catch_up(&path, &mut view).unwrap();
         assert!(!got.reloaded, "{n} paths: an append must not force a reload");
-        assert_eq!(view.paths.len(), n + 2);
+        assert_eq!(view.paths.len(), n + 1);
         assert!(written > 0 && got.bytes_read >= written, "{n} paths: wrote {written}, read {}", got.bytes_read);
         written + got.bytes_read
     };
     let (small, large) = (cost(10), cost(5000));
     assert!(small.abs_diff(large) < 64, "10 paths cost {small} bytes, 5,000 cost {large}");
+}
+
+#[test]
+fn a_read_stops_at_the_length_it_was_given() {
+    let (_dir, path) = scratch();
+    fs::write(&path, b"0123456789").unwrap();
+    assert_eq!(read_at_most(&mut fs::File::open(&path).unwrap(), 4).unwrap(), b"0123");
+}
+
+#[test]
+fn an_idle_catch_up_after_a_fold_reads_no_base_line() {
+    let (_dir, path) = scratch();
+    let long: Vec<String> = (0..1000).map(|i| format!("obj/{i:0>1000}")).collect();
+    let mut view = LogView::default();
+    write_change(&path, &mut view, Change::Add(&refs(&long)));
+    fold(&path, &view).unwrap();
+    catch_up(&path, &mut view).unwrap();
+    let got = catch_up(&path, &mut view).unwrap();
+    assert!(!got.reloaded && !got.torn);
+    assert!(got.bytes_read <= 128, "read {}", got.bytes_read);
+}
+
+#[test]
+fn a_replaced_last_line_with_the_same_crc_is_noticed() {
+    let (_dir, path) = scratch();
+    let (one, other) = (add_line(&["tmp/yolrhmnb"]), add_line(&["tmp/8bx30gkf"]));
+    assert_eq!((one.len(), &one[..8]), (other.len(), &other[..8]), "the two lines collide");
+    fs::write(&path, encode(&["a"]).unwrap()).unwrap();
+    let cut = fs::metadata(&path).unwrap().len();
+    push_raw(&path, &one);
+    let (mut view, _) = load(&path);
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
+    push_raw(&path, &other);
+    catch_up(&path, &mut view).unwrap();
+    assert_eq!(*view.paths, set(&["a", "tmp/8bx30gkf"]));
+}
+
+#[test]
+fn a_reload_counts_what_the_failed_resume_read() {
+    let (_dir, path) = scratch();
+    let mut view = LogView::default();
+    // Long enough that the header probe stops short of the end.
+    write_change(&path, &mut view, Change::Add(&[&"a".repeat(64)]));
+    let len = fold(&path, &view).unwrap();
+    let got = catch_up(&path, &mut view).unwrap();
+    assert!(got.reloaded);
+    assert_eq!(got.bytes_read, len + 128, "the header probe, then the whole file");
+}
+
+#[test]
+fn a_followed_delete_can_want_a_fold() {
+    let (_dir, path) = scratch();
+    let paths: Vec<String> = (0..20_000).map(|i| format!("obj/{i:0>40}")).collect();
+    let mut bytes = encode(&refs(&paths)).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let (mut view, _) = load(&path);
+    assert!(!wants_fold(&view));
+    for chunk in refs(&paths).chunks(1000) {
+        bytes.extend(del_line(chunk));
+    }
+    fs::write(&path, &bytes).unwrap();
+    assert!(!catch_up(&path, &mut view).unwrap().reloaded);
+    assert!(view.paths.is_empty());
+    assert!(wants_fold(&view), "the view that followed the deletes");
+    assert!(wants_fold(&load(&path).0), "a fresh view");
 }
 
 #[test]
