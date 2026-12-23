@@ -547,10 +547,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     InvokeError::VerbFailed(f) => Some(f.to_wire()),
                     _ => None,
                 };
-                let busy_retry_after = match &e {
-                    InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
-                    _ => None,
-                };
+                let busy_retry_after = process_exec::busy_to_wire(&e);
                 let (status, code, detail) = invoke_error_parts(e);
                 // A guest picks both strings; the parent reads only a bounded reply.
                 let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);

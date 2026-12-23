@@ -993,6 +993,7 @@ iso_busy_row() {
   fi
   touch "$pause/release"; wait "$pid"
   [ "$(cat "$RUN_DIR/ib.a.code" 2>/dev/null)" = 200 ] && ok "the parked call answers 200 once released" || bad "the parked call answered $(cat "$RUN_DIR/ib.a.code" 2>/dev/null)"
+  no_core "isolation busy"
   stop_host
 }
 

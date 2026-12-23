@@ -1898,21 +1898,33 @@ impl ProcessExecutor {
                 None => {
                     let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
                     let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
-                    // The header rides the typed value, so the caller is told when to retry as in-process.
-                    if let (Some(secs), "unavailable") = (resp.busy_retry_after, code.as_str()) {
-                        return (
-                            Err(InvokeError::Busy { detail, retry_after_secs: secs.max(1) }),
-                            consumed,
-                            WorkerExit::Ok,
-                            wire_outcome,
-                        );
+                    match busy_from_wire(resp.busy_retry_after, &code) {
+                        Some(retry_after_secs) => InvokeError::Busy { detail, retry_after_secs },
+                        None => {
+                            InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                        }
                     }
-                    InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
                 }
             };
             (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
+}
+
+/// The longest `Retry-After` a worker's reply may ask for: the host's own compile refusals name at most a minute.
+const BUSY_RETRY_MAX_SECS: u64 = 60;
+
+/// The retry time a worker sends with its host's own [`InvokeError::Busy`] (ADR-0164 D4).
+pub(crate) fn busy_to_wire(e: &InvokeError) -> Option<u64> {
+    match e {
+        InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
+        _ => None,
+    }
+}
+
+/// The retry time the parent serves for it, or none when the reply's code is not a busy host's.
+fn busy_from_wire(secs: Option<u64>, code: &str) -> Option<u64> {
+    secs.filter(|_| code == "unavailable").map(|s| s.clamp(1, BUSY_RETRY_MAX_SECS))
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
@@ -5567,17 +5579,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_worker_reply_carries_the_retry_time_of_a_busy_host_only() {
-        for (typed, want) in [(Some(7), Some("7")), (Some(0), Some("1")), (None, None)] {
-            let mut reply = failed_reply("unavailable", None);
-            reply.status = Some(503);
-            reply.detail = Some("the host is busy compiling; retry later".into());
+        for (code, status, typed, want) in [
+            ("unavailable", 503, Some(7), Some("7")),
+            ("unavailable", 503, Some(0), Some("1")),
+            ("unavailable", 503, Some(u64::MAX), Some("60")),
+            ("unavailable", 503, None, None),
+            ("internal", 500, Some(7), None),
+        ] {
+            let mut reply = failed_reply(code, None);
+            reply.status = Some(status);
             reply.busy_retry_after = typed;
             let err = invoke_stub(&reply).expect_err("an error reply");
             let resp = crate::http_util::invoke_error_to_problem("any:thing", err);
-            assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{typed:?}");
+            assert_eq!(resp.status().as_u16(), status, "{code} {typed:?}");
             let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
-            assert_eq!(got, want, "{typed:?}");
+            assert_eq!(got, want, "{code} {typed:?}");
         }
+    }
+
+    #[test]
+    fn only_a_busy_host_sends_a_retry_time_from_a_worker() {
+        let detail = || "the host is busy compiling; retry later".to_string();
+        assert_eq!(busy_to_wire(&InvokeError::Busy { detail: detail(), retry_after_secs: 7 }), Some(7));
+        assert_eq!(busy_to_wire(&InvokeError::Guest { code: "unavailable".into(), message: detail() }), None);
+        assert_eq!(busy_to_wire(&InvokeError::Unavailable(detail())), None);
     }
 
     #[cfg(unix)]
