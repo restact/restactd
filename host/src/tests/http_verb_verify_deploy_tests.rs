@@ -25,6 +25,7 @@ use crate::app_state::AppState;
 use crate::http_verb::HttpVerbsConfig;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::Store;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::test_support::seal;
 
@@ -521,6 +522,32 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
     }
 }
 
+/// A store fault on the reference read is `503 unavailable`, not the refusal an absent one gets, and
+/// nothing is stored.
+async fn a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing() {
+    for be in backends() {
+        let fault = FaultStore::new(be.store.clone());
+        let st = host(fault.clone(), true);
+        let r = route("flt");
+        let reference = bound_ref(&st, "alice", &r).await;
+        fault.fail_get_attrs(&reference);
+        let refused = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert!(fault.injected() >= 1, "[{}] the fault fired", be.name);
+        assert_eq!(
+            (refused.status, refused.code()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            "[{}] {}",
+            be.name,
+            refused.text
+        );
+        assert!(!refused.text.contains("injected"), "[{}] no store error text: {}", be.name, refused.text);
+        assert!(record_json(&st, &r).is_none(), "[{}] nothing was stored", be.name);
+        fault.heal();
+        let healed = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert_eq!(healed.status, StatusCode::CREATED, "[{}] control: {}", be.name, healed.text);
+    }
+}
+
 async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -600,6 +627,7 @@ async fn the_secret_checks_answer_the_first_that_applies() {
 async fn an_absent_unreadable_route_secret_checks_cases() {
     crate::tests::test_support::run_async_cases!(
         an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
+        a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing,
         an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
         a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
         the_secret_checks_answer_the_first_that_applies,
@@ -802,6 +830,31 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
     }
 }
 
+/// A kept gate refuses a query declaration added by a later deploy that does not mention verify, and a deploy that
+/// clears the gate (`verify=none`) may declare one.
+async fn a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("qkeep");
+        gated_ok(&st, "alice", &r, "").await;
+        let before = record_json(&st, &r).expect("record");
+        for extra in ["request_query=tag", "request_query=*"] {
+            let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public&http=true&{extra}")).await;
+            assert_invalid(&resp, &format!("[{}] {extra} on a kept gate", be.name));
+            assert!(resp.detail().contains("request_query"), "[{}] {}", be.name, resp.text);
+            assert_eq!(record_json(&st, &r).expect("record")["http"], before["http"], "[{}] unchanged", be.name);
+        }
+        // Control: with the gate cleared the same declaration deploys, so the refusal above is the gate's.
+        let ok = deploy(
+            &st,
+            "alice",
+            &format!("verb={r}&kind=action&exec=public&http=true&verify=none&runs_as=caller&request_query=tag"),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::CREATED, "[{}] {}", be.name, ok.text);
+    }
+}
+
 async fn a_rollback_keeps_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -864,6 +917,7 @@ async fn a_profile_deploy_gate_keeps_owner_cases() {
     crate::tests::test_support::run_async_cases!(
         a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers,
         a_kept_gate_is_checked_against_the_reference_again,
+        a_verify_gated_verb_cannot_gain_a_query_declaration_on_a_redeploy,
         a_rollback_keeps_verify,
         clearing_the_gate_of_an_owner_run_verb_needs_runs_as,
     );

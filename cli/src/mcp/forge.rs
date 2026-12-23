@@ -70,6 +70,8 @@ pub struct DeployArgs {
     /// redeploy; `None` keeps what the verb has.
     pub http: Option<bool>,
     pub request_headers: Option<Vec<String>>,
+    /// ADR-0161, feature `verb-http-query`: the query parameters the verb reads; `*` accepts and drops the rest.
+    pub request_query: Option<Vec<String>>,
     pub http_produces: Option<Vec<String>>,
     pub redirects: Option<String>,
     /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
@@ -116,6 +118,7 @@ impl Default for DeployArgs {
             output_schema: None,
             http: None,
             request_headers: None,
+            request_query: None,
             http_produces: None,
             redirects: None,
             verify: None,
@@ -158,6 +161,7 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     if args.http == Some(false) {
         for (name, given) in [
             ("request_headers", args.request_headers.is_some()),
+            ("request_query", args.request_query.is_some()),
             ("http_produces", args.http_produces.is_some()),
             ("redirects", args.redirects.is_some()),
         ] {
@@ -268,6 +272,7 @@ pub async fn deploy_impl(
     }
     let names_http = args.http.is_some()
         || args.request_headers.is_some()
+        || args.request_query.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some();
     if names_http && !doc.service.has_feature(HTTP_VERB_HANDLER) {
@@ -280,12 +285,33 @@ pub async fn deploy_impl(
             false,
         ));
     }
+    if args.request_query.is_some() && !doc.service.has_feature(HTTP_VERB_QUERY) {
+        return Ok((
+            refusal(format!(
+                "'request_query' needs a host that advertises the `{HTTP_VERB_QUERY}` feature, which this host \
+                 does not. Nothing was sent."
+            )),
+            false,
+        ));
+    }
     // The host keys verbs by a normalized route, so compare canonical forms, and from here on
     // address the verb by the route discovery names (never the caller's spelling): an alias
     // of an existing route must not reach the create path, whose POST replaces the verb.
     let wanted = canonical_route(&route);
     let existing = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
+    if args.request_query.is_some()
+        && args.http != Some(true)
+        && !existing.is_some_and(|entry| entry.verb.http_verb.is_some())
+    {
+        return Ok((
+            refusal(
+                "'request_query' declares an HTTP verb's parameters: give 'http': true with it. Nothing was sent."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
     let create_only = host.if_none_match_set();
     // Whether the route is an existing verb is decided exactly, never by what `OPTIONS` says
     // alone: `OPTIONS` reports whether a route RESOLVES (an ancestor or a wildcard definition
@@ -396,7 +422,11 @@ pub async fn deploy_impl(
         let language = args.language.clone().unwrap_or_else(|| {
             existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
-        let params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        let mut params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        // A host without the token would refuse a carried-forward declaration.
+        if !doc.service.has_feature(HTTP_VERB_QUERY) {
+            params.retain(|(k, _)| k != "request_query");
+        }
         if let Err(e) = host.check_module_target(&params) {
             return Ok((target_too_long(&e), false));
         }
@@ -591,6 +621,7 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.output_schema.is_some()
         || args.http.is_some()
         || args.request_headers.is_some()
+        || args.request_query.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some()
         || args.verify.is_some()
@@ -601,6 +632,7 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
 const HOST_WARNING_LIMIT: usize = 512;
 
 const HTTP_VERB_HANDLER: &str = "verb-http-handler";
+const HTTP_VERB_QUERY: &str = "verb-http-query";
 const WEBHOOK_VERIFICATION: &str = "webhook-verification";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
@@ -689,7 +721,11 @@ fn module_params(
             // latter is sent back, or the list grows by one on every redeploy and keeps a type the
             // deployer replaced.
             let own = d.get("produces").and_then(Value::as_str).map(restact::http_verb::media_base);
-            for (param, key) in [("request_headers", "requestHeaders"), ("http_produces", "produces")] {
+            for (param, key) in [
+                ("request_headers", "requestHeaders"),
+                ("request_query", "requestQuery"),
+                ("http_produces", "produces"),
+            ] {
                 let names: Vec<&str> = h
                     .get(key)
                     .and_then(Value::as_array)
@@ -763,14 +799,18 @@ fn module_params(
     // `http=false` drops the declaration, so it sends no HTTP parameter at all; a list given
     // empty clears what was carried over.
     if args.http == Some(false) {
-        for key in ["http", "request_headers", "http_produces", "redirects"] {
+        for key in ["http", "request_headers", "request_query", "http_produces", "redirects"] {
             p.remove(key);
         }
     } else {
         if args.http == Some(true) {
             p.insert("http", "true".to_string());
         }
-        for (key, list) in [("request_headers", &args.request_headers), ("http_produces", &args.http_produces)] {
+        for (key, list) in [
+            ("request_headers", &args.request_headers),
+            ("request_query", &args.request_query),
+            ("http_produces", &args.http_produces),
+        ] {
             match list {
                 Some(l) if l.is_empty() => {
                     p.remove(key);
@@ -868,6 +908,7 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("output_schema", args.output_schema.is_some()),
         ("http", args.http.is_some()),
         ("request_headers", args.request_headers.is_some()),
+        ("request_query", args.request_query.is_some()),
         ("http_produces", args.http_produces.is_some()),
         ("redirects", args.redirects.is_some()),
         ("verify", args.verify.is_some()),
@@ -1569,7 +1610,7 @@ mod m9_deploy_tests {
 
     const ROUTE: &str = "demo:shout";
     const LLM_SOURCE: &str = "function invoke(i) { return llm.complete({prompt: String(i)}); }";
-    const HTTP_KEYS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+    const HTTP_KEYS: [&str; 5] = ["http", "request_headers", "http_produces", "redirects", "request_query"];
     const SIGNED_ONLY: &str = "signed deliveries only";
     const SECRET_REF: &str = "ws/1/secrets/hook-key";
 
@@ -1806,6 +1847,85 @@ mod m9_deploy_tests {
 
     fn http_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         q.iter().filter(|(k, _)| HTTP_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn query_world(d: Option<Value>, token: bool) -> World {
+        let mut w = match d {
+            Some(d) => World::with(d).born_private(),
+            None => World::absent().born_private(),
+        };
+        w.features.push("verb-http-handler");
+        if token {
+            w.features.push("verb-http-query");
+        }
+        w
+    }
+
+    fn query_descriptor(names: &[&str]) -> Value {
+        let mut d = http_descriptor();
+        d["httpVerb"]["requestQuery"] = json!(names);
+        d
+    }
+
+    fn request_query_of(host: &MockHost) -> Option<String> {
+        query(&one_post(host)).get("request_query").cloned()
+    }
+
+    #[tokio::test]
+    async fn request_query_is_declared_gated_and_carried_over_a_redeploy() {
+        // A new HTTP verb declares its names, one comma list.
+        let h = host_for(query_world(None, true)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "request_query": ["a", "*"]})).await;
+        assert!(res.is_error != Some(true) && changed, "{}", all_text(&res));
+        assert_eq!(request_query_of(&h).as_deref(), Some("a,*"));
+
+        // It needs http, and a host with the token; both refuse before anything is sent.
+        let h = host_for(query_world(None, true)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "request_query": ["a"]})).await;
+        assert!(
+            res.is_error == Some(true) && !changed && all_text(&res).contains("request_query"),
+            "{}",
+            all_text(&res)
+        );
+        assert!(module_posts(&h).is_empty(), "nothing was sent");
+
+        let h = host_for(query_world(None, false)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "request_query": ["a"]})).await;
+        let t = all_text(&res);
+        assert!(res.is_error == Some(true) && !changed && t.contains("verb-http-query"), "{t}");
+        assert!(module_posts(&h).is_empty(), "nothing was sent");
+
+        // An options redeploy keeps the stored names; a given list replaces them; an empty one clears them.
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+        assert_eq!(request_query_of(&h).as_deref(), Some("a,b"), "carried forward");
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "request_query": ["c"]})).await;
+        assert_eq!(request_query_of(&h).as_deref(), Some("c"));
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "request_query": []})).await;
+        assert_eq!(request_query_of(&h), None, "an empty list clears the declaration");
+
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), true)).await;
+        deploy(&h, json!({"kind": "action", "http": false})).await;
+        assert_eq!(request_query_of(&h), None, "http=false drops the declaration with the rest");
+
+        // A host that lacks the token never gets a carried-forward declaration it would refuse.
+        let h = host_for(query_world(Some(query_descriptor(&["a", "b"])), false)).await;
+        let (res, _) = deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+        assert!(res.is_error != Some(true), "{}", all_text(&res));
+        assert_eq!(request_query_of(&h), None);
+    }
+
+    #[test]
+    fn request_query_arguments_parse_as_a_list_of_strings() {
+        assert!(parse(json!({"http": true, "request_query": ["a", "*"]})).is_ok());
+        for bad in [json!({"request_query": "a"}), json!({"request_query": [1]})] {
+            let err = parse(bad.clone()).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
     }
 
     fn verify_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {

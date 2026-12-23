@@ -1,5 +1,6 @@
 //! The /act dispatcher: object listing, verb invocation, precondition refusals and accessor mapping.
 
+use crate::query_params::ParsedQuery;
 use crate::*;
 
 /// `GET /act`: list the caller's readable objects (the noun collection; ADR-0028),
@@ -106,6 +107,8 @@ pub(crate) async fn handle_act(
     state: State<Arc<AppState>>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     params: Query<HashMap<String, String>>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     write_scope: Option<axum::Extension<crate::write_scope::RequestWriteScope>>,
@@ -147,10 +150,21 @@ pub(crate) async fn handle_act(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp =
-        handle_act_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), write_scope, body)
-            .instrument(auth_span)
-            .await;
+    let resp = handle_act_inner(
+        eff_method,
+        is_head,
+        state,
+        path,
+        params,
+        raw_query,
+        uri,
+        headers,
+        deadline.map(|d| d.0),
+        write_scope,
+        body,
+    )
+    .instrument(auth_span)
+    .await;
     if is_head {
         use http_body::Body as _;
         let (mut parts, body) = resp.into_parts();
@@ -211,6 +225,8 @@ async fn handle_act_inner(
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    raw_query: Option<String>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     write_scope: Option<Arc<crate::write_scope::WriteScope>>,
@@ -432,6 +448,9 @@ async fn handle_act_inner(
                         state.exec.resolve_kind(&route).map(|_| route)
                     });
                     if let Some(route) = resolved {
+                        // An HTTP accessor reads the parameters it declared; no undeclared name is refused on a bare
+                        // path, and a non-HTTP accessor is handed no query, so only the HTTP branches parse it.
+                        let query = || Arc::new(ParsedQuery::parse(raw_query.as_deref().unwrap_or("")));
                         // A write an accessor serves can't honour a precondition (the
                         // accessor, not the host, decides what is stored), and a request
                         // that carries one must not be run as if it were unconditional:
@@ -460,7 +479,8 @@ async fn handle_act_inner(
                                     invoke::invoke_http_function(
                                         &state,
                                         &route,
-                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str()),
+                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                            .with_query(query()),
                                         principal,
                                         input,
                                         pre,
@@ -482,6 +502,7 @@ async fn handle_act_inner(
                                         deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
+                                        Arc::default(),
                                     )
                                     .await
                                 }
@@ -498,7 +519,8 @@ async fn handle_act_inner(
                                     invoke::invoke_http_action(
                                         &state,
                                         &route,
-                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str()),
+                                        crate::http_verb::frame::HttpEntry::accessor(method.as_str())
+                                            .with_query(query()),
                                         principal,
                                         idem,
                                         body,
@@ -519,6 +541,7 @@ async fn handle_act_inner(
                                         deleg.clone(),
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
+                                        Arc::default(),
                                     )
                                     .await
                                 }
@@ -699,6 +722,12 @@ async fn handle_act_inner(
     // The 405 sites below (a wrong-method invocation, a method the property does
     // not support) all get the OPTIONS method set as `Allow`.
     let allow_prop = property.clone();
+    // The query is decoded once, and only an invocation reads it.
+    let query = Arc::new(if property.is_none() {
+        ParsedQuery::parse(raw_query.as_deref().unwrap_or(""))
+    } else {
+        ParsedQuery::default()
+    });
     let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
@@ -803,6 +832,12 @@ async fn handle_act_inner(
         }
         None => match method {
             Method::GET => {
+                // `access_token` and a `_` name are refused whatever the verb is, so before it resolves.
+                if let Some(r) = crate::query_params::request_only_refusal(&query) {
+                    let resp = http_util::query_param_problem(&route, &r);
+                    log_invocation_access("GET", &route, principal.label(), resp.status());
+                    return resp;
+                }
                 // A function reads its input from the request body, but a browser
                 // cannot attach a body to a GET (the Fetch standard forbids it).
                 // The query `?input=…` carries it instead — and, being part of the
@@ -828,7 +863,7 @@ async fn handle_act_inner(
                     invoke::invoke_http_function(
                         &state,
                         &route,
-                        invoke::route_entry(&state, "GET", &headers),
+                        invoke::route_entry(&state, "GET", &uri, &headers).with_query(query.clone()),
                         principal,
                         input,
                         pre,
@@ -850,6 +885,7 @@ async fn handle_act_inner(
                         deleg.clone(),
                         write_scope.clone(),
                         deadline.map(|d| d.0),
+                        query.clone(),
                     )
                     .await
                 };
@@ -857,6 +893,11 @@ async fn handle_act_inner(
                 resp
             }
             Method::POST => {
+                if let Some(r) = crate::query_params::request_only_refusal(&query) {
+                    let resp = http_util::query_param_problem(&route, &r);
+                    log_invocation_access("POST", &route, principal.label(), resp.status());
+                    return resp;
+                }
                 // An action's writes are buffered and committed by the verb, not
                 // checked against a stored tag, so a precondition on it can't be
                 // honoured: refuse it rather than run the action unconditionally.
@@ -880,7 +921,7 @@ async fn handle_act_inner(
                     let resp = invoke::invoke_http_action(
                         &state,
                         &route,
-                        invoke::route_entry(&state, "POST", &headers),
+                        invoke::route_entry(&state, "POST", &uri, &headers).with_query(query.clone()),
                         principal,
                         idem,
                         body,
@@ -911,8 +952,17 @@ async fn handle_act_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp =
-                        start_async(&state, &route, principal, body, deleg.clone(), write_scope.clone(), idem).await;
+                    let resp = start_async(
+                        &state,
+                        &route,
+                        principal,
+                        body,
+                        deleg.clone(),
+                        write_scope.clone(),
+                        idem,
+                        query.clone(),
+                    )
+                    .await;
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -927,6 +977,7 @@ async fn handle_act_inner(
                     deleg.clone(),
                     write_scope.clone(),
                     deadline.map(|d| d.0),
+                    query.clone(),
                 )
                 .await;
                 log_invocation_access("POST", &route, &who, resp.status());

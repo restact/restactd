@@ -370,7 +370,12 @@ impl PgStore {
     /// (each skipped when `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
     /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
     /// nothing written.
-    fn write_rows(&self, writes: &[(String, crate::store::Attrs)], caps: (Option<u64>, Option<u64>)) -> io::Result<()> {
+    fn write_rows(
+        &self,
+        writes: &[(String, crate::store::Attrs)],
+        deletes: &[String],
+        caps: (Option<u64>, Option<u64>),
+    ) -> io::Result<()> {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
         // Each row: path, owner, the bytes it charges that owner (ADR-0152 D1), the value.
@@ -384,11 +389,12 @@ impl PgStore {
             })
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
+        let deletes: Vec<String> = deletes.to_vec();
         self.backend.block(async move {
             // A repeat write by the owner the row already has moves no count: one statement, no
             // transaction. The WHERE is judged on the locked row, so a racing owner change makes
             // it match nothing and the write falls through to the full path below.
-            if let [(key, owner, charge, value)] = rows.as_slice() {
+            if let ([(key, owner, charge, value)], true) = (rows.as_slice(), deletes.is_empty()) {
                 // The old row must charge the same bytes too, else the owner's tally moves.
                 let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE object_attrs SET attrs = $2 \
@@ -407,7 +413,7 @@ impl PgStore {
                 }
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).collect();
+            let keys: Vec<String> = rows.iter().map(|(k, _, _, _)| k.clone()).chain(deletes.iter().cloned()).collect();
             // A path with no row yet has nothing to lock, so a racing creator could slip in between the
             // read below and the upsert and hand the trigger an old blob that was not locked here. These
             // transaction locks, in hash order and before anything else, keep creators of a path in turn.
@@ -452,6 +458,12 @@ impl PgStore {
                 let new = new.clone().map(|o| (o, *charge as u64));
                 moves.push((old, new.clone()));
                 held.insert(key.clone(), new);
+            }
+            // A deletion is a write of no row: the owner's count and bytes fall in the same step.
+            for key in &deletes {
+                let old = held.get(key).cloned().flatten();
+                moves.push((old, None));
+                held.insert(key.clone(), None);
             }
             let deltas = crate::store::owner_charge_deltas(
                 moves.iter().map(|(o, n)| (o.as_ref().map(|(s, b)| (s.as_str(), *b)), n.as_ref().map(|(s, b)| (s.as_str(), *b)))),
@@ -544,6 +556,14 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_blob_write_err)?;
+            }
+            // The trigger credits each deleted row's blob, as the row's own `DELETE` does.
+            if !deletes.is_empty() {
+                sqlx::query("DELETE FROM object_attrs WHERE object_path = ANY($1)")
+                    .bind(&deletes)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             }
             tx.commit().await.map_err(to_io)?;
             Ok(())
@@ -1160,11 +1180,11 @@ impl Store for PgStore {
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], (self.object_cap, self.storage_cap))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (self.object_cap, self.storage_cap))
     }
 
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &crate::store::Attrs) -> io::Result<()> {
-        self.write_rows(&[(object_path.to_string(), attrs.clone())], (None, None))
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], &[], (None, None))
     }
 
     /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
@@ -1177,7 +1197,16 @@ impl Store for PgStore {
         if writes.is_empty() {
             return Ok(());
         }
-        self.write_rows(writes, (self.object_cap, self.storage_cap))
+        self.write_rows(writes, &[], (self.object_cap, self.storage_cap))
+    }
+
+    /// The writes and the deletions in ONE transaction: the deleted rows go with the writes, and the counts
+    /// and blob references move with them, as a lone `delete_attrs` moves them.
+    fn put_delete_batch(&self, writes: &[(String, crate::store::Attrs)], deletes: &[String]) -> io::Result<()> {
+        if writes.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        self.write_rows(writes, deletes, (self.object_cap, self.storage_cap))
     }
 
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {

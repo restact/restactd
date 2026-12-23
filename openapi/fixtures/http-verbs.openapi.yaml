@@ -11,7 +11,10 @@ info:
       - code-management
       - secrets-management
       - verb-http-handler
+      - verb-http-query
       - webhook-verification
+      - verb-relative-location
+      - request-api-root
     httpVerbs:
       requestHeaders:
         - accept
@@ -51,6 +54,7 @@ components:
         world: plugin-object-http-handler
       httpVerb:
         requestHeaders: [accept]
+        requestQuery: [tag, n, "*"]
         produces: [text/html]
         redirects: same-origin
     fanout:

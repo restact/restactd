@@ -55,7 +55,23 @@ package rest-act:plugin@0.1.0 {
 
     remove-at: func(path: string, name: string) -> result<_, invocation-error>;
 
+    delete: func() -> result<_, invocation-error>;
+
+    delete-at: func(path: string) -> result<_, invocation-error>;
+
     shape: func() -> object-shape;
+
+    get-bytes: func() -> option<tuple<string, list<u8>>>;
+
+    get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
+
+    set-bytes: func(content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    set-bytes-at: func(path: string, content-type: string, data: list<u8>) -> result<_, invocation-error>;
+
+    remove-bytes: func() -> result<_, invocation-error>;
+
+    remove-bytes-at: func(path: string) -> result<_, invocation-error>;
   }
   interface compose {
     use types.{payload, invocation-error};

@@ -360,8 +360,10 @@ const reply = llm.complete({
   messages: [{ role: "user", content: input }],
   maxOutputTokens: 200,
 });
-// reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
+// reply: { text, droppedContent, stopReason, model, usage: { inputTokens, outputTokens, … } }
 ```
+
+`droppedContent` is true when the provider answered with a block that is not text (a tool call, for example) and the host left it out of `text`; it is not a refusal, so a verb that must not act on a partial answer checks it.
 
 The verb must be an action, because a completion has a cost and varies between calls. It holds the capability only when it is deployed with `llm=allow` (`restact deploy --allow llm`): a deploy that leaves the flag out withholds it, says so in its `warnings`, and the call is refused `403 forbidden`. A redeploy that omits the flag keeps what the verb has. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
 

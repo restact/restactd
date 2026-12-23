@@ -561,6 +561,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .env("RESTACT_OBJECT_BINDING", "implicit")
         .envs(super::c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner);
     for (k, v) in extra_env {

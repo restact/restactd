@@ -660,6 +660,24 @@ async fn a_failure_on_lent_authority_is_shown_to_the_failed_verbs_owner_alone() 
 // ---- permitted callers -------------------------------------------------------------------------
 
 /// The message, the failed verb's route, the position and the frames, as the runner reports them.
+/// A refused query parameter answers before the verb runs, so the owner reads which parameter it was and
+/// nothing of a failure.
+#[tokio::test]
+async fn a_refused_query_parameter_of_a_failing_verb_carries_no_member() {
+    for (name, st, _dir) in worlds() {
+        let owner = token(OWNER);
+        let route = format!("{}q:run", ns());
+        deploy_failing(&st, &owner, &route, Failing::Trap, &format!("{MARK}-q")).await;
+        assert_member(&format!("{name} control"), &run(&st, Some(&owner), &route).await, Failing::Trap);
+
+        let r = run(&st, Some(&owner), &format!("{route}?zz=1")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}: {}", r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "{name}: {}", r.text);
+        assert_eq!(r.json["errors"][0]["source"]["parameter"], "zz", "{name}: {}", r.text);
+        assert_no_runtime_text(&name, &r);
+    }
+}
+
 #[tokio::test]
 async fn the_owner_reads_the_message_and_the_source_position() {
     if js_runner().is_none() {

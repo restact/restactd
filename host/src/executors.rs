@@ -216,6 +216,12 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
+    /// Does this executor offer `object.delete` and `object.delete-at` (feature `object-delete`)? The one
+    /// switch discovery's token and the upload refusal both read.
+    fn object_delete_supported(&self) -> bool {
+        false
+    }
+
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 
@@ -228,6 +234,19 @@ pub(crate) trait Executor: Send + Sync {
     /// The route the verb is actually DEFINED on after ancestry resolution (differs
     /// from `route` for an inherited verb; MIN-10). `None` if no verb resolves.
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
+
+    /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy does not
+    /// admit, a differing kind, or `account` over its quota. Required of every executor so a wrapper cannot skip
+    /// it. Reads the policy, so call it off the reactor.
+    fn query_refusal(
+        &self,
+        route: &str,
+        required: VerbKind,
+        principal: &Principal,
+        account: &crate::http_verb::webhook::account::CostAccount,
+        q: &crate::query_params::ParsedQuery,
+    ) -> Option<InvokeError>;
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
@@ -433,9 +452,17 @@ pub(crate) trait Executor: Send + Sync {
     /// valid store root.
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()>;
 
-    /// Read a bare object's instance data (the noun), filtered to what
-    /// `principal` may read. `None` → the object has no stored data (ADR-0023).
+    /// [`Self::object_get_checked`] with a store fault read as absent, so only tests use it.
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs>;
+
+    /// Read a bare object's instance data (the noun), filtered to what `principal` may read
+    /// (ADR-0023). `Ok(None)` is absent or unreadable; a store fault is an `Err`, never "absent".
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
@@ -638,7 +665,7 @@ pub(crate) trait Executor: Send + Sync {
     ) -> std::result::Result<Option<ObjectAccess>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
-    /// `None` when it has none of its own. **Never** an inherited or default
+    /// `None` when it has none of its own; `Err` is a store fault. **Never** an inherited or default
     /// policy — the ancestor walk of ADR-0062 is deliberately not run, because
     /// the question this answers is "did someone write a governing policy ON
     /// this object", which is exactly what an inherited one does not answer.
@@ -651,7 +678,7 @@ pub(crate) trait Executor: Send + Sync {
     /// already-committed state, not verb execution, so a process-isolation
     /// executor answers it in-process (the `object_directly_readable`
     /// precedent).
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Delete a bare object's stored data (`DELETE /act/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound

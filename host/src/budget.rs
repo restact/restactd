@@ -359,6 +359,7 @@ pub(crate) fn resolve_budget(
     // `delete` each literally `["owner"]` (D6's write-authority rule).
     let policy_raw = exec
         .object_own_policy_raw(&state_path)
+        .map_err(read_fault)?
         .ok_or_else(|| ungoverned(format!("the budget at {state_path:?} carries no `$policy` of its own")))?;
     let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw)
         .map_err(|_| ungoverned(format!("the budget at {state_path:?} carries an unparseable `$policy`")))?;
@@ -1950,7 +1951,8 @@ mod tests {
             let owner = e.ctx().object_owner("ws/b/ledger/1").unwrap().expect("the row has an $owner");
             assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
 
-            let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");
+            let policy_raw =
+                e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("readable").expect("the row has its own $policy");
             let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw).expect("the row's $policy parses");
             assert_eq!(
                 policy.read,
@@ -2664,7 +2666,8 @@ mod tests {
             let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
             // Delete the row to simulate a crash between the reserve CAS and the row
             // write — the accounting still lands, the ledger keeps a hole.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("delete the row");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("delete the row");
             let _ = r;
             reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
             let end = read_totals(&e, "ws/b", "alice");
@@ -2766,7 +2769,8 @@ mod tests {
             // always owns a row it just birthed), so the row is deleted outright
             // to stand in for "the row is gone" by ANY means — the totals side
             // must not care why.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("row deleted");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("row deleted");
 
             // actual (200) != estimate (500) so a spurious second correction is
             // visible as a non-zero delta, not masked by a zero-magnitude one.

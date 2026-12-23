@@ -82,9 +82,14 @@ impl RouteExecutor {
             }
         }
     }
-    /// Read an object's representation — the caller-readable properties, ACL-gated.
-    pub fn object_get(&self, path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
-        self.inner.object_get(path, principal)
+    /// Read an object's representation — the caller-readable properties, ACL-gated. A store fault is
+    /// an `Err` (`unavailable`); an absent or unreadable object is `Ok(None)`.
+    pub fn object_get(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Result<Option<crate::store::Attrs>, InvocationError> {
+        self.inner.object_get_checked(path, principal).map_err(route_error)
     }
     /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
     /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
