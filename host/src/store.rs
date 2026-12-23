@@ -650,12 +650,17 @@ impl PropertyDefRecord {
     }
 
     pub fn from_def(d: &PropertyDef) -> Self {
+        Self { default: d.default.clone(), ..Self::without_default(d) }
+    }
+
+    /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
+    pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {
             name: d.name.clone(),
             scope: d.scope.as_str().to_string(),
             final_: d.final_,
             ty: d.ty.clone(),
-            default: d.default.clone(),
+            default: None,
             inherit: d.inherit,
             acl: AclRecord { read: render_subjects(&d.acl.read), write: render_subjects(&d.acl.write) },
         }

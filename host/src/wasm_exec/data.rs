@@ -3714,7 +3714,10 @@ impl ExecCtx {
                             v
                         })
                         .or_else(|| {
-                            p.default.clone().filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
+                            p.default
+                                .as_ref()
+                                .filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
+                                .cloned()
                         }),
                     None => None,
                 }
@@ -6193,9 +6196,22 @@ pub(crate) fn check_object_size_stamped(
     if bytes > MAX_OBJECT_BYTES {
         return Err(InvokeError::TooLarge(format!("object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}")));
     }
-    // The bytes cap does not bound the value count, so bound it here too (ADR-0136).
-    let held = base.iter().filter(|(k, _)| !host_owned(k) && !replaced(k)).map(|(_, v)| v).chain(extra.map(|(_, v)| v));
-    crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)
+    // The bytes cap bounds neither the value count nor what the object takes once parsed (ADR-0136).
+    let stamp = owner_stamp.filter(|_| !base.contains_key("$owner")).map(serde_json::Value::from);
+    let held = base
+        .iter()
+        .filter(|(k, _)| !host_owned(k) && !replaced(k))
+        .map(|(k, v)| (k.as_str(), v))
+        .chain(extra)
+        .chain(stamp.as_ref().map(|v| ("$owner", v)));
+    let parsed = crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)?;
+    let cap = crate::strict_json::MAX_OBJECT_PARSED_BYTES;
+    if parsed > cap {
+        return Err(InvokeError::TooLarge(format!(
+            "object would take more than {cap} bytes (24 MiB) once parsed, the limit for one object"
+        )));
+    }
+    Ok(())
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
@@ -6272,7 +6288,7 @@ mod tests {
             description: None,
             requires: Vec::new(),
             schemas: Default::default(),
-            data_properties: vec![prop],
+            data_properties: vec![prop.into()],
             runs_as_owner: false,
             invoker_grant: false,
             elevated: None,
@@ -13646,7 +13662,7 @@ mod tests {
     fn verb_with(owner: &str, props: Vec<PropertyDef>) -> DeployedVerb {
         let first = props.first().cloned().expect("at least one property");
         let mut dv = verb_owned_by(owner, first);
-        dv.data_properties = props;
+        dv.data_properties = props.into_iter().map(Into::into).collect();
         dv
     }
 
