@@ -172,6 +172,13 @@ fi
 
 B=localhost:$RESTACT_TEST_PORT
 
+# secondary_env NAME : set SECONDARY_ENV to what a second host needs beside the primary one. A data directory serves one
+# host (ADR-0125 D1), so when the suite runs with RESTACT_DATA_DIR each further host gets its own.
+secondary_env() {
+  SECONDARY_ENV=()
+  if [ -n "${RESTACT_DATA_DIR:-}" ]; then SECONDARY_ENV=(RESTACT_DATA_DIR="$RUN_DIR/$1-data"); fi
+}
+
 # restact#478: --version prints one build line and exits 0 without booting; the host prints the
 # identical line first on stdout (the log merges stderr, whose `telemetry:` line precedes it).
 VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
@@ -1426,7 +1433,8 @@ else
   DLOG="$RUN_DIR/deleg.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
   test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
-  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
+  secondary_env deleg
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   d_json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
@@ -1584,7 +1592,8 @@ else
       ;;
   esac
   HLOG="$RUN_DIR/http.log"
-  RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
+  secondary_env http
+  env ${SECONDARY_ENV[@]+"${SECONDARY_ENV[@]}"} RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
   HHOST=$!
   HB="localhost:$HPORT"
   for _ in $(seq 1 3000); do curl -sf "$HB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

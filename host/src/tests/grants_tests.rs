@@ -53,6 +53,9 @@ pub(crate) struct Backend {
     _pg: Option<PgGuard>,
     #[cfg(feature = "postgres")]
     pg: Option<Arc<crate::pg::PgBackend>>,
+    /// Drops the database of a [`backends_own_db`] backend.
+    #[cfg(feature = "postgres")]
+    _own: Option<crate::pg::test_support::DropScratch>,
 }
 
 impl Backend {
@@ -142,12 +145,45 @@ pub(crate) type Spare = Option<crate::pg::test_support::Budget>;
 #[cfg(not(feature = "postgres"))]
 pub(crate) type Spare = Option<()>;
 
-fn backends_with(
-    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,
-    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] spare_nodes: u32,
-) -> (Vec<Backend>, Spare) {
+/// As [`backends`], but the PostgreSQL backend is a database of its own, dropped with it: for a test that
+/// deploys a root-scope verb, which would answer for every object of the shared database, or that compares
+/// listings of the whole store.
+pub(crate) async fn backends_own_db() -> Vec<Backend> {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let mut spare: Spare = None;
+    let mut v = local_backends();
+    #[cfg(feature = "postgres")]
+    match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => {
+            use crate::pg::test_support as ts;
+            let mut all = ts::reserve(ts::POOLS_WEIGHT + 2);
+            let (drop_unit, admin_unit) = (all.split(1), all.split(1));
+            let (own_url, own) = {
+                let _admin = ts::scope(admin_unit);
+                ts::scratch_database(&url, "own", drop_unit).await
+            };
+            let pg = ts::connect_in(all, &own_url).expect("connect the PostgreSQL test backend");
+            let node = ts::node_of(&pg);
+            v.push(Backend {
+                name: "postgres",
+                store: pg.store,
+                _dir: None,
+                _pg: None,
+                pg: Some(node),
+                _own: Some(own),
+            });
+        }
+        _ => {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP postgres leg: RESTACT_DATABASE_URL unset");
+        }
+    }
+    v
+}
+
+fn local_backends() -> Vec<Backend> {
     let mut v = vec![Backend {
         name: "mem",
         store: Arc::new(MemStore::new()),
@@ -156,6 +192,8 @@ fn backends_with(
         _pg: None,
         #[cfg(feature = "postgres")]
         pg: None,
+        #[cfg(feature = "postgres")]
+        _own: None,
     }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
@@ -167,7 +205,20 @@ fn backends_with(
         _pg: None,
         #[cfg(feature = "postgres")]
         pg: None,
+        #[cfg(feature = "postgres")]
+        _own: None,
     });
+    v
+}
+
+fn backends_with(
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] spare_nodes: u32,
+) -> (Vec<Backend>, Spare) {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut spare: Spare = None;
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut v = local_backends();
     #[cfg(feature = "postgres")]
     {
         match std::env::var("RESTACT_DATABASE_URL") {
@@ -183,7 +234,14 @@ fn backends_with(
                     ts::connect_in(all.split(ts::POOLS_WEIGHT), &url).expect("connect the PostgreSQL test backend");
                 spare = Some(all);
                 let node = crate::pg::test_support::node_of(&pg);
-                v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard), pg: Some(node) });
+                v.push(Backend {
+                    name: "postgres",
+                    store: pg.store,
+                    _dir: None,
+                    _pg: Some(guard),
+                    pg: Some(node),
+                    _own: None,
+                });
             }
             _ => {
                 assert!(
