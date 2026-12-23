@@ -436,11 +436,13 @@ fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun:
     // claim grants does not carry, and the registration is refused.
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
     let policy = state.exec.verb_policy(target);
-    let allowed = policy
-        .as_ref()
-        .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
-        .unwrap_or(false);
-    match policy.filter(|_| allowed) {
+    let decision = policy.as_ref().map_or(crate::policy::Decision::Refuses, |p| {
+        p.allows(crate::policy::Action::Execute, registrant, &readers_resolver)
+    });
+    if decision == crate::policy::Decision::Unknown {
+        return Err(crate::http_util::invoke_error_to_problem(noun, crate::wasm_exec::undecided_error()));
+    }
+    match policy.filter(|_| decision.admits()) {
         Some(p) => Ok(p.owner),
         None => Err(problem(
             StatusCode::FORBIDDEN,

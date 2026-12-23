@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::auth::Principal;
-use crate::policy::ReadersResolver;
+use crate::policy::{Decision, ReadersResolver};
 use crate::sync::LockExt;
 
 /// Safety valve on the read-set collector (ADR-0083): the number of DISTINCT object
@@ -53,7 +53,7 @@ const MAX_MEMOIZED_READERS: usize = 4096;
 /// The `readers:<path>` answers one request has already decided, per principal.
 #[derive(Default)]
 struct ReadersMemo {
-    by_principal: Vec<(Principal, HashMap<String, bool>)>,
+    by_principal: Vec<(Principal, HashMap<String, Decision>)>,
     entries: usize,
 }
 
@@ -151,12 +151,12 @@ impl RequestContext {
         self.store_fault.lock_safe().clone()
     }
 
-    fn readers_memo_get(&self, path: &str, principal: &Principal) -> Option<bool> {
+    fn readers_memo_get(&self, path: &str, principal: &Principal) -> Option<Decision> {
         let m = self.readers_memo.lock_safe();
         m.by_principal.iter().find(|(p, _)| p == principal)?.1.get(path).copied()
     }
 
-    fn readers_memo_put(&self, path: &str, principal: &Principal, answer: bool) {
+    fn readers_memo_put(&self, path: &str, principal: &Principal, answer: Decision) {
         let mut m = self.readers_memo.lock_safe();
         if m.entries >= MAX_MEMOIZED_READERS {
             return;
@@ -270,12 +270,12 @@ pub(crate) fn mark_store_fault(route: &str, fault: crate::registry::CodeFault) {
     }
 }
 
-/// The `readers:<path>` resolver for one request's invocation gates: one ask per (principal, path), a failed
-/// walk remembered as a deny, and no memo without a live request (ADR-0108 D7, "Cost").
+/// The `readers:<path>` resolver for one request's invocation gates: one ask per (principal, path), a walk
+/// that could not tell remembered as that, and no memo without a live request (ADR-0108 D7, "Cost").
 pub(crate) struct RequestScopedReaders<'a>(pub &'a dyn ReadersResolver);
 
 impl ReadersResolver for RequestScopedReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         let Some(ctx) = current() else {
             return self.0.principal_can_read(path, principal);
         };
@@ -334,9 +334,9 @@ mod tests {
     /// Answers `true` for subject "alice" and counts the asks per path.
     struct CountingReaders(Mutex<Vec<String>>);
     impl ReadersResolver for CountingReaders {
-        fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
             self.0.lock_safe().push(path.to_string());
-            principal.subject.as_deref() == Some("alice")
+            (principal.subject.as_deref() == Some("alice")).into()
         }
     }
 
@@ -353,11 +353,14 @@ mod tests {
         let ctx = Arc::new(RequestContext::new("GET", Vec::new()));
         with_request(ctx, || {
             for _ in 0..3 {
-                assert!(memo.principal_can_read("a/x", &who("alice")));
-                assert!(!memo.principal_can_read("a/x", &who("bob")), "bob is not answered from alice's entry");
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+                assert!(
+                    !memo.principal_can_read("a/x", &who("bob")).admits(),
+                    "bob is not answered from alice's entry"
+                );
                 // The same subject with other attributes (a runs_as=owner hop) is another principal.
-                assert!(memo.principal_can_read("a/x", &owner_hop));
-                assert!(memo.principal_can_read("a/y", &who("alice")));
+                assert!(memo.principal_can_read("a/x", &owner_hop).admits());
+                assert!(memo.principal_can_read("a/y", &who("alice")).admits());
             }
         });
         let asked = inner.0.lock_safe().clone();
@@ -370,16 +373,16 @@ mod tests {
         let memo = RequestScopedReaders(&inner);
         with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
             for i in 0..MAX_MEMOIZED_READERS {
-                assert!(memo.principal_can_read(&format!("a/{i}"), &who("alice")));
+                assert!(memo.principal_can_read(&format!("a/{i}"), &who("alice")).admits());
             }
             assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS);
             // A stored pair answers from the memo.
-            assert!(memo.principal_can_read("a/0", &who("alice")));
+            assert!(memo.principal_can_read("a/0", &who("alice")).admits());
             assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS, "a stored pair is not asked again");
             // A pair past the cap is asked every time, and still answered.
-            assert!(memo.principal_can_read("a/over", &who("alice")));
-            assert!(memo.principal_can_read("a/over", &who("alice")));
-            assert!(!memo.principal_can_read("a/over", &who("bob")));
+            assert!(memo.principal_can_read("a/over", &who("alice")).admits());
+            assert!(memo.principal_can_read("a/over", &who("alice")).admits());
+            assert!(!memo.principal_can_read("a/over", &who("bob")).admits());
             assert_eq!(inner.0.lock_safe().len(), MAX_MEMOIZED_READERS + 3, "past the cap each ask walks");
         });
     }
@@ -390,14 +393,14 @@ mod tests {
         let memo = RequestScopedReaders(&inner);
         for _ in 0..2 {
             with_request(Arc::new(RequestContext::new("GET", Vec::new())), || {
-                assert!(memo.principal_can_read("a/x", &who("alice")));
-                assert!(memo.principal_can_read("a/x", &who("alice")));
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+                assert!(memo.principal_can_read("a/x", &who("alice")).admits());
             });
         }
         assert_eq!(inner.0.lock_safe().len(), 2, "each request asks once");
         // No live request: nothing is remembered.
-        assert!(memo.principal_can_read("a/x", &who("alice")));
-        assert!(memo.principal_can_read("a/x", &who("alice")));
+        assert!(memo.principal_can_read("a/x", &who("alice")).admits());
+        assert!(memo.principal_can_read("a/x", &who("alice")).admits());
         assert_eq!(inner.0.lock_safe().len(), 4);
     }
 

@@ -423,6 +423,20 @@ fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
 }
 
+/// Whether the gate is expected to refuse this write, so nothing is compiled or prepared for it: an anonymous
+/// caller the registered verb's `write` policy does not admit, or any caller it could not be decided for
+/// (ADR-0108 D7). Never an admission: the gate decides again under the lock.
+fn write_refusal_expected(exec: &dyn crate::executors::Executor, verb: &str, who: &Principal) -> bool {
+    let readers_resolver = crate::executors::ExecutorReaders(exec);
+    exec.verb_registration_at(verb).is_some_and(|reg| {
+        match reg.policy.allows(policy::Action::Write, who, &readers_resolver) {
+            policy::Decision::Admits => false,
+            policy::Decision::Refuses => who.is_anonymous(),
+            policy::Decision::Unknown => true,
+        }
+    })
+}
+
 /// What a request that ran validation is debited: the flat deploy cost, or the fuel the
 /// validation consumed when that is more (ADR-0123).
 pub(crate) fn validation_charge(spent: u64) -> u64 {
@@ -1554,19 +1568,17 @@ async fn upload_module_inner(
         let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
         crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
     };
+    // Asked once for both places that skip work, so a `readers:` rule is read once for them.
+    let refusal_expected = Arc::new(std::sync::OnceLock::new());
     // A component upload's compile resolves here, under the scheduler: no wasm permit, no lock. A refusal
     // that needs no compile is decided first and costs nothing.
     let resolved = match state.exec.deploy_compiler() {
         Some(dc) if want_wasm && bad_precondition.is_none() => {
             let free = {
                 let (exec, who, verb, opts) = (exec.clone(), who.clone(), verb.clone(), opts.clone());
+                let refusal_expected = refusal_expected.clone();
                 move || {
-                    let readers_resolver = crate::executors::ExecutorReaders(&*exec);
-                    let anon_refused = who.is_anonymous()
-                        && exec
-                            .verb_registration_at(&verb)
-                            .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
-                    if anon_refused {
+                    if *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who)) {
                         return crate::compile_cache::Free::Skip;
                     }
                     match exec.precheck_deploy(&verb, &opts) {
@@ -1608,16 +1620,13 @@ async fn upload_module_inner(
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
-        // An anonymous caller the registered verb's write policy refuses is answered 401 by the
-        // gate below with no validation run, so nothing is prepared for it either.
+        // A write the gate below is expected to refuse is answered there with no validation run.
         let readers_resolver = crate::executors::ExecutorReaders(&*exec);
-        let anon_refused = who.is_anonymous()
-            && exec
-                .verb_registration_at(&verb)
-                .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
         // `None` is the typed "skipped" state: the gate below answers every request that skips
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
-        let prepared = if bad_precondition.is_some() || anon_refused {
+        let skip = bad_precondition.is_some()
+            || *refusal_expected.get_or_init(|| write_refusal_expected(&*exec, &verb, &who));
+        let prepared = if skip {
             None
         } else {
             match resolved {
@@ -1645,7 +1654,11 @@ async fn upload_module_inner(
         // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
         // registry::resolve_exact's doc comment for why.
         if let Some(reg) = exec.verb_registration_at(&verb) {
-            if !reg.policy.allows(policy::Action::Write, &who, &readers_resolver) {
+            let may_replace = reg.policy.allows(policy::Action::Write, &who, &readers_resolver);
+            if may_replace == policy::Decision::Unknown {
+                return Err(GateOrDeploy::Busy(crate::wasm_exec::UNDECIDED_DETAIL.to_string()));
+            }
+            if !may_replace.admits() {
                 return Err(GateOrDeploy::Gate {
                     status: if who.is_anonymous() {
                         StatusCode::UNAUTHORIZED
@@ -3081,18 +3094,22 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, retry: Retry, rou
     unavailable_problem("the durable store refused the write (see server log)".into(), retry, route)
 }
 
-/// Policy gate: None to proceed, or a ready 401/403 response.
+/// Policy gate: None to proceed, or a ready 401/403 response, or a 503 where the policy could not be decided.
 #[allow(clippy::result_large_err)]
 fn deny(state: &AppState, policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
-    if policy.allows(action, p, &readers_resolver) {
-        return None;
+    match policy.allows(action, p, &readers_resolver) {
+        policy::Decision::Admits => None,
+        policy::Decision::Unknown => {
+            Some(unavailable_problem(crate::wasm_exec::UNDECIDED_DETAIL.into(), Retry::Invited, route))
+        }
+        policy::Decision::Refuses if p.is_anonymous() => {
+            Some(problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route))
+        }
+        policy::Decision::Refuses => {
+            Some(problem(StatusCode::FORBIDDEN, "forbidden", format!("may not access '{route}'"), route))
+        }
     }
-    Some(if p.is_anonymous() {
-        problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route)
-    } else {
-        problem(StatusCode::FORBIDDEN, "forbidden", format!("may not access '{route}'"), route)
-    })
 }
 
 /// Why `route`'s code is its owner's alone to change, or `None` when a `write` grantee may change it too: a

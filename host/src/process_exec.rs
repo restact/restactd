@@ -288,7 +288,9 @@ impl HttpRun {
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let exec_readers = crate::executors::ExecutorReaders(exec);
         let readers = crate::request::RequestScopedReaders(&exec_readers);
-        let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
+        // `Unknown` selects nothing and skips nothing: the run's own gate answers it.
+        let may_execute =
+            pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers).admits());
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
             Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => {
                 entry.extracted(decl, VerbKind::from_str(&p.rec.kind))
@@ -2511,7 +2513,7 @@ impl Executor for ProcessExecutor {
         // A stored-state read over committed shared-store state, not verb execution.
         self.inner.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(object_path, principal)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
@@ -2643,7 +2645,7 @@ impl ProcessExecutor {
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
             let exec_readers = crate::executors::ExecutorReaders(&self.inner);
             let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
-            if policy.allows(Action::Execute, principal, &readers_resolver) {
+            if policy.allows(Action::Execute, principal, &readers_resolver).admits() {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
                 may_execute = false;

@@ -864,7 +864,7 @@ impl WasmtimeExecutor {
         let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
         if self.ctx.unadvertised_required(&dv.requires).is_some()
             || dv.kind != required
-            || !dv.policy.allows(Action::Execute, principal, &readers_resolver)
+            || !dv.policy.allows(Action::Execute, principal, &readers_resolver).admits()
             || self.ctx.quotas.exceeded_account(account).is_some()
         {
             return None;

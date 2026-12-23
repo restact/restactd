@@ -32,8 +32,11 @@ grants); a single matcher may be written as a bare string.
   or unsharing the object changes the verb's audience on the next request with
   no policy write. `<path>` is a concrete object path (no leading `/`, no
   `{…}`, no `.`/`..`, no verb); one leading `/` is removed before the
-  policy is stored, two are `400`. An absent or unreadable object admits no one,
-  so keep `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
+  policy is stored, two are `400`. An absent object, or one the caller may
+  not read, admits no one, so keep `owner` in the list:
+  `{"execute": ["owner", "readers:ws/1"]}`. If the host cannot read what the rule
+  needs and no other matcher admits, the answer is `503` `unavailable` with
+  `Retry-After`.
   **Careful:** an object with no `$policy` of its own and no governing anchor is
   publicly readable by default, so `readers:` pointing at it admits EVERY
   caller, anonymous included. Point it at an object with its own `$policy` or

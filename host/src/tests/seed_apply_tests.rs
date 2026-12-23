@@ -416,7 +416,7 @@ impl Executor for SpyExec {
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
-    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool {
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
