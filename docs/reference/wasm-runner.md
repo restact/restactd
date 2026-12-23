@@ -314,7 +314,7 @@ a0f46c1a1717967245d4d2539a435d838884d603c1e30caad38aacbabfb2610b  wasm_runner.wa
 Every figure was measured on that pair.
 <!-- calibration:end builds -->
 
-Seven anchor points were re-measured on the local and the release pair (`anchors`) and compared with the full run. On the release pair every peak agrees to the 64 KiB page and every time is within the rule below, bar `nested_br_table_one depth 15000` (475 ms against 409 ms), a timing the runs did not settle either. On the local pair every time agrees and two peaks differ: the trivial verb's by one page and `py_runner`'s by 14. They bridge builds at those seven points, not elsewhere.
+Seven anchor points were re-measured on the local and the release pair (`anchors`) and compared with the full run. The release pair's points were measured on an AMD Ryzen 7 5800X, not on the full run's machine. Five of the seven peaks agree to the 64 KiB page; `js_runner`'s is 60 pages higher and `py_runner`'s 14 pages lower, and the script runner files those two points read are not the ones the full run read. Three of the seven times are within the rule below. The other four are code-heavy 10 MiB (19.5 s against 26.8 s), `js_runner` (3.7 s against 5.1 s), `py_runner` (11.0 s against 15.5 s) and `nested_br_table_one depth 15000` (538 ms against 409 ms), a timing the full run did not settle either. The cause of these differences is not proven. A full re-run is due with the next Wasmtime update. On the local pair every time agrees and two peaks differ: the trivial verb's by one page and `py_runner`'s by 14. They bridge builds at those seven points, not elsewhere.
 
 <!-- calibration:begin versions -->
 |  | Version |
