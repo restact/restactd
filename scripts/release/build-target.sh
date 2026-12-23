@@ -12,7 +12,7 @@
 # version token is `dev`).
 # Inputs, from the environment:
 #   RUNNERS_DIR   js_runner.wasm py_runner.wasm SHA256SUMS            (default dist/runners)
-#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js   (default dist/fixtures)
+#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js   (default dist/fixtures)
 #   OUT           where the tarballs go; binaries are built into OUT/bin   (default dist)
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
@@ -57,7 +57,7 @@ esac
 RUNNERS_DIR="${RUNNERS_DIR:-$ROOT/dist/runners}"
 FIXTURES_DIR="${FIXTURES_DIR:-$ROOT/dist/fixtures}"
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || die "$RUNNERS_DIR/$f is missing"; done
-for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm http_probe_query.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
 # The committed notices (make notices) are packed into every archive: fail before the build, not after it.
 for p in restactd restactd-full restact restact-conformance; do [ -s "release/notices/$p-$T.txt" ] || die "release/notices/$p-$T.txt is missing (run make notices; a target without notices cannot be packaged)"; done
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
