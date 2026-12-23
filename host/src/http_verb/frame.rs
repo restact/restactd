@@ -163,11 +163,6 @@ impl HttpEntry {
         self.kind
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_accessor(&self) -> bool {
-        self.kind == EntryKind::Accessor
-    }
-
     pub(crate) fn wire_kind(&self) -> &'static str {
         match self.kind {
             EntryKind::Route => "http",

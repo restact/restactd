@@ -59,7 +59,7 @@ fn the_request_only_refusal_names_the_first_offender_in_request_order() {
     let e = r("a=1&access_token=sekrit&_x=2").expect("access_token is refused");
     assert_eq!(e.parameter, "access_token");
     assert!(e.detail.contains("Authorization header"), "{}", e.detail);
-    assert!(!e.detail.contains("sekrit"), "the credential is never echoed: {}", e.detail);
+    assert!(!e.detail.contains("sekrit"), "the credential is never echoed");
     let e = r("_x=2&access_token=s").expect("a '_' name is refused");
     assert_eq!(e.parameter, "_x");
     assert!(e.detail.contains("reserved for the protocol"), "{}", e.detail);
@@ -207,7 +207,7 @@ fn a_built_in_request_that_takes_nothing_refuses_every_name() {
     for (raw, name) in [("zz=1&access_token=s3cr3t", "access_token"), ("zz=1&_x=1", "_x")] {
         let e = builtin(&[], raw).expect("refused");
         assert_eq!(e.parameter, name, "a request-only name is reported first: {raw}");
-        assert!(!e.detail.contains("s3cr3t"), "{}", e.detail);
+        assert!(!e.detail.contains("s3cr3t"), "the value is echoed");
     }
 }
 

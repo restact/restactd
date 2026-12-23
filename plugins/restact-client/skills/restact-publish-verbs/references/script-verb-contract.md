@@ -60,7 +60,7 @@ A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
 discards the verb's writes, hooks and events; the body is still sent. `request.query(name)`/`request.queryAll(name)` (Python `query_all`) read only the parameters declared in `request_query` (first value or null / every value in order; undeclared = `invalid-input`). `request.header` reads only the names
-declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
+declared in `request_headers`. An accessor's `request_query` also decides which query names a bare-object request may carry (a `:list` that pages declares `pageSize,pageToken`). An HTTP verb composes functions only and cannot call `set-at-if`.
 
 ## Text in, and the object-value trap
 

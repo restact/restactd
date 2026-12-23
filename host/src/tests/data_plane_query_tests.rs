@@ -348,14 +348,26 @@ async fn an_unauthenticated_request_is_401_whatever_the_query() {
         let fx = Fx::new(be.store.clone(), Cfg::default());
         let _s = be.scratch(&fx.root);
         let readable = fx.readable("pub1").await;
-        for q in ["zz=1", "access_token=tok", "_x=1", "meta=policy&zz=1"] {
+        for (cell, q) in ["zz=1", "access_token=tok", "_x=1", "meta=policy&zz=1"].into_iter().enumerate() {
             for method in ["PUT", "DELETE", "PATCH", "POST"] {
                 let r = fx.req(method, &format!("{readable}?{q}"), None).await;
-                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] anonymous {method} ?{q}: {}", be.name, r.body);
+                assert_eq!(
+                    r.status,
+                    StatusCode::UNAUTHORIZED,
+                    "[{}] anonymous {method}, query {cell}: {}",
+                    be.name,
+                    r.body
+                );
             }
-            for uri in [format!("/act/{readable}?{q}"), format!("/act?{q}")] {
+            for (at, uri) in [("object", format!("/act/{readable}?{q}")), ("listing", format!("/act?{q}"))] {
                 let r = fx.send("GET", &uri, Some("not-a-token"), None, "", &[]).await;
-                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] bad bearer GET {uri}: {}", be.name, r.body);
+                assert_eq!(
+                    r.status,
+                    StatusCode::UNAUTHORIZED,
+                    "[{}] bad bearer GET {at}, query {cell}: {}",
+                    be.name,
+                    r.body
+                );
             }
         }
         // The write-scope refusal is the caller's too, and comes first.
@@ -553,16 +565,16 @@ async fn access_token_and_underscore_names_are_refused_on_every_method_and_path(
             ("%5Fx=s3cr3t-tok", "_x"),
             ("zz=1&access_token=s3cr3t-tok", "access_token"),
         ];
-        for (q, name) in cells {
+        for (cell, (q, name)) in cells.into_iter().enumerate() {
             // alice owns both objects; bob is a stranger to `hidden`.
             for (who, path) in [(&fx.alice, &present), (&fx.bob, &hidden), (&fx.alice, &absent), (&fx.bob, &absent)] {
                 for method in ["GET", "PUT", "PATCH", "POST", "DELETE"] {
                     let body = if matches!(method, "PUT" | "PATCH" | "POST") { r#"{"v":"new"}"# } else { "" };
                     let ct = (!body.is_empty()).then_some("application/json");
                     let r = fx.send(method, &format!("/act/{path}?{q}"), Some(who), ct, body, &[]).await;
-                    let what = format!("[{}] {method} {path}?{q}", be.name);
+                    let what = format!("[{}] {method} {path}, query {cell}", be.name);
                     assert_names(&r, name, &what);
-                    assert!(!r.body.contains("s3cr3t-tok"), "{what}: the value is echoed: {}", r.body);
+                    assert!(!r.body.contains("s3cr3t-tok"), "{what}: the value is echoed");
                 }
             }
         }
@@ -825,10 +837,10 @@ async fn the_listing_takes_only_its_six_names() {
             ("_=1", "_"),
         ] {
             let r = list("GET", format!("prefix={root}/&{q}")).await;
-            assert_names(&r, name, &format!("[{}] GET /act?{q}", be.name));
-            assert!(!r.body.contains("s3cr3t-tok"), "[{}] value echoed: {}", be.name, r.body);
+            assert_names(&r, name, &format!("[{}] GET /act refusing {name}", be.name));
+            assert!(!r.body.contains("s3cr3t-tok"), "[{}] value echoed", be.name);
             let h = list("HEAD", q.to_string()).await;
-            assert_eq!(h.status, StatusCode::BAD_REQUEST, "[{}] HEAD /act?{q}", be.name);
+            assert_eq!(h.status, StatusCode::BAD_REQUEST, "[{}] HEAD /act refusing {name}", be.name);
         }
         // The name is judged before any value.
         for bad in [format!("prefix={root}//"), "readMask=a&read_mask=b".to_string()] {

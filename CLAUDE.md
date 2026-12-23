@@ -28,7 +28,7 @@ runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`s
 reads is **pairwise** by default (ADR-0173: a keyed HMAC over the verb owner and the caller, never the real
 subject; `claim()` withheld; `RESTACT_IDENTITY_DISCLOSE_REAL` restores the real one), and `set-subject`/`set-subject-at`
 under the `object` capability store the real subject for `prop:` matchers. A caller can bound every write of one call tree with the `Restact-Write-Scope` request field (deny-only, ADR-0187; `docs/http-api.md`). A verb deployed with `http=true` can also **shape its own HTTP
-response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call refuses an undeclared query name `400`), through
+response** (status, a few header fields, `Location`, content type) and read declared request header fields and query parameters (`request.query`/`query-all`, feature `verb-http-query`, ADR-0207; every verb call and object-path request refuses an undeclared query name `400`, ADR-0216), through
 the gated `request`/`response` interfaces (feature `verb-http-handler`, ADR-0161; `docs/authoring-verbs.md`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both

@@ -729,6 +729,7 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   start_host_edge ${iso:+RESTACT_ISOLATION=process} RESTACT_QUOTA_CALLS=6 || return 1
   r="$(odep qq:act action '&exec=public')"; expect "[$p] deploy under a calls quota of 6" 201 '' '' "$r"
   r="$(ohdep qq:hact action '&exec=public' 'function handle(i){ return {body: "qh"}; }')"; expect "[$p] ... and an HTTP action" 201 '' '' "$r"
+  r="$(odep 'qq/%7Bid%7D:get' function '&exec=public')"; expect "[$p] ... and a :get accessor" 201 '' '' "$r"
   seen=0
   for i in $(seq 1 14); do
     r="$(oc "$A" POST /act/qq:act -d x)"
@@ -737,6 +738,7 @@ query_order_matrix() { # query_order_matrix <label> <iso>: HS256, two principals
   [ "$seen" = 1 ] && ok "[$p] control: the quota is exhausted (429 after $i calls)" || bad "[$p] control: the quota never tripped"
   r="$(oc "$A" POST '/act/qq:act?zz=1' -d x)"; expect "[$p] an exhausted per-tenant quota is 429, not 400" 429 '' '' "$r"
   r="$(oc "$A" POST '/act/qq:hact?zz=1' -d x)"; expect "[$p] ... for an HTTP action too" 429 '' '' "$r"
+  r="$(oc "$A" GET '/act/qq/1?zz=1')"; expect "[$p] ... and for an accessor on a bare path" 429 '' '' "$r"
   stop_host
 }
 
