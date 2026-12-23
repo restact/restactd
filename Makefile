@@ -747,6 +747,10 @@ suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: 
 egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
 	./scripts/egress-test.sh
 
+.PHONY: llm-test
+llm-test: build ## The llm capability against a stub provider on loopback: dropped content, joined text, stop reason, the missing grant; in-process, needs both runners
+	./scripts/llm-test.sh
+
 .PHONY: native-test
 native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)
 	./scripts/native-test.sh
