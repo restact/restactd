@@ -3345,10 +3345,16 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
         return Err(format!("unknown member '{}'; {SHAPE}", esc(k)));
     }
     let arr = match obj.get("dataProperties") {
-        Some(a) if a.is_array() => a.clone(),
+        Some(a) if a.is_array() => a,
         Some(_) => return Err(format!("dataProperties must be an array of declarations; {SHAPE}")),
         None => return Err(format!("missing dataProperties; {SHAPE}")),
     };
+    let cap = crate::strict_json::MAX_DECLARATION_PARSED_BYTES;
+    if crate::strict_json::parsed_size(arr) > cap {
+        return Err(format!(
+            "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
+        ));
+    }
     for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
@@ -3370,7 +3376,7 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
         }
     }
     let mut props: Vec<store::PropertyDefRecord> =
-        serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
+        serde_json::from_value(arr.clone()).map_err(|e| format!("invalid data properties: {e}"))?;
     // #1134: bound what every discovery surface repeats; refuse, never truncate.
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));

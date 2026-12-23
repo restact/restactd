@@ -28,6 +28,18 @@ use crate::canonical_json::RAW_VALUE_KEY;
 pub(crate) const MAX_JSON_VALUES: usize = 1 << 20;
 /// The most non-empty objects one JSON document may hold.
 pub(crate) const MAX_JSON_OBJECTS: usize = 1 << 16;
+/// The most bytes one object's properties may take once parsed, as the estimate below counts them (ADR-0136).
+pub(crate) const MAX_OBJECT_PARSED_BYTES: usize = 24 << 20;
+/// The most bytes one verb's `dataProperties` may take once parsed: they are held for as long as the verb is, and
+/// reads copy its defaults (ADR-0136).
+pub(crate) const MAX_DECLARATION_PARSED_BYTES: usize = 2 << 20;
+
+/// The bytes counted for one node of a JSON object's member map, with its allocator header.
+const NODE_BYTES: usize = 640;
+/// The members one node holds: a map up to this size is a single node.
+const NODE_CAPACITY: usize = 11;
+/// Members counted per node of a larger map: keys inserted in order leave each node a little over half full.
+const MEMBERS_PER_NODE: usize = 5;
 
 const DUPLICATE: &str = "duplicate member name";
 const NUL: &str = "U+0000 is not allowed in a string or member name";
@@ -161,33 +173,95 @@ fn parse<const REFUSE_NUL: bool>(body: &[u8]) -> Result<Value, serde_json::Error
     Ok(v)
 }
 
-/// Refuse `values`, the property values one object would hold, when the object's JSON form would hold more than
-/// [`MAX_JSON_VALUES`] values or [`MAX_JSON_OBJECTS`] non-empty objects: the property map counts as one of each, so a
-/// stored object's own body is never a document the parsers refuse.
-pub(crate) fn check_held<'a>(values: impl IntoIterator<Item = &'a Value>) -> Result<(), String> {
-    let mut stack: Vec<&Value> = values.into_iter().collect();
-    if stack.is_empty() {
-        return Ok(());
+/// The allocator block behind `len` bytes of heap: an 8-byte header, 16-byte steps, at least 32.
+fn block_bytes(len: usize) -> usize {
+    match len {
+        0 => 0,
+        n => (n.saturating_add(23) & !15).max(32),
     }
+}
+
+/// The slots of a parsed array, whose buffer grows by doubling from four.
+fn slot_bytes(len: usize) -> usize {
+    match len {
+        0 => 0,
+        n => n
+            .checked_next_power_of_two()
+            .map_or(usize::MAX, |c| block_bytes(c.max(4).saturating_mul(size_of::<Value>()))),
+    }
+}
+
+fn node_bytes(members: usize) -> usize {
+    let nodes = match members {
+        0 => 0,
+        1..=NODE_CAPACITY => 1,
+        n => n.div_ceil(MEMBERS_PER_NODE),
+    };
+    nodes.saturating_mul(NODE_BYTES)
+}
+
+/// The heap bytes `v` owns itself; its children go on `stack`. A value's own bytes are its parent's slot or node.
+fn visit<'a>(v: &'a Value, stack: &mut Vec<&'a Value>) -> usize {
+    match v {
+        Value::String(s) => block_bytes(s.len()),
+        Value::Array(a) => {
+            stack.extend(a);
+            slot_bytes(a.len())
+        }
+        Value::Object(m) => {
+            let mut size = node_bytes(m.len());
+            stack.extend(m.iter().map(|(k, v)| {
+                size = size.saturating_add(block_bytes(k.len()));
+                v
+            }));
+            size
+        }
+        _ => 0,
+    }
+}
+
+/// An estimate of the bytes `v` takes in memory once parsed, the measure both caps above are in.
+pub(crate) fn parsed_size(v: &Value) -> usize {
+    let mut stack = vec![v];
+    let mut size = size_of::<Value>();
+    while let Some(v) = stack.pop() {
+        size = size.saturating_add(visit(v, &mut stack));
+    }
+    size
+}
+
+/// Refuse `members`, the properties one object would hold, when the object's JSON form would hold more than
+/// [`MAX_JSON_VALUES`] values or [`MAX_JSON_OBJECTS`] non-empty objects: the property map counts as one of each, so a
+/// stored object's own body is never a document the parsers refuse. Returns the estimated parsed size of that map,
+/// for the caller to hold to [`MAX_OBJECT_PARSED_BYTES`] once the counts have passed.
+pub(crate) fn check_held<'a>(members: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Result<usize, String> {
+    let mut size = size_of::<Value>();
+    let mut stack: Vec<&Value> = members
+        .into_iter()
+        .map(|(k, v)| {
+            size = size.saturating_add(block_bytes(k.len()));
+            v
+        })
+        .collect();
+    if stack.is_empty() {
+        return Ok(size);
+    }
+    size = size.saturating_add(node_bytes(stack.len()));
     let (mut n_values, mut n_objects) = (1usize, 1usize);
     while let Some(v) = stack.pop() {
         n_values += 1;
         if n_values > MAX_JSON_VALUES {
             return Err(format!("object would hold {CEILING} {MAX_JSON_VALUES} values"));
         }
-        match v {
-            Value::Array(a) => stack.extend(a),
-            Value::Object(m) if !m.is_empty() => {
-                n_objects += 1;
-                if n_objects > MAX_JSON_OBJECTS {
-                    return Err(format!("object would hold {CEILING} {MAX_JSON_OBJECTS} non-empty objects"));
-                }
-                stack.extend(m.values());
+        if matches!(v, Value::Object(m) if !m.is_empty()) {
+            n_objects += 1;
+            if n_objects > MAX_JSON_OBJECTS {
+                return Err(format!("object would hold {CEILING} {MAX_JSON_OBJECTS} non-empty objects"));
             }
-            _ => {}
         }
+        size = size.saturating_add(visit(v, &mut stack));
     }
-    Ok(())
+    Ok(size)
 }
 
 /// Parse a request body to a `Value`, refusing a repeated member name at any depth.
@@ -427,13 +501,16 @@ mod tests {
     #[test]
     fn a_stored_object_held_to_the_ceiling_parses_back() {
         // The property map counts as one value and one object, so what check_held admits is a document the parsers admit.
-        let at = vec![serde_json::json!({"a": 0}); MAX_JSON_OBJECTS - 1];
-        let held = Value::Array(at);
-        assert!(check_held([&held]).is_ok());
+        let held = Value::Array(vec![serde_json::json!({"a": 0}); MAX_JSON_OBJECTS - 1]);
+        assert!(check_held([("k", &held)]).is_ok());
         let body = serde_json::to_vec(&serde_json::json!({ "k": held })).unwrap();
         assert!(from_slice(&body).is_ok());
         let over = Value::Array(vec![serde_json::json!({"a": 0}); MAX_JSON_OBJECTS]);
-        assert!(check_held([&over]).is_err());
+        let refusal = check_held([("k", &over)]).unwrap_err();
+        assert!(refusal.contains("non-empty objects"), "past both limits the count is named: {refusal}");
+        let zeros = Value::Array(vec![Value::from(0); MAX_JSON_VALUES]);
+        let refusal = check_held([("k", &zeros)]).unwrap_err();
+        assert!(refusal.contains("values"), "{refusal}");
         assert!(from_slice(&serde_json::to_vec(&serde_json::json!({ "k": over })).unwrap()).is_err());
         assert!(check_held(std::iter::empty()).is_ok());
     }
