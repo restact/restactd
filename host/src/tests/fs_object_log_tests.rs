@@ -503,3 +503,198 @@ fn a_torn_line_is_reported_once() {
     }
     assert_eq!(s.torn_warnings(), 1);
 }
+
+fn gone(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| p.to_string()).collect()
+}
+
+/// Every row's attributes, the listing, and each owner's count and bytes.
+fn state(s: &FsStore) -> (Vec<Attrs>, Vec<String>, Vec<(u64, u64)>) {
+    let rows = ["keep", "old/1", "old/2", "new/1"].map(|p| s.get_attrs(p).unwrap()).to_vec();
+    let tallies =
+        ["alice", "bob"].map(|o| (s.owner_object_count(o).unwrap(), s.owner_stored_bytes(o).unwrap())).to_vec();
+    (rows, s.list_objects().unwrap(), tallies)
+}
+
+#[test]
+fn a_put_delete_batch_is_one_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("keep", &row("old")).unwrap();
+    s.put_attrs("old/1", &row("old")).unwrap();
+
+    let before = log_bytes(dir.path());
+    s.put_delete_batch(&batch(&["new/1", "new/2", "keep"]), &gone(&["old/1", "never/there"])).unwrap();
+    let after = log_bytes(dir.path());
+    assert_eq!(lines(&after), lines(&before) + 1, "one line for the whole batch");
+    assert!(after.starts_with(&before));
+    // Only what changes the set: not the rewritten path, not the unlisted delete.
+    assert_eq!(last_record(&after), serde_json::json!({ "add": ["new/1", "new/2"], "del": ["old/1"] }));
+    assert_lists(&s, &["keep", "new/1", "new/2"], "after the batch");
+    assert_lists(&open(dir.path()), &["keep", "new/1", "new/2"], "reopened");
+}
+
+#[test]
+fn a_path_written_and_deleted_in_one_batch_is_in_one_list_at_most() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("listed", &row("old")).unwrap();
+
+    let before = log_bytes(dir.path());
+    s.put_delete_batch(&batch(&["listed", "unlisted", "new"]), &gone(&["listed", "unlisted"])).unwrap();
+    let after = log_bytes(dir.path());
+    assert_eq!(lines(&after), lines(&before) + 1);
+    assert_eq!(last_record(&after), serde_json::json!({ "add": ["new"], "del": ["listed"] }));
+    for p in ["listed", "unlisted"] {
+        assert!(s.get_attrs(p).unwrap().is_empty(), "{p} ends deleted");
+    }
+    assert_lists(&s, &["new"], "after the batch");
+    assert_lists(&open(dir.path()), &["new"], "reopened");
+}
+
+#[test]
+fn a_batch_of_deletions_is_one_record_and_one_that_changes_nothing_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    for p in ["keep", "x/1", "x/2"] {
+        s.put_attrs(p, &row("old")).unwrap();
+    }
+    let before = log_bytes(dir.path());
+    s.put_delete_batch(&[], &gone(&["x/1", "x/2"])).unwrap();
+    let after = log_bytes(dir.path());
+    assert_eq!(lines(&after), lines(&before) + 1);
+    assert_eq!(last_record(&after), serde_json::json!({ "del": ["x/1", "x/2"] }));
+    assert_lists(&s, &["keep"], "after the deletions");
+
+    s.put_delete_batch(&[], &[]).unwrap();
+    s.put_delete_batch(&[], &gone(&["x/1", "never/there"])).unwrap();
+    s.put_delete_batch(&batch(&["keep"]), &gone(&["never/there"])).unwrap();
+    s.put_delete_batch(&batch(&["brief"]), &gone(&["brief"])).unwrap();
+    assert_eq!(log_bytes(dir.path()), after, "nothing changed the set");
+    assert_lists(&open(dir.path()), &["keep"], "reopened");
+}
+
+#[test]
+fn a_put_delete_batch_cost_does_not_grow() {
+    let costs = |n: usize| -> Vec<u64> {
+        let dir = seeded(&numbered(n));
+        let s = open(dir.path());
+        assert_eq!(s.list_objects().unwrap().len(), n);
+        let cost = |what: &str, writes: &[&str], deletes: &[&str]| {
+            let (read, written) = s.index_bytes();
+            s.put_delete_batch(&batch(writes), &gone(deletes)).unwrap();
+            let (read_after, written_after) = s.index_bytes();
+            assert!(written_after > written, "{n} objects, {what}: no index bytes were counted");
+            read_after - read + (written_after - written)
+        };
+        let out =
+            vec![cost("mixed", &["new/a", "new/b"], &["obj/00000"]), cost("deletions", &[], &["obj/00001", "new/a"])];
+        assert_eq!(s.list_objects().unwrap().len(), n - 1);
+        out
+    };
+    let (small, large) = (costs(10), costs(5000));
+    for (i, what) in ["mixed", "deletions"].into_iter().enumerate() {
+        let (s, l) = (small[i], large[i]);
+        assert!(s.abs_diff(l) < 64, "{what}: {s} bytes on 10 objects, {l} on 5,000");
+    }
+}
+
+#[test]
+fn a_put_delete_batch_whose_append_fails_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    for p in ["keep", "old/1", "old/2"] {
+        s.put_attrs(p, &owned("alice")).unwrap();
+    }
+    let log = log_bytes(dir.path());
+    let before = state(&s);
+    // A create, an owner change and a delete; then deletions alone.
+    let writes = vec![("new/1".to_string(), owned("alice")), ("keep".to_string(), owned("bob"))];
+    let batches = [(writes, gone(&["old/1"])), (Vec::new(), gone(&["old/1", "old/2"]))];
+
+    s.set_fail_index_write(true);
+    for (writes, deletes) in &batches {
+        let e = s.put_delete_batch(writes, deletes).expect_err("the append seam did not fire");
+        assert!(is_batch_rolled_back(&e), "got {e}");
+        assert_eq!(log_bytes(dir.path()), log, "the half line was not cut back");
+        assert_eq!(state(&s), before);
+        assert_eq!(state(&open(dir.path())), before, "reopened");
+    }
+
+    // The cut-back fails too: the half line stays and the batch is in doubt.
+    s.set_fail_index_cut(true);
+    for (writes, deletes) in &batches {
+        let e = s.put_delete_batch(writes, deletes).expect_err("the append seam did not fire");
+        assert!(is_batch_torn(&e) && !is_batch_rolled_back(&e), "got {e}");
+        let left = log_bytes(dir.path());
+        assert!(left.len() > log.len() && left.starts_with(&log), "half a line was left in the file");
+        assert_ne!(left.last(), Some(&b'\n'));
+        assert_eq!(state(&s), before, "the rows are undone");
+        assert_eq!(state(&open(dir.path())), before, "reopened");
+    }
+
+    s.set_fail_index_write(false);
+    s.set_fail_index_cut(false);
+    s.put_delete_batch(&batches[0].0, &batches[0].1).unwrap();
+    assert_eq!(last_record(&log_bytes(dir.path())), serde_json::json!({ "add": ["new/1"], "del": ["old/1"] }));
+    assert_lists(&open(dir.path()), &["keep", "new/1", "old/2"], "the retried batch");
+}
+
+#[test]
+fn a_second_handle_sees_none_of_a_half_written_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = open(dir.path());
+    parent.put_attrs("a", &row("1")).unwrap();
+    assert_lists(&parent, &["a"], "before");
+
+    let line = encode_line(&Change { add: &["b"], del: &["a"] }).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(dir.path().join(OBJECT_LOG_FILE)).unwrap();
+    // All but the newline: both lists are on disk, and neither applies.
+    file.write_all(&line[..line.len() - 1]).unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["a"], "a half-written batch");
+    file.write_all(&line[line.len() - 1..]).unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["b"], "the whole batch");
+}
+
+#[test]
+fn a_second_handle_sees_a_whole_batch_or_none_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = open(dir.path());
+    writer.put_attrs("a/1", &row("1")).unwrap();
+    writer.put_attrs("a/2", &row("1")).unwrap();
+    let other = worker(dir.path());
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(2);
+    let (during, mixed) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..100 {
+                    writer.put_delete_batch(&batch(&["b/1", "b/2"]), &gone(&["a/1", "a/2"])).unwrap();
+                    writer.put_delete_batch(&batch(&["a/1", "a/2"]), &gone(&["b/1", "b/2"])).unwrap();
+                }
+            }));
+            done.store(true, Ordering::SeqCst);
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        });
+        start.wait();
+        let (mut during, mut mixed) = (0usize, None);
+        while !done.load(Ordering::SeqCst) {
+            other.note_foreign_write();
+            let listed = other.list_objects().expect("a listing during batches");
+            if listed != ["a/1", "a/2"] && listed != ["b/1", "b/2"] {
+                mixed = Some(listed);
+            }
+            if !done.load(Ordering::SeqCst) {
+                during += 1;
+            }
+        }
+        (during, mixed)
+    });
+    assert_eq!(mixed, None, "a listing saw part of a batch");
+    assert!(during >= 20, "too few listings overlapped the writer: {during}");
+}

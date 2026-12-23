@@ -14,9 +14,9 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_HTTP` / `RESTACT_FIX_HTTP_QUERY` / `RESTACT_FIX_OBJPROBE` / `RESTACT_FIX_OBJPROBE_EVENT` /
 //! `RESTACT_FIX_BYTES` / `RESTACT_FIX_COUNTER`; unset, each falls back to `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`,
-//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
+//! `word_count.wasm`, `netizen.wasm`, `http_probe.wasm`, `http_probe_query.wasm`, `obj_probe_wscope_sdk.wasm`, `obj_probe_sdk.wasm`, `bytes_sdk.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -345,6 +345,7 @@ const READ_TIER_IMPLICATIONS: &[(&str, &str)] = &[
     ("verb-object-query", "object-data-read"),
     ("object-cas", "object-data-access"),
     ("object-remove", "object-data-access"),
+    ("object-delete", "object-data-access"),
     ("object-set-subject", "object-data-access"),
     ("object-binary-write", "object-data-access"),
 ];
@@ -469,6 +470,7 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         "RESTACT_FIX_NET" => "netizen.wasm",
         "RESTACT_FIX_COUNTER" => "counter.js",
         "RESTACT_FIX_HTTP" => "http_probe.wasm",
+        "RESTACT_FIX_HTTP_QUERY" => "http_probe_query.wasm",
         "RESTACT_FIX_OBJPROBE" => "obj_probe_wscope_sdk.wasm",
         "RESTACT_FIX_OBJPROBE_EVENT" => "obj_probe_sdk.wasm",
         "RESTACT_FIX_BYTES" => "bytes_sdk.wasm",
@@ -2120,6 +2122,64 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/METH-02", Must, |c| status(&c.send("POST", "/act/conf:wc", &[], Some(b"a b"))?, 405));
     r.run("CORE/METH-03", Must, |c| status(&c.send("GET", "/act/conf:run", &[], None)?, 405));
+    // Query parameters: a verb takes only the names the draft admits, and a refused request does not run it. A name
+    // that depends on the verb is not refused for a route that does not exist.
+    r.run("CORE/QUERY-01", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        status(&c.send("GET", &base, &[], None)?, 200)
+            .map_err(|e| format!("control, a function with only input: {e}"))?;
+        let f = c.send("GET", &format!("{base}&zz=1"), &[], None)?;
+        vnd_problem(&f, 400, "invalid-input").map_err(|e| format!("a function with an undeclared name: {e}"))?;
+        detail_names(&f, "zz")?;
+        if f.body.contains("\"2\"") && !f.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        status(&c.send("POST", "/act/conf:run", &[], Some(b"echo hi"))?, 200)
+            .map_err(|e| format!("control, an action with no query: {e}"))?;
+        let a = c.send("POST", "/act/conf:run?zz=1", &[], Some(b"echo hi"))?;
+        vnd_problem(&a, 400, "invalid-input").map_err(|e| format!("an action with an undeclared name: {e}"))?;
+        detail_names(&a, "zz")?;
+        if a.body.contains("hi") && !a.body.contains("restact_code") {
+            return Err("the verb ran: the refusal carries its answer".into());
+        }
+        // A declared-looking name beside input is no excuse, and the first offender is named.
+        let both = c.send("GET", &format!("{base}&yy=1&zz=2"), &[], None)?;
+        vnd_problem(&both, 400, "invalid-input")?;
+        detail_names(&both, "yy")
+    });
+    r.run("CORE/QUERY-02", Must, |c| {
+        let base = qin("/act/conf:wc", "alpha beta");
+        for (q, name) in [
+            ("access_token=conf-secret-value", "access_token"),
+            ("_x=1", "_x"),
+            ("%5Fx=1", "_x"),
+            ("access%5Ftoken=conf-secret-value", "access_token"),
+        ] {
+            for (method, path, body) in
+                [("GET", format!("{base}&{q}"), None), ("POST", format!("/act/conf:run?{q}"), Some(&b"echo hi"[..]))]
+            {
+                let r = c.send(method, &path, &[], body)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{method} ?{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{method} ?{q}: {e}"))?;
+                if r.body.contains("conf-secret-value") {
+                    return Err(format!("{method} ?{q}: the refusal echoes the credential: {}", truncate(&r.body)));
+                }
+            }
+        }
+        Ok(())
+    });
+    r.run("CORE/QUERY-03", Must, |c| {
+        let r = c.send("POST", "/act/conf:run?input=hi", &[], Some(b"echo hi"))?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("input on an action: {e}"))?;
+        detail_names(&r, "input")
+    });
+    r.run("CORE/QUERY-04", Must, |c| {
+        // The refusal that depends on the verb comes after resolution: an unrouted path answers as it would without the name.
+        status(&c.send("GET", "/act/no:such?zz=1", &[], None)?, 404).map_err(|e| format!("GET: {e}"))?;
+        status(&c.send("POST", "/act/no:such?zz=1", &[], Some(b"x"))?, 404).map_err(|e| format!("POST: {e}"))?;
+        // The kind check comes before it too: a POST to a function is 405 whatever the query holds.
+        status(&c.send("POST", "/act/conf:wc?zz=1", &[], Some(b"a b"))?, 405)
+    });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
     r.run("CORE/METH-08", Should, |c| {
@@ -4522,6 +4582,209 @@ fn checks(r: &mut Runner, disc: &Resp) {
         });
     }
 
+    // Verb-side delete (feature object-delete): a bound obj.delete and a cross-object obj.deleteAt, authored in the JS
+    // tier. A bound delete is held until the verb returns, so a verb that deletes and then throws leaves the object.
+    // The catching source reports a host refusal as "caught:<code>"; the plain one lets it surface as the HTTP answer.
+    let del_catch: &'static [u8] = br#"function hostCode(e){ var m=String((e&&e.message)||""); return m.indexOf("\u0001restact-host-error\u0001")===0 ? m.split("\u0001")[2] : null; } function invoke(i){ var w=i.split(" "); try { if (w[0]==="del") { obj.delete(); return "ok"; } if (w[0]==="delget") { obj.delete(); return obj.get("a") === undefined ? "absent" : "present"; } if (w[0]==="atget") { obj.deleteAt(w[1]); return obj.getAt(w[1],"a") === undefined ? "absent" : "present"; } if (w[0]!=="delfail") { obj.deleteAt(w[1]); return "ok"; } obj.delete(); } catch(e) { return "caught:" + hostCode(e); } throw new Error("after delete"); }"#;
+    let del_plain: &'static [u8] = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="del") { obj.delete(); return "ok"; } obj.deleteAt(w[1]); return "ok"; }"#;
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJDELETE-01", "object-delete") {
+        r.run("OPT/OBJDELETE-01", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdel/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdel/1", j, Some(br#"{"a":"1"}"#))?)?;
+            // A verb that deletes and then fails leaves the object.
+            let failed = c.send("POST", "/act/confdel/1:del", &[], Some(b"delfail"))?;
+            if failed.status < 400 {
+                return Err(format!(
+                    "a verb that threw after delete must fail: {} {}",
+                    failed.status,
+                    truncate(&failed.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 200)
+                .map_err(|e| format!("a delete the verb did not survive must not apply: {e}"))?;
+            // The bound delete lands when the verb returns.
+            status(&c.send("POST", "/act/confdel/1:del", &[], Some(b"del"))?, 200)?;
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 404)
+                .map_err(|e| format!("obj.delete() must remove the bound object: {e}"))?;
+            // deleteAt on another object leaves the bound one.
+            stored(&c.send("PUT", "/act/confdel/1", j, Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdel/other", j, Some(br#"{"x":"1"}"#))?)?;
+            status(&c.send("POST", "/act/confdel/1:del", &[], Some(b"at confdel/other"))?, 200)?;
+            status(&c.send("GET", "/act/confdel/other", &[], None)?, 404)
+                .map_err(|e| format!("obj.deleteAt(path) must remove that object: {e}"))?;
+            status(&c.send("GET", "/act/confdel/1", &[], None)?, 200)
+                .map_err(|e| format!("obj.deleteAt of another object must leave the bound one: {e}"))?;
+            // The deleting invocation reads the deleted object back as absent.
+            stored(&c.send("PUT", "/act/confdel/readback", j, Some(br#"{"a":"1"}"#))?)?;
+            let back = c.send("POST", "/act/confdel/1:del", &[], Some(b"atget confdel/readback"))?;
+            status(&back, 200)?;
+            if back.body.trim().trim_matches('"') != "absent" {
+                return Err(format!(
+                    "obj.getAt after obj.deleteAt must read absent in the same invocation, got {}",
+                    truncate(&back.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdel/readback", &[], None)?, 404)
+                .map_err(|e| format!("the deleted object must be gone for the data plane too: {e}"))
+        });
+        // A bound delete reads back as absent in the same invocation, and the data plane agrees once it returns.
+        r.run("OPT/OBJDELETE-READ", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelread/%7Bid%7D:del", del_catch)?;
+            stored(&c.send(
+                "PUT",
+                "/act/confdelread/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"a":"1"}"#),
+            )?)?;
+            let got = c.send("POST", "/act/confdelread/1:del", &[], Some(b"delget"))?;
+            status(&got, 200)?;
+            if got.body.trim().trim_matches('"') != "absent" {
+                return Err(format!(
+                    "obj.get after obj.delete() must read absent in the same invocation, got {}",
+                    truncate(&got.body)
+                ));
+            }
+            status(&c.send("GET", "/act/confdelread/1", &[], None)?, 404)
+                .map_err(|e| format!("the bound delete must remove the object: {e}"))
+        });
+        // A caller that may read an object but not delete it is refused as the data plane refuses it, and nothing goes.
+        r.run("OPT/OBJDELETE-AUTHORITY", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelauth/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            let pol = br#"{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["role:conf-nobody"]}}"#;
+            stored(&c.send("PUT", "/act/confdelauth/locked", j, Some(pol))?)?;
+            stored(&c.send("PUT", "/act/confdelauth/host", j, Some(br#"{"h":"1"}"#))?)?;
+            let direct = c.send("DELETE", "/act/confdelauth/locked", &[], None)?;
+            status(&direct, 403).map_err(|e| format!("control, the data plane must refuse this delete: {e}"))?;
+            let got = c.send("POST", "/act/confdelauth/host:del", &[], Some(b"at confdelauth/locked"))?;
+            status(&got, 200).and_then(|_| contains(&got.body, "caught:forbidden"))?;
+            status(&c.send("GET", "/act/confdelauth/locked", &[], None)?, 200)
+                .map_err(|e| format!("a refused obj.deleteAt must leave the object: {e}"))
+        });
+        // An absent object is not-found, and so is a second delete of one that went.
+        r.run("OPT/OBJDELETE-NOTFOUND", Optional("object-delete"), |c| {
+            dp_deploy(c, "confdelnf/%7Bid%7D:del", del_catch)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdelnf/host", j, Some(br#"{"h":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdelnf/gone", j, Some(br#"{"g":"1"}"#))?)?;
+            let miss = format!("at confdelnf/absent-{}", run_uid());
+            let a = c.send("POST", "/act/confdelnf/host:del", &[], Some(miss.as_bytes()))?;
+            status(&a, 200).and_then(|_| contains(&a.body, "caught:not-found"))?;
+            status(&c.send("POST", "/act/confdelnf/host:del", &[], Some(b"at confdelnf/gone"))?, 200)?;
+            let again = c.send("POST", "/act/confdelnf/host:del", &[], Some(b"at confdelnf/gone"))?;
+            status(&again, 200).and_then(|_| contains(&again.body, "caught:not-found"))
+        });
+        // A function verb cannot delete, bound or not, and nothing goes.
+        r.run("OPT/OBJDELETE-FUNCTION", Optional("object-delete"), |c| {
+            let fpath = "/act/modules?verb=confdelfn/%7Bid%7D:del&kind=function&lang=text/javascript&wall_ms=30000";
+            status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(del_plain))?, 201)?;
+            let j = &[("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/confdelfn/1", j, Some(br#"{"a":"1"}"#))?)?;
+            stored(&c.send("PUT", "/act/confdelfn/2", j, Some(br#"{"a":"1"}"#))?)?;
+            for body in ["del", "at confdelfn/2"] {
+                let f = c.send_get_content("/act/confdelfn/1:del", &[], body.as_bytes())?;
+                status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+            }
+            for o in ["1", "2"] {
+                status(&c.send("GET", &format!("/act/confdelfn/{o}"), &[], None)?, 200)
+                    .map_err(|e| format!("a function's refused delete must leave confdelfn/{o}: {e}"))?;
+            }
+            Ok(())
+        });
+        // Under a coupled binding mode an object that anchors a verb is not deleted by a verb (the data plane's DELETE
+        // would cascade to the verb, which a verb must not do), and a record under a pattern is.
+        if advertised_binding(&disc.body) == "strict" {
+            r.run("OPT/OBJDELETE-STRICT", Optional("object-delete"), |c| {
+                dp_deploy(c, "confdelstrict:del", del_catch)?;
+                for body in ["del", "at confdelstrict"] {
+                    let got = c.send("POST", "/act/confdelstrict:del", &[], Some(body.as_bytes()))?;
+                    status(&got, 200).and_then(|_| contains(&got.body, "caught:object-binding"))?;
+                    status(&c.send("GET", "/act/confdelstrict", &[], None)?, 200)
+                        .map_err(|e| format!("a refused delete must leave the object ({body}): {e}"))?;
+                    status(&c.send("GET", "/act/confdelstrict:del/meta", &[], None)?, 200)
+                        .map_err(|e| format!("a refused delete must leave the verb ({body}): {e}"))?;
+                }
+                Ok(())
+            });
+            r.run("OPT/OBJDELETE-PATTERN", Optional("object-delete"), |c| {
+                dp_deploy(c, "confdelpat/%7Bid%7D:del", del_catch)?;
+                stored(&c.send(
+                    "PUT",
+                    "/act/confdelpat/42",
+                    &[("content-type", "application/json")],
+                    Some(br#"{"a":"1"}"#),
+                )?)?;
+                status(&c.send("POST", "/act/confdelpat/42:del", &[], Some(b"del"))?, 200)?;
+                status(&c.send("GET", "/act/confdelpat/42", &[], None)?, 404)
+                    .map_err(|e| format!("a record under a pattern anchor must be deleted: {e}"))?;
+                status(&c.send("GET", "/act/confdelpat/%7Bid%7D:del/meta", &[], None)?, 200)
+                    .map_err(|e| format!("deleting a record must leave the pattern verb: {e}"))
+            });
+        } else {
+            for id in ["OPT/OBJDELETE-STRICT", "OPT/OBJDELETE-PATTERN"] {
+                r.skip(id, "objectBinding is not strict");
+            }
+        }
+    } else {
+        // js_gate recorded OPT/OBJDELETE-01 only; the rest of the group is absent or skipped for the same reason.
+        let off = skips_for_token(r.profile, "object-delete", &r.features);
+        for id in [
+            "OPT/OBJDELETE-READ",
+            "OPT/OBJDELETE-AUTHORITY",
+            "OPT/OBJDELETE-NOTFOUND",
+            "OPT/OBJDELETE-FUNCTION",
+            "OPT/OBJDELETE-STRICT",
+            "OPT/OBJDELETE-PATTERN",
+        ] {
+            if off {
+                r.absent(id, "object-delete");
+            } else {
+                r.skip(id, "needs a JavaScript source tier to author the probe verb");
+            }
+        }
+    }
+
+    // Verb-side removal of an object's bytes (feature object-binary-write): the properties and owner stay and the
+    // object reads as JSON again; with no bytes it changes nothing.
+    if gate(r, "OPT/OBJREMOVEBYTES-01", "binary-values")
+        && js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVEBYTES-01", "object-binary-write")
+    {
+        r.run("OPT/OBJREMOVEBYTES-01", Optional("object-binary-write"), |c| {
+            let src = br#"function invoke(i){ var w=i.split(" "); if (w[0]==="set") { obj.set("keep","1"); return "ok"; } if (w[0]==="rmb") { obj.removeBytes(); return "ok"; } obj.removeBytesAt(w[1]); return "ok"; }"#;
+            dp_deploy(c, "confrmb/%7Bid%7D:run", src)?;
+            let put = c.send("PUT", "/act/confrmb/1", &[("content-type", "image/png")], Some(&[0x89, b'P', b'N', b'G', 0x00, 0xff]))?;
+            stored(&put)?;
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"set"))?, 200)?;
+            let before = c.send("GET", "/act/confrmb/1", &[], None)?;
+            status(&before, 200)?;
+            if !before.ctype.as_deref().is_some_and(|t| t.starts_with("image/png")) {
+                return Err(format!("control: the object must serve its bytes first, got {:?}", before.ctype));
+            }
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"rmb"))?, 200)?;
+            let after = c.send("GET", "/act/confrmb/1", &[], None)?;
+            status(&after, 200)?;
+            if !after.ctype.as_deref().is_some_and(|t| t.starts_with("application/json")) {
+                return Err(format!("with its bytes removed the object must read as JSON, got {:?}", after.ctype));
+            }
+            let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+            if v["keep"] != "1" {
+                return Err(format!("removing the bytes must keep the properties: {}", after.body));
+            }
+            // With no bytes left the removal changes nothing: the ETag stays, for the bound and the path form alike.
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"rmb"))?, 200)?;
+            status(&c.send("POST", "/act/confrmb/1:run", &[], Some(b"at confrmb/1"))?, 200)?;
+            let again = c.send("GET", "/act/confrmb/1", &[], None)?;
+            if again.etag != after.etag {
+                return Err(format!("a removal with no bytes must not move the ETag: {:?} then {:?}", after.etag, again.etag));
+            }
+            // An absent object is not-found, since a removal never creates one.
+            let miss = format!("at confrmb/absent-{}", run_uid());
+            let nf = c.send("POST", "/act/confrmb/1:run", &[], Some(miss.as_bytes()))?;
+            status(&nf, 404).and_then(|_| contains(&nf.body, "not-found"))
+        });
+    }
+
     // Lifecycle hooks + event subscriptions (ADR-0039). The hook fixtures are JS
     // source, so they need a JS runtime; gate the hook block on that, and each
     // check on the `lifecycle-hooks` feature so it skips cleanly on a host without
@@ -6260,6 +6523,21 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 // refusals the draft leaves open) are not asserted.
 
 const HTTPV_TOKEN: &str = "verb-http-handler";
+const HTTPV_REL_TOKEN: &str = "verb-relative-location";
+
+/// A relative `Location` the value alone admits (HTTP Verbs, The Location field): non-empty, not beginning with a
+/// slash, no backslash, space or control character, no encoded slash or backslash, at most 2048 bytes, and no
+/// colon in the first segment.
+fn httpv_relative_value_ok(v: &str) -> bool {
+    let lower = v.to_ascii_lowercase();
+    !v.is_empty()
+        && v.len() <= 2048
+        && !v.starts_with('/')
+        && !v.bytes().any(|b| b == b'\\' || b == b' ' || b < 0x20 || b == 0x7f)
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+        && !v.split(['/', '?', '#']).next().is_some_and(|s| s.contains(':'))
+}
 
 /// `POST /act/modules` of the probe fixture with `params` (each starting with `&`) and no `http` declaration added.
 fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
@@ -6270,6 +6548,23 @@ fn httpv_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Res
         &[("content-type", "application/wasm")],
         Some(&wasm),
     )
+}
+
+/// `httpv_upload` of the fixture that also imports `request.query` and `query-all` (`RESTACT_FIX_HTTP_QUERY`); only a check that reads a parameter needs it.
+fn httpq_upload(c: &Client, route: &str, kind: &str, params: &str) -> Result<Resp, String> {
+    let wasm = fixture("RESTACT_FIX_HTTP_QUERY")?;
+    c.send(
+        "POST",
+        &format!("/act/modules?verb={route}&kind={kind}{params}"),
+        &[("content-type", "application/wasm")],
+        Some(&wasm),
+    )
+}
+
+/// `httpv_deploy` of the query fixture.
+fn httpq_deploy(c: &Client, route: &str, kind: &str, params: &str) -> Result<(), String> {
+    let r = httpq_upload(c, route, kind, &format!("&http=true{params}"))?;
+    status(&r, 201).map_err(|e| format!("deploying {route}: {e}"))
 }
 
 /// Deploys the probe as an HTTP verb; `params` adds to `http=true`.
@@ -6754,6 +7049,11 @@ fn webhook_scheme_check(c: &Client, scheme: &str, listed: &Option<Vec<String>>, 
     })
 }
 
+/// Runs a function probe with more query after `?input=`; `extra` starts with `&` and is sent as written.
+fn httpv_fn_q(c: &Client, route: &str, ops: &serde_json::Value, extra: &str) -> Result<Resp, String> {
+    c.send("GET", &format!("/act/{route}?input={}{extra}", form_enc(&ops.to_string())), &[], None)
+}
+
 // ---- A repeat of a request that is still running ---------------------------------------------------
 //
 // Both checks hold the first run open on a latch: the verb loops until an object property says go, and the check
@@ -7024,6 +7324,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     let has_token = r.features.contains(HTTPV_TOKEN);
     let has_mcp = r.features.contains("mcp-facet");
     let has_composition = r.features.contains("composition");
+    let has_js = r.features.contains("source-languages") && disc.body.contains("text/javascript");
     let has_webhooks = r.features.contains("webhook-verification");
     let ceiling = httpv_ceiling(&disc.body);
 
@@ -7513,7 +7814,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
 
     // The Location field: the vectors of the draft, judged on what the server sent. An accepted value is checked
     // by resolving it against the request URL (RFC 3986 section 5), never by its exact bytes.
-    r.run("OPT/HTTPV-LOCATION", tok, |c| {
+    // A host that advertises verb-relative-location admits a relative reference, which OPT/HTTPV-LOCATION-RELATIVE covers.
+    let relative_admitted = r.features.contains(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION", tok, move |c| {
         httpv_deploy(c, "httpv-loc:act", "action", "&redirects=same-origin")?;
         httpv_deploy(c, "httpv-loc:fn", "function", "&redirects=same-origin")?;
         let base = url::Url::parse(&client::join_base(c.base(), "/")).map_err(|e| e.to_string())?;
@@ -7572,6 +7875,9 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("an absolute URL under same-origin", "https://partner.example/cb"),
             ("an empty value", ""),
         ] {
+            if relative_admitted && what == "a relative reference" {
+                continue;
+            }
             let r = httpv_act(c, "httpv-loc:act", &redirect(v), &[])?;
             httpv_refused(&r, what)?;
             if let Some(sent) = &r.location {
@@ -7614,6 +7920,114 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+
+    // The relative Location (form 3): resolved against the request URL as the client sent it, the way a client
+    // resolves it. Which values are admitted is judged from the value alone, then from where it resolves: on the
+    // origin, and a path that does not begin with two slashes. The prefix of the base URL moves the answer for the
+    // dot-segment vectors, so the expectation is computed from the base URL and never fixed.
+    let rel_tok = Optional(HTTPV_REL_TOKEN);
+    r.run("OPT/HTTPV-LOCATION-RELATIVE", rel_tok, |c| {
+        httpv_deploy(c, "httpv-rl:act", "action", "")?;
+        let request_url = client::join_base(c.base(), "/act/httpv-rl:act");
+        let base = url::Url::parse(&request_url).map_err(|e| e.to_string())?;
+        let created =
+            |loc: &str| serde_json::json!([{"op": "set-status", "value": 201}, httpv_set_header("Location", loc)]);
+        let mut accepted = 0;
+        for value in [
+            "orders/17",
+            "17?x=1#y",
+            "./orders:view",
+            "orders:view",
+            "evil.example/x",
+            "../../x",
+            "..//evil.example/",
+            "../..//evil.example/",
+            ".\\evil.example/",
+            "%2F%2Fevil.example/",
+            "a%2fb",
+            "a%5Cb",
+            "a b",
+            "",
+        ] {
+            let abs = url::Url::parse(&client::resolve_ref(&request_url, value)).ok();
+            let want_ok = httpv_relative_value_ok(value)
+                && abs.as_ref().is_some_and(|u| u.origin() == base.origin() && !u.path().starts_with("//"));
+            let r = httpv_act(c, "httpv-rl:act", &created(value), &[])?;
+            if !want_ok {
+                httpv_refused(&r, &format!("the relative Location {value:?}"))?;
+                if let Some(sent) = &r.location {
+                    return Err(format!("{value:?}: the refused value was sent as a Location: {sent:?}"));
+                }
+                continue;
+            }
+            httpv_status(&r, 201, &format!("the relative Location {value:?}"))?;
+            let sent = r.location.clone().ok_or_else(|| format!("{value:?}: no Location in the response"))?;
+            let got =
+                url::Url::parse(&client::resolve_ref(&request_url, &sent)).map_err(|e| format!("{value:?}: {e}"))?;
+            if Some(&got) != abs.as_ref() {
+                return Err(format!("{value:?}: the Location sent ({sent:?}) names {got}, the value names {abs:?}"));
+            }
+            if sent.starts_with("//") || sent.starts_with("/\\") {
+                return Err(format!("{value:?}: the Location sent begins with two slashes: {sent:?}"));
+            }
+            accepted += 1;
+        }
+        // The control that keeps the loop above from passing on refusals alone.
+        if accepted < 4 {
+            return Err(format!("only {accepted} relative values were admitted; the plain ones must be"));
+        }
+        // The colon refusal says how to write the reference.
+        let r = httpv_act(c, "httpv-rl:act", &created("orders:view"), &[])?;
+        httpv_refused(&r, "a first segment holding a colon")?;
+        contains(&problem_detail(&r), "./").map_err(|e| format!("the detail must say to begin with ./: {e}"))?;
+        // Admitted wherever a path is: a redirect needs its grant, relative or not.
+        httpv_deploy(c, "httpv-rl-none:act", "action", "")?;
+        httpv_refused(
+            &httpv_act(
+                c,
+                "httpv-rl-none:act",
+                &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+                &[],
+            )?,
+            "a 303 with a relative Location and no redirect grant",
+        )?;
+        httpv_deploy(c, "httpv-rl-same:act", "action", "&redirects=same-origin")?;
+        let r = httpv_act(
+            c,
+            "httpv-rl-same:act",
+            &serde_json::json!([{"op": "set-status", "value": 303}, httpv_set_header("Location", "x")]),
+            &[],
+        )?;
+        httpv_status(&r, 303, "a 303 with a relative Location under same-origin")?;
+        if r.location.is_none() {
+            return Err("a 303's relative Location was not sent".into());
+        }
+        Ok(())
+    });
+
+    // The API root: `api-root()` is the base URL's path prefix and `/act`, in the root frame. A script verb
+    // reads it, so the check needs a JavaScript tier; the expectation comes from the base URL given to the run.
+    let api_tok = "request-api-root";
+    if js_gate(r, has_js, "OPT/HTTPV-API-ROOT", api_tok) {
+        r.run("OPT/HTTPV-API-ROOT", Optional(api_tok), |c| {
+            let prefix = base_prefix(c.base());
+            let want = if prefix.is_empty() { "/act".to_string() } else { format!("/{prefix}/act") };
+            let src = b"function handle(i){ return {body: request.apiRoot()}; }";
+            let up = c.send(
+                "POST",
+                "/act/modules?verb=httpv-ar:act&kind=action&http=true&lang=text/javascript&wall_ms=30000",
+                &[("content-type", "text/javascript")],
+                Some(src),
+            )?;
+            status(&up, 201)?;
+            let r = httpv_act(c, "httpv-ar:act", &serde_json::json!({}), &[])?;
+            httpv_status(&r, 200, "a verb returning api-root()")?;
+            if r.body != want {
+                return Err(format!("api-root() returned {:?}, the base URL's path and /act is {want:?}", r.body));
+            }
+            Ok(())
+        });
+    }
 
     // Content type and body: a type the verb sets is one it declared, and exactly one media type.
     r.run("OPT/HTTPV-CONTENT-TYPE", tok, |c| {
@@ -7929,6 +8343,185 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         });
     } else {
         r.absent("OPT/HTTPV-REQUEST-FRAMES", "composition");
+    }
+
+    // Declared query parameters (feature `verb-http-query`): a verb declares the names it reads in `request_query`; the probe's
+    // `query` op appends request.query(name) (nothing when absent, or ERR:<code>:<message>;) and `query-all`
+    // appends every value, in order, as "[" + values joined by "|" + "]".
+    let has_query = r.features.contains("verb-http-query");
+    // The query ops need `request.query`, which a server without the token refuses at upload, so they ride a second
+    // fixture (`RESTACT_FIX_HTTP_QUERY`; a check SKIPs when it is unset) and the base probe stays deployable everywhere.
+    if has_query {
+        r.run("OPT/HTTPV-QUERY-READ", tok, |c| {
+            httpq_deploy(c, "httpv-qr:fn", "function", "&request_query=tag,n")?;
+            httpq_deploy(c, "httpv-qr:act", "action", "&request_query=tag,n")?;
+            let ops = serde_json::json!([
+                {"op": "query", "name": "tag"}, {"op": "body", "value": "|"}, {"op": "query-all", "name": "tag"}
+            ]);
+            let want = [("&tag=a&tag=b", "a|[a|b]"), ("", "|[]"), ("&tag=a+b%20c", "a b c|[a b c]"), ("&tag", "|[]")];
+            for (q, body) in want {
+                let r = httpv_fn_q(c, "httpv-qr:fn", &ops, q)?;
+                httpv_status(&r, 200, &format!("a function with {q:?}"))?;
+                if r.body != body {
+                    return Err(format!("{q:?}: want {body:?}, got {:?}", r.body));
+                }
+            }
+            let h = [("content-type", "application/json")];
+            let r = c.send("POST", "/act/httpv-qr:act?tag=x&n=1", &h, Some(ops.to_string().as_bytes()))?;
+            httpv_status(&r, 200, "an action")?;
+            if r.body != "x|[x]" {
+                return Err(format!("an action reads its declared parameter: {:?}", r.body));
+            }
+            // A function keeps input beside a declared name.
+            let r =
+                c.send("GET", &format!("/act/httpv-qr:fn?input={}&tag=z", form_enc(&ops.to_string())), &[], None)?;
+            httpv_status(&r, 200, "input beside a declared name")?;
+            if r.body != "z|[z]" {
+                return Err(format!("input beside a declared name: {:?}", r.body));
+            }
+            Ok(())
+        });
+        r.run("OPT/HTTPV-QUERY-REFUSE", tok, |c| {
+            httpv_deploy(c, "httpv-qx:fn", "function", "&request_query=tag")?;
+            httpv_deploy(c, "httpv-qx:act", "action", "&request_query=tag")?;
+            let ops = serde_json::json!([{"op": "body", "value": "httpv-q-ran-marker"}]);
+            let refused = |r: &Resp, name: &str, what: &str| -> Result<(), String> {
+                vnd_problem(r, 400, "invalid-input").map_err(|e| format!("{what}: {e}"))?;
+                detail_names(r, name).map_err(|e| format!("{what}: {e}"))?;
+                if r.body.contains("httpv-q-ran-marker") {
+                    return Err(format!("{what}: the verb ran"));
+                }
+                Ok(())
+            };
+            refused(
+                &httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=a&zz=1")?,
+                "zz",
+                "a declared name beside an undeclared one",
+            )?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&Tag=a")?, "Tag", "names are case-sensitive")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&_x=1")?, "_x", "a _ name")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&access_token=t")?, "access_token", "access_token")?;
+            refused(&httpv_fn_q(c, "httpv-qx:fn", &ops, "&tag=%FF")?, "tag", "a declared value that is not UTF-8")?;
+            let post = |q: &str| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qx:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            refused(&post("?zz=1")?, "zz", "an action with an undeclared name")?;
+            refused(&post("?input=x")?, "input", "input on an action")?;
+            httpv_status(&post("?tag=a")?, 200, "control: a declared name on an action")
+        });
+        r.run("OPT/HTTPV-QUERY-STAR", tok, |c| {
+            httpq_deploy(c, "httpv-qs:act", "action", "&request_query=tag,*")?;
+            let ops = serde_json::json!([{"op": "query", "name": "tag"}]);
+            let post = |q: &str, ops: &serde_json::Value| {
+                c.send(
+                    "POST",
+                    &format!("/act/httpv-qs:act{q}"),
+                    &[("content-type", "application/json")],
+                    Some(ops.to_string().as_bytes()),
+                )
+            };
+            let r = post("?tag=a&zz=1&yy=%FF", &ops)?;
+            httpv_status(&r, 200, "* accepts and drops undeclared names")?;
+            if r.body != "a" {
+                return Err(format!("the declared value is read beside dropped ones: {:?}", r.body));
+            }
+            // The verb cannot read what the server dropped.
+            let r = post("?zz=1", &serde_json::json!([{"op": "query", "name": "zz"}]))?;
+            httpv_status(&r, 200, "a read of a dropped name")?;
+            for want in ["ERR:invalid-input:", "request_query"] {
+                contains(&r.body, want).map_err(|e| format!("a dropped name is an error naming request_query: {e}"))?;
+            }
+            // '*' admits neither a _ name nor access_token nor input on an action.
+            for (q, name) in [("?_x=1", "_x"), ("?access_token=t", "access_token"), ("?input=x", "input")] {
+                let r = post(q, &ops)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            // The star is not a parameter name: a request that sends "*" under * is dropped, and one without it is refused.
+            httpq_deploy(c, "httpv-qs:plain", "action", "&request_query=tag")?;
+            let r = c.send(
+                "POST",
+                "/act/httpv-qs:plain?*=1",
+                &[("content-type", "application/json")],
+                Some(ops.to_string().as_bytes()),
+            )?;
+            vnd_problem(&r, 400, "invalid-input")
+                .map_err(|e| format!("a parameter named * without the star declared: {e}"))
+        });
+        r.run("OPT/HTTPV-QUERY-DEPLOY", tok, |c| {
+            httpv_deploy(c, "httpv-qd:ok", "action", "&request_query=tag")?;
+            let seventeen = (1..=17).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+            let vectors: Vec<(String, &str)> = vec![
+                ("&http=true&request_query=input".into(), "request_query"),
+                ("&http=true&request_query=access_token".into(), "request_query"),
+                ("&http=true&request_query=_x".into(), "request_query"),
+                ("&http=true&request_query=a,,b".into(), "request_query"),
+                ("&http=true&request_query=a%20b".into(), "request_query"),
+                (format!("&http=true&request_query={seventeen}"), "request_query"),
+                ("&request_query=tag".into(), "request_query"),
+            ];
+            for (q, name) in vectors {
+                let r = httpv_upload(c, "httpv-qd:bad", "action", &q)?;
+                vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{q}: {e}"))?;
+                detail_names(&r, name).map_err(|e| format!("{q}: {e}"))?;
+            }
+            Ok(())
+        });
+        if has_composition {
+            r.run("OPT/HTTPV-QUERY-FRAMES", tok, |c| {
+                httpq_deploy(c, "httpv-qf:child", "function", "&request_query=tag")?;
+                httpq_deploy(c, "httpv-qf:parent", "function", "&request_query=tag&calls=httpv-qf:child")?;
+                let child = serde_json::json!([{"op": "query", "name": "tag"}, {"op": "body", "value": "|m="}, {"op": "method"}]);
+                let ops = serde_json::json!([
+                    {"op": "query", "name": "tag"}, {"op": "body", "value": "|"},
+                    {"op": "compose", "route": "httpv-qf:child", "input": child.to_string()}
+                ]);
+                let r = httpv_fn_q(c, "httpv-qf:parent", &ops, "&tag=root-value")?;
+                httpv_status(&r, 200, "the parent")?;
+                if r.body != "root-value||m=GET" {
+                    return Err(format!("the root frame reads the parameter and a composed frame none: {:?}", r.body));
+                }
+                Ok(())
+            });
+        } else {
+            r.absent("OPT/HTTPV-QUERY-FRAMES", "composition");
+        }
+        r.run("OPT/HTTPV-QUERY-DISCOVERY", tok, |c| {
+            httpv_deploy(c, "httpv-qdisc:fn", "function", "&request_query=tag,n,*")?;
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let found = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-qdisc:fn")))
+                .map(|e| &e["verb"])
+                .ok_or("the verb is not in discovery")?;
+            let names: Vec<&str> = found["httpVerb"]["requestQuery"]
+                .as_array()
+                .ok_or_else(|| format!("httpVerb.requestQuery is not a list: {}", found["httpVerb"]))?
+                .iter()
+                .filter_map(|n| n.as_str())
+                .collect();
+            if names != ["tag", "n", "*"] {
+                return Err(format!("requestQuery must list the declared names then *: {names:?}"));
+            }
+            Ok(())
+        });
+    } else {
+        for id in [
+            "OPT/HTTPV-QUERY-READ",
+            "OPT/HTTPV-QUERY-REFUSE",
+            "OPT/HTTPV-QUERY-STAR",
+            "OPT/HTTPV-QUERY-DEPLOY",
+            "OPT/HTTPV-QUERY-FRAMES",
+            "OPT/HTTPV-QUERY-DISCOVERY",
+        ] {
+            r.absent(id, "verb-http-query");
+        }
     }
 
     // Discovery: `service.httpVerbs` carries the ceiling, lowercase, and never a name on the fixed deny.

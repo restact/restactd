@@ -500,7 +500,7 @@ package-test: ## package.sh (names, layout, modes, determinism, fail-closed), ch
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## Build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev, or a nightly label)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
 	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
 
@@ -661,6 +661,10 @@ lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PU
 .PHONY: schedule-test
 schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
 	./scripts/schedule-test.sh
+
+.PHONY: object-delete-test
+object-delete-test: build ## Verb-side object delete and remove-bytes over HTTP, both backends and binding modes
+	./scripts/object-delete-test.sh
 
 .PHONY: cas-test
 cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub
@@ -893,7 +897,7 @@ STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.

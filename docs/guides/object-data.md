@@ -171,6 +171,10 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
 | Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
 | Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
+| Delete this object | `obj.delete()` | `obj.delete()` | `delete()` |
+| Delete another object | `obj.deleteAt(p)` | `obj.delete_at(p)` | `delete_at(p)` |
+| Remove this object's binary value | `obj.removeBytes()` | `obj.remove_bytes()` | `remove_bytes()` |
+| Remove another object's binary value | `obj.removeBytesAt(p)` | `obj.remove_bytes_at(p)` | `remove_bytes_at(p)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
@@ -269,7 +273,11 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Remove a property
 
-`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does (both are held until success in an HTTP verb and under `atomic-invocation`), and fails with `not-found` when no object is stored at the path, because a removal never creates one. One call can hold removals of at most 1,024 distinct names of one object, with 1 MiB of names in all; the next held removal fails with `object-too-large`. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
+### Delete an object
+
+`delete` and `delete_at` (feature `object-delete`) delete an object with exactly the authority a data-plane `DELETE` needs for the principal the verb runs as, and answer as it does (`not-found`, `forbidden`, `409` `governing-anchor`). A verb never removes a verb: under strict object binding, deleting an object that a verb definition is anchored to is refused `object-binding` and nothing is deleted. Inside the invocation, `get`, `get_at`, `get_bytes` and `get_bytes_at` of the deleted path answer as for a free path, and a write to it fails with `conflict`. `shape` and `query` read committed state, so they still show the object until the delete commits. `delete` commits when the verb succeeds; `delete_at` commits at the call, or on success in an HTTP verb and under `atomic-invocation`. `remove_bytes` and `remove_bytes_at` clear only an object's binary value and succeed where there is none. If an atomic write set that held a delete is discarded, the call answers `409` `conflict`. Details: [Authoring verbs](../authoring-verbs.md).
 
 ### Record the caller
 
@@ -277,7 +285,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called, except in an HTTP verb, whose writes all commit together when it returns. A plain verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, `removeAt`, `deleteAt` and `removeBytesAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 

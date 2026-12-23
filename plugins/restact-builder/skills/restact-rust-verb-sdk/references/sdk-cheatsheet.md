@@ -75,8 +75,11 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 use restact_sdk::http;
 http::request::method()                  -> String                   // the method of the request that started this frame
 http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
+http::request::api_root()                -> String                   // the API root's path, `/act` on restactd, same in every frame (feature `request-api-root`)
+http::request::query("tag")           -> Result<Option<String>, Error>   // first value; only names declared in `request_query` (`verb-http-query`); undeclared = invalid-input
+http::request::query_all("tag")       -> Result<Vec<String>, Error>      // every value in order
 http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response
-http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
+http::response::set_header("Location", "/act/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only; a relative `notes/7` resolves against the request URL (feature `verb-relative-location`; a first segment with `:` needs `./`)
 http::response::set_content_type("text/plain")?;                    // must be the verb's `produces` or one of its `http_produces`
 // then return the body as usual: Ok(b"created".to_vec())
 ```
@@ -96,7 +99,7 @@ object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>     
 object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
 object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, subject to the object policy and property ACL
 // PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways
-object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final
+object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final; `object-too-large` past 1,024 distinct names (1 MiB) held for one object
 object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, subject to the object policy and property ACL; `not-found` if no object at the path
 // get/get_at/get_bytes* see this call's own writes; shape*/query read committed state only
 object::shape()                    -> ObjectShape             // { properties, children, verbs }; examines at most the first 10,000 children in path order (readable or not), use query to see all; past the wall-clock limit the invocation ends with `timeout`
@@ -106,7 +109,9 @@ object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property com
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix (empty, or ending in `/` and able to begin an object path, else `invalid-input`): (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged; past the wall-clock limit the invocation ends with `timeout`
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
-object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read, never write); needs host feature `object-binary-write`; capped by the blob limit and quota
+object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read and remove, never write); needs host feature `object-binary-write`; capped by the blob limit and quota
+object::remove_bytes() / object::remove_bytes_at(path) -> Result<(), Error>  // remove the binary value only; ok when none; needs `object-binary-write`
+object::delete() / object::delete_at(path) -> Result<(), Error>  // delete an object as a data-plane DELETE by the runs-as principal; needs host feature `object-delete`; `not-found`, `forbidden`, `object-binding` (strict binding, a verb is anchored there), `conflict` on a later write to the path
 object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>
 ```
 

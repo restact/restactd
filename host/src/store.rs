@@ -2119,6 +2119,20 @@ pub trait Store: Send + Sync {
         result
     }
 
+    /// [`Self::put_attrs_batch`] with removals: the writes and the deletions of `deletes` land as ONE unit
+    /// under the same guarantees, and a delete moves the owner's object count, stored bytes and the blob
+    /// references exactly as [`Self::delete_attrs`] does (ADR-0046, ADR-0184). A path named in both ends
+    /// deleted. Without deletions it is `put_attrs_batch`. This default is the exception: it runs the
+    /// writes and then each deletion in turn, so a store that keeps it can leave part of the set applied
+    /// when one fails; a failed write skips every deletion (fail closed, nothing is removed on a refused set).
+    fn put_delete_batch(&self, writes: &[(String, Attrs)], deletes: &[String]) -> io::Result<()> {
+        self.put_attrs_batch(writes)?;
+        for key in deletes {
+            self.delete_attrs(key)?;
+        }
+        Ok(())
+    }
+
     /// Delete an object's stored state and remove it from the object index, so it
     /// no longer appears in `list_objects` (`GET /act`). Backs `DELETE /act/<obj>`
     /// (ADR-0028 "prune-on-DELETE" / ADR-0030). Deleting a path that was never
@@ -2169,8 +2183,9 @@ pub trait Store: Send + Sync {
     /// writes must become visible to the parent (review OPS-1). `ProcessExecutor`
     /// calls this the moment it reaps a worker — before it republishes the worker's
     /// events or returns the worker's response, so nothing a client can observe
-    /// ever precedes the invalidation. The anchor delete's walk also calls it, under
-    /// the anchor's lock, for the writes of a worker still running (ADR-0209).
+    /// ever precedes the invalidation. The anchor delete's walk also calls it, for
+    /// the writes of a worker still running: under the anchor's lock at commit, with
+    /// none at a verb's call-time check (ADR-0209).
     ///
     /// Default: a no-op. `MemStore` shares nothing across processes and the
     /// PostgreSQL backend re-reads the database on every call, so only `FsStore`
@@ -2880,6 +2895,76 @@ pub struct MemStore {
 }
 
 impl MemStore {
+    /// The whole batch (writes, and deletions as `None` rows) is checked, then applied, under the rows lock:
+    /// no row of a refused batch lands, and a deletion moves the counts and blob references as a write of an
+    /// owner-less, blob-less row would.
+    fn batch_apply(&self, writes: &[(&str, Option<&Attrs>)]) -> io::Result<()> {
+        let mut rows = self.attrs.lock_safe();
+        // The owner and blob each path holds as the batch is applied (a path may repeat).
+        let mut seen: HashMap<&str, HeldRow> = HashMap::new();
+        let mut first_blob: HashMap<&str, Option<String>> = HashMap::new();
+        let mut moves: Vec<(Option<(String, u64)>, Charged)> = Vec::with_capacity(writes.len());
+        let mut blob_moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
+        for (key, attrs) in writes {
+            let key: &str = key;
+            let (old, old_blob) = match seen.get(key) {
+                Some(o) => o.clone(),
+                None => {
+                    let row = rows.get(key);
+                    (
+                        row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a)))),
+                        row.and_then(row_blob).map(str::to_string),
+                    )
+                }
+            };
+            first_blob.entry(key).or_insert_with(|| old_blob.clone());
+            let (new, new_blob) = match attrs {
+                Some(a) => (row_owner(a).map(|o| (o, row_charge(a))), row_blob(a)),
+                None => (None, None),
+            };
+            seen.insert(key, (new.map(|(o, c)| (o.to_string(), c)), new_blob.map(str::to_string)));
+            moves.push((old, new));
+            blob_moves.push((old_blob, new_blob));
+        }
+        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.as_ref().map(|(o, c)| (o.as_str(), *c)), *n)));
+        let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
+        if let Some(counts) = counts.as_mut() {
+            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.get(o).copied().unwrap_or((0, 0)))?;
+        }
+        let net = blob_deltas(blob_moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
+        let gains: Vec<&str> = seen
+            .iter()
+            .filter_map(|(key, (_, fin))| {
+                let fin = fin.as_deref()?;
+                (first_blob.get(key).and_then(|o| o.as_deref()) != Some(fin)).then_some(fin)
+            })
+            .collect();
+        let mut meta = (!net.is_empty() || !gains.is_empty()).then(|| self.blob_meta.lock_safe());
+        if meta.is_some() {
+            self.require_blob_bytes(gains)?;
+        }
+        if let Some(counts) = counts.as_mut() {
+            apply_owner_deltas(&mut **counts, &deltas);
+        }
+        let mut index = self.index.lock_safe();
+        for (key, attrs) in writes {
+            match attrs {
+                Some(a) => {
+                    rows.insert((*key).to_string(), (*a).clone());
+                    index.insert((*key).to_string());
+                }
+                None => {
+                    rows.remove(*key);
+                    index.remove(*key);
+                }
+            }
+        }
+        if let Some(meta) = meta.as_mut() {
+            self.apply_ref_deltas(meta, &net);
+        }
+        Ok(())
+    }
     /// The reclaim race hooks (test-only).
     #[cfg(test)]
     pub(crate) fn blob_gc_hooks(&self) -> &BlobGcHooks {
@@ -3188,59 +3273,16 @@ impl Store for MemStore {
     /// The whole batch is checked, then written, under the rows lock: no row of a refused batch
     /// lands.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
-        let mut rows = self.attrs.lock_safe();
-        // The owner and blob each path holds as the batch is applied (a path may repeat).
-        let mut seen: HashMap<&str, HeldRow> = HashMap::new();
-        let mut first_blob: HashMap<&str, Option<String>> = HashMap::new();
-        let mut moves: Vec<(Option<(String, u64)>, Charged)> = Vec::with_capacity(writes.len());
-        let mut blob_moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
-        for (key, attrs) in writes {
-            let (old, old_blob) = match seen.get(key.as_str()) {
-                Some(o) => o.clone(),
-                None => {
-                    let row = rows.get(key);
-                    (
-                        row.and_then(|a| row_owner(a).map(|o| (o.to_string(), row_charge(a)))),
-                        row.and_then(row_blob).map(str::to_string),
-                    )
-                }
-            };
-            first_blob.entry(key.as_str()).or_insert_with(|| old_blob.clone());
-            let (new, new_blob) = (row_owner(attrs).map(|o| (o, row_charge(attrs))), row_blob(attrs));
-            seen.insert(key.as_str(), (new.map(|(o, c)| (o.to_string(), c)), new_blob.map(str::to_string)));
-            moves.push((old, new));
-            blob_moves.push((old_blob, new_blob));
-        }
-        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.as_ref().map(|(o, c)| (o.as_str(), *c)), *n)));
-        let mut counts = (!deltas.is_empty()).then(|| self.counts.lock_safe());
-        if let Some(counts) = counts.as_mut() {
-            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.get(o).copied().unwrap_or((0, 0)))?;
-        }
-        let net = blob_deltas(blob_moves.iter().map(|(o, n)| (o.as_deref(), *n)));
-        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
-        let gains: Vec<&str> = seen
+        let ops: Vec<(&str, Option<&Attrs>)> = writes.iter().map(|(k, a)| (k.as_str(), Some(a))).collect();
+        self.batch_apply(&ops)
+    }
+    fn put_delete_batch(&self, writes: &[(String, Attrs)], deletes: &[String]) -> io::Result<()> {
+        let ops: Vec<(&str, Option<&Attrs>)> = writes
             .iter()
-            .filter_map(|(key, (_, fin))| {
-                let fin = fin.as_deref()?;
-                (first_blob.get(key).and_then(|o| o.as_deref()) != Some(fin)).then_some(fin)
-            })
+            .map(|(k, a)| (k.as_str(), Some(a)))
+            .chain(deletes.iter().map(|k| (k.as_str(), None)))
             .collect();
-        let mut meta = (!net.is_empty() || !gains.is_empty()).then(|| self.blob_meta.lock_safe());
-        if meta.is_some() {
-            self.require_blob_bytes(gains)?;
-        }
-        if let Some(counts) = counts.as_mut() {
-            apply_owner_deltas(&mut **counts, &deltas);
-        }
-        let mut index = self.index.lock_safe();
-        for (key, attrs) in writes {
-            rows.insert(key.clone(), attrs.clone());
-            index.insert(key.clone());
-        }
-        if let Some(meta) = meta.as_mut() {
-            self.apply_ref_deltas(meta, &net);
-        }
-        Ok(())
+        self.batch_apply(&ops)
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         // The `attrs` map IS the `list_objects` source, so removing the key prunes
@@ -4011,6 +4053,18 @@ impl FsStore {
         *self.batch_fail_at.lock_safe() = object_path;
     }
 
+    /// The state-file step of one key of a batch: the write of its row, or (`None`) the unlink of a deleted
+    /// one; a file that is already gone is a no-op.
+    fn batch_apply_state(&self, object_path: &str, data: Option<&[u8]>) -> io::Result<()> {
+        match data {
+            Some(d) => self.batch_write_state(object_path, d),
+            None => match fs::remove_file(self.state_path(object_path)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
     /// The state-file write of one key of `put_attrs_batch` (a seam for the batch fault).
     fn batch_write_state(&self, object_path: &str, data: &[u8]) -> io::Result<()> {
         #[cfg(any(test, debug_assertions))]
@@ -4664,12 +4718,121 @@ impl FsStore {
         write_atomic(&self.state_path(object_path), data)
     }
 
+    /// The whole batch (writes, and deletions as `None` rows) is checked against the cap, and every blob it gains
+    /// against the stored bytes, under the index lock, before any row is written. The rows are then written
+    /// or unlinked with a rollback (ADR-0184): an error leaves every row, the listing and the owner counts as they
+    /// were, or returns [`BatchTorn`] when the rollback itself failed. The batch's references net out across
+    /// its rows.
+    fn batch_ops(&self, writes: &[(&str, Option<&Attrs>)]) -> io::Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let rows = final_rows(writes);
+        let deletes = rows.iter().any(|(_, a)| a.is_none());
+        // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
+        // lock (as `put_row`).
+        {
+            let _shared = self.index_lock_shared().map_err(refused_before_write)?;
+            let prelim = self.batch_moves(writes);
+            if !deletes && prelim.iter().all(|(o, n)| o == n) && writes.iter().all(|(k, _)| self.listed_row(k)) {
+                return self.write_batch_rows(&rows, || Ok(()));
+            }
+        }
+        let _guard = self.index_lock().map_err(refused_before_write)?;
+        // A damaged index refuses the whole batch before any count or state file is written.
+        self.index_for_write()?;
+        let moves = self.batch_moves(writes);
+        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
+        let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
+        // A fault before any row is written leaves nothing in place: the batch is refused as one that was put back.
+        let mut before = None;
+        if !deltas.is_empty() {
+            let counts = self.counts_locked().map_err(refused_before_write)?;
+            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
+            before = Some(counts);
+        }
+        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
+        let mut first: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut last: HashMap<&str, Option<&str>> = HashMap::new();
+        for ((key, _), (old, new)) in writes.iter().zip(&moves) {
+            first.entry(*key).or_insert(old.blob.as_deref());
+            last.insert(*key, new.blob.as_deref());
+        }
+        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))
+            .map_err(refused_before_write)?;
+        let (rises, falls) = split_rises_falls(deltas);
+        if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
+            let mut counts = snapshot.clone();
+            apply_owner_deltas(&mut counts, &rises);
+            self.write_counts(&counts).map_err(refused_before_write)?;
+        }
+        let prior = match self.add_refs_locked(&net) {
+            Ok(p) => p,
+            Err(e) => {
+                if let (Some(b), false) = (before.as_ref(), rises.is_empty()) {
+                    let _ = self.write_counts(b);
+                }
+                return Err(refused_before_write(e));
+            }
+        };
+        // The one index record is the commit point when the batch creates or deletes a path.
+        let named = |written: bool| -> Vec<&str> {
+            rows.iter().filter(|(_, a)| a.is_some() == written).map(|(k, _)| *k).collect()
+        };
+        let (add, del) = (named(true), named(false));
+        let result = self.write_batch_rows(&rows, || self.index_record(Change { add: &add, del: &del }));
+        if let Err(e) = result {
+            // A batch put back whole gives back the references it raised; one in doubt leaves them high,
+            // never low, until the next rebuild.
+            if is_batch_rolled_back(&e) {
+                self.put_back_refs(prior);
+            }
+            if let Some(b) = &before {
+                // A batch that put its rows back restores the counts it read; one that could not may have
+                // left any row, so the counts are rebuilt from what is there.
+                let restored = if is_batch_rolled_back(&e) {
+                    self.write_counts(b)
+                } else {
+                    Err(io::Error::other("rows in doubt"))
+                };
+                if restored.is_err() {
+                    if let Err(re) = self.recount_locked() {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "warning: the owner counts could not be restored after a refused batch: {re}"
+                        );
+                    }
+                }
+            }
+            return Err(e);
+        }
+        drop(prior);
+        // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
+        // repairs, and answering an error would report a write that is in place.
+        self.drop_refs_locked(&net);
+        // With no falls the image written before the rows is already final.
+        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
+            apply_owner_deltas(&mut counts, &rises);
+            apply_owner_deltas(&mut counts, &falls);
+            if let Err(e) = self.write_counts(&counts) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: the owner counts could not be written after a committed batch: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
     /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
     /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
     /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
     /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
     /// which needs no free blocks. The caller holds the index lock and every key's write lock.
-    fn write_batch_rows(&self, rows: &[(&str, &Attrs)], publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn write_batch_rows(
+        &self,
+        rows: &[(&str, Option<&Attrs>)],
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let rolled_back = |e: io::Error| {
             io::Error::new(
                 e.kind(),
@@ -4678,7 +4841,10 @@ impl FsStore {
         };
         let mut data = Vec::with_capacity(rows.len());
         for (_, attrs) in rows {
-            data.push(serde_json::to_vec(attrs).map_err(|e| rolled_back(io::Error::other(e)))?);
+            data.push(match attrs {
+                Some(a) => Some(serde_json::to_vec(a).map_err(|e| rolled_back(io::Error::other(e)))?),
+                None => None,
+            });
         }
         let mut shadows: Vec<Option<PathBuf>> = Vec::with_capacity(rows.len());
         for (key, _) in rows {
@@ -4695,7 +4861,7 @@ impl FsStore {
         let mut written = 0;
         let mut failure = None;
         for ((key, _), bytes) in rows.iter().zip(&data) {
-            if let Err(e) = self.batch_write_state(key, bytes) {
+            if let Err(e) = self.batch_apply_state(key, bytes.as_deref()) {
                 failure = Some(e);
                 break;
             }
@@ -4794,17 +4960,18 @@ impl FsStore {
         fs::rename(shadow, target)
     }
 
-    /// The (old, new) row key of every write of a batch, applied in order (a path may repeat).
-    fn batch_moves(&self, writes: &[(String, Attrs)]) -> Vec<(RowKey, RowKey)> {
+    /// The (old, new) row key of every write of a batch, applied in order (a path may repeat); a deletion's
+    /// new row holds nothing.
+    fn batch_moves(&self, writes: &[(&str, Option<&Attrs>)]) -> Vec<(RowKey, RowKey)> {
         let mut seen: HashMap<&str, RowKey> = HashMap::new();
         let mut moves = Vec::with_capacity(writes.len());
         for (key, attrs) in writes {
-            let old = match seen.get(key.as_str()) {
+            let old = match seen.get(key) {
                 Some(o) => o.clone(),
                 None => self.stored_row_key(key),
             };
-            let new = RowKey::of(attrs);
-            seen.insert(key.as_str(), new.clone());
+            let new = attrs.map(RowKey::of).unwrap_or_default();
+            seen.insert(key, new.clone());
             moves.push((old, new));
         }
         moves
@@ -5313,100 +5480,19 @@ impl Store for FsStore {
     /// (ADR-0184): an error leaves every row, the listing and the owner counts as they were, or returns
     /// [`BatchTorn`] when the rollback itself failed. The batch's references net out across its rows.
     fn put_attrs_batch(&self, writes: &[(String, Attrs)]) -> io::Result<()> {
-        if writes.is_empty() {
-            return Ok(());
-        }
-        let rows = final_rows(writes);
-        // A batch that moves no count, no blob and no charge, and adds no index entry, needs no index
-        // lock (as `put_row`).
-        {
-            let _shared = self.index_lock_shared().map_err(refused_before_write)?;
-            let prelim = self.batch_moves(writes);
-            if prelim.iter().all(|(o, n)| o == n) && writes.iter().all(|(k, _)| self.listed_row(k)) {
-                return self.write_batch_rows(&rows, || Ok(()));
-            }
-        }
-        let _guard = self.index_lock().map_err(refused_before_write)?;
-        // A damaged index refuses the whole batch before any count or state file is written.
-        self.index_for_write()?;
-        let moves = self.batch_moves(writes);
-        let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
-        let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
-        // A fault before any row is written leaves nothing in place: the batch is refused as one that was put back.
-        let mut before = None;
-        if !deltas.is_empty() {
-            let counts = self.counts_locked().map_err(refused_before_write)?;
-            check_owner_caps(self.object_cap, self.storage_cap, &deltas, |o| counts.tally(o))?;
-            before = Some(counts);
-        }
-        // A blob a path ends the batch with, and did not hold before it, must have its bytes.
-        let mut first: HashMap<&str, Option<&str>> = HashMap::new();
-        let mut last: HashMap<&str, Option<&str>> = HashMap::new();
-        for ((key, _), (old, new)) in writes.iter().zip(&moves) {
-            first.entry(key.as_str()).or_insert(old.blob.as_deref());
-            last.insert(key.as_str(), new.blob.as_deref());
-        }
-        self.require_blob_bytes(last.iter().filter_map(|(k, fin)| fin.filter(|f| first[k] != Some(*f))))
-            .map_err(refused_before_write)?;
-        let (rises, falls) = split_rises_falls(deltas);
-        if let (Some(snapshot), false) = (before.as_ref(), rises.is_empty()) {
-            let mut counts = snapshot.clone();
-            apply_owner_deltas(&mut counts, &rises);
-            self.write_counts(&counts).map_err(refused_before_write)?;
-        }
-        let prior = match self.add_refs_locked(&net) {
-            Ok(p) => p,
-            Err(e) => {
-                if let (Some(b), false) = (before.as_ref(), rises.is_empty()) {
-                    let _ = self.write_counts(b);
-                }
-                return Err(refused_before_write(e));
-            }
-        };
-        // The one index record is the commit point when the batch creates a path.
-        let keys: Vec<&str> = rows.iter().map(|(k, _)| *k).collect();
-        let result = self.write_batch_rows(&rows, || self.index_record(Change::add(&keys)));
-        if let Err(e) = result {
-            // A batch put back whole gives back the references it raised; one in doubt leaves them high,
-            // never low, until the next rebuild.
-            if is_batch_rolled_back(&e) {
-                self.put_back_refs(prior);
-            }
-            if let Some(b) = &before {
-                // A batch that put its rows back restores the counts it read; one that could not may have
-                // left any row, so the counts are rebuilt from what is there.
-                let restored = if is_batch_rolled_back(&e) {
-                    self.write_counts(b)
-                } else {
-                    Err(io::Error::other("rows in doubt"))
-                };
-                if restored.is_err() {
-                    if let Err(re) = self.recount_locked() {
-                        tracing::warn!(
-                            target: crate::telemetry::facade::TARGET_STORE,
-                            "warning: the owner counts could not be restored after a refused batch: {re}"
-                        );
-                    }
-                }
-            }
-            return Err(e);
-        }
-        drop(prior);
-        // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
-        // repairs, and answering an error would report a write that is in place.
-        self.drop_refs_locked(&net);
-        // With no falls the image written before the rows is already final.
-        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
-            apply_owner_deltas(&mut counts, &rises);
-            apply_owner_deltas(&mut counts, &falls);
-            if let Err(e) = self.write_counts(&counts) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: the owner counts could not be written after a committed batch: {e}"
-                );
-            }
-        }
-        Ok(())
+        let ops: Vec<(&str, Option<&Attrs>)> = writes.iter().map(|(k, a)| (k.as_str(), Some(a))).collect();
+        self.batch_ops(&ops)
+    }
+    /// The same batch with deletions: a deletion unlinks the state file (its shadow keeps the old row for the
+    /// rollback), drops the path from the index in the batch's one record, and falls the owner's count,
+    /// bytes and the blob reference as `delete_attrs` does.
+    fn put_delete_batch(&self, writes: &[(String, Attrs)], deletes: &[String]) -> io::Result<()> {
+        let ops: Vec<(&str, Option<&Attrs>)> = writes
+            .iter()
+            .map(|(k, a)| (k.as_str(), Some(a)))
+            .chain(deletes.iter().map(|k| (k.as_str(), None)))
+            .collect();
+        self.batch_ops(&ops)
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
@@ -6213,19 +6299,25 @@ fn refused_before_write(e: io::Error) -> io::Error {
     )
 }
 
-/// The last attributes written to each path of a batch, in the order the paths first appear.
-fn final_rows(writes: &[(String, Attrs)]) -> Vec<(&str, &Attrs)> {
+/// The last attributes written to each path of a batch (`None`: deleted): writes in the order their paths first
+/// appear, then deletions, deepest path first.
+fn final_rows<'a>(writes: &[(&'a str, Option<&'a Attrs>)]) -> Vec<(&'a str, Option<&'a Attrs>)> {
     let mut at: HashMap<&str, usize> = HashMap::new();
-    let mut rows: Vec<(&str, &Attrs)> = Vec::with_capacity(writes.len());
+    let mut rows: Vec<(&str, Option<&Attrs>)> = Vec::with_capacity(writes.len());
     for (key, attrs) in writes {
-        match at.get(key.as_str()) {
-            Some(i) => rows[*i].1 = attrs,
+        match at.get(key) {
+            Some(i) => rows[*i].1 = *attrs,
             None => {
-                at.insert(key.as_str(), rows.len());
-                rows.push((key.as_str(), attrs));
+                at.insert(key, rows.len());
+                rows.push((key, *attrs));
             }
         }
     }
+    // Deletions go last, deepest first, so a crash part-way never leaves a child whose ancestor is already gone.
+    rows.sort_by_key(|(key, attrs)| match attrs {
+        Some(_) => (0, std::cmp::Reverse(0)),
+        None => (1, std::cmp::Reverse(key.matches('/').count())),
+    });
     rows
 }
 

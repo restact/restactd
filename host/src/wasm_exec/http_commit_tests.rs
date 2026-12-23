@@ -68,7 +68,14 @@ fn rig(atomic: bool) -> Arc<WasmtimeExecutor> {
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
+    HttpDecl {
+        request_query: Vec::new(),
+        request_query_any: false,
+        request_headers: Vec::new(),
+        produces: Vec::new(),
+        redirects: Redirects::None,
+        verify: None,
+    }
 }
 
 // A cell parks a frame at the gate while it does other work; a wall the hold can pass ends the frame as Timeout
