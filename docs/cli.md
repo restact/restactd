@@ -153,7 +153,7 @@ restact ls objects --prefix notes/ --limit 20
 restact rm notes/x --yes
 ```
 
-`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. When the server refuses to delete an object because of verbs that run as their owner or have the invoker grant, `rm` lists them; remove each with `restact rm ROUTE:VERB`, then the object. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
 
 ## Choosing the server
 

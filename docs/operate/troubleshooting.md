@@ -306,6 +306,10 @@ If you do send a token and still get `401`, the body says why:
 
 Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/act`; it is never served as anonymous.
 
+### `409 object-binding` when deleting an object
+
+Under strict binding a `DELETE` of an object removes the verbs anchored at it, but not one that runs as its owner or has the invoker grant. The problem lists those verbs in `restact_blocking_verbs`, at most 16. Delete each with `DELETE /act/<verb>/code` (use `curl -g` for a route with `{id}`), then delete the object. The list may be incomplete when it holds 16, so repeat until the object goes.
+
 ### `409 object-binding` when deploying a verb
 
 ```json

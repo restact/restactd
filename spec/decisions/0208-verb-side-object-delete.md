@@ -20,6 +20,8 @@ ADR-0143, ADR-0147, ADR-0151, ADR-0152, ADR-0159, ADR-0161, ADR-0162, ADR-0187.
 `wit/` gains four functions in `interface object`. This is additive under ADR-0116 and was approved by Nathan Byrd on
 2026-12-19. The x-restact `featureToken` enum gains `object-delete`, approved by Nathan Byrd on 2026-12-20.
 
+Amended by [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): `object-binding` answers `409`, not `422`.
+
 ## Context
 
 A verb could set, remove and write binary values through the `object` capability (ADR-0023, ADR-0127, #227). It could
@@ -58,14 +60,14 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     implementation.
   - The runs-as principal is the frame's (the caller, or the owner under `runs_as=owner`).
 - **D3. A verb never removes a verb.**
-  - Under `strict`, the delete is refused `object-binding` (422, see below), and nothing is deleted, when the set a data-plane
+  - Under `strict`, the delete is refused `object-binding` (`409`, ADR-0217), and nothing is deleted, when the set a data-plane
     `DELETE` would cascade to is non-empty. That set is the stored definitions anchored at the object:
     `registry::anchored_at(store.deployments_anchored_under(p), p)`, read under the object lock.
   - This holds whatever the caller's authority over those verbs. Natives never count, as they never cascade.
   - The detail is fixed and names no verb.
   - Under `implicit`, the data plane does not cascade, and the verb delete leaves verbs as the data plane does.
-  - `object-binding` keeps its 422 `CODES` row on this branch, so a verb that propagates the refusal answers 422. The
-    Objects draft says 409; moving the row is restactd#2278 (https://github.com/restact/restactd/issues/2278).
+  - The `CODES` row of `object-binding` is `409`, as the Objects draft says, so a verb that propagates the refusal
+    answers `409` (amended 2026-12-22, ADR-0217).
 - **D4. Check order.** Each step answers as the data plane's equivalent:
   1. the `object` grant (`forbidden`), then function purity (`forbidden-side-effect`);
   2. for `delete-at`: the path cap, then addressability (`forbidden` for empty, `@`, or a secrets-mount path, ruled 2026-12-20);
@@ -189,7 +191,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - Under `strict`, a verb cannot delete the object it is bound to by an exact or anchored definition. It can delete
   records reached through a pattern, e.g. `notes/42` under `notes/{id}:archive`.
 - A verb cannot delete and re-create an object in one invocation.
-- `object-binding` keeps answering 422; the 409 the draft names is restactd#2278.
+- `object-binding` answers `409` (amended 2026-12-22, ADR-0217).
 - The atomic batch gains deletes on every store, a store-trait change carried by every wrapper.
 - `wit/` changed, so the wasm-runner calibration is folded once by the coordinator on an integration branch;
   `check-calibration-inputs` stays red on this change until then.
@@ -235,4 +237,4 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - restactd#2234.
 - ADR-0030, ADR-0046, ADR-0127, ADR-0157, ADR-0158, ADR-0199 (amended); ADR-0023, ADR-0116, ADR-0147, ADR-0161,
   ADR-0187 (related).
-- restactd#2278 (object-binding 422 vs 409), restactd#2262.
+- restactd#2262.
