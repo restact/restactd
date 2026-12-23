@@ -26,3 +26,4 @@ mod adr0100_b6_c7b_final_sites;
 mod adr0100_b6_sec_log_hygiene;
 mod adr0100_span_stderr_unchanged;
 mod adr0100_telemetry_boot;
+mod seed_log;

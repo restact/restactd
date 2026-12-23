@@ -2479,7 +2479,7 @@ fn commit_store_failure() -> InvokeError {
 }
 
 /// A commit-time store fault with its error in hand: the same fixed `503` message as the data
-/// plane's (`data::store_fault`), including the objects.json-damage wording. The commit logs its
+/// plane's (`data::store_fault`), including the objects.log-damage wording. The commit logs its
 /// own record, so this adds none.
 fn commit_fault(op: &str, e: &std::io::Error) -> InvokeError {
     data::store_fault_answer(op, e)

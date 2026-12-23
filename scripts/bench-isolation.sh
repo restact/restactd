@@ -17,7 +17,7 @@
 #
 # Seeding writes what the store writes, never another format: filesystem points copy a template data
 # directory created by a booted host, then add deployments.json records, blobs, blob-refs, state files,
-# objects.json and object-counts.json; PostgreSQL points copy a template database and INSERT the same
+# objects.log and object-counts.json; PostgreSQL points copy a template database and INSERT the same
 # rows by SQL. Every point then invokes its last seeded route and reads its last seeded object, and a
 # point where either fails is recorded as not measured.
 #

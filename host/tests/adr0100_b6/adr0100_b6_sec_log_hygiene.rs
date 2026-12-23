@@ -810,25 +810,25 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
-/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` reads the
+/// Replace `objects.log` with a non-empty DIRECTORY: `put_attrs` reads the
 /// index before it writes anything, and that read fails (EISDIR) -- as root
 /// too (a `chmod` fixture would not) -- so the write is refused and nothing
 /// lands.
 fn block_the_object_index(data_dir: &Path) {
-    let oj = data_dir.join("store").join("objects.json");
+    let oj = data_dir.join("store").join("objects.log");
     if oj.exists() {
-        std::fs::remove_file(&oj).expect("remove objects.json");
+        std::fs::remove_file(&oj).expect("remove objects.log");
     }
-    std::fs::create_dir_all(oj.join("blocker")).expect("objects.json as a non-empty dir");
+    std::fs::create_dir_all(oj.join("blocker")).expect("objects.log as a non-empty dir");
 }
 
-/// The index fault a blocked `objects.json` raises, os-error masked: the store
+/// The index fault a blocked `objects.log` raises, os-error masked: the store
 /// refuses to read a damaged index and names the file (an operator-visible host
 /// path, the same one the boot refusal names), never the caller's path.
 fn blocked_index_fault(data_dir: &Path) -> String {
     format!(
         "{} cannot be read (Is a directory (os error #)); the file was left untouched",
-        data_dir.join("store").join("objects.json").display()
+        data_dir.join("store").join("objects.log").display()
     )
 }
 
@@ -2203,16 +2203,16 @@ const STORED_STRING_SENTINEL: &str = "SENTINEL-STORED";
 const STORED_NUMBER: &[u8] = br#"8675309424242"#;
 const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 
-/// A store dir whose `objects.json` lists `path`, with `path`'s state file
+/// A store dir whose `objects.log` lists `path`, with `path`'s state file
 /// holding `content` (the `adr0100_b6_c7b_final_sites.rs` seeded-store
 /// shape).
 fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#)
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/3"}"#)
         .expect("format.json");
-    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(&[path]).expect("json"))
-        .expect("objects.json");
+    std::fs::write(dir.path().join("store").join("objects.log"), crate::seed_log::object_log(&[path]))
+        .expect("objects.log");
     write_state_file(dir.path(), path, content);
     // A store with data needs its identity key to boot (ADR-0173 D3); a store from before the key has none.
     {

@@ -263,7 +263,7 @@ fn probe_fs_a_corrupt_index_is_an_error_not_empty() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
     put(&s, "ws/a", Some("bob"));
-    std::fs::write(dir.path().join("objects.json"), b"{ not json").unwrap();
+    std::fs::write(dir.path().join("objects.log"), b"{ not json").unwrap();
     assert!(s.probe_foreign_descendant("ws", Some("alice"), 100).is_err());
 }
 
@@ -273,12 +273,12 @@ fn probe_fs_an_unreadable_index_is_an_error_not_empty() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
     put(&s, "ws/a", Some("bob"));
-    let idx = dir.path().join("objects.json");
+    let idx = dir.path().join("objects.log");
     std::fs::remove_file(&idx).unwrap();
     std::fs::create_dir(&idx).unwrap();
     assert!(s.probe_foreign_descendant("ws", Some("alice"), 100).is_err());
     std::fs::remove_dir(&idx).unwrap();
-    std::fs::write(&idx, b"[\"ws/a\"]").unwrap();
+    std::fs::write(&idx, crate::object_log::encode(&["ws/a"]).unwrap()).unwrap();
     // Mode 000 (not enforced against root).
     if !rustix::process::geteuid().is_root() {
         std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o000)).unwrap();

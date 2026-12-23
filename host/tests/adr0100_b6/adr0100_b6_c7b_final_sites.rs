@@ -154,7 +154,7 @@
 //! source binding -- the retired core-module refusal), `:288` (the blob file
 //! deleted), `:292` (the blob file's bytes replaced), `data.rs:839` (a
 //! pre-seeded state file that is not JSON; both `GET /act` and a JS verb's
-//! `obj.query`), `data.rs:918` (a pre-seeded `objects.json` of 10,001 paths
+//! `obj.query`), `data.rs:918` (a pre-seeded `objects.log` of 10,001 paths
 //! with no state files, so every row is examined and none is readable;
 //! both tiers), `quota.rs:186`/`:193` and `policy.rs:302` (env only).
 //!
@@ -744,7 +744,7 @@ fn b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm() {
 // PRE-SEEDED filesystem store.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// A store dir whose `objects.json` lists `paths`, stamped with the current
+/// A store dir whose `objects.log` lists `paths`, stamped with the current
 /// format (so no pre-stamp adoption notice), and whose `state/` holds a
 /// NON-JSON file for each path in `corrupt` (every other path has no state
 /// file at all, which the store reads as an empty object).
@@ -752,10 +752,10 @@ fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("store").join("state")).expect("mkdir state");
     std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#)
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/3"}"#)
         .expect("format.json");
-    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(paths).expect("json"))
-        .expect("objects.json");
+    std::fs::write(dir.path().join("store").join("objects.log"), crate::seed_log::object_log(paths))
+        .expect("objects.log");
     for p in corrupt {
         std::fs::write(
             dir.path().join("store").join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))),

@@ -1,0 +1,365 @@
+//! `FsStore` on the append-only object index log (#2357): cost, sharing, failed appends, snapshots and wipe.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+
+use crate::object_log::{encode, encode_line, Change, OBJECT_LOG_FILE};
+use crate::store::{is_batch_rolled_back, is_batch_torn, verify_snapshot, Attrs, FsStore, Store};
+
+fn row(v: &str) -> Attrs {
+    Attrs::from([("v".to_string(), v.into())])
+}
+
+fn owned(owner: &str) -> Attrs {
+    Attrs::from([("$owner".to_string(), owner.into())])
+}
+
+fn batch(paths: &[&str]) -> Vec<(String, Attrs)> {
+    paths.iter().map(|p| (p.to_string(), row("new"))).collect()
+}
+
+fn open(root: &Path) -> FsStore {
+    FsStore::open(root).unwrap()
+}
+
+/// A second handle on the same directory, standing for an isolation worker.
+fn worker(root: &Path) -> FsStore {
+    FsStore::open_for_worker(root, None, None).unwrap()
+}
+
+fn numbered(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("obj/{i:05}")).collect()
+}
+
+/// A store whose index already holds `paths`, written before the handle opens.
+fn seeded(paths: &[String]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    fs::write(dir.path().join(OBJECT_LOG_FILE), encode(&refs).unwrap()).unwrap();
+    dir
+}
+
+fn log_bytes(root: &Path) -> Vec<u8> {
+    fs::read(root.join(OBJECT_LOG_FILE)).unwrap()
+}
+
+fn lines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|b| **b == b'\n').count()
+}
+
+fn last_record(bytes: &[u8]) -> serde_json::Value {
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(text.ends_with('\n'), "the log ends with a whole record");
+    serde_json::from_str(&text.lines().last().unwrap()[9..]).unwrap()
+}
+
+/// Half of an append, as a writer that stopped part-way leaves it.
+fn push_half_line(root: &Path, path: &str) {
+    let line = encode_line(&Change::Add(&[path])).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(root.join(OBJECT_LOG_FILE)).unwrap();
+    file.write_all(&line[..line.len() / 2]).unwrap();
+}
+
+#[track_caller]
+fn assert_lists(store: &FsStore, want: &[&str], what: &str) {
+    let mut want: Vec<String> = want.iter().map(|p| p.to_string()).collect();
+    want.sort();
+    assert_eq!(store.list_objects().unwrap(), want, "{what}");
+}
+
+#[test]
+fn create_delete_and_batch_cost_does_not_grow() {
+    let costs = |n: usize| -> Vec<u64> {
+        let dir = seeded(&numbered(n));
+        let s = open(dir.path());
+        assert_eq!(s.list_objects().unwrap().len(), n);
+        let cost = |what: &str, op: &dyn Fn()| {
+            let (read, written) = s.index_bytes();
+            op();
+            let (read_after, written_after) = s.index_bytes();
+            assert!(written_after > written, "{n} objects, {what}: no index bytes were counted");
+            read_after - read + (written_after - written)
+        };
+        let out = vec![
+            cost("create", &|| s.put_attrs("new/a", &row("new")).unwrap()),
+            cost("delete", &|| s.delete_attrs("new/a").unwrap()),
+            cost("batch", &|| s.put_attrs_batch(&batch(&["new/b", "new/c"])).unwrap()),
+        ];
+        assert_eq!(s.list_objects().unwrap().len(), n + 2);
+        out
+    };
+    let (small, large) = (costs(10), costs(5000));
+    for (i, what) in ["create", "delete", "batch"].into_iter().enumerate() {
+        let (s, l) = (small[i], large[i]);
+        assert!(s.abs_diff(l) < 64, "{what}: {s} bytes on 10 objects, {l} on 5,000");
+    }
+}
+
+#[test]
+fn a_create_updates_the_set_in_place() {
+    let dir = seeded(&numbered(100));
+    let s = open(dir.path());
+    let address = || Arc::as_ptr(&s.index_for_read().unwrap());
+    let before = address();
+    s.put_attrs("new/a", &row("new")).unwrap();
+    assert_eq!(address(), before, "a create with no listing held copied the set");
+    s.delete_attrs("new/a").unwrap();
+    assert_eq!(address(), before, "a delete with no listing held copied the set");
+
+    let held = s.index_for_read().unwrap();
+    let was: BTreeSet<String> = (*held).clone();
+    s.put_attrs("new/b", &row("new")).unwrap();
+    s.delete_attrs("obj/00000").unwrap();
+    assert_eq!(*held, was, "a held listing changed under its reader");
+    let now = s.index_for_read().unwrap();
+    assert!(now.contains("new/b") && !now.contains("obj/00000"));
+}
+
+#[test]
+fn a_batch_is_one_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("seed", &row("old")).unwrap();
+
+    let before = log_bytes(dir.path());
+    s.put_attrs_batch(&batch(&["b/1", "b/2", "b/3"])).unwrap();
+    let after = log_bytes(dir.path());
+    assert_eq!(lines(&after), lines(&before) + 1, "three new paths, one line");
+    assert_eq!(last_record(&after), serde_json::json!({ "add": ["b/1", "b/2", "b/3"] }));
+
+    s.put_attrs_batch(&batch(&["c/1", "c/1", "b/1"])).unwrap();
+    let twice = log_bytes(dir.path());
+    assert_eq!(lines(&twice), lines(&after) + 1);
+    assert_eq!(last_record(&twice), serde_json::json!({ "add": ["c/1"] }), "once, and only the new path");
+
+    // An empty change appends nothing, on the slow write path too.
+    s.put_attrs("seed", &owned("alice")).unwrap();
+    s.delete_attrs("never/there").unwrap();
+    assert_eq!(log_bytes(dir.path()), twice);
+}
+
+#[test]
+fn delete_then_recreate_lists_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.put_attrs("b", &row("1")).unwrap();
+    s.delete_attrs("a").unwrap();
+    assert_eq!(last_record(&log_bytes(dir.path())), serde_json::json!({ "del": ["a"] }));
+    assert_lists(&s, &["b"], "deleted");
+    s.put_attrs("a", &row("2")).unwrap();
+    assert_eq!(last_record(&log_bytes(dir.path())), serde_json::json!({ "add": ["a"] }));
+    assert_lists(&s, &["a", "b"], "recreated");
+    assert_lists(&open(dir.path()), &["a", "b"], "recreated, reopened");
+}
+
+#[test]
+fn another_handle_sees_creates_and_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = open(dir.path());
+    parent.put_attrs("p/1", &row("1")).unwrap();
+    let w = worker(dir.path());
+    w.put_attrs("w/1", &row("1")).unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["p/1", "w/1"], "the worker's create");
+    w.delete_attrs("p/1").unwrap();
+    parent.note_foreign_write();
+    assert_lists(&parent, &["w/1"], "the worker's delete");
+
+    // A writer catches up before it appends, so it never writes over the other's line.
+    w.put_attrs("w/2", &row("1")).unwrap();
+    parent.put_attrs("p/2", &row("1")).unwrap();
+    assert_lists(&parent, &["p/2", "w/1", "w/2"], "a write after an unnoticed one");
+    assert_lists(&open(dir.path()), &["p/2", "w/1", "w/2"], "reopened");
+
+    // The worker stops part-way through its next line.
+    w.put_attrs("w/3", &row("1")).unwrap();
+    push_half_line(dir.path(), "w/torn");
+    parent.note_foreign_write();
+    assert_lists(&parent, &["p/2", "w/1", "w/2", "w/3"], "the half line is not applied");
+    parent.put_attrs("p/3", &row("1")).unwrap();
+    let want = ["p/2", "p/3", "w/1", "w/2", "w/3"];
+    assert_lists(&parent, &want, "after writing over the half line");
+    assert_eq!(last_record(&log_bytes(dir.path())), serde_json::json!({ "add": ["p/3"] }));
+    assert_lists(&open(dir.path()), &want, "reopened after the half line");
+}
+
+#[test]
+fn a_failed_append_is_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("keep", &owned("alice")).unwrap();
+    let before = log_bytes(dir.path());
+    let unchanged = |what: &str| {
+        assert_eq!(log_bytes(dir.path()), before, "{what}: the half line was not cut back");
+        assert_lists(&s, &["keep"], what);
+        assert_lists(&open(dir.path()), &["keep"], what);
+    };
+
+    s.set_fail_index_write(true);
+    assert!(s.put_attrs("new", &owned("alice")).is_err(), "the append seam did not fire");
+    unchanged("a failed create");
+    // The state file landed, so its owner stays charged.
+    assert!(!s.get_attrs("new").unwrap().is_empty());
+    assert_eq!(s.owner_object_count("alice").unwrap(), 2);
+
+    let e = s.put_attrs_batch(&batch(&["b/1", "keep"])).expect_err("the append seam did not fire");
+    assert!(is_batch_rolled_back(&e), "got {e}");
+    unchanged("a failed batch");
+    assert!(s.get_attrs("b/1").unwrap().is_empty());
+    assert_eq!(s.get_attrs("keep").unwrap(), owned("alice"));
+
+    s.set_fail_index_write(false);
+    s.put_attrs("new", &owned("alice")).unwrap();
+    assert_lists(&s, &["keep", "new"], "the next create");
+
+    // A failed delete stays listed until a retry.
+    let before = log_bytes(dir.path());
+    s.set_fail_index_write(true);
+    assert!(s.delete_attrs("new").is_err(), "the append seam did not fire");
+    assert_eq!(log_bytes(dir.path()), before);
+    assert_lists(&s, &["keep", "new"], "a failed delete");
+    s.set_fail_index_write(false);
+    s.delete_attrs("new").unwrap();
+    assert_lists(&s, &["keep"], "the retried delete");
+
+    // The cut-back fails too: the half line stays and the batch is in doubt.
+    let before = log_bytes(dir.path());
+    s.set_fail_index_write(true);
+    s.set_fail_index_cut(true);
+    let e = s.put_attrs_batch(&batch(&["b/2", "keep"])).expect_err("the append seam did not fire");
+    assert!(is_batch_torn(&e) && !is_batch_rolled_back(&e), "got {e}");
+    let left = log_bytes(dir.path());
+    assert!(left.len() > before.len() && left.starts_with(&before), "half a line was left in the file");
+    assert_ne!(left.last(), Some(&b'\n'));
+    assert!(s.get_attrs("b/2").unwrap().is_empty(), "the rows are undone");
+    assert_eq!(s.get_attrs("keep").unwrap(), owned("alice"));
+    assert_eq!(s.owner_object_count("alice").unwrap(), 1);
+    assert_lists(&s, &["keep"], "a batch in doubt");
+    assert_lists(&open(dir.path()), &["keep"], "a batch in doubt, reopened");
+
+    s.set_fail_index_write(false);
+    s.set_fail_index_cut(false);
+    s.put_attrs("after", &row("1")).unwrap();
+    assert_eq!(last_record(&log_bytes(dir.path())), serde_json::json!({ "add": ["after"] }));
+    assert_lists(&s, &["after", "keep"], "the next create");
+    assert_lists(&open(dir.path()), &["after", "keep"], "the next create, reopened");
+}
+
+#[test]
+fn a_listing_during_writes_is_complete() {
+    let fixed = numbered(100);
+    let dir = seeded(&fixed);
+    let writer = open(dir.path());
+    // The second handle stands for the parent while a worker writes.
+    let other = open(dir.path());
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(2);
+    let during = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..100 {
+                    writer.put_attrs("tmp/x", &row("1")).unwrap();
+                    writer.delete_attrs("tmp/x").unwrap();
+                }
+            }));
+            // Set on a panic too, or the lister would never stop.
+            done.store(true, Ordering::SeqCst);
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        });
+        start.wait();
+        let mut during = [0usize; 2];
+        while !done.load(Ordering::SeqCst) {
+            for (i, s) in [&writer, &other].into_iter().enumerate() {
+                if i == 1 {
+                    s.note_foreign_write();
+                }
+                let mut listed = s.list_objects().expect("a listing during writes");
+                listed.retain(|p| p != "tmp/x");
+                assert_eq!(listed, fixed, "handle {i}");
+                if !done.load(Ordering::SeqCst) {
+                    during[i] += 1;
+                }
+            }
+        }
+        during
+    });
+    assert!(during.iter().all(|n| *n >= 20), "too few listings overlapped the writer: {during:?}");
+}
+
+#[test]
+fn a_checkpoint_with_a_half_written_line_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.put_attrs("b", &row("1")).unwrap();
+    push_half_line(dir.path(), "torn");
+    let out = tempfile::tempdir().unwrap();
+    let snap = out.path().join("snap");
+    s.checkpoint(&snap).unwrap();
+    verify_snapshot(&snap).expect("a torn last line verifies");
+    let restored = open(&snap.join("store"));
+    assert_lists(&restored, &["a", "b"], "restored");
+    restored.put_attrs("c", &row("1")).unwrap();
+    assert_lists(&restored, &["a", "b", "c"], "restored, then written");
+}
+
+#[test]
+fn a_checkpoint_with_a_damaged_middle_line_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    let at = log_bytes(dir.path()).len() + 12;
+    s.put_attrs("b", &row("1")).unwrap();
+    s.put_attrs("c", &row("1")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let snap = out.path().join("snap");
+    s.checkpoint(&snap).unwrap();
+    verify_snapshot(&snap).expect("control: the snapshot verifies before the damage");
+
+    let mut bytes = log_bytes(&snap.join("store"));
+    bytes[at] ^= 1;
+    fs::write(snap.join("store").join(OBJECT_LOG_FILE), &bytes).unwrap();
+    let refusal = verify_snapshot(&snap).expect_err("a damaged middle line");
+    assert!(refusal.contains(OBJECT_LOG_FILE), "{refusal}");
+    assert!(FsStore::open(snap.join("store")).is_err(), "the server does not open it either");
+    assert_eq!(log_bytes(&snap.join("store")), bytes, "the damaged file is left as it was");
+}
+
+#[test]
+fn a_wipe_empties_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("a", &row("1")).unwrap();
+    s.put_attrs("b", &row("1")).unwrap();
+    let second = worker(dir.path());
+    assert_lists(&second, &["a", "b"], "before the wipe");
+
+    s.wipe_all().unwrap();
+    assert_lists(&s, &[], "the wiping handle");
+    second.note_foreign_write();
+    assert_lists(&second, &[], "the second handle");
+
+    second.put_attrs("c", &row("1")).unwrap();
+    s.put_attrs("d", &row("1")).unwrap();
+    second.note_foreign_write();
+    assert_lists(&s, &["c", "d"], "creates after the wipe");
+    assert_lists(&second, &["c", "d"], "creates after the wipe, second handle");
+    assert_lists(&open(dir.path()), &["c", "d"], "creates after the wipe, reopened");
+}
+
+#[test]
+fn a_format_2_store_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/2"}"#).unwrap();
+    let e = FsStore::open(dir.path()).err().expect("a format 2 store opened").to_string();
+    assert!(e.contains("restact-fsstore/2") && e.contains("restact-fsstore/3"), "{e}");
+}

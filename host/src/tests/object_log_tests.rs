@@ -413,7 +413,10 @@ fn a_replaced_last_line_is_noticed() {
 
     assert_eq!(add_line(&["cccc"]).len(), add_line(&["bbbb"]).len());
     push_raw(&path, &add_line(&["cccc"]));
-    catch_up(&path, &mut view).unwrap();
+    let got = catch_up(&path, &mut view).unwrap();
+    let (len, line) = (fs::metadata(&path).unwrap().len(), add_line(&["cccc"]).len() as u64);
+    assert!(len >= 128, "the header probe is a full one");
+    assert_eq!(got.bytes_read, 128 + line + len, "the header probe, the changed line, then the whole file");
     assert_eq!(*view.paths, set(&["a", "cccc"]));
     assert_eq!(*view.paths, fresh(&path));
 }
@@ -469,6 +472,36 @@ fn a_read_stops_at_the_length_it_was_given() {
     let (_dir, path) = scratch();
     fs::write(&path, b"0123456789").unwrap();
     assert_eq!(read_at_most(&mut fs::File::open(&path).unwrap(), 4).unwrap(), b"0123");
+}
+
+/// A `/proc` command line reports a length of 0 and still has bytes: a file longer than its length
+/// taken before the read, without a second writer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_load_takes_no_more_than_the_length_it_saw() {
+    use std::os::unix::process::CommandExt;
+
+    let (_dir, path) = scratch();
+    let log = String::from_utf8(encode(&["a"]).unwrap()).unwrap();
+    let mut child = std::process::Command::new("sleep").arg0(&log).arg("30").spawn().unwrap();
+    let cmdline = PathBuf::from(format!("/proc/{}/cmdline", child.id()));
+    // Empty for a moment while the child execs.
+    for _ in 0..500 {
+        if fs::read(&cmdline).is_ok_and(|b| b.starts_with(log.as_bytes())) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let seen = (fs::read(&cmdline), fs::metadata(&cmdline).map(|m| m.len()));
+    std::os::unix::fs::symlink(&cmdline, &path).unwrap();
+    let mut view = LogView::default();
+    let got = catch_up(&path, &mut view);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(seen.0.unwrap().starts_with(log.as_bytes()), "setup: the file holds a whole log");
+    assert_eq!(seen.1.unwrap(), 0, "setup: and reports no length");
+    assert!(got.is_err(), "read past the length: {} paths", view.paths.len());
 }
 
 #[test]

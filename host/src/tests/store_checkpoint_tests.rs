@@ -172,7 +172,7 @@ fn verify_store_root_rejects_each_corruption() {
                 fs::write(p, v.to_string()).unwrap();
             }),
         ),
-        ("objects.json that is not JSON", Box::new(|s| fs::write(s.join("objects.json"), "nope").unwrap())),
+        ("objects.log that is not a log", Box::new(|s| fs::write(s.join("objects.log"), "nope").unwrap())),
         (
             "a state file that is not JSON",
             Box::new(|s| {
@@ -236,7 +236,7 @@ fn live_copy_takes_index_files_then_state_then_blobs() {
     let names: Vec<String> =
         plan.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()).collect();
     let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} is in the plan: {names:?}"));
-    let last_index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"]
+    let last_index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"]
         .iter()
         .map(|n| pos(n))
         .max()
@@ -399,7 +399,7 @@ fn snapshot_files_do_not_inherit_the_source_modes() {
 /// left behind shows how far it got: the index files before `state/`, and `state/` before `blobs/`.
 #[test]
 fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
-    let index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+    let index = ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json"];
     // Stop at state/: every index file is already there, blobs/ is not.
     let root = tempfile::tempdir().unwrap();
     let store = populated(root.path());

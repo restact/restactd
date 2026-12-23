@@ -12,7 +12,7 @@
 //! `store.rs` (the `FsStore`/fs backend — 3 tracing sites, pinned in the site
 //! table; the first bullet is `lib.rs`'s fatal server-open refusal, driven for
 //! real, process-level, exactly like cluster 1):
-//! - A damaged `objects.json` is no longer a warn-and-start-empty site. A
+//! - A damaged `objects.log` is no longer a warn-and-start-empty site. A
 //!   server-role `FsStore::open` refuses (`read_object_index` returns an
 //!   error naming the file), and `lib.rs`'s `fatal_cannot_open_data_dir`
 //!   reports it as an ERROR on `restact.boot` (`"fatal: cannot open
@@ -154,7 +154,7 @@ struct HostProc {
 
 impl HostProc {
     /// Spawn against a CALLER-PREPARED data dir — the store.rs pins below
-    /// pre-populate `store/objects.json`/`store/format.json` before boot, since
+    /// pre-populate `store/objects.log`/`store/format.json` before boot, since
     /// `read_object_index` and the pre-stamp-adoption check both run inside
     /// `FsStore::open`, which happens at process startup (`lib.rs`'s
     /// `data_dir` branch), not lazily.
@@ -279,13 +279,13 @@ fn is_root() -> bool {
 
 /// A valid, current-format `format.json` stamp — pre-writing this before boot
 /// skips `FsStore::open`'s pre-stamp-adoption branch entirely, isolating the
-/// corrupt/unreadable-`objects.json` pins from the adoption-notice pin.
+/// corrupt/unreadable-`objects.log` pins from the adoption-notice pin.
 fn write_valid_format_stamp(dir: &std::path::Path) {
     let root = dir.join("store");
     std::fs::create_dir_all(&root).expect("mkdir store");
     std::fs::write(
         root.join("format.json"),
-        serde_json::json!({ "format": "restact-fsstore/2", "createdAt": 0 }).to_string(),
+        serde_json::json!({ "format": "restact-fsstore/3", "createdAt": 0 }).to_string(),
     )
     .expect("write format.json");
 }
@@ -335,7 +335,7 @@ fn run_to_exit(data: &std::path::Path, runner: &PathBuf, extra_env: &[(&str, &st
             let _ = child.kill();
             let _ = child.wait();
             let so_far = String::from_utf8_lossy(&err.join().expect("stderr reader")).into_owned();
-            panic!("restactd did not exit within 30s on a damaged objects.json; stderr:\n{so_far}");
+            panic!("restactd did not exit within 30s on a damaged objects.log; stderr:\n{so_far}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -344,25 +344,25 @@ fn run_to_exit(data: &std::path::Path, runner: &PathBuf, extra_env: &[(&str, &st
     (status.code(), out, err)
 }
 
-/// Seed a corrupt `objects.json`; returns the data dir and the file's path.
+/// Seed a corrupt `objects.log`; returns the data dir and the file's path.
 fn seed_corrupt_index() -> (tempfile::TempDir, PathBuf) {
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("store").join("objects.json");
-    std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
+    let objects_path = data.path().join("store").join("objects.log");
+    std::fs::write(&objects_path, b"not json").expect("write corrupt objects.log");
     (data, objects_path)
 }
 
-/// Seed a valid `objects.json` and chmod it unreadable. The caller restores
+/// Seed a valid `objects.log` and chmod it unreadable. The caller restores
 /// the mode so the TempDir's Drop can remove the file.
 fn seed_unreadable_index() -> (tempfile::TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("store").join("objects.json");
-    std::fs::write(&objects_path, b"[]").expect("write objects.json");
+    let objects_path = data.path().join("store").join("objects.log");
+    std::fs::write(&objects_path, crate::seed_log::object_log::<&str>(&[])).expect("write objects.log");
     std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
-        .expect("chmod objects.json unreadable");
+        .expect("chmod objects.log unreadable");
     (data, objects_path)
 }
 
@@ -372,9 +372,9 @@ fn restore_index_mode(objects_path: &std::path::Path) {
 }
 
 const REFUSAL_REMEDY: &str =
-    "Restore objects.json from a snapshot or repair it (see docs/operate/storage.md), then start the host again";
+    "Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again";
 
-/// A server-role open on a corrupt `objects.json` is a fatal boot refusal
+/// A server-role open on a corrupt `objects.log` is a fatal boot refusal
 /// (`lib.rs`'s `fatal_cannot_open_data_dir`): exit 1, no boot line, an ERROR
 /// line naming the file and the remedy, and the file left untouched. It
 /// replaces the old warn-and-start-empty line, which listed no objects and
@@ -386,13 +386,13 @@ fn b6c2_store_corrupt_objects_index_is_a_fatal_boot_refusal() {
     let (data, objects_path) = seed_corrupt_index();
     let dir = data.path().display().to_string();
     let (code, stdout, stderr) = run_to_exit(data.path(), &runner, &[]);
-    assert_eq!(code, Some(1), "a corrupt objects.json must refuse the boot; stderr:\n{stderr}");
+    assert_eq!(code, Some(1), "a corrupt objects.log must refuse the boot; stderr:\n{stderr}");
     assert!(
         !stdout.contains("REST:ACT host on"),
         "a refused boot must never print the bound-address line; stdout:\n{stdout}"
     );
     let expected_prefix = format!(
-        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is corrupt (",
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is damaged at byte 0;",
         objects_path.display()
     );
     let line = stderr
@@ -409,13 +409,13 @@ fn b6c2_store_corrupt_objects_index_is_a_fatal_boot_refusal() {
         "the old warn-and-start-empty text must be gone; full stderr:\n{stderr}"
     );
     assert_eq!(
-        std::fs::read(&objects_path).expect("read objects.json after refused boot"),
+        std::fs::read(&objects_path).expect("read objects.log after refused boot"),
         b"not json",
         "a refused boot must leave the damaged file byte-for-byte untouched"
     );
 }
 
-/// The same refusal for an `objects.json` that exists but cannot be read
+/// The same refusal for an `objects.log` that exists but cannot be read
 /// (not `NotFound`). Skipped as root (permission bits are meaningless there).
 fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
     if is_root() {
@@ -427,7 +427,7 @@ fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
     let dir = data.path().display().to_string();
     let (code, stdout, stderr) = run_to_exit(data.path(), &runner, &[]);
     restore_index_mode(&objects_path);
-    assert_eq!(code, Some(1), "an unreadable objects.json must refuse the boot; stderr:\n{stderr}");
+    assert_eq!(code, Some(1), "an unreadable objects.log must refuse the boot; stderr:\n{stderr}");
     assert!(
         !stdout.contains("REST:ACT host on"),
         "a refused boot must never print the bound-address line; stdout:\n{stdout}"
@@ -452,14 +452,15 @@ fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
 
 /// `store.rs`'s `FsStore::open` pre-stamp-adoption notice — fully
 /// deterministic (no interpolated error), so byte-identical equality, not a
-/// prefix/suffix pin. Driven by pre-writing a valid, empty `objects.json`
+/// prefix/suffix pin. Driven by pre-writing a valid, empty `objects.log`
 /// with NO `format.json` — `open()`'s stamp-missing branch fires exactly
 /// because `objects_path.is_file()` is true.
 fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
-    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    std::fs::write(data.path().join("store").join("objects.log"), crate::seed_log::object_log::<&str>(&[]))
+        .expect("write objects.log");
     let root_display = data.path().join("store").display().to_string();
     let expected = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -530,7 +531,7 @@ fn b6c2_json_format_corrupt_objects_index_is_an_error_event_on_restact_boot() {
     let (data, objects_path) = seed_corrupt_index();
     let dir = data.path().display().to_string();
     let expected_prefix = format!(
-        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is corrupt (",
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is damaged at byte 0;",
         objects_path.display()
     );
     let (code, _stdout, stderr) = run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
@@ -560,7 +561,8 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
-    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    std::fs::write(data.path().join("store").join("objects.log"), crate::seed_log::object_log::<&str>(&[]))
+        .expect("write objects.log");
     let root_display = data.path().join("store").display().to_string();
     let expected_msg = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -580,7 +582,8 @@ fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     let runner = require_js_runner!();
     let data = private_tempdir::private_tempdir();
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
-    std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
+    std::fs::write(data.path().join("store").join("objects.log"), crate::seed_log::object_log::<&str>(&[]))
+        .expect("write objects.log");
     let root_display = data.path().join("store").display().to_string();
     let expected = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
@@ -605,7 +608,7 @@ fn b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal()
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert!(
         stderr.lines().any(|l| l.starts_with(&expected_prefix)
-            && l.contains(&format!("{} is corrupt (", objects_path.display()))),
+            && l.contains(&format!("{} is damaged at byte 0;", objects_path.display()))),
         "RESTACT_LOG=warn must NOT hide an ERROR-level line; full stderr:\n{stderr}"
     );
 }

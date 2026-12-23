@@ -1,7 +1,5 @@
 //! The append-only object index log (#2357): one checksummed JSON record per line, after a header
 //! naming the file's epoch and how many bytes were written with it.
-// Task 3 removes this allow, when `FsStore` uses the module.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -83,6 +81,7 @@ impl LogView {
 pub(crate) struct CatchUp {
     pub bytes_read: u64,
     /// The set was rebuilt rather than updated.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub reloaded: bool,
     /// The last line is incomplete or fails its checksum, and was left out.
     pub torn: bool,
@@ -344,6 +343,37 @@ pub(crate) fn is_append_in_doubt(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<AppendInDoubt>())
 }
 
+/// How the next append on this thread fails: part-way through its line, and then also on the cut-back.
+#[cfg(test)]
+pub(crate) fn set_append_fault(write: bool, cut: bool) {
+    APPEND_FAULT.set((write, cut));
+}
+
+#[cfg(test)]
+thread_local! {
+    static APPEND_FAULT: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+fn write_line(file: &mut fs::File, line: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if APPEND_FAULT.get().0 {
+        file.write_all(&line[..line.len() / 2])?;
+        return Err(io::Error::other("injected index write failure"));
+    }
+    // One `write_all` of the whole line: readers do not take the lock.
+    file.write_all(line)?;
+    file.sync_data()
+}
+
+fn cut_back(file: &fs::File, end: u64) -> io::Result<()> {
+    #[cfg(test)]
+    if APPEND_FAULT.get().1 {
+        return Err(io::Error::other("injected index cut-back failure"));
+    }
+    file.set_len(end)?;
+    file.sync_data()
+}
+
 /// Write one change at `tail` and sync it, returning the bytes written. The caller holds the exclusive
 /// lock and has just caught up; the view is not touched.
 pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Result<u64> {
@@ -353,6 +383,10 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
             Change::Del(_) => &[],
         };
         let bytes = encode(paths)?;
+        #[cfg(test)]
+        if APPEND_FAULT.get().0 {
+            return Err(io::Error::other("injected index write failure"));
+        }
         write_atomic(path, &bytes)?;
         return Ok(bytes.len() as u64);
     }
@@ -366,9 +400,8 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
         file.set_len(tail.end)?;
     }
     file.seek(SeekFrom::Start(tail.end))?;
-    // One `write_all` of the whole line: readers do not take the lock.
-    if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
-        return Err(match file.set_len(tail.end).and_then(|()| file.sync_data()) {
+    if let Err(e) = write_line(&mut file, &line) {
+        return Err(match cut_back(&file, tail.end) {
             Ok(()) => e,
             Err(cut) => io::Error::new(
                 e.kind(),
@@ -380,11 +413,13 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
 }
 
 /// Whether dead lines are worth rewriting away. Creates alone never are.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wants_fold(view: &LogView) -> bool {
     view.tail().end > view.live.saturating_mul(2).saturating_add(FOLD_SLACK)
 }
 
 /// Replace the file with one holding only the live paths, returning its length.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fold(path: &Path, view: &LogView) -> io::Result<u64> {
     let paths: Vec<&str> = view.paths.iter().map(String::as_str).collect();
     let bytes = encode(&paths)?;
