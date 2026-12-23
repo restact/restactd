@@ -3355,7 +3355,11 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
         ));
     }
-    for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
+    for d in arr.as_array().into_iter().flatten() {
+        // serde also reads a record from an array, by position, which would skip the member checks below.
+        let Some(d) = d.as_object() else {
+            return Err("a declaration in dataProperties must be an object, for example {\"name\": \"title\"}".into());
+        };
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
         if let Some(k) = d
@@ -3367,12 +3371,16 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                 esc(k)
             ));
         }
-        if let Some(k) = d
-            .get("acl")
-            .and_then(|a| a.as_object())
-            .and_then(|a| a.keys().find(|k| !matches!(k.as_str(), "read" | "write")))
-        {
-            return Err(format!("property '{name}': unknown acl member '{}'; the members are read and write", esc(k)));
+        if let Some(acl) = d.get("acl") {
+            let Some(acl) = acl.as_object() else {
+                return Err(format!("property '{name}': acl must be an object with the members read and write"));
+            };
+            if let Some(k) = acl.keys().find(|k| !matches!(k.as_str(), "read" | "write")) {
+                return Err(format!(
+                    "property '{name}': unknown acl member '{}'; the members are read and write",
+                    esc(k)
+                ));
+            }
         }
     }
     let mut props: Vec<store::PropertyDefRecord> =
