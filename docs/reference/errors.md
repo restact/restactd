@@ -26,7 +26,7 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 | `restact_bound_by` | Only on the `403` `delegation-bound` that refuses the actor of a live grant it has exchanged: up to 16 `{id, expires_at}` entries for the grants that bind the caller. See [What the actor's refusal names](../http-api.md#what-the-actors-refusal-names). |
-| `errors` | Only on the `400` `invalid-input` that refuses a query parameter of a verb call: `errors[0].source.parameter` names it. See [Query parameters on a verb call](../http-api.md#query-parameters-on-a-verb-call). |
+| `errors` | Only on a refusal that one query parameter of the request caused: `errors[0].source.parameter` names the parameter. A verb call has it on the `400` for a parameter the verb does not take ([Query parameters on a verb call](../http-api.md#query-parameters-on-a-verb-call)), and a deploy when one of its parameters is unknown, malformed, not offered by the host or in conflict with the rest ([A refused deploy parameter](../http-api.md#a-refused-deploy-parameter)). |
 | `restact_blocking_verbs` | Only on the `409` `object-binding` that refuses an object `DELETE` under strict binding: the definition paths of the verbs that run as their owner or have the invoker grant, sorted, at most 16 (an array of 16 may be incomplete). Delete each with `DELETE /act/<verb>/code`, then the object. |
 | `restact_failure` | The runtime's message and source position for a failed verb, only for a caller who may replace its code. See [A failed verb's runtime message](#a-failed-verbs-runtime-message). |
 

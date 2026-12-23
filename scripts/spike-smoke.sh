@@ -336,6 +336,7 @@ UNK_BODY="$(curl -gs -X POST --data-binary @"$DEMO" -w '\n%{http_code}' "$B/act/
 case "$UNK_BODY" in *$'\n'400) ok "unknown deploy parameter -> 400 (restact#1153)";; *) bad "unknown deploy parameter wanted 400, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *invalid-input*) ok "unknown deploy parameter problem type is invalid-input";; *) bad "unknown deploy parameter wanted invalid-input, got: $UNK_BODY";; esac
 case "$UNK_BODY" in *frobnicate*) ok "unknown deploy parameter detail names it";; *) bad "unknown deploy parameter detail must name frobnicate, got: $UNK_BODY";; esac
+case "$UNK_BODY" in *'"parameter":"frobnicate"'*) ok "unknown deploy parameter is named in errors[].source.parameter";; *) bad "unknown deploy parameter wanted errors[].source.parameter frobnicate, got: $UNK_BODY";; esac
 check_code "the refused deploy left nothing deployed" 404 "$B/act/sp1153:unk/meta"
 check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&run_as=owner&$WALL"
 check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/act/sp1153:typo/meta"

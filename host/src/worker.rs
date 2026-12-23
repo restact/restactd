@@ -258,9 +258,8 @@ fn print_test_probe() {
 }
 
 /// Writes the worker's one reply.
-fn send_reply(resp: &process_exec::WireResponse) -> anyhow::Result<()> {
-    let json = serde_json::to_vec(resp)?;
-    frames::write_reply(&json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
+fn send_reply(json: &[u8]) -> anyhow::Result<()> {
+    frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
 }
 
 /// Worker process (ADR-0019): read one request frame from stdin, run it in this
@@ -398,7 +397,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     target: telemetry::facade::TARGET_WORKER,
                     "the worker could not open the store or build its executor: {why}"
                 );
-                return send_reply(&process_exec::WireResponse::store_fault(process_exec::StoreFaultKind::ReadError));
+                let refusal = process_exec::WireResponse::store_fault(process_exec::StoreFaultKind::ReadError);
+                return send_reply(&serde_json::to_vec(&refusal)?);
             }
         };
         // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
@@ -564,7 +564,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        let resp = match result {
+        let mut resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -623,7 +623,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // takes a noticeable part of the margin before the parent's kill; a kill that lands
         // after this point still finds the whole response in the pipe.
         let _reply = phase_timing::worker("reply");
-        send_reply(&resp)
+        send_reply(&process_exec::fit_reply(&mut resp, process_exec::reply_limit())?)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
