@@ -113,7 +113,7 @@ otherwise:
 |---|---|---|
 | `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). Both take `query` for a verb that declares parameters. A route of the other kind is refused, naming the other tool. | |
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
-| `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
+| `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. The object's other verbs are deleted with it. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's `meta` members (`route`, `verb`, `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`), its policy and its declared data properties as `props` (`propsUnreadable` names the HTTP status when they cannot be read) and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
@@ -253,7 +253,9 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
 - `RESTACT_MCP_ALLOW_DEPLOY`: off hides `deploy_verb`, `delete_verb` and `rollback_verb`, leaving a
   bridge that only reads and invokes. On by default.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
-  The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
+  The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`: on a server with strict object binding,
+  `delete_object` also deletes the verbs stored on the object, if the caller may delete each of them, even when `RESTACT_MCP_ALLOW_DEPLOY`
+  is off. To keep a bridge from deleting any verb this way, turn both switches off.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
   `runs_as`, `invoker` and `exec` to `deploy_verb` and allows `verify: "none"` there (refused at call time
   while off). Off by default.
