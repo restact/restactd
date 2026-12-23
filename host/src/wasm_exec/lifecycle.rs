@@ -1322,7 +1322,7 @@ pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> Deploy
     match f.class.deploy_status() {
         400 => DeployError::invalid_component("", &f.detail),
         500 => DeployError::Internal(f.detail),
-        _ => DeployError::Unavailable(f.detail),
+        _ => DeployError::Unavailable(f.detail, Retry::Invited),
     }
 }
 
@@ -1343,12 +1343,16 @@ pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
 }
 
-/// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
-pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
+/// The 503 detail for a stored record this node cannot load.
+const UNLOADABLE_DETAIL: &str = "the stored verb cannot be loaded on this node; an operator must repair it";
+
+/// The refusal for a failed registry refresh: a record this node cannot load is lasting, a read error is not.
+pub(crate) fn refresh_failure(e: &std::io::Error) -> InvokeError {
     if is_unloadable(e) {
-        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+        InvokeError::Unavailable(UNLOADABLE_DETAIL.to_string())
     } else {
-        "the verb registry could not be refreshed from the store; retry".to_string()
+        let detail = "the verb registry could not be refreshed from the store; retry".to_string();
+        InvokeError::Busy { detail, retry_after_secs: 1 }
     }
 }
 

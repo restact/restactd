@@ -864,6 +864,15 @@ code bytes); it needs `write` on the verb. The current code, and each entry whos
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
 kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
+**Store faults on the management plane.** A `:verb` request or a deploy whose store read or write fails, or
+that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
+`…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
+could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
+backup) is a `503` with no `Retry-After`; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
+`GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
+of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
+code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
+
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
 reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `PUT …/props` and
@@ -875,7 +884,7 @@ write to a verb, and every `POST /act/modules` to the same exact path pattern an
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
 facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
 holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
-if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. A write to an
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written (only the failed re-read carries `Retry-After: 1`). A write to an
 instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
 exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes a
 per-object-pattern lock on every backend, and on PostgreSQL a name that another verb of the same object already declares, on any
@@ -1085,7 +1094,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
 | `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error a guest returns late keeps its own code (a native verb's late result is a `504` whatever it is); a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
@@ -1348,6 +1357,12 @@ answers `429` `quota` without a `Retry-After`, since the cap does not reset with
 PostgreSQL database count against the same cap. An authenticated caller who already has
 `RESTACT_MAX_REGISTRATION_WRITES_PER_PRINCIPAL` (4) creates or deletes running is refused at once with `429` `quota` and
 `Retry-After: 1`; a refused `DELETE` removes nothing.
+
+A create whose store write fails is `503` `unavailable` with no `Retry-After`: the outcome is unknown and each
+create gets a new id, so list your registrations before you repeat it. With PostgreSQL the list can miss a create that
+was stored until the node's next reload (`RESTACT_PG_RESYNC_INTERVAL_SECS`, 60 seconds by default), so wait that long
+before you take an absent entry as not created. A `DELETE` whose store write fails is
+`503` with `Retry-After: 1` and is safe to repeat (no `Retry-After` when the store's registrations file is damaged).
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
 members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows

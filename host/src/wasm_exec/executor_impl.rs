@@ -140,11 +140,14 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<crate::registry::NativeConflict> {
         WasmtimeExecutor::native_write_conflict(self, route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        WasmtimeExecutor::verb_code(self, route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        WasmtimeExecutor::try_verb_code(self, route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        WasmtimeExecutor::verb_source(self, route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        WasmtimeExecutor::try_verb_source(self, route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        WasmtimeExecutor::try_verb_history(self, route)
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
@@ -250,9 +253,6 @@ impl Executor for WasmtimeExecutor {
         to: &str,
     ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
         WasmtimeExecutor::reown(self, route, from, to)
-    }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        WasmtimeExecutor::verb_history(self, route)
     }
     fn rollback(
         &self,

@@ -807,7 +807,14 @@ async fn create_registration(
         // ("restore … from a backup"); neither belongs in a caller-facing response body, so it takes
         // the generic-body treatment `management.rs`'s deploy paths have.
         Err(e) => {
-            return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun)
+            // The outcome is unknown and each create gets a new id, so a repeat can leave two registrations firing.
+            let retry = crate::wasm_exec::Retry::Withheld;
+            return crate::management::store_error_problem(
+                "persist a schedule/subscription",
+                &e.to_string(),
+                retry,
+                noun,
+            );
         }
     }
     (StatusCode::CREATED, [(header::LOCATION, format!("/act/{noun}/{}", rec.id))], axum::Json(record_json(&rec)))
@@ -951,7 +958,13 @@ async fn registration_item(
             });
             // Same generic-body treatment as the create path above.
             if let Err(e) = done {
-                return crate::management::store_error_problem("remove a schedule/subscription", &e.to_string(), noun);
+                let retry = crate::wasm_exec::Retry::of(&e);
+                return crate::management::store_error_problem(
+                    "remove a schedule/subscription",
+                    &e.to_string(),
+                    retry,
+                    noun,
+                );
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -1978,6 +1991,64 @@ mod r3_i1_tests {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("collect body");
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn retry_after_of(resp: Response) -> (StatusCode, Option<String>, String) {
+        let h = resp.headers().get(header::RETRY_AFTER).map(|v| v.to_str().expect("ascii").to_string());
+        let (status, body) = response_parts(resp).await;
+        (status, h, body)
+    }
+
+    async fn create_answer(state: &Arc<AppState>) -> (StatusCode, Option<String>, String) {
+        let body = axum::body::Bytes::from_static(br#"{"target":"thing:poke","intervalSeconds":60}"#);
+        retry_after_of(create_schedule(State(Arc::clone(state)), HeaderMap::new(), body).await).await
+    }
+
+    async fn delete_answer(state: &Arc<AppState>, id: &str) -> (StatusCode, Option<String>, String) {
+        let id = Path(id.to_string());
+        retry_after_of(schedule_item(Method::DELETE, State(Arc::clone(state)), id, HeaderMap::new()).await).await
+    }
+
+    /// A create's outcome is unknown after a refused write and each create gets a new id, so only the
+    /// delete, which is safe to repeat, invites a retry.
+    #[tokio::test]
+    async fn a_refused_create_does_not_invite_a_retry_and_a_refused_delete_does() {
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let store: Arc<dyn Store> = fs.clone();
+        let exec = WasmtimeExecutor::new(Arc::clone(&store)).expect("executor");
+        exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy target");
+        let regs = Arc::new(RegState::new(store, true, 1, 32, 32, 1000));
+        let state = with_regs(mk_state(Arc::new(exec), None, Default::default()), regs);
+        let (s, _, b) = create_answer(&state).await;
+        assert_eq!(s, StatusCode::CREATED, "healthy control: {b}");
+        let id = state.regs.snapshot().keys().next().cloned().expect("the control schedule");
+
+        fs.fail_create_registration();
+        let before = fs.injected();
+        let (s, retry, b) = create_answer(&state).await;
+        assert!(fs.injected() > before, "the create never failed");
+        assert_eq!((s, retry), (StatusCode::SERVICE_UNAVAILABLE, None), "{b}");
+        assert!(b.contains("\"unavailable\""), "{b}");
+
+        fs.fail_delete_registration();
+        let before = fs.injected();
+        let (s, retry, b) = delete_answer(&state, &id).await;
+        assert!(fs.injected() > before, "the delete never failed");
+        assert_eq!((s, retry.as_deref()), (StatusCode::SERVICE_UNAVAILABLE, Some("1")), "{b}");
+        fs.heal();
+        let (s, _, b) = delete_answer(&state, &id).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "the retry lands: {b}");
+    }
+
+    #[tokio::test]
+    async fn a_delete_refused_for_a_damaged_manifest_says_no_retry() {
+        let (state, manifest_path, _dir) = state_with_one_schedule().await;
+        let id = state.regs.snapshot().keys().next().cloned().expect("the sanity schedule");
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+        let (s, retry, b) = delete_answer(&state, &id).await;
+        assert_eq!((s, retry), (StatusCode::SERVICE_UNAVAILABLE, None), "{b}");
+        assert!(b.contains("the durable store refused the write"), "{b}");
+        assert_eq!(fs::read(&manifest_path).expect("manifest"), b"not json at all", "nothing was overwritten");
     }
 
     #[tokio::test]

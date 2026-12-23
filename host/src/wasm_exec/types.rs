@@ -248,6 +248,25 @@ pub fn is_hook_name(verb: &str) -> bool {
     verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
 }
 
+/// Whether a refusal invites the caller to send the request again. A 503 carries `Retry-After` only when the
+/// repeat is safe and can succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Invited,
+    Withheld,
+}
+
+impl Retry {
+    /// `InvalidData` is the store's verdict on what it holds (a damaged manifest), which only a restore clears.
+    pub(crate) fn of(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Retry::Withheld
+        } else {
+            Retry::Invited
+        }
+    }
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -256,12 +275,12 @@ pub enum DeployError {
     /// The component imports an interface outside the allow-list.
     DisallowedImport(String),
     /// The durable store could not persist the module or record.
-    Io(String),
+    Io(String, Retry),
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
     /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
-    Unavailable(String),
+    Unavailable(String, Retry),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -363,6 +382,11 @@ pub(crate) fn forbidden_interface_detail(name: &str) -> String {
 }
 
 impl DeployError {
+    /// The error for a refused store call.
+    pub(crate) fn store(e: &std::io::Error) -> Self {
+        DeployError::Io(e.to_string(), Retry::of(e))
+    }
+
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
     /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
@@ -388,9 +412,9 @@ impl std::fmt::Display for DeployError {
                 let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
                 write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
             }
-            DeployError::Io(m) => write!(f, "store error: {m}"),
+            DeployError::Io(m, _) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
-            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            DeployError::Unavailable(m, _) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
