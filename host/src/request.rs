@@ -73,6 +73,8 @@ pub struct RequestContext {
     response_content_type: Mutex<Option<String>>,
     /// The status and header fields an HTTP verb's root frame assembled (ADR-0161 D8).
     http_response: Mutex<Option<HttpResponse>>,
+    /// The verb's own text of its `Location`, which the isolation parent resolves again against its own request target.
+    location_text: Mutex<Option<String>>,
     /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
     /// records it, then `Some(declared type or None)`. Exactly one root records per request
     /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
@@ -112,6 +114,7 @@ impl RequestContext {
             headers,
             response_content_type: Mutex::new(None),
             http_response: Mutex::new(None),
+            location_text: Mutex::new(None),
             ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
@@ -195,6 +198,15 @@ impl RequestContext {
 
     pub(crate) fn set_http_response(&self, status: u16, headers: Vec<(String, String)>) {
         *self.http_response.lock_safe() = Some((status, headers));
+    }
+
+    pub(crate) fn set_location_text(&self, text: Option<String>) {
+        *self.location_text.lock_safe() = text;
+    }
+
+    /// The `Location` text the root frame's verb set, before it was resolved.
+    pub(crate) fn location_text(&self) -> Option<String> {
+        self.location_text.lock_safe().clone()
     }
 
     /// The status and fields the root frame set, if it returned successfully.

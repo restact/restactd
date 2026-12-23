@@ -90,6 +90,8 @@ pub(crate) struct FaultStore {
     fail_deployment_reads: Mutex<HashSet<String>>,
     /// Every `get_attrs` path in call order, faulted reads included.
     get_log: Mutex<Vec<String>>,
+    /// Every `put_attrs` path in call order, faulted writes included.
+    put_log: Mutex<Vec<String>>,
     /// `(op, path, thread)` of every `get_attrs` and `query` while recording is on.
     reads: Mutex<Option<Vec<ReadRecord>>>,
     park_children: Mutex<Option<Arc<Park>>>,
@@ -139,6 +141,7 @@ impl FaultStore {
             park_routes: Mutex::new(None),
             fail_deployment_reads: Mutex::new(HashSet::new()),
             get_log: Mutex::new(Vec::new()),
+            put_log: Mutex::new(Vec::new()),
             reads: Mutex::new(None),
             park_children: Mutex::new(None),
             list_calls: AtomicUsize::new(0),
@@ -267,8 +270,8 @@ impl FaultStore {
         *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
         p
     }
-    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` naming `path`, parks before it reaches the inner
-    /// store, until the returned handle is released (30 s backstop).
+    /// Arm: the NEXT `put_attrs`, or `put_attrs_batch` or `put_delete_batch` writing `path`, parks before it
+    /// reaches the inner store, until the returned handle is released (30 s backstop).
     pub(crate) fn park_next_put_attrs(&self, path: &str) -> Arc<Park> {
         let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
         *self.park_put_attrs.lock().unwrap() = Some((path.to_string(), p.clone()));
@@ -335,6 +338,10 @@ impl FaultStore {
     /// Every `get_attrs` path in call order, faulted reads included.
     pub(crate) fn get_attrs_log(&self) -> Vec<String> {
         self.get_log.lock().unwrap().clone()
+    }
+    /// Every `put_attrs` path in call order, faulted writes included.
+    pub(crate) fn put_attrs_log(&self) -> Vec<String> {
+        self.put_log.lock().unwrap().clone()
     }
     /// How many `list_objects`, `object_children` and `query` calls reached this store, faulted ones included.
     pub(crate) fn list_objects_calls(&self) -> usize {
@@ -573,6 +580,7 @@ impl Store for FaultStore {
         self.inner.backend_tag()
     }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.put_log.lock().unwrap().push(p.to_string());
         if self.fail_put_attrs.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
@@ -589,6 +597,15 @@ impl Store for FaultStore {
         }
         Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
         self.inner.put_attrs_batch(w)
+    }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        if w.iter().any(|(p, _)| self.fail_put_attrs.lock().unwrap().contains(p)) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            self.trip();
+            return Err(io::Error::other("injected put_delete_batch failure"));
+        }
+        Self::park_if(&self.park_put_attrs, |path| w.iter().any(|(p, _)| p == path));
+        self.inner.put_delete_batch(w, d)
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         Self::park_if(&self.park_delete_attrs, |path| path == p);

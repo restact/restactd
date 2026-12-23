@@ -37,7 +37,7 @@ operator restores it). Missing or damaged code is not a store fault: a component
 a component's policy write `409`, and a component's props write or a source verb's policy write a `503` with no `Retry-After`
 (redeploy it).
 
-An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+An HTTP verb's declaration (`http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
 
 **Prototype overrides:** `PUT /act/docs/42:noise/code` defines `noise` *on that
 entity* — an override; `GET` returns the *effective* code, resolving up the

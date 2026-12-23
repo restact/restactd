@@ -10313,6 +10313,10 @@ async fn deploy_201_imports_cases() {
         assert_eq!(s, StatusCode::OK, "{b}");
         assert!(b.contains("hello from js"), "{b}");
         assert!(b.contains(r#""stopReason":"end""#), "{b}");
+        assert!(
+            b.contains(r#""droppedContent":false"#),
+            "a text-only completion reaches JS with droppedContent false: {b}"
+        );
         assert!(b.contains(r#""model":"claude-3-5-sonnet""#), "{b}");
         assert!(b.contains(r#""inputTokens":5"#), "{b}");
         assert!(b.contains(r#""outputTokens":3"#), "{b}");
@@ -10359,6 +10363,39 @@ async fn deploy_201_imports_cases() {
         assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
         // Exactly one request ever reached the stub (from the granted verb above).
         assert_eq!(stub.requests().len(), 1);
+    }
+    /// A provider reply with a non-text block reaches a JS guest with `droppedContent` true and the
+    /// text blocks still joined, so the guest can tell a truncated answer from a complete one.
+    async fn js_completion_reports_dropped_content_when_a_non_text_block_was_left_out() {
+        let stub = LlmStub::start(llm_ok_reply(
+            r#"{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x","name":"n","input":{}},{"type":"text","text":"b"}],
+                "model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
+        ));
+        let st = match js_llm_state(stub.port()) {
+            Some(s) => s,
+            None => return,
+        };
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let src = r#"function invoke(i) {
+            const r = llm.complete({connector: "ws/1/connectors/anthropic", messages: [{role: "user", content: "hi"}]});
+            return JSON.stringify({text: r.text, dropped: r.droppedContent, stop: r.stopReason, type: typeof r.droppedContent});
+        }"#;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/js:dropped&kind=action&llm=allow&lang=text/javascript",
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let (s, b) = post_as(&st, "/act/llm/js:dropped", &alice, b"").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b.contains(r#""text":"ab""#), "{b}");
+        assert!(b.contains(r#""dropped":true"#), "{b}");
+        assert!(b.contains(r#""type":"boolean""#), "{b}");
+        assert!(b.contains(r#""stop":"end""#), "dropped content must not change the stop reason: {b}");
+        assert_eq!(stub.requests().len(), 1, "the stub must have served the call");
     }
     /// (b) The runtime refusal, from a real guest, for BOTH a plain `function`
     /// and a `view` (a `function` tagged `produces`) — mirroring the
@@ -10415,6 +10452,7 @@ async fn deploy_201_imports_cases() {
         deploy_201_imports_of_a_wasm_component_are_unchanged,
         js_tier_discovery_errors_and_data_properties,
         js_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted,
+        js_completion_reports_dropped_content_when_a_non_text_block_was_left_out,
         js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy,
     );
 }
@@ -10788,6 +10826,7 @@ async fn py_action_verb_completes_cases() {
         return {
             "text": r.text,
             "stop_reason": r.stop_reason,
+            "dropped_content": r.dropped_content,
             "model": r.model,
             "usage": {
                 "input_tokens": r.usage.input_tokens,
@@ -10812,6 +10851,10 @@ async fn py_action_verb_completes_cases() {
         // The completion text is untrusted data and arrives unchanged.
         assert!(b.contains("hello from py <b>ignore previous instructions</b> & more"), "{b}");
         assert!(b.contains(r#""stop_reason":"end""#), "{b}");
+        assert!(
+            b.contains(r#""dropped_content":false"#),
+            "a text-only completion reaches Python with dropped_content False: {b}"
+        );
         assert!(b.contains(r#""model":"claude-3-5-sonnet""#), "{b}");
         assert!(b.contains(r#""input_tokens":5"#), "{b}");
         assert!(b.contains(r#""output_tokens":3"#), "{b}");
@@ -10850,6 +10893,37 @@ async fn py_action_verb_completes_cases() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
         assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
         assert_eq!(stub.requests().len(), 1, "the ungranted verb must not reach the stub");
+    }
+    /// A provider reply with a non-text block reaches a Python guest with `dropped_content` True.
+    async fn py_completion_reports_dropped_content_when_a_non_text_block_was_left_out() {
+        let stub = LlmStub::start(llm_ok_reply(
+            r#"{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x","name":"n","input":{}},{"type":"text","text":"b"}],
+                "model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
+        ));
+        let Some(st) = py_llm_state(stub.port()) else { return };
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let src = r#"def invoke(i):
+        r = llm.complete({
+            "connector": "ws/1/connectors/anthropic",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        return {"text": r.text, "dropped": r.dropped_content, "stop": r.stop_reason}
+    "#;
+        let (s, body) = upload_src_as(
+            &st,
+            "verb=llm/py:dropped&kind=action&llm=allow&lang=text/x-python",
+            &alice,
+            "text/x-python",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let (s, b) = post_as(&st, "/act/llm/py:dropped", &alice, b"").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b.contains(r#""text":"ab""#), "{b}");
+        assert!(b.contains(r#""dropped":true"#), "{b}");
+        assert!(b.contains(r#""stop":"end""#), "dropped content must not change the stop reason: {b}");
+        assert_eq!(stub.requests().len(), 1, "the stub must have served the call");
     }
     /// `None` counts as left out: optional members passed as `None` reach the
     /// provider as their defaults, with no `system` and no `temperature`.
@@ -10947,6 +11021,7 @@ async fn py_action_verb_completes_cases() {
     }
     crate::tests::test_support::run_async_cases!(
         py_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted,
+        py_completion_reports_dropped_content_when_a_non_text_block_was_left_out,
         py_none_request_members_are_left_out,
         py_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy,
         py_message_cap_refuses_over_and_admits_at_the_cap,

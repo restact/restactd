@@ -134,6 +134,10 @@ pub struct HttpVerbDescriptor {
     pub request_headers: Vec<String>,
     #[serde(default)]
     pub produces: Vec<String>,
+    /// The query parameters the verb reads (ADR-0161, feature `verb-http-query`); `*` lets it accept and
+    /// drop undeclared ones. Absent on a host without the token.
+    #[serde(default)]
+    pub request_query: Vec<String>,
     pub redirects: Option<String>,
     /// The signature scheme gating the verb (ADR-0161 D22). Present means only a signed delivery
     /// reaches it; the secret reference is never in discovery.

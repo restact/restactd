@@ -107,6 +107,7 @@ pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
     let mut v = DEPLOY_PARAMS.to_vec();
     if let Some(h) = &state.http_verbs {
         v.extend(HTTP_PARAMS);
+        v.extend(QUERY_PARAMS);
         if h.webhooks.is_some() {
             v.extend(WEBHOOK_PARAMS);
         }
@@ -116,6 +117,8 @@ pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
 
 /// Added under `verb-http-handler`.
 const HTTP_PARAMS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+/// Added under `verb-http-query`, which is advertised with `verb-http-handler`.
+const QUERY_PARAMS: [&str; 1] = ["request_query"];
 /// Added under `webhook-verification`.
 const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 
@@ -129,6 +132,8 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
         None
     } else if HTTP_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_HANDLERS)
+    } else if QUERY_PARAMS.contains(&name) {
+        Some(crate::http_verb::TOKEN_QUERY)
     } else if WEBHOOK_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_WEBHOOK)
     } else {
@@ -313,6 +318,7 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
     let p = crate::http_verb::DeclParams {
         http: first("http")?,
         request_headers: first("request_headers")?,
+        request_query: first("request_query")?,
         http_produces: first("http_produces")?,
         redirects: first("redirects")?,
         produces: first("produces")?,
@@ -1773,6 +1779,14 @@ async fn upload_module_inner(
             let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
             if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
+            }
+            if kind == crate::wasm_exec::VerbKind::Function {
+                if let Some(h) = extras.http.as_ref().filter(|h| !h.request_query_any) {
+                    let html = |m: &str| crate::http_util::media_base(m) == "text/html";
+                    if p.produces.iter().chain(h.produces.iter()).any(|m| html(m)) {
+                        warnings.push("this function produces text/html and its request_query holds no '*': a shared link that gains a query parameter (a tracking or cache-busting one) is refused with 400; add '*' to request_query to accept and drop such parameters".to_string());
+                    }
+                }
             }
             warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel, effective_fuel));
             let name_notice = state.accessor_dispatch.then(|| accessor_name_notice(&p.verb)).flatten();

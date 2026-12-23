@@ -164,6 +164,9 @@ pub struct CatalogEntry {
     pub kind: VerbKind,
     /// The MCP tool wraps the verb input as `{"input": ...}` (ADR-0137 D8).
     pub wrapped_input: bool,
+    /// The verb's own input schema declares `__query` and the bridge offers no query argument on this
+    /// tool, so the key is the verb's input and goes in the body.
+    pub own_query: bool,
     /// The tool advertises the verb's DECLARED object-rooted `outputSchema` (not an OpenAPI-derived
     /// one), so a non-object body must be a tool error.
     pub declared_output_schema: bool,

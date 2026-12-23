@@ -1597,6 +1597,12 @@ pub(crate) fn event_read_gate(
             Some(_) => Err("not-readable"),
         };
     }
+    // A gap for a deleted topic carries its deletion's read set, since there is no object left to read.
+    if ev.name == "gap" && ev.floor_gap {
+        if let Some(set) = ev.pre_delete_read.as_deref() {
+            return if set.admits(principal) { Ok(()) } else { Err("not-readable") };
+        }
+    }
     if !exec.object_directly_readable(&ev.topic, principal) {
         return Err("not-readable");
     }

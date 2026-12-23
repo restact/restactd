@@ -762,6 +762,9 @@ pub enum InvokeError {
     /// A request the host refuses as malformed with the data plane's own `400 invalid-input` (a body
     /// the secrets mount cannot take). Minted by the host in the parent only.
     BadRequest(String),
+    /// A query parameter the call may not carry (restactd#2206): `400 invalid-input` whose problem names
+    /// `parameter` as its source. Minted by the host in the parent only; it never crosses the worker wire.
+    BadParameter { parameter: String, detail: String },
     /// The guest returned a structured error.
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
@@ -841,6 +844,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
+            InvokeError::BadParameter { detail, .. } => write!(f, "invalid-input: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
