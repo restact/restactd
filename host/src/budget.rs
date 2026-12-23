@@ -2,10 +2,10 @@
 //! `totals` envelope.
 //!
 //! Two writers share one property, `totals`, on `<b>/state`: this module (the
-//! host, via [`ExecCtx::write_object_props_pre`]'s `If-Match`) and an embedder's
+//! host, via [`ExecCtx::write_host_row`]'s `If-Match`) and an embedder's
 //! own CAS'd writer (a data-plane `If-Match` `PUT`, or a verb-tier `set-at-if`,
-//! [`ExecCtx::object_set_at_if`]) — both funnel through
-//! `write_object_props_pre` and so serialize on the SAME per-object write lock
+//! [`ExecCtx::object_set_at_if`]) — both use the same write
+//! core and so serialize on the SAME per-object write lock
 //! (ADR-0061). Every function here reads the object fresh, mutates only the
 //! sub-members amendment §8 enumerates, carries every other sub-member (and every
 //! other key inside a `bySubject` entry) through verbatim, and retries on
@@ -580,7 +580,7 @@ pub(crate) fn reserve(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
+        match exec.write_host_row(
             &budget.state_path,
             &owner_principal,
             incoming,
@@ -791,12 +791,8 @@ fn reconcile_totals(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
-            &budget.state_path,
-            owner_principal,
-            incoming,
-            Some(WritePrecondition::IfMatch(etag)),
-        ) {
+        match exec.write_host_row(&budget.state_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
+        {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1028,7 +1024,7 @@ fn birth_row(
     incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
     incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
     incoming.insert("reservedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-    exec.write_object_props_pre(&row_path, owner_principal, incoming, None).map(|_| ())
+    exec.write_host_row(&row_path, owner_principal, incoming, None).map(|_| ())
 }
 
 /// The compensating write when a reservation must be undone before it ever
@@ -1135,12 +1131,8 @@ fn release_reservation(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serde_json::Value::from(serialize_totals(&env)?));
-        match exec.write_object_props_pre(
-            &budget.state_path,
-            owner_principal,
-            incoming,
-            Some(WritePrecondition::IfMatch(etag)),
-        ) {
+        match exec.write_host_row(&budget.state_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
+        {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1232,8 +1224,7 @@ fn release_row(
         incoming.insert("cacheState".to_string(), serde_json::Value::from("unknown".to_string()));
         incoming.insert("released".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("releasedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        match exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
-        {
+        match exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag))) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -1273,8 +1264,7 @@ fn stamp_folded_rows(
         incoming.insert("estimate".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("folded".to_string(), serde_json::Value::from("true".to_string()));
         incoming.insert("foldedAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        let _ =
-            exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)));
+        let _ = exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)));
     }
 }
 
@@ -1324,8 +1314,7 @@ fn update_row(
         incoming.insert("estimate".to_string(), serde_json::Value::from(estimate_flag.to_string()));
         incoming.insert("cacheState".to_string(), serde_json::Value::from(cache_state.to_string()));
         incoming.insert("reconciledAt".to_string(), serde_json::Value::from(now_ms.to_string()));
-        match exec.write_object_props_pre(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag)))
-        {
+        match exec.write_host_row(&row_path, owner_principal, incoming, Some(WritePrecondition::IfMatch(etag))) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),

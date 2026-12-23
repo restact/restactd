@@ -412,3 +412,10 @@ The prefix check sits in the shared query core, so every caller of the listing p
 `GET /v1` handler: an embedder's custom route calling `RouteExecutor::query_objects` included. A route that
 forwards a client prefix gets `PageTokenError::PrefixRefused` before any read, with the listing's own text and
 never the prefix, and maps it to its own status. Host-chosen prefixes (the demo's `""`) are inside the grammar.
+
+## Amendment (2026-12-23, restactd#2334): a new object's path has at most 32 segments
+
+Accepted by Christopher Byrd, 2026-12-23. Creating an object whose path has more than 32 segments is refused
+`400` `invalid-input` by every way of creating one, before the ancestor and policy walks, which read one
+level per segment. Only creation is limited: an object stored deeper stays usable. Rows that are not
+objects (a shared property's, the host's own) are not held to it.

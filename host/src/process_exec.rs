@@ -495,10 +495,10 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
-    /// The worker refused the request because stored code or the deployment list could not be read (ADR-0016).
-    /// Set only by the worker host's own restore and fence checks, never from a verb's reply or an error text;
-    /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
-    /// ran, so nothing was committed.
+    /// The worker refused the request because it could not start on the store, or could not read stored code or
+    /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never
+    /// from a verb's reply or an error text; the parent answers with its own detail and `Retry-After`, as it does
+    /// for `superseded`. The verb never ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
     /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
@@ -509,6 +509,32 @@ pub struct WireResponse {
     /// and checked again by the parent (ADR-0214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<WireFailure>,
+}
+
+impl WireResponse {
+    /// The reply of a worker that ran nothing over a store fault; the parent answers in its own words.
+    pub(crate) fn store_fault(kind: StoreFaultKind) -> Self {
+        WireResponse {
+            ok: false,
+            output_b64: None,
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: 0,
+            events: Vec::new(),
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: Some(kind),
+            busy_retry_after: None,
+            failure: None,
+        }
+    }
 }
 
 /// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
@@ -1195,7 +1221,7 @@ impl ProcessExecutor {
             cmd.env(crate::boot::WORKER_DUMPABLE, "1");
         }
         // The store is the parent's decision: a filesystem parent hands over its directory and, the URL not
-        // being on its allowlist, never the URL (or `build_worker_executor` would open PostgreSQL instead).
+        // being on its allowlist, never the URL (or `worker_store_location` would open PostgreSQL instead).
         // A PostgreSQL parent's worker takes the URL from the allowlist above.
         if let Some(dir) = &self.data_dir {
             cmd.env("RESTACT_DATA_DIR", dir);
