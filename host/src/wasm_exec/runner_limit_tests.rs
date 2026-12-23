@@ -73,6 +73,8 @@ fn opts(kind: VerbKind, http: bool, calls: &[&str]) -> DeployOptions {
     DeployOptions {
         http: http.then(|| HttpDecl {
             request_headers: Vec::new(),
+            request_query: Vec::new(),
+            request_query_any: false,
             produces: Vec::new(),
             redirects: Redirects::None,
             verify: None,
@@ -226,7 +228,7 @@ fn a_composed_childs_trap_that_a_script_passes_on_yields_to_a_refused_setter() {
         let Some((exec, _dir)) = rig(be) else { return };
         // Deployed without `http=true`, so its setter call traps.
         let child = "function invoke(i){ response.setStatus(201); return ''; }";
-        deploy_js(&exec, "rlt:kid", VerbKind::Action, false, &[], child);
+        deploy_js(&exec, "rlt:kid", VerbKind::Function, false, &[], child);
         for (refuse, want) in [("", "trap"), (REFUSE, "invalid-verb-response")] {
             let caller = format!("function handle(i){{ {refuse} return compose('rlt:kid', ''); }}");
             deploy_js(&exec, "rlt:run", VerbKind::Action, true, &["rlt:kid"], &caller);
@@ -312,6 +314,7 @@ fn tripped_frame(script: &str) -> Option<std::result::Result<Vec<u8>, InvokeErro
         listed_origins: Vec::new(),
         declared_types: Vec::new(),
         request_headers: Vec::new(),
+        request_query: Vec::new(),
     })));
     let fuel = 100_000_000_000;
     state.pool = Arc::new(AtomicU64::new(fuel));
