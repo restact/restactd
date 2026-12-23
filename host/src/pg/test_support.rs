@@ -352,6 +352,45 @@ pub(crate) async fn create_scratch_database(admin: &mut sqlx::PgConnection, pref
     Ok(name)
 }
 
+/// A fresh scratch database on `url`'s server: its URL, and the guard that drops it. The admin connection comes
+/// from the thread's [`scope`]; `drop_unit` is one unit kept for the drop.
+pub(crate) async fn scratch_database(url: &str, prefix: &str, drop_unit: Budget) -> (String, DropScratch) {
+    let (base, query) = url.split_once('?').map_or((url, String::new()), |(a, b)| (a, format!("?{b}")));
+    let slash = base.rfind('/').expect("database url has a database name");
+    let mut admin = raw_connect(url).await.expect("admin connection");
+    let name = create_scratch_database(&mut admin, prefix).await.expect("create scratch database");
+    let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+    (scratch_url, DropScratch { url: url.to_string(), name, unit: Some(drop_unit) })
+}
+
+/// Drops the scratch database when the test returns or panics, from its own thread and runtime so an
+/// unwinding test still cleans up.
+pub(crate) struct DropScratch {
+    url: String,
+    name: String,
+    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
+    unit: Option<Budget>,
+}
+
+impl Drop for DropScratch {
+    fn drop(&mut self) {
+        let (url, name) = (self.url.clone(), self.name.clone());
+        let unit = self.unit.take();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let _scope = unit.map(scope);
+            rt.block_on(async {
+                if let Ok(mut c) = raw_connect(&url).await {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
+                        .execute(&mut c)
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 /// The bare backend under a connected set, for a test that needs the pool.
 pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
     pg.event_transport.backend().clone()

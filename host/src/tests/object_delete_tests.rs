@@ -2083,22 +2083,25 @@ async fn orb_remove_bytes_reader_without_write_forbidden() {
 async fn orb_remove_bytes_releases_blob() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let mut fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        // The charge counts what an owner holds in the whole store, so another test's "alice" would move it.
+        let who = unique_owner("rb5o");
+        fx.alice = token(&who);
         let (a, twin) = (fx.p("rb5-a"), fx.p("rb5-twin"));
         let bytes = format!("unique-{}", uniq("rb5"));
-        let baseline = fx.held_bytes("alice");
+        let baseline = fx.held_bytes(&who);
         fx.seed_blob(&a, &bytes).await;
         let sha = fx.blob_sha(&a).expect("a blob");
-        let one = fx.held_bytes("alice");
+        let one = fx.held_bytes(&who);
         assert!(one > baseline && fx.blob_present(&sha), "[{n}] control: the PUT charged and stored the bytes");
         fx.seed_blob(&twin, &bytes).await;
-        assert_eq!(fx.run("alice", "run", &a, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run(&who, "run", &a, "rmb"), ["ok"], "[{n}]");
         let _ = fx.st.store.reclaim_unreferenced_blobs();
         assert!(fx.blob_present(&sha), "[{n}] another object still holds the blob: it must not be reclaimed");
-        assert_eq!(fx.run("alice", "run", &twin, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run(&who, "run", &twin, "rmb"), ["ok"], "[{n}]");
         let _ = fx.st.store.reclaim_unreferenced_blobs();
         assert!(!fx.blob_present(&sha), "[{n}] the last reference is gone: the blob is reclaimed");
-        assert_eq!(fx.held_bytes("alice"), baseline, "[{n}] the storage charge is back to its baseline");
+        assert_eq!(fx.held_bytes(&who), baseline, "[{n}] the storage charge is back to its baseline");
     }
 }
 
@@ -2295,17 +2298,20 @@ async fn orb_setb_then_rmb_same_frame() {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
             let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
-            let fx = Fx::new(b.store.clone(), cfg).await;
+            let mut fx = Fx::new(b.store.clone(), cfg).await;
+            // The charge counts what an owner holds in the whole store, so another test's "alice" would move it.
+            let who = unique_owner("rb11o");
+            fx.alice = token(&who);
             fx.deploy_probe(&wasm);
             let o = fx.p("rb11");
             fx.seed(&o, json!({"a":"1"})).await;
             let text = format!("same-frame-{}", uniq("rb11"));
-            let baseline = fx.held_bytes("alice");
-            let out = fx.run("alice", "wrun", &o, &format!("setb text/plain {text}\nrmb\ngetb"));
+            let baseline = fx.held_bytes(&who);
+            let out = fx.run(&who, "wrun", &o, &format!("setb text/plain {text}\nrmb\ngetb"));
             assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] {out:?}");
             assert!(!fx.has_blob_keys(&o), "[{n}] no blob reference committed");
             assert!(!fx.blob_present(&crate::store::sha256_hex(text.as_bytes())), "[{n}] and no blob stored");
-            assert_eq!(fx.held_bytes("alice"), baseline, "[{n}] the charge is as it was");
+            assert_eq!(fx.held_bytes(&who), baseline, "[{n}] the charge is as it was");
         }
     }
 }
@@ -2334,8 +2340,9 @@ fn unique_owner(tag: &str) -> String {
     format!("alice{}", uniq(tag).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())
 }
 
+/// 70 bytes no other test or run stores: a blob is content-addressed across the whole store.
 fn blob70(c: char) -> String {
-    format!("{}{}", c, "z".repeat(69))
+    format!("{:z<70}", uniq(&c.to_string()))
 }
 
 /// Deploy the probe at route with a declared call list.
@@ -2870,7 +2877,9 @@ async fn orb_rmbat_hidden_object_at_storage_cap_is_not_found() {
         for b in crate::tests::storage_quota_tests::backends(100) {
             let n = format!("{} atomic={atomic}", b.name);
             let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
-            let fx = Fx::new(b.store.clone(), cfg).await;
+            let mut fx = Fx::new(b.store.clone(), cfg).await;
+            // The cap counts what an owner holds in the whole store, so a shared "alice" fills up.
+            fx.alice = token(&unique_owner("i3h"));
             let who = unique_owner("i3s");
             let tok = token(&who);
             let (hidden, free, own) = (fx.p("i3s-hidden"), fx.p("i3s-free"), fx.p("i3s-own"));
