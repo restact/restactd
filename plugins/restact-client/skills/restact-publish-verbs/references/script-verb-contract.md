@@ -79,7 +79,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
