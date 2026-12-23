@@ -159,6 +159,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
+    "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
@@ -561,6 +562,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
     "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
     "OPT/OBJACCESS-GRANT-01" Core "Native representation";
+    "OPT/DELETE-REFUSE-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";

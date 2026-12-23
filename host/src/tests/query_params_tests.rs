@@ -63,6 +63,7 @@ fn the_request_only_refusal_names_the_first_offender_in_request_order() {
     let e = r("_x=2&access_token=s").expect("a '_' name is refused");
     assert_eq!(e.parameter, "_x");
     assert!(e.detail.contains("reserved for the protocol"), "{}", e.detail);
+    assert!(!e.detail.contains("this server defines none"), "the server defines _cascade: {}", e.detail);
     // Decoded names: an escaped underscore is still one, and so is an escaped access_token.
     assert_eq!(r("%5Fx=1").expect("refused").parameter, "_x");
     assert_eq!(r("access%5Ftoken=1").expect("refused").parameter, "access_token");

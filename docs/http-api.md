@@ -97,7 +97,7 @@ feature token and no switch.
 | Name | Answer |
 |---|---|
 | `access_token` | refused whenever sent: send the credential in `Authorization` |
-| a name starting with `_` | refused: the prefix is reserved for the protocol and none is defined |
+| a name starting with `_` | refused: the prefix is reserved for the protocol, and a verb call takes none |
 | `input` on an action | refused: an action's input is its request content |
 | a name an HTTP verb declared in `request_query` | accepted, and a repeat is accepted too; the verb reads it |
 | any other name | refused, unless the HTTP verb's `request_query` holds `*`, which accepts and drops it |
@@ -118,7 +118,8 @@ A request to an object path or to `GET /act` takes only the names below. Any oth
 
 | Request | Names it takes |
 |---|---|
-| `GET`, `PUT` or `DELETE` of an object, answered by the server itself | none |
+| `GET` or `PUT` of an object, answered by the server itself | none |
+| `DELETE` of an object | `_cascade` ([refusing the cascade](#refusing-the-cascade-delete-refuse-cascade)) |
 | `GET /act` (the listing) | `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`, `read_mask` |
 | `GET ?meta=policy` | `meta`, `raw` |
 | any other `GET ?meta=` | `meta` |
@@ -128,13 +129,14 @@ A request to an object path or to `GET /act` takes only the names below. Any oth
 
 Only an [HTTP verb](#http-verbs) declares names, and a `*` in its `request_query` accepts and drops the rest
 (`input` on an action accessor stays refused). `access_token` and every name that starts with `_` are refused
-on every request here. A name used outside its row, such as `meta` on a `PUT` or `after` without a stream, is
+on every request here, except `_cascade` on a `DELETE`, which the server takes itself and does not pass to an
+accessor. A name used outside its row, such as `meta` on a `PUT` or `after` without a stream, is
 an unknown name. `HEAD` is judged as `GET`. With no accessor, `PATCH` and `POST` are `405`
 whatever the other names are. `OPTIONS` does not read the query. A repeated name is accepted: the server's own
 handling reads the last value and `request.query` the first.
 
-What the request alone decides (`access_token`, `_` names, and every name on a `?meta=` read, a stream or the
-listing) is refused after authentication and the caller-level refusals, before the object is read. Everything
+What the request alone decides (`access_token`, `_` names, a bad value of `_cascade`, and every name on a `?meta=`
+read, a stream or the listing) is refused after authentication and the caller-level refusals, before the object is read. Everything
 else is refused only after authorization: for a plain `GET`, `PUT` or `DELETE` after the read, write or delete
 check and before `If-Match` and `If-None-Match`, and for an accessor after the execute, kind and quota checks.
 So a caller with no authority for the request gets the same answer with or without the parameter.
@@ -234,7 +236,20 @@ per-property write ACL and `final`. A string or member name holding U+0000 (in a
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
-Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch changes this.
+Under strict object binding (`service.objectBinding`), `DELETE` also removes every verb anchored at the object: those bound to it and the `{id}` patterns beneath it. For each of them it needs what `DELETE /act/<verb>/code` needs, that is `manage` on the verb, ownership of the object and write access to it. Otherwise the whole delete is refused `403`, or `404` for a caller who may not read the object, and the refusal names a verb only if the caller's discovery shows it. While the delete would remove a verb that runs as its owner (`runs_as=owner`) or has the invoker grant, it is refused `409` `object-binding` and removes nothing. `restact_blocking_verbs` lists those verbs, sorted, at most 16; an array of 16 may be incomplete. Delete each with `DELETE /act/<verb>/code`, then the object. Other verbs, lifecycle hooks and verify-gated verbs included, go with the object. No parameter or switch lets the `DELETE` remove an elevated verb.
+
+#### Refusing the cascade (`delete-refuse-cascade`)
+
+`DELETE /act/<obj>?_cascade=refuse` asks that no verb be removed with the object. While the delete would remove any
+verb, it is refused `409` `object-binding` and removes nothing, and `restact_blocking_verbs` lists every such verb,
+sorted, at most 16. A verb deployed while the request runs counts. With no verb to remove, the delete is the usual
+`204`. Under `implicit` binding a `DELETE` removes no verb, and a `:delete` accessor cannot remove one either, so the
+parameter has no effect on them. On a secrets mount the refusal comes before the backend is called.
+
+The only value is `refuse`. Any other, or two different ones, is `400` `invalid-input` naming `_cascade`. The
+parameter changes no answer decided before this refusal: a caller refused for lack of authority, or by a failed
+precondition, gets the same answer with it. Check that discovery advertises the token before sending it: a server
+without the feature may not refuse a parameter it does not know, and would then delete the verbs.
 
 Boundaries:
 
@@ -1156,7 +1171,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | `request-in-flight`, with `Retry-After: 1`: a repeat of an `Idempotency-Key` request, or a signed webhook delivery, whose first execution is still running. Otherwise a conflict: an `Idempotency-Key` request whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, or on PostgreSQL a key still claimed with no outcome for longer than any request could hold it, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode, an object `DELETE` under strict binding that would remove a verb that runs as its owner or has the invoker grant, or a verb's delete under strict binding that would cascade to a verb (all `object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy`, or remove the `inherit` marker first), a verb's write to a path it already deleted in the same invocation, an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes (`conflict`), a write below a governing anchor that changed while the write was in progress (`conflict`, when the host advertises `object-policy-inheritance`: a write that creates an object with no `$policy` of its own, removes an object's `$policy` or un-marks a nested anchor stores nothing if the anchor above it was deleted, un-marked or replaced by a nearer one during the write; with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead; before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), because with no marked anchor above and governed creation off the object is then stored with no inherited policy, readable by anyone), a creation that lost to a parent's change during the write (`conflict`, with policy inheritance and authentication on, for example when a parent was deleted, or one deeper than 4 segments was created with a marked policy: nothing is stored by the refused write; retry), or a concurrent management write |
+| `409` | `request-in-flight`, with `Retry-After: 1`: a repeat of an `Idempotency-Key` request, or a signed webhook delivery, whose first execution is still running. Otherwise a conflict: an `Idempotency-Key` request whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, or on PostgreSQL a key still claimed with no outcome for longer than any request could hold it, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode, an object `DELETE` under strict binding that would remove a verb that runs as its owner or has the invoker grant (or any verb, with `_cascade=refuse`), or a verb's delete under strict binding that would cascade to a verb (all `object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), a `DELETE` of an anchor that still governs a stored object (`governing-anchor`, when the host advertises `object-policy-inheritance`: the delete also needs the authority to write the anchor's `$policy`, and is refused while an object below it stores no `$policy` and has no nearer anchor, or when the check passes 10,000 objects; delete those objects, give each a `$policy`, or remove the `inherit` marker first), a verb's write to a path it already deleted in the same invocation, an atomic write set that held a verb's delete and was discarded because the commit refused one of its writes (`conflict`), a write below a governing anchor that changed while the write was in progress (`conflict`, when the host advertises `object-policy-inheritance`: a write that creates an object with no `$policy` of its own, removes an object's `$policy` or un-marks a nested anchor stores nothing if the anchor above it was deleted, un-marked or replaced by a nearer one during the write; with governed creation on and no anchor left, a creation or a `$policy` removal gets that rule's `403` instead; before sending the write again, confirm that the anchor is still there and marked (`?meta=policy&raw=1`, answered to whoever may set its `$policy`; a plain `GET` does not show the mark), because with no marked anchor above and governed creation off the object is then stored with no inherited policy, readable by anyone), a creation that lost to a parent's change during the write (`conflict`, with policy inheritance and authentication on, for example when a parent was deleted, or one deeper than 4 segments was created with a marked policy: nothing is stored by the refused write; retry), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
@@ -1268,7 +1283,7 @@ value compares against the tag `GET` serves, repeated `If-Match` lines combine, 
 `If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
-verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant comes after the precondition, so a stale `If-Match` is `412`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a
+verb bound to it gets `403`. The `409` `object-binding` refusal for verbs that run as their owner or have the invoker grant, or for any verb under `_cascade=refuse`, comes after the precondition, so a stale `If-Match` is `412`. `DELETE` of a secrets-mount reference accepts only `If-None-Match: *` (`412` when the reference exists); a
 malformed header, `If-Match` or any other `If-None-Match` is `400 invalid-input`. The precondition is checked after
 the authority gates and before the backend is purged, and the purge and the reference removal run in the same
 critical section, so a refused request leaves the secret in place.

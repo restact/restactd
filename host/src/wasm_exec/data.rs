@@ -573,7 +573,7 @@ impl WasmtimeExecutor {
         mode: CascadeMode,
         pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        self.ctx.object_delete_as(object_path, principal, mode, pre)
+        self.ctx.object_delete_as(object_path, principal, mode.for_request(pre), pre)
     }
 
     /// ADR-0087 D4: the secrets mount's `seal`, its create and rotate. `value` forwards to the configured backend
@@ -873,7 +873,7 @@ filled: delete and recreate the slot as the anchor owner"
         let result = self.ctx.object_delete_locked(
             object_path,
             principal,
-            CascadeMode::of_coupled(cascade),
+            CascadeMode::of_coupled(cascade).for_request(Some(pre)),
             None,
             &mut |_attrs| {
                 if *pre != crate::Preconditions::default() {
@@ -1271,10 +1271,10 @@ impl ExecCtx {
     }
 
     /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
-    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the elevated verbs (ADR-0217)
-    /// and the governing anchor. It writes nothing and publishes nothing, so a refusal leaves the store as it was.
-    /// The caller holds the object's lock; an atomic commit runs this for every delete before it writes any, with
-    /// `departing` the other paths it deletes.
+    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the verbs the cascade may not
+    /// remove (ADR-0217, ADR-0219) and the governing anchor. It writes nothing and publishes nothing, so a refusal
+    /// leaves the store as it was. The caller holds the object's lock; an atomic commit runs this for every delete
+    /// before it writes any, with `departing` the other paths it deletes.
     pub(crate) fn delete_checks_locked(
         &self,
         object_path: &str,
@@ -1294,7 +1294,7 @@ impl ExecCtx {
         }
         let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
         let mut routes: Vec<String> = Vec::new();
-        let mut elevated: Vec<String> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
         let mut span = None;
         if mode.cascades() {
             // The definitions come from the STORE (not this node's registry), so one
@@ -1314,7 +1314,10 @@ impl ExecCtx {
                 self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
                 self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
             }
-            elevated = recs.iter().filter(|r| r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
+            // The verbs this delete may not remove: the elevated ones, or every one where the request asked.
+            let asked = mode == CascadeMode::RefuseAfterAuthority;
+            kept =
+                recs.iter().filter(|r| asked || r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
         }
         // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
         // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
@@ -1323,8 +1326,8 @@ impl ExecCtx {
             self.check_http_preconditions(object_path, principal, &attrs, pre)?;
         }
         pre_check(&attrs)?;
-        if !elevated.is_empty() {
-            return Err(elevated_cascade_refusal(object_path, principal, elevated));
+        if !kept.is_empty() {
+            return Err(blocked_cascade_refusal(object_path, principal, mode, kept));
         }
         // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
         if anchor {
@@ -4517,6 +4520,9 @@ impl ExecCtx {
         if let Some(e) = pre.refusal() {
             return Err(e);
         }
+        if pre.if_match.is_none() && pre.if_none_match.is_none() {
+            return Ok(());
+        }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
             // A caller who may not read the object holds no tag, so `If-Match` (`*`
@@ -5902,6 +5908,9 @@ pub(crate) enum CascadeMode {
     Cascade,
     /// Refuse with `object-binding` while any verb is anchored there; with none, behave as `Cascade`.
     RefuseIfAnchored,
+    /// As `RefuseIfAnchored`, but decided only once the caller holds every authority the cascade needs, so the
+    /// refusal may name the verbs (`_cascade=refuse`, ADR-0219).
+    RefuseAfterAuthority,
 }
 
 impl CascadeMode {
@@ -5911,6 +5920,14 @@ impl CascadeMode {
             CascadeMode::Cascade
         } else {
             CascadeMode::None
+        }
+    }
+
+    /// This mode for one `DELETE` request, which may ask that no verb be removed.
+    pub(crate) fn for_request(self, pre: Option<&crate::Preconditions>) -> Self {
+        match self {
+            CascadeMode::Cascade if pre.is_some_and(|p| p.refuse_cascade) => CascadeMode::RefuseAfterAuthority,
+            mode => mode,
         }
     }
 
@@ -5944,12 +5961,18 @@ struct DeleteAuthority {
 const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
     "a verb is bound to this object, so a verb may not delete it (strict object binding)";
 
-/// The most definition paths the refusal of an elevated cascade lists.
+/// The most definition paths the refusal of a cascade lists.
 const MAX_BLOCKING_VERBS: usize = 16;
 
-/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217): the refusal
-/// lists them, sorted and bounded, so the caller can delete each one.
-fn elevated_cascade_refusal(object_path: &str, principal: &Principal, mut verbs: Vec<String>) -> InvokeError {
+/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217), nor any
+/// verb where the request asked for none (ADR-0219): the refusal lists them, sorted and bounded, so the caller
+/// can delete each one.
+fn blocked_cascade_refusal(
+    object_path: &str,
+    principal: &Principal,
+    mode: CascadeMode,
+    mut verbs: Vec<String>,
+) -> InvokeError {
     verbs.sort();
     verbs.dedup();
     let total = verbs.len();
@@ -5957,22 +5980,32 @@ fn elevated_cascade_refusal(object_path: &str, principal: &Principal, mut verbs:
     let first = verbs.first().cloned().unwrap_or_default();
     let x = crate::egress::escape_field(object_path);
     let who = crate::egress::escape_field(principal.label());
+    let asked = mode == CascadeMode::RefuseAfterAuthority;
+    let which = if asked {
+        "are bound and the request asked not to remove any"
+    } else {
+        "run as their owner or have the invoker grant"
+    };
     tracing::warn!(
         target: TARGET_MGMT,
-        "object-binding: refused delete of '{x}' by {who}: {total} verbs run as their owner or have the invoker grant, first {first:?}"
+        "object-binding: refused delete of '{x}' by {who}: verbs {which} ({total}, first {first:?})"
     );
-    let what = match total {
-        1 => "1 verb that runs as its owner or has the invoker grant".to_string(),
-        n if n > MAX_BLOCKING_VERBS => {
-            format!("more than {MAX_BLOCKING_VERBS} verbs that run as their owner or have the invoker grant")
+    let count = if total > MAX_BLOCKING_VERBS { format!("more than {MAX_BLOCKING_VERBS}") } else { total.to_string() };
+    let why = match (asked, total) {
+        (true, 1) => format!("{count} verb is bound to it and the request asked not to remove any (_cascade=refuse)"),
+        (true, _) => {
+            format!("{count} verbs are bound to it and the request asked not to remove any (_cascade=refuse)")
         }
-        n => format!("{n} verbs that run as their owner or have the invoker grant"),
+        (false, 1) => format!("{count} verb that runs as its owner or has the invoker grant would be removed with it"),
+        (false, _) => {
+            format!("{count} verbs that run as their owner or have the invoker grant would be removed with it")
+        }
     };
     InvokeError::BlockedByVerbs {
         detail: format!(
-            "object '{object_path}' was not deleted: {what} would be removed with it, '{first}' first. This is not \
-             retryable: resubmitting the request unchanged will not succeed. Delete each verb in \
-             restact_blocking_verbs (DELETE /act/<verb>/code), then delete the object."
+            "object '{object_path}' was not deleted: {why}, '{first}' first. This is not retryable: resubmitting \
+             the request unchanged will not succeed. Delete each verb in restact_blocking_verbs \
+             (DELETE /act/<verb>/code), then delete the object."
         ),
         verbs,
     }

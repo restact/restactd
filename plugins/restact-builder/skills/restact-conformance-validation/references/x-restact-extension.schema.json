@@ -83,6 +83,7 @@
         "object-binary",
         "object-binary-write",
         "object-binding",
+        "delete-refuse-cascade",
         "ancestor-creation-guard",
         "object-policy",
         "object-policy-read",

@@ -145,7 +145,7 @@ Select legs by name with `RESTACT_CONFORMANCE_LEGS`. Each starts its own host. T
 |---|---|
 | `inproc` | In-process executor with an in-memory store and implicit binding. Run the full suite with HS256 tokens, repeat with `--profile core`, then run the core profile on a host with eventing and delegation switched off. |
 | `iso` | The same runs with a separate worker process per request, a temporary filesystem store and policy inheritance enabled. |
-| `objbind` | Strict binding without fixtures. Check object binding, fresh keys, write authority, cascades, ancestor claims and root scope. |
+| `objbind` | Strict binding without fixtures. Check object binding, fresh keys, write authority, cascades and their refusal, ancestor claims and root scope. |
 | `strict` | Strict binding with fixtures. Run the core profile, HTTP verb checks and selected checks for object reads, hook code ownership and delegated rollbacks. The in-process run also checks atomic discard. |
 | `webhook` | Verify webhooks, check discovery of the supported schemes and check the initial policy on secret references. |
 | `httpoff` | Disable HTTP verbs and check that discovery omits `verb-http-handler`. |

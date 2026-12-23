@@ -590,10 +590,25 @@ async fn pg_two_nodes_a_delete_behind_a_redeploy_that_adds_the_option_sees_it() 
         }
     };
     let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let (_pgs, fault_a, a, b) = pg_two_nodes(&url);
+    let mut fx = Fx::new(Arc::new(crate::store::MemStore::new()));
+    fx.st = b;
+    let o = fx.p("o");
+    let r = Fx::send(&a, "PUT", &format!("/act/{o}"), &fx.alice, &[], Some(("application/json", b"{}".to_vec()))).await;
+    assert!(r.status.is_success(), "setup: {}", r.text);
+    let r = Fx::upload(&a, &fx.alice, &format!("{o}:go"), "").await;
+    assert_status("postgres", &r, StatusCode::CREATED);
+    delete_behind_a_redeploy("postgres", a, fault_a, fx, o).await;
+}
+
+/// Two nodes over one PostgreSQL database: the handles to keep alive, node A's fault store, and both states.
+#[cfg(feature = "postgres")]
+#[allow(clippy::type_complexity)]
+fn pg_two_nodes(url: &str) -> (Vec<Box<dyn std::any::Any>>, Arc<FaultStore>, Arc<AppState>, Arc<AppState>) {
     use crate::pg::test_support as ts;
     let mut budget = ts::reserve(2 * ts::POOLS_WEIGHT);
     let node = |budget: ts::Budget| {
-        let pg = ts::connect_in(budget, &url).expect("connect the PostgreSQL test backend");
+        let pg = ts::connect_in(budget, url).expect("connect the PostgreSQL test backend");
         let fault = FaultStore::new(pg.store.clone());
         let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(
             fault.clone(),
@@ -603,16 +618,9 @@ async fn pg_two_nodes_a_delete_behind_a_redeploy_that_adds_the_option_sees_it() 
         );
         (pg, fault, st)
     };
-    let (_pg_a, fault_a, a) = node(budget.split(ts::POOLS_WEIGHT));
-    let (_pg_b, _, b) = node(budget.split(ts::POOLS_WEIGHT));
-    let mut fx = Fx::new(Arc::new(crate::store::MemStore::new()));
-    fx.st = b;
-    let o = fx.p("o");
-    let r = Fx::send(&a, "PUT", &format!("/act/{o}"), &fx.alice, &[], Some(("application/json", b"{}".to_vec()))).await;
-    assert!(r.status.is_success(), "setup: {}", r.text);
-    let r = Fx::upload(&a, &fx.alice, &format!("{o}:go"), "").await;
-    assert_status("postgres", &r, StatusCode::CREATED);
-    delete_behind_a_redeploy("postgres", a, fault_a, fx, o).await;
+    let (pg_a, fault_a, a) = node(budget.split(ts::POOLS_WEIGHT));
+    let (pg_b, _, b) = node(budget.split(ts::POOLS_WEIGHT));
+    (vec![Box::new(pg_a), Box::new(pg_b)], fault_a, a, b)
 }
 
 // Reduced credentials.
@@ -902,4 +910,399 @@ async fn a_cascade_refusal_over_hidden_verbs_names_none_and_counts_none() {
         }
         assert_eq!(details[0], details[1], "[{n}] the refusal does not depend on how many there are");
     }
+}
+
+// A DELETE that asks to remove no verb (`?_cascade=refuse`, ADR-0219).
+
+const REFUSE: &str = "?_cascade=refuse";
+
+/// 409 `object-binding` listing `want` in path order (at most 16), with a detail that claims no elevated
+/// option of the verbs and offers no way around the parameter.
+fn assert_blocked(n: &str, r: &Resp, want: &[String]) {
+    let mut want = want.to_vec();
+    want.sort();
+    want.truncate(16);
+    assert_status(n, r, StatusCode::CONFLICT);
+    assert_eq!(r.json["restact_code"], json!("object-binding"), "[{n}] {}", r.text);
+    assert_eq!(r.json[BLOCKING], json!(want), "[{n}] {}", r.text);
+    let detail = r.json["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains(&want[0]), "[{n}] the detail names the first path: {detail}");
+    let lower = detail.to_lowercase();
+    assert!(!lower.contains("as its owner") && !lower.contains("as their owner"), "[{n}] wrong reason: {detail}");
+    for way_round in ["without _cascade", "without the", "omit", "drop", "remove the parameter", "remove _cascade"] {
+        assert!(!lower.contains(way_round), "[{n}] the detail suggests dropping the parameter: {detail}");
+    }
+}
+
+impl Fx {
+    async fn delete_refusing(&self, tok: &str, path: &str) -> Resp {
+        self.delete(tok, &format!("{path}{REFUSE}")).await
+    }
+
+    /// The DELETE with the parameter answers exactly as without it, and that answer is the refusal
+    /// `want`, so the comparison is not between two successes.
+    async fn assert_same_refusal(&self, n: &str, tok: &str, path: &str, headers: &[(&str, &str)], want: StatusCode) {
+        let plain = self.delete_with(tok, path, headers).await;
+        assert_status(n, &plain, want);
+        let with = self.delete_with(tok, &format!("{path}{REFUSE}"), headers).await;
+        assert_eq!((with.status, &with.text), (plain.status, &plain.text), "[{n}] the parameter changed the answer");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_lists_an_ordinary_verb_and_a_pattern_beneath() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        for (name, routes) in
+            [("exact", &[":count"][..]), ("beneath", &["/{id}:count"]), ("both", &[":count", "/{id}:count"])]
+        {
+            let o = fx.p(name);
+            let policy = json!({"inherit": true, "read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+            fx.put(&fx.alice, &o, json!({"k": "v", "$policy": policy})).await;
+            let mut verbs = Vec::new();
+            for route in routes {
+                verbs.push(fx.deploy(&fx.alice, &format!("{o}{route}"), "").await);
+            }
+            let before = fx.get(&fx.alice, &o).await;
+            let r = fx.delete_refusing(&fx.alice, &o).await;
+            assert_blocked(n, &r, &verbs);
+            let after = fx.get(&fx.alice, &o).await;
+            assert_eq!((after.status, after.text), (before.status, before.text), "[{n}] the object stays");
+            assert!(verbs.iter().all(|v| fx.record(v).is_some()), "[{n}] the verbs stay");
+            assert_eq!(fx.events(&o, "onDelete"), 0, "[{n}] no onDelete");
+            assert!(!fx.tombstone(&o), "[{n}] no tombstone");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_fires_no_hook() {
+    let Some(runner) = crate::tests::anchored_definitions_tests::have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        crate::bootstrap::bootstrap_js_runner(&fx.st, &runner);
+        let hits = fx.object("hits").await;
+        let key = |o: &str| o.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        fx.put(&fx.alice, &fx.root, json!({})).await;
+        let hook = format!(
+            r#"function invoke(i){{ var e=JSON.parse(i); obj.setAt("{hits}", String(e.object).replace(/[^A-Za-z0-9]/g,"_"), "1"); return "ran"; }}"#
+        );
+        fx.deploy_js(&fx.alice, &format!("{}/{{id}}:onDelete", fx.root), "", &hook).await;
+        let free = fx.object("free").await;
+        assert_status(n, &fx.delete_refusing(&fx.alice, &free).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.get(&fx.alice, &hits).await.json[key(&free)], json!("1"), "[{n}] control: the hook ran");
+
+        let held = fx.object("held").await;
+        let v = fx.deploy(&fx.alice, &format!("{held}:count"), "").await;
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &held).await, &[v]);
+        assert!(fx.get(&fx.alice, &hits).await.json.get(key(&held)).is_none(), "[{n}] the hook did not run");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_lists_ordinary_and_elevated_verbs_together() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let owned = fx.deploy(&fx.alice, &format!("{o}:purge"), RUNS_AS).await;
+        let seen = fx.deploy(&fx.alice, &format!("{o}/{{id}}:seen"), INVOKER).await;
+        let plain = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
+        assert_refused(n, &fx.delete(&fx.alice, &o).await, &[owned.clone(), seen.clone()]);
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, &[owned.clone(), seen, plain]);
+        assert!(fx.exists(&o) && fx.record(&owned).is_some(), "[{n}] nothing was removed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_of_an_object_without_verbs_succeeds() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let other = fx.object("other").await;
+        let v = fx.deploy(&fx.alice, &format!("{other}:count"), "").await;
+        let o = fx.object("o").await;
+        assert_status(n, &fx.delete_refusing(&fx.alice, &o).await, StatusCode::NO_CONTENT);
+        assert!(!fx.exists(&o) && fx.record(&v).is_some(), "[{n}] only the object went");
+    }
+}
+
+// The parameter alone is no precondition: it adds no store read, so no fault a plain DELETE could not meet.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parameter_adds_no_store_read() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let top = fx.object("top").await;
+        fx.put(&fx.alice, &top, json!({"$policy": {"inherit": true, "read": ["owner"], "delete": ["owner"]}})).await;
+        let mut reads = Vec::new();
+        for (name, query) in [("top/plain", ""), ("top/asked", REFUSE)] {
+            let o = fx.object(name).await;
+            let before = fx.fault.get_attrs_log().len();
+            assert_status(n, &fx.delete(&fx.alice, &format!("{o}{query}")).await, StatusCode::NO_CONTENT);
+            reads.push(fx.fault.get_attrs_log().len() - before);
+        }
+        assert_eq!(reads[0], reads[1], "[{n}] store reads without and with the parameter");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_binding_accepts_the_parameter_and_keeps_the_verb() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let v = fx.plant(&fx.alice, &format!("{o}:count"), "").await;
+        let r = Fx::send(&fx.imp, "DELETE", &format!("/act/{o}{REFUSE}"), &fx.alice, &[], None).await;
+        assert_status(n, &r, StatusCode::NO_CONTENT);
+        assert!(!fx.exists(&o) && fx.record(&v).is_some(), "[{n}] the verb stays");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_accessor_answers_the_same_with_the_parameter() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let v = fx.deploy(&fx.alice, &format!("{o}:delete"), "").await;
+        let plain = fx.delete(&fx.alice, &o).await;
+        assert_status(n, &plain, StatusCode::OK);
+        let with = fx.delete_refusing(&fx.alice, &o).await;
+        assert_eq!((with.status, &with.text), (plain.status, &plain.text), "[{n}]");
+        assert!(fx.exists(&o) && fx.record(&v).is_some(), "[{n}] the accessor serves the DELETE");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_lists_a_verb_another_node_deployed() {
+    for b in backends() {
+        let n = b.name;
+        // A second executor over the same store never loads what the first one deploys.
+        let other = Fx::new(b.store.clone());
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let r = Fx::upload(&other.st, &fx.alice, &format!("{o}:count"), "").await;
+        assert_status(n, &r, StatusCode::CREATED);
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, &[format!("{o}:count")]);
+        assert!(fx.record(&format!("{o}:count")).is_some(), "[{n}] it stands");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_lists_at_most_sixteen_paths() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let mut all = Vec::new();
+        for i in (0..17).rev() {
+            all.push(fx.deploy(&fx.alice, &format!("{o}:v{i:02}"), "").await);
+        }
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, &all);
+        assert!(all.iter().all(|v| fx.record(v).is_some()), "[{n}] nothing was removed");
+    }
+}
+
+/// A caller refused without the parameter learns nothing new with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parameter_changes_no_answer_of_a_caller_without_authority() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        // May delete the object, may not manage the verb.
+        let seen = fx.shared_object("seen", true).await;
+        fx.deploy(&fx.alice, &format!("{seen}:count"), "").await;
+        fx.assert_same_refusal(n, &fx.bob, &seen, &[], StatusCode::FORBIDDEN).await;
+        // May not read the object, and no object at all.
+        let blind = fx.shared_object("blind", false).await;
+        fx.plant(&fx.bob, &format!("{blind}:count"), "").await;
+        fx.assert_same_refusal(n, &fx.bob, &blind, &[], StatusCode::NOT_FOUND).await;
+        fx.assert_same_refusal(n, &fx.bob, &fx.p("absent"), &[], StatusCode::NOT_FOUND).await;
+        // Verbs the object's owner cannot discover.
+        let foreign = foreign_verbs(&fx, "foreign", &["ahidden"], &[]).await;
+        fx.assert_same_refusal(n, &fx.alice, &foreign, &[], StatusCode::FORBIDDEN).await;
+        // The owner, left out of the object's write list.
+        let closed = fx.object("closed").await;
+        fx.deploy(&fx.alice, &format!("{closed}:count"), "").await;
+        fx.put(&fx.alice, &closed, json!({"$policy": {"write": ["role:editor"], "delete": ["owner"]}})).await;
+        fx.assert_same_refusal(n, &fx.alice, &closed, &[], StatusCode::FORBIDDEN).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parameter_changes_no_refusal_of_a_reduced_credential() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
+        let none = [("Restact-Write-Scope", "none")];
+        fx.assert_same_refusal(n, &fx.alice, &o, &none, StatusCode::FORBIDDEN).await;
+        let actor = uniq("actor");
+        let g = create(&fx.st, &fx.alice, &actor, json!({ "read_only": true })).await;
+        let id = g["id"].as_str().expect("grant id").to_string();
+        let t = ok(xchg(&fx.st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].clone();
+        let read_only = t.as_str().expect("access_token");
+        fx.assert_same_refusal(n, read_only, &o, &[], StatusCode::FORBIDDEN).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_precondition_is_answered_before_the_parameters_refusal() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
+        for (value, want) in [("\"stale\"", StatusCode::PRECONDITION_FAILED), ("not-a-tag", StatusCode::BAD_REQUEST)] {
+            fx.assert_same_refusal(n, &fx.alice, &o, &[("If-Match", value)], want).await;
+        }
+        assert!(fx.exists(&o) && fx.record(&v).is_some(), "[{n}] nothing was removed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_comes_before_the_governing_anchor_refusal() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let o = fx.p("anchor");
+        let policy = json!({"inherit": true, "read": ["owner"], "write": ["owner"], "delete": ["owner"]});
+        fx.put(&fx.alice, &o, json!({"k": "v", "$policy": policy})).await;
+        fx.put(&fx.alice, &format!("{o}/kid"), json!({"k": "v"})).await;
+        let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
+        let plain = fx.delete(&fx.alice, &o).await;
+        assert_eq!(plain.json["restact_code"], json!("governing-anchor"), "[{n}] premise: {}", plain.text);
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, std::slice::from_ref(&v));
+        // With no verb left the anchor rule answers, parameter or not.
+        assert!(fx.delete_verb(&fx.alice, &v).await.status.is_success(), "[{n}] delete the verb");
+        fx.assert_same_refusal(n, &fx.alice, &o, &[], StatusCode::CONFLICT).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_on_a_secrets_mount_calls_no_backend() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        let free = format!("ws/{}/secrets/free", fx.root);
+        fx.put(&fx.alice, &free, json!({"k": "v"})).await;
+        assert_status(n, &fx.delete_refusing(&fx.alice, &free).await, StatusCode::NO_CONTENT);
+        assert_eq!(fx.purges.swap(0, Ordering::SeqCst), 1, "[{n}] control: the backend is purged");
+        let o = format!("ws/{}/secrets/held", fx.root);
+        fx.put(&fx.alice, &o, json!({"k": "v"})).await;
+        let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
+        assert_blocked(n, &fx.delete_refusing(&fx.alice, &o).await, &[v]);
+        assert_eq!(fx.purges.load(Ordering::SeqCst), 0, "[{n}] no backend value was purged");
+        assert!(fx.exists(&o), "[{n}] the reference stays");
+    }
+}
+
+// A deploy racing the refusing delete.
+
+/// Park a first deploy just before it stores the record, send the refusing DELETE, release.
+async fn refusing_delete_behind_a_deploy(n: &str, deploy_on: Arc<AppState>, fault: Arc<FaultStore>, fx: Fx, o: String) {
+    let route = format!("{o}:go");
+    let park = fault.park_next_put_deployment();
+    let (st, tok, r2) = (deploy_on, fx.alice.clone(), route.clone());
+    let deploy = tokio::spawn(async move { Fx::upload(&st, &tok, &r2, "").await });
+    let p = park.clone();
+    let reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(30)));
+    assert!(reached.await.expect("join"), "[{n}] the intercept fired: the deploy reached its store write");
+    let (st, tok, obj) = (fx.st.clone(), fx.alice.clone(), o.clone());
+    let delete =
+        tokio::spawn(async move { Fx::send(&st, "DELETE", &format!("/act/{obj}{REFUSE}"), &tok, &[], None).await });
+    // Only sensitivity depends on this wait: a delete that takes no lock gets time to run first.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    park.release();
+    let deploy = deploy.await.expect("join deploy");
+    assert_status(n, &deploy, StatusCode::CREATED);
+    assert_blocked(n, &delete.await.expect("join delete"), std::slice::from_ref(&route));
+    assert!(fx.exists(&o) && fx.record(&route).is_some(), "[{n}] object and verb stand");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_delete_behind_a_first_deploy_sees_it() {
+    for b in backends() {
+        let n = b.name;
+        // Two PostgreSQL executors in one process are the two-node cell below.
+        if n == "postgres" {
+            continue;
+        }
+        let fx = Fx::new(b.store.clone());
+        let o = fx.object("o").await;
+        let (st, fault) = (fx.st.clone(), fx.fault.clone());
+        refusing_delete_behind_a_deploy(n, st, fault, fx, o).await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_two_nodes_a_refusing_delete_behind_a_first_deploy_sees_it() {
+    let url = match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_DATABASE_URL unset");
+            return;
+        }
+    };
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let (_pgs, fault_a, a, b) = pg_two_nodes(&url);
+    let mut fx = Fx::new(Arc::new(crate::store::MemStore::new()));
+    fx.st = b;
+    let o = fx.p("o");
+    let r = Fx::send(&a, "PUT", &format!("/act/{o}"), &fx.alice, &[], Some(("application/json", b"{}".to_vec()))).await;
+    assert!(r.status.is_success(), "setup: {}", r.text);
+    refusing_delete_behind_a_deploy("postgres", a, fault_a, fx, o).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_and_a_refusing_delete_never_both_succeed() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        for i in 0..20u64 {
+            let o = fx.object(&format!("race{i}")).await;
+            let route = format!("{o}:go");
+            let (st, tok, r2) = (fx.st.clone(), fx.alice.clone(), route.clone());
+            let deploy = tokio::spawn(async move { Fx::upload(&st, &tok, &r2, "").await });
+            tokio::time::sleep(std::time::Duration::from_micros(i * 100)).await;
+            let delete = fx.delete_refusing(&fx.alice, &o).await;
+            let deploy = deploy.await.expect("join deploy");
+            let pair = (deploy.status.as_u16(), delete.status.as_u16());
+            assert!(
+                matches!(pair, (201, 409) | (409, 204)),
+                "[{n}] round {i}: deploy, delete = {pair:?} {}",
+                delete.text
+            );
+            assert_eq!(fx.exists(&o), fx.record(&route).is_some(), "[{n}] round {i}: a verb without its object");
+        }
+    }
+}
+
+// Discovery and schema.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_advertises_the_refusing_delete_in_both_binding_modes() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone());
+        for (mode, st) in [("strict", &fx.st), ("implicit", &fx.imp)] {
+            let d = Fx::send(st, "GET", "/.well-known/restact", &fx.alice, &[], None).await;
+            assert_status(n, &d, StatusCode::OK);
+            let features = d.json["service"]["features"].as_array().expect("features");
+            assert!(features.iter().any(|f| f == "delete-refuse-cascade"), "[{n}] {mode}: {features:?}");
+        }
+    }
+}
+
+#[test]
+fn the_schema_declares_the_refusing_delete_token() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
+    assert!(tokens.iter().any(|t| t == "delete-refuse-cascade"), "featureToken lacks delete-refuse-cascade");
 }

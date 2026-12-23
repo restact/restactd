@@ -82,6 +82,14 @@ suite_query_names() {
     refused "[$m] JS :update refuses input" input -X PUT -d x "$B/act/qs/1?input=x"
     refused "[$m] JS :update refuses zz" zz -X PUT -d x "$B/act/qs/1?zz=1"
     nbody "[$m] the refused JS :update wrote nothing" '"ran"' "$B/act/qs/1"
+    code "[$m] seed qd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qd/1"
+    code "[$m] deploy qd/{id}:delete (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "ran:" + i; }' "$B/act/modules?verb=qd/{id}:delete&kind=action&exec=public&lang=text/javascript&$WALL"
+    local plain with
+    plain="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1")"
+    with="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1?_cascade=refuse")"
+    case "$plain" in ran:*200) ok "[$m] JS :delete serves the DELETE";; *) bad "[$m] JS :delete did not serve the DELETE: $plain";; esac
+    [ "$with" = "$plain" ] && ok "[$m] JS :delete runs under ?_cascade=refuse and does not see it" || bad "[$m] ?_cascade=refuse on JS :delete: '$with' vs '$plain'"
+    code "[$m] qd/1 stays" 200 "$B/act/qd/1"
   fi
   if [ -f "$PYR" ]; then
     code "[$m] deploy qp/{id}:get (Python)" 201 -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    return "ran:" + i\n' "$B/act/modules?verb=qp/{id}:get&kind=function&exec=public&lang=text/x-python&$WALL"
@@ -728,6 +736,12 @@ suite_http_accessor() {
   case "$r" in HTTP/*" 500"*) ok "[$m] a get accessor trying 302 is 500";; *) bad "[$m] a get accessor trying 302: wanted 500, got: $r";; esac
   case "$r" in *invalid-verb-response*) ok "[$m] ... invalid-verb-response";; *) bad "[$m] 500 lacks invalid-verb-response: $r";; esac
   case "$r" in *[Ll]ocation:*) bad "[$m] a Location was served from a get accessor";; *) ok "[$m] no Location is served";; esac
+
+  code "[$m] seed hd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/hd/1"
+  hdep "[$m] deploy hd/{id}:delete echoing its input" 'hd/%7Bid%7D:delete' action "def handle(i):
+    return {'status': 200, 'body': 'ran:' + str(i)}"
+  body "[$m] HTTP :delete serves a DELETE with ?_cascade=refuse" 'ran:' -X DELETE "$B/act/hd/1?_cascade=refuse"
+  nbody "[$m] ... and does not see the parameter" '_cascade' -X DELETE "$B/act/hd/1?_cascade=refuse"
 
   # The accessor sees the request's method. The GET accessor is the control (it always saw GET).
   local M="def handle(i):
