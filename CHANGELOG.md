@@ -138,9 +138,11 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
-- `OPTIONS` and a `405` on a function's path list `HEAD` in `Allow` beside `GET`. The path already served it.
+- `OPTIONS` and a `405` on a function's path or a plain object's path list `HEAD` in `Allow` beside `GET`. The paths already served it.
+- A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.
+- A `:verb/policy` write whose check of the stored code fails answers as a deploy of that code does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
-- A component that imports an interface whose name only begins like `request` or `response`, such as `rest-act:plugin/requests`, is refused `403` `disallowed-import` like any unknown interface, not with the HTTP-handler refusal.
+- A component that imports an interface whose name only begins like a host interface, such as `rest-act:plugin/requests` or `rest-act:plugin/llms`, is refused `403` `disallowed-import` like any unknown interface, not with that interface's own refusal.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
 - With `RESTACT_QUOTA_OBJECTS` set, a `set-at-if` that creates an object counts the bound object the call is about to create, as `set-at` does. One that does not fit is refused `quota` at the call and stores nothing; it used to be stored, and the whole call then failed `429`.
@@ -155,6 +157,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 - A store read fault on the management plane is `503` `unavailable`: a rollback no longer answers it `409` "bytes are gone", `GET` of `:verb/code` and `:verb/history` no longer `404` (or serves the script runner in place of the source), and an `If-Match` write no longer `412`. A management `503` that is safe to repeat and that a retry can clear now sends `Retry-After: 1`.
 - A verb's `get`, `get-at` or `set-at-if` of an inherited property reads each ancestor of a deep path once per lookup, not once per ancestor that holds the property.
+- With `RESTACT_QUOTA_STORAGE_BYTES` set, bytes that a call tree wrote stay charged until the call ends after a native verb deletes their object or removes the binary value, as they do after a Wasm or script verb. Before, the tree could write that many bytes again, past the cap.
 
 ### Compatibility
 

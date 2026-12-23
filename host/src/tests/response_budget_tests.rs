@@ -263,6 +263,7 @@ const STREAM_SITES: &[(&str, &str)] = &[
     ("sse.rs", "SSE, charged by the replay accounting"),
     ("body_budget.rs", "request-side wrapper"),
     ("server/serve.rs", "request-side wrapper"),
+    ("server/middleware.rs", "an empty body on a bodyless status, nothing to charge"),
     ("unread_body.rs", "request-side wrapper"),
     ("response_budget.rs", "the response wrapper"),
 ];

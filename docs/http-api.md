@@ -880,6 +880,8 @@ code bytes); it needs `write` on the verb. The current code, and each entry whos
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
 kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
+A policy write also checks the stored code. Where that check fails, the write answers as a deploy of the code does, for example `400` `invalid-call-graph` (a function whose callee has since become an action) or `403` `disallowed-import` (an import the host no longer offers), with no `Retry-After`, and changes nothing. Deploy the verb again with code and calls the host accepts.
+
 **Store faults on the management plane.** A `:verb` request or a deploy whose store read or write fails, or
 that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
 `…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
@@ -1236,8 +1238,8 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
-A function's path serves `HEAD` as its `GET` without the body, so its `Allow` is `GET, HEAD, OPTIONS`; an action's is
-`POST, OPTIONS`.
+A function's path and a plain object's path serve `HEAD` as their `GET` without the body, so their `Allow` lists `HEAD`
+wherever it lists `GET`. A function's is `GET, HEAD, OPTIONS`; an action's is `POST, OPTIONS`.
 
 On the four registration paths (`/act/schedules`, `/act/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
 

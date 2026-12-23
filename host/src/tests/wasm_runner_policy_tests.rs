@@ -193,7 +193,7 @@ fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     let source = include_str!("../management.rs");
     let sites = source.matches("forbidden_interface_detail(").count();
     let refusals = source.matches("DeployError::DisallowedImport(").count();
-    assert_eq!(sites, 3, "management.rs has {sites} calls to forbidden_interface_detail, the vector was written against three: check the new site words its refusal through it and that the runner's text still matches, then update this count");
+    assert_eq!(sites, 1, "management.rs has {sites} calls to forbidden_interface_detail, the vector was written against one: check the new site words its refusal through it and that the runner's text still matches, then update this count");
     assert_eq!(refusals, sites, "management.rs maps {refusals} DisallowedImport errors but only {sites} go through forbidden_interface_detail: a site words its refusal by hand");
     assert!(
         !source.contains(head),

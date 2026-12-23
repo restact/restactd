@@ -854,6 +854,49 @@ fn scheduler_refusal(e: DeployError, route: &str) -> Response {
     resp
 }
 
+/// The answer to a refusal from the deploy checks, for every write that runs them. `store_context` names the refused
+/// store write in the log; `parameter` is the query parameter an upload blames, `None` for a `:verb` write.
+fn deploy_refusal(e: DeployError, route: &str, store_context: &str, parameter: Option<&str>) -> Response {
+    match e {
+        DeployError::InvalidComponent(m) => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-component",
+            format!("{}{m}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
+            route,
+        ),
+        DeployError::DisallowedImport(bad) => problem(
+            StatusCode::FORBIDDEN,
+            "disallowed-import",
+            crate::wasm_exec::forbidden_interface_detail(&bad),
+            route,
+        ),
+        DeployError::Io(m, retry) => store_error_problem(store_context, &m, retry, route),
+        DeployError::Conflict(m) => problem(StatusCode::CONFLICT, "conflict", m, route),
+        DeployError::UnsupportedLanguage(l) => problem_naming(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported-language",
+            format!("no runtime for source language '{l}'"),
+            route,
+            parameter,
+        ),
+        DeployError::ValidationTimeout => crate::http_util::validation_timeout_problem(route),
+        DeployError::Unavailable(m, retry) => unavailable_problem(m, retry, route),
+        e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)) => {
+            scheduler_refusal(e, route)
+        }
+        DeployError::Internal(m) => crate::http_util::validation_internal_problem(route, &m),
+        DeployError::InvalidSource(m) => problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route),
+        DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }) => {
+            problem_naming(StatusCode::BAD_REQUEST, "invalid-input", m, route, parameter)
+        }
+        DeployError::InvalidCallGraph(m) => {
+            problem_naming(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route, parameter)
+        }
+        // ADR-0095 D4: the code a runtime `forbidden-side-effect` carries, at the deploy's `400`.
+        DeployError::FunctionEffectfulImport(m) => problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route),
+    }
+}
+
 /// Outcome of the upload `spawn_blocking`: either a deploy error, or a gate
 /// rejection (kept as data so the `Response` is built back on the reactor).
 enum GateOrDeploy {
@@ -1801,7 +1844,7 @@ async fn upload_module_inner(
             let mut warnings = extras.warnings;
             warnings.extend(withheld_warnings(stated_grants, &info.imports, held, kind, llm_offered));
             // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
-            let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
+            let imports_object = imports.iter().any(|i| crate::wasm_exec::is_interface(i, "rest-act:plugin/object"));
             if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
             }
@@ -1849,55 +1892,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::CountFailed(d)) => {
             store_error_problem("count the owner's verbs", &d, Retry::Invited, &p.verb)
         }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-component",
-            format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-            &p.verb,
-        ),
-        Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
-            StatusCode::FORBIDDEN,
-            "disallowed-import",
-            crate::wasm_exec::forbidden_interface_detail(&bad),
-            &p.verb,
-        ),
-        Err(GateOrDeploy::Deploy(DeployError::Io(e, retry))) => {
-            store_error_problem("persist the module", &e, retry, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
-        Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem_naming(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported-language",
-            format!("no runtime for source language '{l}'"),
-            &p.verb,
-            parameter,
-        ),
-        Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
-            crate::http_util::validation_timeout_problem(&p.verb)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, &p.verb),
-        Err(GateOrDeploy::Deploy(
-            e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)),
-        )) => scheduler_refusal(e, &p.verb),
-        Err(GateOrDeploy::Deploy(DeployError::Internal(m))) => {
-            crate::http_util::validation_internal_problem(&p.verb, &m)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
-            problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
-        }
-        Err(GateOrDeploy::Deploy(
-            DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
-        )) => problem_naming(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb, parameter),
-        Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
-            problem_naming(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb, parameter)
-        }
-        Err(GateOrDeploy::Deploy(DeployError::FunctionEffectfulImport(m))) => {
-            // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-            // refusal carries the SAME name a runtime forbidden-side-effect
-            // refusal would (the ADR states "deploy rejects (400)" for this
-            // shape — 400, not the runtime path's 403).
-            problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, &p.verb)
-        }
+        Err(GateOrDeploy::Deploy(e)) => deploy_refusal(e, &p.verb, "persist the module", parameter),
     }
 }
 
@@ -2800,48 +2795,7 @@ fn property_op_locked(
                     let etag = format!("\"{}\"", info.sha256);
                     etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
                 }
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::DisallowedImport(b))) => problem(
-                    StatusCode::FORBIDDEN,
-                    "disallowed-import",
-                    crate::wasm_exec::forbidden_interface_detail(&b),
-                    route,
-                ),
-                Some(Err(DeployError::Io(e, retry))) => store_error_problem("persist the module", &e, retry, route),
-                Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported-language",
-                    format!("no runtime for source language '{l}'"),
-                    route,
-                ),
-                Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
-                    scheduler_refusal(e, route)
-                }
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::InvalidSource(m))) => {
-                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
-                }
-                Some(Err(
-                    DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
-                )) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
-                Some(Err(DeployError::InvalidCallGraph(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
-                }
-                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
-                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-                    // refusal carries the SAME name a runtime forbidden-side-effect
-                    // refusal would (the ADR states "deploy rejects (400)" for this
-                    // shape — 400, not the runtime path's 403).
-                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
-                }
+                Some(Err(e)) => deploy_refusal(e, route, "persist the module", None),
                 None => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
@@ -2937,26 +2891,7 @@ fn property_op_locked(
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
-                Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::InvalidInput(r))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-input", r.detail, route)
-                }
-                Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
-                    scheduler_refusal(e, route)
-                }
-                // The stored code no longer compiles under the current limits: the same refusal as re-uploading it.
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::Io(e, retry))) => store_error_problem("update the policy", &e, retry, route),
-                // Any other refusal is of the stored code itself, which a retry does not change.
-                Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), Retry::Withheld, route),
+                Some(Err(e)) => deploy_refusal(e, route, "update the policy", None),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -3092,48 +3027,7 @@ fn property_op_locked(
                     let etag = format!("\"{}\"", info.sha256);
                     etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
                 }
-                Some(Err(DeployError::InvalidComponent(e))) => problem(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-component",
-                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
-                    route,
-                ),
-                Some(Err(DeployError::DisallowedImport(b))) => problem(
-                    StatusCode::FORBIDDEN,
-                    "disallowed-import",
-                    crate::wasm_exec::forbidden_interface_detail(&b),
-                    route,
-                ),
-                Some(Err(DeployError::Io(e, retry))) => store_error_problem("roll back", &e, retry, route),
-                Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported-language",
-                    format!("no runtime for source language '{l}'"),
-                    route,
-                ),
-                Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
-                Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
-                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
-                    scheduler_refusal(e, route)
-                }
-                Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
-                Some(Err(DeployError::InvalidSource(m))) => {
-                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
-                }
-                Some(Err(
-                    DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
-                )) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
-                Some(Err(DeployError::InvalidCallGraph(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
-                }
-                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
-                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
-                    // refusal carries the SAME name a runtime forbidden-side-effect
-                    // refusal would (the ADR states "deploy rejects (400)" for this
-                    // shape — 400, not the runtime path's 403).
-                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
-                }
+                Some(Err(e)) => deploy_refusal(e, route, "roll back", None),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
