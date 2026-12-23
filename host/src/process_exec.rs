@@ -8530,7 +8530,7 @@ mod tests {
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
         ("seed.rs", "the serving parent's startup seeding: it reads RESTACT_SEED_DIRS and writes the seeds; a worker finds them in the store"),
-        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules"),
+        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules, and the `$policy` rule its write core shares reads no variable"),
     ];
 
     /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.

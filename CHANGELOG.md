@@ -141,6 +141,8 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
   under an anchor stays the anchor owner's act. A verb's held writes (bound `set` and `remove`; `set-at` and `remove-at`
   under atomic invocation) follow the same rule, so an inherited `write` no longer changes a reference its caller
   cannot read.
+- An embedder's `RouteExecutor::object_put` refuses an invalid `$policy` `invalid-input` and stores nothing, as a data-plane `PUT` does, and stores a valid one in canonical form. It used to store any string, and one with an unknown member or a bad shape left the object answering `503` to everyone.
+- A `$policy` that is a JSON array is refused `400` `invalid-input` and stores nothing. It was read by position, so `[]` stored the default policy.
 
 ### Compatibility
 

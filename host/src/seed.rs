@@ -1176,6 +1176,15 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_policy_that_is_an_array_is_refused() {
+        for policy in [json!([]), json!([["sub:alice"]])] {
+            let m = manifest(vec![json!({ "object": "plano/o", "members": { "$policy": policy } })]);
+            let Err(refused) = plan_of(&dir_with(&m, &[])) else { panic!("{policy} was planned") };
+            assert!(refused.to_string().contains("'$policy' must be an object"), "{refused}");
+        }
+    }
+
+    #[test]
     fn a_valid_bundle_plans_with_the_documented_defaults() {
         let m = manifest(vec![
             json!({ "verb": "plan:a", "module": "ok.js" }),

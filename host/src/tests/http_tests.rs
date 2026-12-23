@@ -19591,8 +19591,8 @@ async fn readers_in_write_policy_cases() {
         // ws/b is world-readable: if `readers:rdn/b` WERE evaluated for ws/a, bob would read ws/a.
         rd_put_object(&st, "rdn/b", &alice, &["public"]).await;
         rd_put_object(&st, "rdn/a", &alice, &["owner", "sub:carol"]).await;
-        // Overwrite ws/a's policy out of band (the HTTP path refuses `readers:`).
-        let mut attrs = std::collections::BTreeMap::new();
+        // Overwrite ws/a's policy behind the write core, which refuses `readers:`.
+        let mut attrs = st.store.get_attrs("rdn/a").expect("stored attributes");
         attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
         attrs.insert(
             "$policy".to_string(),
@@ -19600,10 +19600,7 @@ async fn readers_in_write_policy_cases() {
                 r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
             ),
         );
-        let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
-        st.exec
-            .object_put("rdn/a", &alice_p, attrs, None)
-            .expect("out-of-band store of a readers: token in object $policy");
+        st.store.put_attrs("rdn/a", &attrs).expect("out-of-band store of a readers: token in object $policy");
         rd_deploy_with_policy(
             &st,
             &demo,

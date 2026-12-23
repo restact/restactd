@@ -2613,6 +2613,13 @@ impl ExecCtx {
                         detail: format!("'{k}' must be a string"),
                     });
                 }
+                // Every writer meets the data plane's `$policy` rule, so none stores one that cannot be evaluated.
+                let v = match (k.as_str(), v.as_str()) {
+                    ("$policy", Some(t)) => {
+                        crate::write_rules::canonical_policy_text(t).map_err(InvokeError::BadRequest)?.into()
+                    }
+                    _ => v,
+                };
                 crate::canonical_json::normalize_value(v)
                     .map(|v| (k, v))
                     .map_err(|e| InvokeError::Refused { code: "invalid-input".into(), detail: e.to_string() })
