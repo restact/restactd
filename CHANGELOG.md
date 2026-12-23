@@ -134,6 +134,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- The conformance runner skips, with a reason that names what is missing, instead of failing where a server does not offer what a check needs: a `PUT` on a verb's `props`, or `runs-as-owner` or `composition` beside the check's own feature. Without `composition` its setup leaves `calls=` out. `OPT/WSCOPE-400-ADDRESSABLE` also covers percent-encoded members, and the delegated-schedule checks remove what they registered.
 - With `RESTACT_POLICY_INHERITANCE` on and authentication configured, creating a private parent and another principal's object below it at the same time no longer stores both: a creation holds its missing parents, and can be refused `409` `conflict` when a parent changed during the write.
 - A script verb that runs out of CPU or memory answers `cpu-budget` or `memory-limit` even after a refused response setter, and telemetry counts it as fuel or memory, not as the verb's own error.
 - A script verb that writes the host-error tag with `script-error` itself is answered `422` `invalid-input`.
@@ -142,6 +143,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A `HEAD` answered `204` or `304` no longer carries `Content-Length: 0`.
 - A `:verb/policy` write whose check of the stored code fails answers as a deploy of that code does (for example `400` `invalid-call-graph` or `403` `disallowed-import`), not `503` as if the store had failed.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
+- Under `RESTACT_ISOLATION=process`, a call refused because the host is busy (a stored component's first use that finds no compile slot in time, for example) answers its `503` `unavailable` with `Retry-After`, as it does in-process.
 - A component that imports an interface whose name only begins like a host interface, such as `rest-act:plugin/requests` or `rest-act:plugin/llms`, is refused `403` `disallowed-import` like any unknown interface, not with that interface's own refusal.
 - Under `RESTACT_ISOLATION=process`, a verb that deletes many objects with large read policies no longer ends in a `500` after the deletes happened because its events made the worker's reply too large. The reply limit now has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of those events, and past the limit the worker leaves out event content before any deletion. Only a run whose deletions alone do not fit still fails.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.

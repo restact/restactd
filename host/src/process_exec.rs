@@ -501,6 +501,10 @@ pub struct WireResponse {
     /// ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
+    /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
+    /// worker host's typed error, never from a verb's code or text, so no verb can add the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_retry_after: Option<u64>,
     /// The failed frame, when a verb failed to run. Set by the worker's host code from its typed error,
     /// and checked again by the parent (ADR-0214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1987,12 +1991,33 @@ impl ProcessExecutor {
                 None => {
                     let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
                     let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
-                    InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                    match busy_from_wire(resp.busy_retry_after, &code) {
+                        Some(retry_after_secs) => InvokeError::Busy { detail, retry_after_secs },
+                        None => {
+                            InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                        }
+                    }
                 }
             };
             (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
+}
+
+/// The longest `Retry-After` a worker's reply may ask for: the host's own compile refusals name at most a minute.
+const BUSY_RETRY_MAX_SECS: u64 = 60;
+
+/// The retry time a worker sends with its host's own [`InvokeError::Busy`] (ADR-0164 D4).
+pub(crate) fn busy_to_wire(e: &InvokeError) -> Option<u64> {
+    match e {
+        InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
+        _ => None,
+    }
+}
+
+/// The retry time the parent serves for it, or none when the reply's code is not a busy host's.
+fn busy_from_wire(secs: Option<u64>, code: &str) -> Option<u64> {
+    secs.filter(|_| code == "unavailable").map(|s| s.clamp(1, BUSY_RETRY_MAX_SECS))
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
@@ -5619,6 +5644,7 @@ mod tests {
             superseded: false,
             unknown_outcome: false,
             store_fault: None,
+            busy_retry_after: None,
             failure,
         }
     }
@@ -5640,6 +5666,36 @@ mod tests {
         }
         let (_, code, detail) = crate::http_util::invoke_error_parts(e);
         assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+    }
+
+    /// A busy host's answer keeps its `Retry-After` across the worker reply, and a verb's own `unavailable` gains none.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_reply_carries_the_retry_time_of_a_busy_host_only() {
+        for (code, status, typed, want) in [
+            ("unavailable", 503, Some(7), Some("7")),
+            ("unavailable", 503, Some(0), Some("1")),
+            ("unavailable", 503, Some(u64::MAX), Some("60")),
+            ("unavailable", 503, None, None),
+            ("internal", 500, Some(7), None),
+        ] {
+            let mut reply = failed_reply(code, None);
+            reply.status = Some(status);
+            reply.busy_retry_after = typed;
+            let err = invoke_stub(&reply).expect_err("an error reply");
+            let resp = crate::http_util::invoke_error_to_problem("any:thing", err);
+            assert_eq!(resp.status().as_u16(), status, "{code} {typed:?}");
+            let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+            assert_eq!(got, want, "{code} {typed:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_busy_host_sends_a_retry_time_from_a_worker() {
+        let detail = || "the host is busy compiling; retry later".to_string();
+        assert_eq!(busy_to_wire(&InvokeError::Busy { detail: detail(), retry_after_secs: 7 }), Some(7));
+        assert_eq!(busy_to_wire(&InvokeError::Guest { code: "unavailable".into(), message: detail() }), None);
+        assert_eq!(busy_to_wire(&InvokeError::Unavailable(detail())), None);
     }
 
     #[cfg(unix)]
@@ -8018,6 +8074,7 @@ mod tests {
                 superseded: false,
                 unknown_outcome: false,
                 store_fault: None,
+                busy_retry_after: None,
                 failure: Some(WireFailure {
                     kind: "script-error".into(),
                     message: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
