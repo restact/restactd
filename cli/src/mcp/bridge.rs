@@ -448,6 +448,33 @@ impl BridgeServer {
         }
     }
 
+    /// One argument of a built-in's call that its published schema does not list, chosen by name
+    /// order. `None` for a discovered verb's tool, whose extra members are the verb's input.
+    fn unlisted_argument<'a>(&self, tool: &str, arguments: Option<&'a rmcp::model::JsonObject>) -> Option<&'a str> {
+        // Everything on, so an argument a gate or a missing feature hides keeps its own refusal.
+        let gates = Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            allow_registrations: true,
+            file_root: true,
+        };
+        let host_names: Vec<&str> = self.host_names.iter().map(String::as_str).collect();
+        let built_ins = tools::built_in_tools(&gates, &|_| true, self.multi_host(), &host_names);
+        let listed = built_ins.iter().find(|t| t.name == tool)?.input_schema.get("properties")?.as_object()?;
+        arguments?.keys().filter(|key| !listed.contains_key(*key)).map(String::as_str).min()
+    }
+
+    /// The refusal for such an argument. Every built-in dispatcher asks this before it sends anything.
+    fn refuse_unlisted(&self, tool: &str, arguments: Option<&rmcp::model::JsonObject>) -> Result<(), McpError> {
+        let Some(name) = self.unlisted_argument(tool, arguments) else {
+            return Ok(());
+        };
+        // The caller chose the name: clean it and bound it. The value is never repeated.
+        let name: String = restact::output::sanitize_line(name).chars().take(128).collect();
+        Err(McpError::invalid_params(format!("unexpected argument '{name}'; nothing was sent"), None))
+    }
+
     /// One `tools/call` with the bearer already resolved: every host call it makes uses that same value,
     /// so one MCP request is one runs-as-caller identity end to end.
     async fn dispatch_tool(
@@ -523,7 +550,8 @@ impl BridgeServer {
         bearer: Option<&str>,
     ) -> Result<Option<CallToolResult>, McpError> {
         use crate::mcp::write_scope::{self, Class};
-        if self.write_scope.is_none() {
+        // Such a call is refused unsent by its dispatcher, so discovery is not read for it either.
+        if self.write_scope.is_none() || self.unlisted_argument(name, arguments).is_some() {
             return Ok(None);
         }
         let class = write_scope::tool_class(name);
@@ -1088,6 +1116,7 @@ impl BridgeServer {
         if name == tools::DEPLOY_VERB_TOOL_NAME {
             admin_tools::check_deploy_args(arguments.as_ref(), &self.gates())?;
         }
+        self.refuse_unlisted(name, arguments.as_ref())?;
         let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
@@ -1149,6 +1178,7 @@ impl BridgeServer {
         if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
             return Ok(refused);
         }
+        self.refuse_unlisted(name, arguments.as_ref())?;
 
         let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
@@ -1276,6 +1306,7 @@ impl BridgeServer {
         if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
             return Ok(refused);
         }
+        self.refuse_unlisted(name, arguments.as_ref())?;
         let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
@@ -1376,6 +1407,8 @@ impl BridgeServer {
         }
         let raw_arguments = arguments.clone();
         let args = tools::parse_call_verb_args(arguments, tool)?;
+        // After the parser, whose refusals of `input` and `idempotency_key` say more.
+        self.refuse_unlisted(tool, raw_arguments.as_ref())?;
         let expected = if tool == tools::CALL_ACTION_TOOL_NAME { VerbKind::Action } else { VerbKind::Function };
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
 

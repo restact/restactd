@@ -680,7 +680,6 @@ pub fn build_catalog(docs: &[HostDiscovery], multi_host: bool, allow_deploy: boo
 /// gate. `gates.allow_deploy`/`allow_data_writes` keep their M2/M7 meaning; the rest
 /// are the opt-in flags.
 pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates: &Gates) -> Catalog {
-    let (allow_deploy, allow_data_writes) = (gates.allow_deploy, gates.allow_data_writes);
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
     // many fields to keep straight positionally" is lower than this, and a 6-tuple
@@ -843,25 +842,36 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // are open.
     let host_names: Vec<&str> = docs.iter().map(|hd| hd.name).collect();
 
-    // Not inserted into `by_name`, for every built-in pushed below: `bridge::call_tool`
-    // dispatches all seven by literal name BEFORE ever consulting the catalog (see
-    // `RESERVED_NAMES`'s doc comment) — a `by_name` entry would be dead weight, since a
-    // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
-    // that decides its own host call per-request.
-    if allow_deploy {
+    // Not inserted into `by_name`: `bridge::call_tool` dispatches every built-in by name before it
+    // consults the catalog (see `RESERVED_NAMES`).
+    let has_feature = |token: &str| docs.iter().any(|hd| hd.doc.service.has_feature(token));
+    tools.extend(built_in_tools(gates, &has_feature, multi_host, &host_names));
+
+    let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
+    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+}
+
+/// The bridge's own tools that `gates` open, with what `has_feature` adds to them. The call-time
+/// argument check reads the same schemas with everything on.
+pub(crate) fn built_in_tools(
+    gates: &Gates,
+    has_feature: &dyn Fn(&str) -> bool,
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
+    let mut tools = Vec::new();
+    if gates.allow_deploy {
         // ADR-0108 D12: the conditional-management parameters are listed when any host
         // advertises the token; the per-call check against the CHOSEN host is the bridge's.
-        let verb_conditional =
-            docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS));
-        let verb_http_query = docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY));
+        let verb_conditional = has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
         tools.push(deploy_verb_tool(
             multi_host,
-            &host_names,
+            host_names,
             gates.allow_verb_admin,
             verb_conditional,
-            verb_http_query,
+            has_feature(restact::host::VERB_HTTP_QUERY),
         ));
-        tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
+        tools.push(delete_verb_tool(multi_host, host_names, verb_conditional));
     }
 
     // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
@@ -871,28 +881,24 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // clients the bridge cannot fix from this side: an MCP client that caches
     // `tools/list` at connect time never sees a post-connect dynamic tool, however
     // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
-    let any_query = !query_hosts.is_empty();
-    tools.push(call_verb_tool(VerbKind::Function, multi_host, &host_names, any_query));
-    tools.push(call_verb_tool(VerbKind::Action, multi_host, &host_names, any_query));
+    let any_query = has_feature(restact::host::VERB_HTTP_QUERY);
+    tools.push(call_verb_tool(VerbKind::Function, multi_host, host_names, any_query));
+    tools.push(call_verb_tool(VerbKind::Action, multi_host, host_names, any_query));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
-    // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
-    // `build_catalog`'s own doc comment and `bridge::call_builtin_data_tool_impl`'s call-
-    // time layer two), independent of `allow_deploy` — an operator may want a read/invoke-
-    // only bridge with deploy disabled but data writes on, or vice versa.
-    tools.push(list_objects_tool(multi_host, &host_names));
-    tools.push(get_object_tool(multi_host, &host_names));
-    if allow_data_writes {
-        tools.push(put_object_tool(multi_host, &host_names));
-        tools.push(delete_object_tool(multi_host, &host_names));
+    // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one;
+    // `bridge::call_builtin_data_tool_impl` is layer two), independent of `allow_deploy`: an
+    // operator may want deploy disabled but data writes on, or vice versa.
+    tools.push(list_objects_tool(multi_host, host_names));
+    tools.push(get_object_tool(multi_host, host_names));
+    if gates.allow_data_writes {
+        tools.push(put_object_tool(multi_host, host_names));
+        tools.push(delete_object_tool(multi_host, host_names));
     }
 
     // M9: the read tools and whichever opt-in tools their flags open.
-    let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
-    tools.extend(crate::mcp::admin_tools::tools_for(gates, &doc_refs, multi_host, &host_names));
-
-    let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
-    Catalog { tools, by_name, verbs, foreign, secrets_hosts }
+    tools.extend(crate::mcp::admin_tools::tools_for(gates, has_feature, multi_host, host_names));
+    tools
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
