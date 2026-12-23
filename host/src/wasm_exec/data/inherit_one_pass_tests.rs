@@ -1743,11 +1743,421 @@ mod pg {
     }
 
     #[test]
+    fn pg_sf_a_frame_on_lent_authority_reads_an_inherited_value_afresh() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        lent_frames::read_afresh(&store);
+    }
+
+    #[test]
+    fn pg_sf_the_guards_of_a_frame_on_lent_authority() {
+        let _shared = shared();
+        let Some(store) = pg_stores() else { return };
+        lent_frames::guards(&store);
+    }
+
+    #[test]
     fn pg_sf_one_pass_guards() {
         let _shared = shared();
         let Some(store) = pg_stores() else { return };
         guards(&store);
         differential(&store, 0..300);
         layered_differential(&store, 0..100);
+    }
+}
+// ---- a frame on lent authority ----
+
+mod lent_frames {
+    use super::*;
+    use crate::registrations::RegState;
+    use crate::store::RegistrationRecord;
+    use crate::wasm_exec::{NativeCtx, NativeVerbSpec};
+    use std::sync::Mutex;
+
+    /// How the reading frame comes to run.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Frame {
+        /// A `runs_as=owner` verb another caller invokes.
+        Owner,
+        /// A verb composed by a `runs_as=owner` verb.
+        Composed,
+        Hook,
+        /// A schedule's target, fired by the sweep.
+        Schedule,
+        /// A subscription's target, fired by a delivery.
+        Subscription,
+        /// A verb that runs as its caller.
+        Caller,
+    }
+
+    /// What happens to the holder's `q` between the two gets.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        /// A composed child writes it.
+        Child,
+        /// Another request writes it.
+        Request,
+        /// Another request removes it.
+        Removed,
+    }
+
+    fn lent_rig(store: Arc<dyn Store>, atomic: bool, read: Subject) -> Rig {
+        let mut r = rig(store, read);
+        Arc::get_mut(&mut r.exec).expect("not shared yet").set_atomic_invocation(atomic);
+        r
+    }
+
+    fn native(
+        r: &Rig,
+        route: &str,
+        runs_as_owner: bool,
+        declared: bool,
+        calls: &[&str],
+        handler: impl Fn(&mut NativeCtx) -> Result<String, InvocationError> + Send + Sync + 'static,
+    ) {
+        let policy = Policy {
+            owner: "alice".into(),
+            read: vec![Subject::Public],
+            execute: vec![Subject::Public],
+            write: vec![Subject::Owner],
+        };
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+        spec.granted_data = true;
+        spec.granted_compose = !calls.is_empty();
+        spec.allowed_calls = calls.iter().map(|c| c.to_string()).collect();
+        spec.runs_as_owner = runs_as_owner;
+        if declared {
+            spec.data_properties = r.props.clone();
+        }
+        r.exec.register_native_verb(route, spec, Arc::new(move |c| handler(c).map(String::into_bytes)));
+    }
+
+    fn q(c: &mut NativeCtx) -> String {
+        match c.get_value("q") {
+            Ok(Some(v)) => v.as_str().unwrap_or("not text").to_string(),
+            Ok(None) => "none".into(),
+            Err(e) => e.code,
+        }
+    }
+
+    /// Registers `target` as alice's (a subscription when `topic` is set, else a schedule) and fires it once
+    /// through the host's own sweep or delivery.
+    fn fire(r: &Rig, target: &str, topic: Option<&str>) {
+        // The firing runs on the runtime's blocking threads, where the bound override is per thread.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .on_thread_start(|| std::mem::forget(LimitOverride::set(SMALL_BOUND)))
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let st = crate::tests::http_tests::mk_state(r.exec.clone(), None, Default::default());
+            let regs = Arc::new(RegState::new(Arc::new(MemStore::new()), true, 1, 10, 1000, 0));
+            let st = crate::tests::http_tests::with_regs(st, regs);
+            let kind = if topic.is_some() { "subscription" } else { "schedule" };
+            let mut record = json!({ "id": "lent-1", "kind": kind, "owner": "alice", "target": target,
+                "created_at_unix": 0, "last_fired_unix": 0 });
+            match topic {
+                Some(t) => record["topic"] = json!(t),
+                None => record["interval_seconds"] = json!(10),
+            }
+            let record: RegistrationRecord = serde_json::from_value(record).expect("record");
+            st.regs.store.put_registration(&record).expect("persist");
+            st.regs.test_insert(record);
+            let fired = match topic {
+                Some(t) => {
+                    let ev = crate::events::Event {
+                        seq: 1,
+                        topic: t.into(),
+                        name: "ping".into(),
+                        data: "{}".into(),
+                        ..Default::default()
+                    };
+                    crate::registrations::deliver_event(&st, &ev).await
+                }
+                None => crate::registrations::fire_due_schedules(&st, 1000).await,
+            };
+            assert_eq!(fired, 1, "the {kind} fired");
+            st.regs.firings_idle().await;
+        });
+    }
+
+    /// One frame of `kind` gets `q`, `q` changes on the holder, and it gets `q` again: what the two gets
+    /// answered. It first gets `p`, a second inherited value of `beside` bytes.
+    fn two_gets(
+        store: Arc<dyn Store>,
+        atomic: bool,
+        kind: Frame,
+        change: Change,
+        beside: usize,
+        declared: bool,
+    ) -> String {
+        let r = lent_rig(store, atomic, Subject::Public);
+        let (holder, leaf) = (r.at(1), r.at(3));
+        r.put(&holder, &[("q", "old")]);
+        r.put(&r.at(2), &[("p", &part(beside))]);
+        r.put(&leaf, &[("note", "n")]);
+        let child = format!("{leaf}:change");
+        let at = holder.clone();
+        native(&r, &child, false, false, &[], move |c| {
+            c.set_at(&at, "q", "new")?;
+            Ok(String::new())
+        });
+        let reader = if kind == Frame::Hook { format!("{leaf}:onChange") } else { format!("{leaf}:read") };
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (seen, store, at, other) = (out.clone(), r.exec.ctx.store.clone(), holder.clone(), child.clone());
+        native(&r, &reader, kind == Frame::Owner, declared, &[&child], move |c| {
+            c.get_value("p")?.expect("the value beside");
+            let first = q(c);
+            match change {
+                Change::Child => drop(c.compose(&other, Vec::new())?),
+                Change::Request => store.put_attrs(&at, &record(&[("q", "new")])).expect("another write"),
+                Change::Removed => store.put_attrs(&at, &record(&[])).expect("another write"),
+            }
+            seen.lock().expect("lock").push(format!("{first} {}", q(c)));
+            Ok(String::new())
+        });
+        let invoke = |route: &str, who_: &str| r.exec.invoke(route, None, &who(who_), Vec::new()).map_err(served);
+        match kind {
+            Frame::Owner => drop(invoke(&reader, "bob").expect("invoke")),
+            Frame::Caller => drop(invoke(&reader, "alice").expect("invoke")),
+            Frame::Schedule => fire(&r, &reader, None),
+            Frame::Subscription => fire(&r, &reader, Some("@host/lent")),
+            Frame::Hook => {
+                crate::wasm_exec::fire_hook(&r.exec.ctx, &leaf, "onChange", json!({}), None, None);
+            }
+            Frame::Composed => {
+                let root = format!("{leaf}:root");
+                let inner = reader.clone();
+                native(&r, &root, true, false, &[&reader, &child], move |c| {
+                    c.compose(&inner, Vec::new())?;
+                    Ok(String::new())
+                });
+                invoke(&root, "bob").expect("invoke");
+            }
+        }
+        let ran = out.lock().expect("lock").clone();
+        assert_eq!(ran.len(), 1, "{kind:?} {change:?}: the reading verb ran once: {ran:?}");
+        ran[0].clone()
+    }
+
+    /// Every arrangement of `kinds` and `changes` whose two gets did not answer `want`.
+    fn two_gets_answer(
+        store: &dyn Fn() -> Arc<dyn Store>,
+        kinds: &[Frame],
+        changes: &[Change],
+        want: fn(Change) -> &'static str,
+    ) {
+        let _bound = LimitOverride::set(SMALL_BOUND);
+        let mut wrong = Vec::new();
+        let mut cells = 0;
+        for atomic in [false, true] {
+            for &kind in kinds {
+                for &change in changes {
+                    for beside in [10, SMALL_BOUND + 1] {
+                        for declared in [true, false] {
+                            cells += 1;
+                            let got = two_gets(store(), atomic, kind, change, beside, declared);
+                            if got != want(change) {
+                                wrong.push(format!(
+                                    "atomic={atomic} {kind:?} {change:?} beside={beside} declared={declared}: {got:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {cells} cells:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    const CHANGES: [Change; 3] = [Change::Child, Change::Request, Change::Removed];
+
+    fn current(change: Change) -> &'static str {
+        if change == Change::Removed {
+            "old none"
+        } else {
+            "old new"
+        }
+    }
+
+    fn an_owner_switched_frame_reads_an_inherited_value_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Owner], &CHANGES, current);
+    }
+
+    fn a_composed_frame_on_lent_authority_reads_an_inherited_value_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Composed], &CHANGES, current);
+    }
+
+    fn a_hook_reads_an_inherited_value_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Hook], &CHANGES, current);
+    }
+
+    fn a_schedule_firing_reads_an_inherited_value_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Schedule], &CHANGES, current);
+    }
+
+    fn a_subscription_firing_reads_an_inherited_value_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Subscription], &CHANGES, current);
+    }
+
+    fn a_frame_that_runs_as_its_caller_answers_repeated_gets_alike(store: &dyn Fn() -> Arc<dyn Store>) {
+        two_gets_answer(store, &[Frame::Caller], &CHANGES, |_| "old old");
+    }
+
+    fn a_frame_on_lent_authority_reads_its_own_write_over_the_inherited_value(store: &dyn Fn() -> Arc<dyn Store>) {
+        for atomic in [false, true] {
+            let r = lent_rig(store(), atomic, Subject::Public);
+            let (holder, leaf) = (r.at(1), r.at(3));
+            r.put(&holder, &[("q", "old")]);
+            r.put(&leaf, &[("note", "n")]);
+            let route = format!("{leaf}:write");
+            let (other, at) = (r.exec.ctx.store.clone(), holder.clone());
+            native(&r, &route, true, true, &[], move |c| {
+                let mut seen = vec![q(c)];
+                c.set("q", "own")?;
+                seen.push(q(c));
+                other.put_attrs(&at, &record(&[("q", "new")])).expect("another write");
+                seen.push(q(c));
+                Ok(seen.join(" "))
+            });
+            assert_eq!(answer(&r, &route, "bob"), Ok("old own own".into()), "atomic={atomic}");
+        }
+    }
+
+    /// The frame's own delete of the holder, which under `atomic-invocation` is still held at the second get.
+    fn a_frame_on_lent_authority_reads_nothing_from_an_ancestor_it_deleted(store: &dyn Fn() -> Arc<dyn Store>) {
+        for atomic in [false, true] {
+            let r = lent_rig(store(), atomic, Subject::Public);
+            let (holder, leaf) = (r.at(2), r.at(3));
+            r.put(&r.at(1), &[("note", "n")]);
+            r.put(&holder, &[("q", "old")]);
+            r.put(&leaf, &[("note", "n")]);
+            // Bound beside the holder: an object with verbs under it cannot be deleted by a verb.
+            let bound = format!("{}/beside", r.at(1));
+            let target = format!("{}/s", holder);
+            r.put(&target, &[("note", "n")]);
+            r.put(&bound, &[("note", "n")]);
+            let route = format!("{target}:drop");
+            let at = holder.clone();
+            native(&r, &route, true, true, &[], move |c| {
+                let first = q(c);
+                let deleted = c.delete_at(&at).map_or_else(|e| e.code, |()| "deleted".into());
+                Ok(format!("{first} {deleted} {}", q(c)))
+            });
+            assert_eq!(answer(&r, &route, "bob"), Ok("old deleted none".into()), "atomic={atomic}");
+        }
+    }
+
+    fn a_single_get_on_lent_authority_returns_the_value(store: &dyn Fn() -> Arc<dyn Store>) {
+        for atomic in [false, true] {
+            for declared in [true, false] {
+                let r = lent_rig(store(), atomic, Subject::Owner);
+                let leaf = r.at(3);
+                r.put(&r.at(1), &[("q", "old")]);
+                r.put(&leaf, &[("note", "n")]);
+                let route = format!("{leaf}:one");
+                native(&r, &route, true, declared, &[], |c| Ok(q(c)));
+                assert_eq!(answer(&r, &route, "bob"), Ok("old".into()), "atomic={atomic} declared={declared}");
+            }
+        }
+    }
+
+    fn a_single_get_on_lent_authority_fails_on_an_unreadable_holder(store: &dyn Fn() -> Arc<dyn Store>) {
+        for atomic in [false, true] {
+            for declared in [true, false] {
+                let r = lent_rig(store(), atomic, Subject::Public);
+                let (holder, leaf) = (r.at(1), r.at(3));
+                r.put(&holder, &[("q", "old")]);
+                // The leaf's own policy keeps its gate off the ancestors, so only the get reads the holder.
+                r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+                let route = format!("{leaf}:one");
+                native(&r, &route, true, declared, &[], |c| {
+                    Ok(c.get_value("q")?.map_or_else(|| "none".into(), |v| v.to_string()))
+                });
+                let faults = r.fs.injected();
+                r.fs.fail_get_attrs(&holder);
+                let got = answer(&r, &route, "bob").map_err(|(status, code, ..)| (status, code));
+                assert!(r.fs.injected() > faults, "the fault never fired");
+                assert_eq!(got, Err((503, "unavailable".into())), "atomic={atomic} declared={declared}");
+            }
+        }
+    }
+
+    fn a_frame_on_lent_authority_preloads_no_inherited_value(store: &dyn Fn() -> Arc<dyn Store>) {
+        for atomic in [false, true] {
+            let r = lent_rig(store(), atomic, Subject::Public);
+            let leaf = r.at(4);
+            r.put(&r.at(1), &[("p", "held"), ("q", "held"), ("r", "held")]);
+            r.put(&leaf, &[("note", "n")]);
+            let [declaring, plain] = [true, false].map(|declared| {
+                let route = format!("{leaf}:idle{declared}");
+                native(&r, &route, true, declared, &[], |_| Ok("ran".into()));
+                let from = r.fs.get_attrs_log().len();
+                assert_eq!(answer(&r, &route, "bob"), Ok("ran".into()));
+                r.fs.get_attrs_log().len() - from
+            });
+            assert!(plain > 0, "no read was counted");
+            assert_eq!(declaring, plain, "atomic={atomic}: records read by a verb declaring inherited values");
+        }
+    }
+
+    pub(super) fn read_afresh(store: &dyn Fn() -> Arc<dyn Store>) {
+        an_owner_switched_frame_reads_an_inherited_value_afresh(store);
+        a_composed_frame_on_lent_authority_reads_an_inherited_value_afresh(store);
+        a_hook_reads_an_inherited_value_afresh(store);
+        a_schedule_firing_reads_an_inherited_value_afresh(store);
+        a_subscription_firing_reads_an_inherited_value_afresh(store);
+        a_frame_on_lent_authority_preloads_no_inherited_value(store);
+    }
+
+    pub(super) fn guards(store: &dyn Fn() -> Arc<dyn Store>) {
+        a_frame_that_runs_as_its_caller_answers_repeated_gets_alike(store);
+        a_frame_on_lent_authority_reads_its_own_write_over_the_inherited_value(store);
+        a_frame_on_lent_authority_reads_nothing_from_an_ancestor_it_deleted(store);
+        a_single_get_on_lent_authority_returns_the_value(store);
+        a_single_get_on_lent_authority_fails_on_an_unreadable_holder(store);
+    }
+
+    macro_rules! on_mem {
+        ($($cell:ident),* $(,)?) => {
+            mod on_mem {
+                $(#[test]
+                fn $cell() {
+                    super::$cell(&super::mem);
+                })*
+            }
+        };
+    }
+
+    on_mem!(
+        an_owner_switched_frame_reads_an_inherited_value_afresh,
+        a_composed_frame_on_lent_authority_reads_an_inherited_value_afresh,
+        a_hook_reads_an_inherited_value_afresh,
+        a_schedule_firing_reads_an_inherited_value_afresh,
+        a_subscription_firing_reads_an_inherited_value_afresh,
+        a_frame_that_runs_as_its_caller_answers_repeated_gets_alike,
+        a_frame_on_lent_authority_reads_its_own_write_over_the_inherited_value,
+        a_frame_on_lent_authority_reads_nothing_from_an_ancestor_it_deleted,
+        a_single_get_on_lent_authority_returns_the_value,
+        a_single_get_on_lent_authority_fails_on_an_unreadable_holder,
+        a_frame_on_lent_authority_preloads_no_inherited_value,
+    );
+
+    fn fs_stores() -> (tempfile::TempDir, impl Fn() -> Arc<dyn Store>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+        (dir, move || fs.clone())
+    }
+
+    #[test]
+    fn a_frame_on_lent_authority_reads_an_inherited_value_afresh_over_the_filesystem_store() {
+        let (_dir, store) = fs_stores();
+        read_afresh(&store);
+    }
+
+    #[test]
+    fn the_guards_of_a_frame_on_lent_authority_over_the_filesystem_store() {
+        let (_dir, store) = fs_stores();
+        guards(&store);
     }
 }

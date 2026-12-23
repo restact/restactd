@@ -423,6 +423,31 @@ suite_inherit_auth() {
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/9:probe"
 }
 
+# suite_lent_reads <label>: a frame on lent authority reads an inherited value afresh, here after a
+# composed child's write; a verb that runs as its caller keeps what its first get returned.
+suite_lent_reads() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local PROPS='{"dataProperties":[{"name":"q","inherit":true}]}'
+  local TWICE=$'multi\nget q\ncall ln/1:child setat ln q new\nget q'
+  local DEP="kind=action&exec=public&$WALL"
+
+  say "[$m] Inherited values on lent authority are read afresh"
+  code "[$m] alice PUT ln (the holder)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
+  code "[$m] alice declares q inherit"            204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln:decl/props"
+  code "[$m] alice PUT the leaf ln/1"             201 "${A[@]}" -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ln/1"
+  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
+  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
+  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
+  body "[$m] runs_as=owner: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+  body "[$m] and the write is stored"             '"q":"new"' "${A[@]}" "$B/act/ln"
+  code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  body "[$m] runs as caller: the second get answers as the first" $'old\nok\nold' "${A[@]}" -X POST --data "$TWICE" "$B/act/ln/1:plain"
+  body "[$m] though its child's write is stored"  '"q":"new"' "${A[@]}" "$B/act/ln"
+}
+
 # suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
 # `$policy` set: the anchor's owner reads a child's policy, with or without a `$policy` of the
 # child's own, and the child's owner (bob, who created it) never does.
@@ -513,11 +538,11 @@ suite_manage() {
 
 if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth" && suite_lent_reads "in-process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth" && suite_lent_reads "process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
