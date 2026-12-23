@@ -489,6 +489,9 @@ pub(crate) mod wasm_threads_tests;
 /// A damaged object index under process isolation: the worker still opens.
 #[cfg(test)]
 pub(crate) mod worker_damaged_index_tests;
+/// A worker that cannot open the store answers a store fault; a broken spawn does not.
+#[cfg(all(test, unix))]
+pub(crate) mod worker_start_failure_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
