@@ -90,9 +90,11 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
     }
 }
 
-/// Is this one import the HTTP `request` or `response` interface?
+/// Is this one import the HTTP `request` or `response` interface? The name is matched whole, less any
+/// `@version`, so a longer one is refused as the unknown interface it is.
 pub(crate) fn is_http_import(import: &str) -> bool {
-    import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")
+    let name = import.split('@').next().unwrap_or(import);
+    matches!(name, "rest-act:plugin/request" | "rest-act:plugin/response")
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
@@ -1026,6 +1028,16 @@ mod tests {
         assert!(!is_valid_call_pattern("*accept"));
         assert!(!is_valid_call_pattern("*"));
         assert!(!is_valid_call_pattern("rooms/*:accept")); // partial-path globs unsupported
+    }
+
+    #[test]
+    fn is_http_import_matches_the_interface_name_exactly() {
+        for yes in ["rest-act:plugin/request", "rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.2.0"] {
+            assert!(is_http_import(yes), "{yes}");
+        }
+        for no in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/request-log"] {
+            assert!(!is_http_import(no), "{no}");
+        }
     }
 
     #[test]
