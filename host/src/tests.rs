@@ -328,6 +328,11 @@ pub(crate) mod nul_refusal_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 pub(crate) mod object_count_tests;
+/// The parsed size of an object is capped when it is written (restactd#2360).
+#[cfg(test)]
+pub(crate) mod object_parsed_cap_tests;
+#[cfg(test)]
+mod object_parsed_limit_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;

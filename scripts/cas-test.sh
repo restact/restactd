@@ -148,8 +148,39 @@ ryw_holder() {
   body "[$p] the holder write is stored" '"p":"v2"' "$B/act/ryw/h"
 }
 
+# parsed_body FILE NAME COUNT: a JSON object whose member NAME is COUNT small records.
+parsed_body() { python3 -c 'import json,sys; json.dump({sys.argv[2]: [{"x":1,"y":2}] * int(sys.argv[3])}, open(sys.argv[1], "w"), separators=(",", ":"))' "$1" "$2" "$3"; }
+# restactd#2360: an object's parsed size is capped at write, on the data plane and from a verb.
+parsed_cap_matrix() {
+  local p="$1" d="$RUN_DIR/pc.$$" op
+  local PCJ='function invoke(i){ var v=Array.from({length:Number(i.split(" ")[1])},function(){return {x:1,y:2};}), op=i.split(" ")[0], me=obj.path();
+    if(op==="set") obj.set("k",v); else if(op==="setat") obj.setAt("pc/other","k",v); else obj.setAtIf("pc/cas"+v.length,"k",v,null); return "ok"; }'
+  say "[$p] parsed-size cap"
+  parsed_body "$d.under" k 18000; parsed_body "$d.over" k 50000; parsed_body "$d.a" a 22000; parsed_body "$d.b" b 22000
+  code "[$p] a PUT under the parsed-size cap is stored" 201 -X PUT -H "$JA" --data-binary "@$d.under" "$B/act/pcd/under"
+  body "[$p] a PUT over it is object-too-large" '"restact_code":"object-too-large"' -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] a PUT over it is 413" 413 -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] and stores nothing" 404 "$B/act/pcd/over"
+  code "[$p] the first half is stored" 201 -X PUT -H "$JA" --data-binary "@$d.a" "$B/act/pcd/merge"
+  code "[$p] a second PUT that would pass the cap is 413" 413 -X PUT -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and writes nothing" '"b":' "$B/act/pcd/merge"
+  need_js "[$p] parsed-size cap from a verb" || return 0
+  code "[$p] deploy pc/{id}:wr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$PCJ" "$B/act/modules?verb=pc/%7Bid%7D:wr&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  # PATCH reaches an object through its accessor verb, so it is held to the cap there.
+  code "[$p] deploy pcd/{id}:set" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("b",JSON.parse(i).b); return "ok"; }' "$B/act/modules?verb=pcd/%7Bid%7D:set&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  code "[$p] a PATCH that would pass the cap is 413" 413 -X PATCH -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and the PATCH wrote nothing" '"b":' "$B/act/pcd/merge"
+  for op in set setat cas; do
+    code "[$p] verb $op under the cap" 200 -X POST --data "$op 18000" "$B/act/pc/$op:wr"
+    code "[$p] verb $op over the cap is 413" 413 -X POST --data "$op 50000" "$B/act/pc/$op-over:wr"
+  done
+  code "[$p] a refused bound set stored nothing" 404 "$B/act/pc/set-over"
+  rm -f "$d".*
+}
+
 cas_and_self_path_matrix() {
   local p="$1"
+  parsed_cap_matrix "$p"
 
   say "[$p] data-plane atomic If-Match + ADR-0148 ETag"
   code "[$p] initial PUT box/1"            201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/box/1"
