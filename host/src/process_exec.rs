@@ -545,6 +545,20 @@ pub enum StoreFaultKind {
     ReadError,
     /// The code blob is absent: needs an operator.
     Missing,
+    /// The deployments could not be listed: retryable, and about no one verb.
+    ListError,
+}
+
+impl StoreFaultKind {
+    /// The parent's own answer to what a worker reported.
+    fn refusal(self) -> InvokeError {
+        use crate::registry::CodeFault;
+        match self {
+            Self::ReadError => crate::wasm_exec::code_fault_error(CodeFault::ReadError),
+            Self::Missing => crate::wasm_exec::code_fault_error(CodeFault::Missing),
+            Self::ListError => crate::wasm_exec::list_fault_error(),
+        }
+    }
 }
 
 impl From<crate::registry::CodeFault> for StoreFaultKind {
@@ -552,15 +566,6 @@ impl From<crate::registry::CodeFault> for StoreFaultKind {
         match f {
             crate::registry::CodeFault::ReadError => Self::ReadError,
             crate::registry::CodeFault::Missing => Self::Missing,
-        }
-    }
-}
-
-impl From<StoreFaultKind> for crate::registry::CodeFault {
-    fn from(k: StoreFaultKind) -> Self {
-        match k {
-            StoreFaultKind::ReadError => Self::ReadError,
-            StoreFaultKind::Missing => Self::Missing,
         }
     }
 }
@@ -1709,9 +1714,9 @@ impl ProcessExecutor {
             crate::request::mark_unknown_outcome();
         }
         // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
-        // parent's own, the ones the in-process executor gives a fenced verb.
+        // parent's own, the ones the in-process executor gives for the same fault.
         if let Some(kind) = resp.store_fault {
-            return (Err(crate::wasm_exec::code_fault_error(kind.into())), 0, WorkerExit::Ok, None);
+            return (Err(kind.refusal()), 0, WorkerExit::Ok, None);
         }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
