@@ -25,6 +25,7 @@ mod no_redirect_follow;
 mod operation_follow;
 mod redirect_downgrade;
 mod request_query;
+mod rm_blocking_verbs;
 mod tls_provider;
 mod tls_untrusted_ca;
 mod write_scope;

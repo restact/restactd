@@ -915,7 +915,8 @@ jobs:
         # hook_gate_carried: the onDelete hook gate decides on the carried read set (ADR-0159 D4).
         # reg_snapshot_: the schedule loop and unrelated requests run while a registration create waits on its owner's advisory lock.
         # lent_reach_: the owner pins a record and a registration carry through the PostgreSQL store (ADR-0197).
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_
+        # elevated_delete_tests: the refused cascade and its authority on each store, two nodes too (ADR-0217).
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
