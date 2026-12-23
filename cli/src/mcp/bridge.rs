@@ -5364,7 +5364,7 @@ mod m9_verb_admin_tests {
     async fn admin_tools_reach_an_unlisted_route_the_host_says_is_deployed() {
         let host = mock_router(|req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", p) if p == DISCOVERY => json_reply(200, &json!({"service": {}, "verbs": []})),
-            ("OPTIONS", "/act/demo:shout") => (200, "allow: GET, OPTIONS\r\n".to_string(), Vec::new()),
+            ("OPTIONS", "/act/demo:shout") => (200, "allow: GET, HEAD, OPTIONS\r\n".to_string(), Vec::new()),
             ("GET", "/act/demo:shout/meta") => problem_reply(403, "read denied"),
             _ => problem_reply(404, "no"),
         })

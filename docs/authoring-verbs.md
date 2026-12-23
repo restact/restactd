@@ -230,7 +230,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set` or `set-at`. Removing a property that is not
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
-  `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
+  `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data.
+  One call can hold removals of at most 1,024 distinct properties of one object, with 1 MiB of names in all; past that a held removal returns `object-too-large`. `remove` is held until the verb returns, and
   `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `delete()` and `delete-at(path)` delete the bound object or another object (feature `object-delete`; JavaScript `obj.delete()` and
   `obj.deleteAt(path)`, Python `obj.delete()` and `obj.delete_at(path)`, the SDK's `object::delete` and `object::delete_at`;

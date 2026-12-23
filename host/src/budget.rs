@@ -599,7 +599,14 @@ pub(crate) fn reserve(
                             principal: req.principal,
                         });
                     }
-                    Err(_row_refused) => {
+                    Err(row_refused) => {
+                        // The code only: a refusal's detail can name a subject or a stored value.
+                        let code = crate::http_util::invoke_error_parts(row_refused).1;
+                        log_budget_refusal(
+                            &budget.state_path,
+                            "the ledger row's write was refused",
+                            &[("code", &code)],
+                        );
                         // The ledger's own governance excludes the owner — the
                         // budget's ledger is part of its governance (§8). Release
                         // the reservation before refusing, so a misgoverned

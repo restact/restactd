@@ -728,7 +728,10 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
 // ---- restact#947: a write lock the coordinator cannot take (a PostgreSQL outage, a failed lock
 // file) is a store failure at commit too: the body never runs, and the call must not answer 200.
 
-struct LockFailCoordinator(crate::coordinator::InProcessCoordinator, Arc<std::sync::atomic::AtomicU8>);
+pub(crate) struct LockFailCoordinator(
+    pub(crate) crate::coordinator::InProcessCoordinator,
+    pub(crate) Arc<std::sync::atomic::AtomicU8>,
+);
 
 impl crate::coordinator::Coordinator for LockFailCoordinator {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {

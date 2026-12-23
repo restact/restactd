@@ -73,7 +73,7 @@ mod lifecycle;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::parse_max_component_functions;
 pub use lifecycle::StoreRole;
-pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure};
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
 mod pre_cache;
@@ -1974,6 +1974,32 @@ fn leaves_set(wrote: &HashSet<String>, overlay: &crate::store::Attrs) -> bool {
     overlay.keys().any(|k| wrote.contains(k))
 }
 
+/// Whether a removal of `name` is held in `wrote` until the commit. The host holds the name outside the verb's
+/// memory limit, so one object's held removals stay within the limits of the object itself. A name too
+/// long for any object is not held: its removal can have no effect.
+fn hold_removal(
+    wrote: &HashSet<String>,
+    overlay: &crate::store::Attrs,
+    name: &str,
+) -> std::result::Result<bool, InvocationError> {
+    if name.len() > MAX_OBJECT_BYTES {
+        return Ok(false);
+    }
+    let removed = |n: &str| !overlay.contains_key(n);
+    if wrote.contains(name) && removed(name) {
+        return Ok(true);
+    }
+    let (names, bytes) =
+        wrote.iter().filter(|n| removed(n)).fold((1, name.len()), |(names, bytes), n| (names + 1, bytes + n.len()));
+    if names > MAX_OBJECT_KEYS || bytes > MAX_OBJECT_BYTES {
+        return Err(ie(
+            "object-too-large",
+            format!("an invocation may remove at most {MAX_OBJECT_KEYS} distinct properties of one object, with {MAX_OBJECT_BYTES} bytes of names"),
+        ));
+    }
+    Ok(true)
+}
+
 impl ObjData {
     fn held(&self) -> Held<'_> {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
@@ -2409,7 +2435,10 @@ fn persist_object_data_tracked(
                                 s.require_resolved()?;
                             }
                             let object_vetoed = fresh.contains_key("$owner")
-                                && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
+                                && stored.as_ref().is_some_and(|s| {
+                                    !s.allows_write(principal)
+                                        || ctx.mount_own_grant_gate(&d.object_path, &fresh, s, principal).is_err()
+                                });
                             let acl_vetoed = match &prop {
                                 Some((p, _, _)) if p.scope != PropScope::Shared => {
                                     let acl_owner = data::acl_owner_of(&fresh, created.then(|| principal.label()));
@@ -2870,6 +2899,7 @@ fn persist_atomic(
                             data::WriteFlags::default(),
                         )
                     })
+                    .and_then(|()| ctx.mount_own_grant_gate(op, &merged, &effective, principal))
                     // ADR-0094 amendment item 6 / restact#327: the connector birth
                     // rule, AFTER the authorization gates (an unauthorized writer
                     // never learns the prefix). A verb never carries `$policy`, so
@@ -3987,9 +4017,15 @@ impl HostState {
         if self.path_closed(&path) {
             return Err(write_after_delete_refusal());
         }
+        // As for `set-at`, except that a swap of the bound object is the pending creation itself.
+        let pending = self
+            .data
+            .as_ref()
+            .filter(|d| d.object_path != path)
+            .map_or(0, |d| u64::from(d.pending_create && leaves_set(&d.wrote_instance, &d.instance_attrs)));
         let row = self
             .ctx
-            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal)
+            .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(object_write_error_to_ie)?;
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
@@ -4336,15 +4372,18 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
                     .map_err(|e| {
@@ -4493,25 +4532,28 @@ impl HostState {
                 .check_creation_gate(&path, &buf.stored, &self.principal, false)
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
-                    data::check_object_write(
-                        &ctx.registry,
-                        &path,
-                        &self.principal,
-                        &buf.stored,
-                        &incoming,
-                        &effective,
-                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                    )
-                    .map_err(|e| {
-                        if matches!(e, InvokeError::Forbidden(_))
-                            && !buf.stored.is_empty()
-                            && !effective.allows_read(&self.principal)
-                        {
-                            InvokeError::NotFound
-                        } else {
-                            e
-                        }
-                    })
+                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                        .and_then(|()| {
+                            data::check_object_write(
+                                &ctx.registry,
+                                &path,
+                                &self.principal,
+                                &buf.stored,
+                                &incoming,
+                                &effective,
+                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                            )
+                        })
+                        .map_err(|e| {
+                            if matches!(e, InvokeError::Forbidden(_))
+                                && !buf.stored.is_empty()
+                                && !effective.allows_read(&self.principal)
+                            {
+                                InvokeError::NotFound
+                            } else {
+                                e
+                            }
+                        })
                 });
             if let Err(e) = checked {
                 return Err(object_write_error_to_ie(e));
@@ -4520,6 +4562,9 @@ impl HostState {
         // D1 step 6: a `final` property that is set.
         if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
             return Err(ie("property-final", m));
+        }
+        if !hold_removal(&buf.wrote, &buf.attrs, &name)? {
+            return Ok(());
         }
         buf.attrs.remove(&name);
         buf.wrote.insert(name);
@@ -5086,6 +5131,9 @@ impl rest_act::plugin::object::Host for HostState {
                     return Err(ie("property-final", m));
                 }
                 // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
+                if !hold_removal(&d.wrote_instance, &d.instance_attrs, &name)? {
+                    return Ok(());
+                }
                 d.instance_attrs.remove(&name);
                 d.wrote_instance.insert(name);
                 // A cancelled pending create is not counted: re-run its admission on re-creation (ADR-0127 D5).
@@ -5769,6 +5817,15 @@ const HOST_TRACKED_CODES: &[&str] =
 /// The most details kept per code, so a loop that is refused again and again stays bounded.
 const MAX_DETAILS_PER_CODE: usize = 8;
 
+/// The most of one detail the host hands a guest or keeps: what a worker's reply carries, so both backends answer
+/// alike. A detail can quote text the verb chose, and the record is outside the verb's memory limit.
+const MAX_DETAIL_BYTES: usize = crate::process_exec::WORKER_DETAIL_MAX_BYTES;
+
+/// `detail` cut to [`MAX_DETAIL_BYTES`] at a character boundary.
+fn clip_detail(detail: &str) -> &str {
+    &detail[..detail.floor_char_boundary(MAX_DETAIL_BYTES)]
+}
+
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
 /// host hands a guest is recorded (`ie`, the frame records below); a guest-returned error is never.
@@ -5779,6 +5836,7 @@ struct TreeRefusals {
 
 impl TreeRefusals {
     fn record(&mut self, code: &str, detail: &str) {
+        let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
             details.push(detail.to_string());
@@ -5788,7 +5846,7 @@ impl TreeRefusals {
     /// The host's own words for `code`: the guest's message when it equals one the host gave,
     /// else the first the host gave. `None` when the host never minted the code in this tree.
     fn attested_detail(&self, code: &str, message: &str) -> Option<String> {
-        let details = self.minted.get(code)?;
+        let (details, message) = (self.minted.get(code)?, clip_detail(message));
         Some(details.iter().find(|d| *d == message).or(details.first())?.clone())
     }
 }
@@ -5867,7 +5925,8 @@ fn script_limit(is_script: bool, r: &std::result::Result<Vec<u8>, InvokeError>) 
     }
 }
 
-fn ie(code: &str, message: String) -> InvocationError {
+fn ie(code: &str, mut message: String) -> InvocationError {
+    message.truncate(clip_detail(&message).len());
     record_minted(code, &message);
     InvocationError { code: code.to_string(), message }
 }
@@ -9931,6 +9990,31 @@ mod frame_boundary_tests {
         assert_eq!(t.attested_detail("quota", "forged words").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("quota", "").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("timeout", "second words"), None);
+    }
+
+    /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a
+    /// propagated refusal still finds its own entry. The three-byte character puts the limit inside a character.
+    #[test]
+    fn a_long_detail_is_cut_alike_for_the_guest_and_the_record() {
+        let tree = Arc::new(Mutex::new(TreeRefusals::default()));
+        let scope = TreeScope::enter(&tree);
+        let first = ie("not-declared", "first".into());
+        let long = ie("not-declared", "\u{20ac}".repeat(MAX_DETAIL_BYTES));
+        let exact = ie("forbidden", "x".repeat(MAX_DETAIL_BYTES));
+        drop(scope);
+        assert_eq!(first.message, "first");
+        assert_eq!(exact.message.len(), MAX_DETAIL_BYTES);
+        assert_eq!(long.message.len(), MAX_DETAIL_BYTES - 1);
+        let mut t = tree.lock_safe();
+        assert_eq!(t.minted["not-declared"], ["first", long.message.as_str()]);
+        assert_eq!(t.attested_detail("not-declared", &long.message).as_deref(), Some(long.message.as_str()));
+
+        // The records that do not pass through `ie` (a runner's code, a native's error) are held to it too.
+        let raw = "r".repeat(3 * MAX_DETAIL_BYTES);
+        t.record("internal", "first");
+        t.record("internal", &raw);
+        assert_eq!(t.minted["internal"][1].len(), MAX_DETAIL_BYTES);
+        assert_eq!(t.attested_detail("internal", &raw).as_deref(), Some(&raw[..MAX_DETAIL_BYTES]));
     }
 
     /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,

@@ -107,6 +107,7 @@ fn host(store: Arc<dyn Store>, webhooks: bool) -> Arc<AppState> {
 
 struct R {
     status: StatusCode,
+    retry_after: Option<String>,
     text: String,
     json: Value,
 }
@@ -137,10 +138,11 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct
         .await
         .expect("response");
     let status = resp.status();
+    let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-    R { status, text, json }
+    R { status, retry_after, text, json }
 }
 
 fn code_a() -> Vec<u8> {
@@ -540,6 +542,7 @@ async fn a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing()
             be.name,
             refused.text
         );
+        assert_eq!(refused.retry_after.as_deref(), Some("1"), "[{}] a repeat is safe and is invited", be.name);
         assert!(!refused.text.contains("injected"), "[{}] no store error text: {}", be.name, refused.text);
         assert!(record_json(&st, &r).is_none(), "[{}] nothing was stored", be.name);
         fault.heal();

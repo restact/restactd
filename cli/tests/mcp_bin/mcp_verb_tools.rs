@@ -111,7 +111,7 @@ async fn host(verbs: Vec<Value>) -> MockHost {
         }
         if req.method == "OPTIONS" {
             let allow = match path {
-                "/act/demo:hidden-fn" => "GET, OPTIONS",
+                "/act/demo:hidden-fn" => "GET, HEAD, OPTIONS",
                 "/act/demo:hidden-act" => "POST, OPTIONS",
                 _ => return problem_reply(404, "not deployed"),
             };

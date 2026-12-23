@@ -75,6 +75,7 @@ if mode == "stall":
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.connect(("127.0.0.1", port))
+    out(of, "PEER %d" % s.getsockname()[1])
     s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
     buf = b""
     s.settimeout(15)
@@ -173,24 +174,20 @@ elif mode == "slow":
     out(of, "GAPFIRST %d" % (1 if gap >= 0 and mark >= 0 and gap < mark else 0))
     out(of, "DONE")
 
-elif mode == "txq":
-    # txq PORT : the largest send queue of a server-side socket on PORT, from /proc/net/tcp.
-    best = 0
-    seen = False
-    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            rows = open(f).read().split("\n")[1:]
-        except OSError:
-            continue
-        seen = True
-        for row in rows:
-            p = row.split()
-            if len(p) < 5:
-                continue
-            lport = int(p[1].split(":")[1], 16)
-            if lport == port and p[3] == "01":
-                best = max(best, int(p[4].split(":")[0], 16))
-    print("TXQ", best if seen else "none")
+elif mode == "sock":
+    # sock PORT PEER : the send buffer and send queue of the host's socket to the client port PEER, from ss.
+    # Not the queue alone: net.ipv4.tcp_notsent_lowat caps it whether or not SO_SNDBUF is set.
+    import os, re, subprocess
+    if not os.path.exists("/proc/net/tcp"):
+        print("SOCK none")
+        sys.exit()
+    flt = "( sport = :%d and dport = :%d )" % (port, int(sys.argv[3]))
+    text = subprocess.run(["ss", "-tmnH", "state", "established", flt], capture_output=True, text=True).stdout
+    buf = re.search(r"skmem:\([^)]*\btb(\d+)", text)
+    if buf:
+        print("SNDBUF %s TXQ %s" % (buf.group(1), text.split()[1]))
+    else:
+        print("SOCK missing")
 PYEOF
 
 DEPLOYED_JS=0
@@ -214,6 +211,7 @@ start_host() { # DATA_MODE(mem|fs) [KEY=VAL...]
 
 py() { python3 "$PY" "$1" "$RESTACT_TEST_PORT" "${@:2}"; }
 code() { curl -gs -o /dev/null -w '%{http_code}' "$@"; }
+reader_sock() { py sock "$(sed -n 's/^PEER //p' "$RUN_DIR/r.1.out")" 2>&1; } # the first reader's server side
 
 mkblob() { # PATH SIZE : PUT a blob of SIZE bytes
   head -c "$2" /dev/zero | tr '\0' 'b' >"$RUN_DIR/blob.bin"
@@ -334,18 +332,21 @@ matrix() { # LABEL MODE [KEY=VAL...]
   fi
 
   if [ "$SENDBUF" = 1 ]; then
-    say "[$label] the kernel send queue is bounded (send buffer at its default)"
+    say "[$label] the kernel send buffer is fixed (send buffer at its default)"
     mkblob /act/rb-small-blob "$SMALLBLOB"
     readers 10 /act/rb-small-blob 60
     [ "$(count_status 200)" = 6 ] && [ "$(count_status 503)" = 4 ] && ok "B1b six 1954 KiB readers fit, four are refused" || bad "B1b wanted 6x200 and 4x503, got $(count_status 200) and $(count_status 503)"
     stop_readers
     readers 1 /act/rb-blob 60
     sleep 2
-    out="$(py txq)"
-    if [ "$out" = "TXQ none" ]; then echo "  (skip) B2: no /proc/net/tcp on this platform"
+    out="$(reader_sock)"
+    local _ sb txq
+    read -r _ sb _ txq <<<"$out"
+    if [ "$out" = "SOCK none" ]; then echo "  (skip) B2: no /proc/net/tcp on this platform"
     elif [ "$(count_status 200)" != 1 ]; then bad "B2 the stalled reader did not get 200 ($(count_status 200))"
-    elif [ "${out#TXQ }" -lt 16384 ]; then bad "B2 the send queue never filled, so the bound proves nothing: $out"
-    else [ "${out#TXQ }" -le 131072 ] && ok "B2 the stalled reader's send queue is at most 131072 bytes ($out)" || bad "B2 the send queue is not bounded: $out"; fi
+    elif [ -z "$txq" ]; then bad "B2 no send buffer read for the stalled reader's socket: $out"
+    elif [ "$txq" -lt 16384 ]; then bad "B2 the send queue never filled, so the reader did not stall: $out"
+    else [ "$sb" = 131072 ] && [ "$txq" -le 131072 ] && ok "B2 the stalled reader's socket has a 131072 byte send buffer ($out)" || bad "B2 the send buffer is not the default's: $out"; fi
     stop_readers
   fi
 }
@@ -423,9 +424,10 @@ if [ "$SENDBUF" = 1 ]; then
     mkblob /act/rb-blob "$BLOB"
     readers 1 /act/rb-blob 30
     sleep 2
-    out="$(py txq)"
-    if [ "$out" = "TXQ none" ]; then echo "  (skip) B6 off: no /proc/net/tcp on this platform"
-    else [ "${out#TXQ }" -gt 262144 ] 2>/dev/null && ok "B6 send buffer off: the send queue exceeds 262144 bytes ($out)" || bad "B6 send buffer off: $out"; fi
+    out="$(reader_sock)"
+    read -r _ sb _ <<<"$out"
+    if [ "$out" = "SOCK none" ]; then echo "  (skip) B6 off: no /proc/net/tcp on this platform"
+    else [ "$sb" -gt 262144 ] 2>/dev/null && ok "B6 send buffer off: the send buffer autotuned past 262144 bytes ($out)" || bad "B6 send buffer off: $out"; fi
     grep -q 'net.ipv4.tcp_wmem' "$LOG" && ok "B6 send buffer off: the boot warning names tcp_wmem" || bad "B6 send buffer off: no boot warning"
     stop_readers
   }
