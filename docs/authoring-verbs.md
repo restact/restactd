@@ -24,7 +24,8 @@ and deployment options for all three languages.
 - By default a verb acts as its caller. With `runs_as=owner`, the host checks the caller's
   permission to invoke the verb, then uses the owner's subject alone for the verb's work.
   See [Identity and authority](concepts/identity-and-authority.md#running-as-the-owner).
-- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+- A verb that runs past its wall-clock limit ends with `504` `timeout`, whether it then returns a result or an
+  error. A host call the verb starts after the limit
   takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
   `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
   caught and answered.
