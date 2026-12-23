@@ -170,9 +170,12 @@ ownership-gate answer of [ADR-0030](0030-object-binding-modes.md) under a couple
   anchor walk visits strict ancestors only, so the object's own record plays no part): not-found
   under an anchor that refuses the caller both `write` and `read`; that anchor's `403` where its
   `read` admits the caller (ADR-0062 rule 5, unchanged); governed creation's `403` where no anchor
-  reaches the path and the write carries no `$policy` (ADR-0085). A verb definition or verb-property
-  write under `strict`: `409` `object-binding`, with the absent object's detail. At the verb tier the
-  same refusals are an `invocation-error` with code `not-found` or `forbidden`.
+  reaches the path and the write carries no `$policy` (ADR-0085). Where those rules admit the write and
+  its precondition holds, a write over a per-object cap is `413` `object-too-large`, counted over what
+  the caller's own writes would create, never over the stored object. (Amended 2026-12-23 (#2414),
+  accepted by Christopher Byrd.) A verb definition or verb-property write under `strict`: `409`
+  `object-binding`, with the absent object's detail. At the verb tier the same refusals are an
+  `invocation-error` with code `not-found` or `forbidden`.
 - **A3: where the absent answer is a success.** A write the creation rules admit, and a deploy under
   `auto-create`, would succeed at a free path, which the server cannot mimic. It refuses with `404`
   `not-found` and never creates the object or defines the verb; the gate never yields its

@@ -145,6 +145,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - An OpenBao certificate issued for another host is reported to callers without the host names. The `503` used to quote them.
 - A damaged `objects.json` is reported in the log by the line and column of the error. A wrongly typed value in it used to be quoted there.
 - When the OpenBao backend cannot be reached at start, the error names the address that was tried, without its credentials.
+- A write the creation rules would admit, to an object the caller may neither read nor write, answers `413` `object-too-large` where the caller's own writes are over a per-object cap, as at a path with nothing stored. This covers a JSON `PUT`, a `PATCH`, a verb's property write, a bound `set-bytes` and an atomic-invocation `set-bytes-at`.
 - `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
 - After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
 - `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.

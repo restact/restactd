@@ -25,6 +25,9 @@ pub(crate) struct Inflight {
 /// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
 pub(crate) type InflightOf<'a> = &'a dyn Fn(&str) -> Inflight;
 
+/// What a held binary write would create, built only for a refusal that sizes it.
+pub(crate) type OwnWrites<'a> = &'a dyn Fn() -> crate::store::Attrs;
+
 pub(crate) fn no_inflight(_: &str) -> Inflight {
     Inflight::default()
 }
@@ -690,7 +693,7 @@ impl WasmtimeExecutor {
             let policy_write_authorized = if gate_stamp {
                 self.ctx
                     .authorize_policy_write(object_path, &gate_attrs, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, gated(e)))?
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, &BTreeSet::new(), free_pre, 0, gated(e)))?
             } else {
                 false
             };
@@ -704,7 +707,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, 0, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, &BTreeSet::new(), free_pre, 0, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -2427,7 +2430,17 @@ impl ExecCtx {
             if verb_remove {
                 e
             } else {
-                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, pending, e)
+                self.hide_unreadable(
+                    object_path,
+                    &effective,
+                    principal,
+                    &fresh,
+                    &hide_incoming,
+                    &removals,
+                    free_pre,
+                    pending,
+                    e,
+                )
             }
         };
         let removes_policy = removals.contains("$policy");
@@ -2872,7 +2885,8 @@ impl ExecCtx {
     /// and object-count admission is the caller's, as it is cached per buffer. One core for the
     /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
     /// the invocation holds in a buffer; `pending` is the creations it has staged that the
-    /// owner's count has not seen.
+    /// owner's count has not seen; `own` is what a held write would create, sized at a hidden
+    /// object (empty where the write is not held).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn blob_write_gate(
         &self,
@@ -2884,8 +2898,9 @@ impl ExecCtx {
         pending: u64,
         blob_len: u64,
         inflight: InflightOf<'_>,
+        own: OwnWrites<'_>,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
-        self.blob_gate(path, principal, current, pre, buffered, pending, blob_len, inflight, false)
+        self.blob_gate(path, principal, current, pre, buffered, pending, blob_len, inflight, own, false)
     }
 
     /// [`Self::blob_write_gate`], which `remove-bytes` also meets (`removal`).
@@ -2900,6 +2915,7 @@ impl ExecCtx {
         pending: u64,
         blob_len: u64,
         inflight: InflightOf<'_>,
+        own: OwnWrites<'_>,
         removal: bool,
     ) -> std::result::Result<(Option<String>, Vec<String>), InvokeError> {
         if current.is_empty() {
@@ -2950,6 +2966,8 @@ impl ExecCtx {
                         path,
                         principal,
                         &BTreeMap::new(),
+                        &own(),
+                        &BTreeSet::new(),
                         Some(&http_pre),
                         buffered,
                         pending,
@@ -3062,8 +3080,17 @@ impl ExecCtx {
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
             let len = bytes.len() as u64;
-            let (anchor, missing) =
-                self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, len, inflight)?;
+            let (anchor, missing) = self.blob_write_gate(
+                path,
+                principal,
+                &attrs,
+                pre.as_ref(),
+                false,
+                pending,
+                len,
+                inflight,
+                &BTreeMap::new,
+            )?;
             // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
             if self.newly_governed(created, None, None)
                 && !hold.admit(path, anchor.as_deref(), &missing, false, principal)?
@@ -3122,7 +3149,7 @@ impl ExecCtx {
                 return Err(remove_bytes_absent_object());
             }
         }
-        match self.blob_gate(path, principal, current, None, false, 0, 0, inflight, true) {
+        match self.blob_gate(path, principal, current, None, false, 0, 0, inflight, &BTreeMap::new, true) {
             Err(e @ (InvokeError::Unavailable(_) | InvokeError::Timeout)) => Err(e),
             Err(e) if current.is_empty() || policy.allows_read(principal) => Err(e),
             Err(_) => Err(remove_bytes_absent_object()),
@@ -3938,7 +3965,8 @@ impl ExecCtx {
     ///
     /// A refusal for authority on an EXISTING object the caller may not read is answered as
     /// the same `set` is at that path with nothing stored (the free path): the creation
-    /// rules' refusal, else `not-found`.
+    /// rules' refusal, then `object-too-large` where the frame's own writes are over a
+    /// per-object cap, else `not-found`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
         &self,
@@ -3949,6 +3977,32 @@ impl ExecCtx {
         principal: &Principal,
         name: &str,
         pending_create: bool,
+    ) -> Result<bool, Deny> {
+        self.buffered_set_check(
+            object_path,
+            instance_attrs,
+            shared_attrs,
+            def_path,
+            principal,
+            name,
+            pending_create,
+            None,
+        )
+    }
+
+    /// [`Self::buffered_prop_write_check`] for a `set`: `set` is its value, the names this frame
+    /// wrote and the overlay holding them. The free path sizes those writes, never stored content.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn buffered_set_check(
+        &self,
+        object_path: &str,
+        instance_attrs: &crate::store::Attrs,
+        shared_attrs: &crate::store::Attrs,
+        def_path: &str,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+        set: Option<(&serde_json::Value, &HashSet<String>, &crate::store::Attrs)>,
     ) -> Result<bool, Deny> {
         let decided = self.buffered_prop_write_decide(
             object_path,
@@ -3976,11 +4030,17 @@ impl ExecCtx {
         {
             return decided;
         }
+        // A shared property refused above is refused here too, so what follows is an object write.
         let empty = BTreeMap::new();
-        match self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true) {
-            Ok(_) => Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() }),
-            refused => refused,
+        self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true)?;
+        if let Some((value, wrote, overlay)) = set {
+            let staged = own_writes(overlay, wrote);
+            let sized = check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()));
+            if let Err(InvokeError::TooLarge(detail)) = sized {
+                return Err(Deny::Refused { code: "object-too-large".to_string(), detail });
+            }
         }
+        Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5108,12 +5168,14 @@ impl ExecCtx {
         principal: &Principal,
         current: &crate::store::Attrs,
         incoming: &crate::store::Attrs,
+        removals: &BTreeSet<String>,
         pre: FreePre<'_>,
         pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, pending, None)
+            let own = BTreeMap::new();
+            self.free_path_answer(object_path, principal, incoming, &own, removals, pre, false, pending, None)
         } else {
             err
         }
@@ -5129,11 +5191,12 @@ impl ExecCtx {
         principal: &Principal,
         current: &crate::store::Attrs,
         incoming: &crate::store::Attrs,
+        own: &crate::store::Attrs,
         pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true, pending, None)
+            self.free_path_answer(object_path, principal, incoming, own, &BTreeSet::new(), None, true, pending, None)
         } else {
             err
         }
@@ -5142,16 +5205,21 @@ impl ExecCtx {
     /// The answer a write of `incoming` gets at `object_path` with nothing stored there: the
     /// first refusal of the creation rules and write gates, then the outcome of the request's
     /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
-    /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
-    /// creations the calling invocation has staged and the owner's count has not seen yet.
+    /// would succeed, so the caller is told only that there is nothing to write). `removals` are the
+    /// names in `incoming` that the write removes, and `buffered` a write the invocation holds.
+    /// `own` is what a held write's frame would leave at the object besides `incoming`: it is
+    /// sized with `incoming` and not authorized again.
+    /// `pending` is the creations it has staged and the owner's count has not seen yet.
     #[allow(clippy::too_many_arguments)]
     fn free_path_answer(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: &crate::store::Attrs,
+        own: &crate::store::Attrs,
+        removals: &BTreeSet<String>,
         pre: FreePre<'_>,
-        buffered_mount_birth: bool,
+        buffered: bool,
         pending: u64,
         blob: Option<(u64, InflightOf<'_>)>,
     ) -> InvokeError {
@@ -5175,7 +5243,7 @@ impl ExecCtx {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )?;
-            if buffered_mount_birth && self.is_secret_mount_path(object_path) {
+            if buffered && self.is_secret_mount_path(object_path) {
                 return Err(InvokeError::Forbidden(format!(
                     "'{object_path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
                 )));
@@ -5198,15 +5266,31 @@ impl ExecCtx {
                     return Err(InvokeError::BadRequest(detail));
                 }
             }
-            // The creation rules end with the owner's count: at the cap, this write would be
-            // refused at an empty path, so a hidden object answers the same.
-            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+            // The size of what this write alone would create, never of what is stored.
+            let sized = || {
+                let mut created = own.clone();
+                created.extend(incoming.clone());
+                // A mount birth stamps `$policy` whether or not the write removes it.
+                created.retain(|k, _| k == "$policy" || !removals.contains(k));
+                check_object_size_stamped(&created, None, Some(principal.label()))
+            };
+            // A creation is sized before the owner's count, a buffered one after it.
+            if !buffered {
+                sized()?;
+            }
+            // At the cap, this write would be refused at an empty path, so a hidden object
+            // answers the same.
+            self.check_object_count(object_path, principal, pending)?;
+            if buffered {
+                sized()?;
+            }
+            match blob {
                 // A binary write at a hidden object is charged to the caller, as at an empty path.
                 Some((n, inflight)) => {
                     self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net)
                 }
                 None => Ok(()),
-            })
+            }
         })();
         match decided {
             Ok(()) => InvokeError::NotFound,
@@ -6189,6 +6273,11 @@ pub(crate) const BLOB_REF_KEYS: [&str; 3] = ["$blob", "$blob-type", "$blob-size"
 /// Is `name` one of the binary reference's members?
 pub(crate) fn is_blob_ref_key(name: &str) -> bool {
     BLOB_REF_KEYS.contains(&name)
+}
+
+/// What a frame's own writes left in its overlay of an object: the part of the overlay a creation would hold.
+pub(crate) fn own_writes(overlay: &crate::store::Attrs, wrote: &HashSet<String>) -> crate::store::Attrs {
+    overlay.iter().filter(|(k, _)| wrote.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 /// Set the binary reference of `attrs` to `sha` / `ct` / `len`, leaving every other member alone.
