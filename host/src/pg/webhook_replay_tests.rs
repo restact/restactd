@@ -36,43 +36,8 @@ where
     let mut all = test_support::reserve(nodes * test_support::POOLS_WEIGHT + 4);
     let drop_unit = all.split(1);
     let _lockers = test_support::scope(all);
-    let (base, query) =
-        url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
-    let slash = base.rfind('/').expect("database url has a database name");
-    let mut admin = test_support::raw_connect(&url).await.expect("admin connection");
-    let name = test_support::create_scratch_database(&mut admin, "pgwr").await.expect("create scratch database");
-    let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-    let _drop = DropScratch { url: url.clone(), name, unit: Some(drop_unit) };
-    drop(admin);
+    let (scratch_url, _drop) = test_support::scratch_database(&url, "pgwr", drop_unit).await;
     body(scratch_url).await;
-}
-
-/// Drops the scratch database when the body returns or panics, from its own thread and runtime so an
-/// unwinding test still cleans up.
-pub(crate) struct DropScratch {
-    url: String,
-    name: String,
-    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
-    unit: Option<test_support::Budget>,
-}
-
-impl Drop for DropScratch {
-    fn drop(&mut self) {
-        let (url, name) = (self.url.clone(), self.name.clone());
-        let unit = self.unit.take();
-        let _ = std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _scope = unit.map(test_support::scope);
-            rt.block_on(async {
-                if let Ok(mut c) = test_support::raw_connect(&url).await {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")))
-                        .execute(&mut c)
-                        .await;
-                }
-            });
-        })
-        .join();
-    }
 }
 
 fn sql(b: &Arc<PgBackend>, stmt: &'static str, secs: i64) -> io::Result<()> {

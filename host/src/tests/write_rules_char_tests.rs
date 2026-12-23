@@ -12,7 +12,7 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
-use crate::tests::grants_tests::{backends, token};
+use crate::tests::grants_tests::{backends, backends_own_db, token};
 use crate::tests::test_support::seal;
 
 async fn send(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, String) {
@@ -378,7 +378,7 @@ async fn write_rules_char_put_paths() {
             "[{}] names the cap, does not echo the path: {over}",
             b.name
         );
-        let (s, at) = put(&st, &format!("/act/{}", "z".repeat(1024)), body).await;
+        let (s, at) = put(&st, &format!("/act/{t:z<1024}"), body).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] control at exactly 1024 bytes: {at}", b.name);
 
         let (s, at_sign) = put(&st, &format!("/act/{t}/@x"), body).await;
@@ -644,7 +644,7 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ),
     ];
     let mut misses = Vec::new();
-    for b in backends() {
+    for b in backends_own_db().await {
         let st = with_max_route_bytes(state(b.store.clone(), Cfg::INHERIT, None), 64);
         for (label, q, body, (s, c, d, v)) in &cases {
             let got = upload(&st, q, WASM, body.clone()).await;
