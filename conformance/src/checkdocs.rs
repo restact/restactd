@@ -158,6 +158,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
+    "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
@@ -287,6 +288,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/QINPUT-02" Core "Verb invocation (the bare verb)";
     "CORE/RES-01" Core "Verb Resolution and Inheritance";
     "CORE/RES-02" Core "Verb Resolution and Inheritance";
+    "CORE/WILDCARD-NAME-01" Core "Grammar";
+    "OPT/WILDCARD-PROP-01" Core "Grammar";
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
@@ -484,6 +487,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HOOK-CHAIN-BOUND" Events "Events, Triggers, and Scheduling";
     "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
     "OPT/HTTPV-API-ROOT" HttpVerbs "Request access";
     "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
@@ -515,6 +519,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/IDEM-IN-FLIGHT" Core "HTTP Method Semantics";
+    "OPT/IDEM-ASYNC" Core "HTTP Method Semantics";
+    "OPT/DEPLOY-UNKNOWN-PARAM" Core "The reference upload";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
