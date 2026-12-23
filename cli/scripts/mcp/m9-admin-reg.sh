@@ -1327,7 +1327,7 @@ run_operation_round() {
     refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
   done
   m9r_call get_operation '{"id":"op-1"}'
-  refused_as params 'name' && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
+  refused_as params "field .name.|unexpected argument 'id'" && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
   mcp_stop
   stop_host
   section_done run_operation_round
