@@ -15,6 +15,7 @@ use crate::store::DeploymentRecord;
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::link_at_deploy_tests::{opts, verb_component};
 use crate::wasm_exec::{DeployOptions, Limits, NativeCtx, NativeHandler, NativeVerbSpec, Shadow, VerbKind};
+use crate::wasm_exec::{InheritedDefinition, OverrideWrite};
 
 const WASM: &str = "application/wasm";
 const JS: &str = "text/javascript";
@@ -968,5 +969,178 @@ async fn discovery_marks_the_override_as_its_owners() {
                 .unwrap_or_else(|| panic!("{who} sees the override in discovery: {}", d.status));
             assert_eq!(entry["ownedByCaller"], want, "{who}: {entry}");
         }
+    });
+}
+
+// ---- the copy takes nothing with authority, whatever the definition holds ---------------
+
+/// Every authority field set, committed below the gates that refuse such a definition. The expected record
+/// names every field, so a new one fails to compile here until someone decides what an override stores.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_of_a_fully_flagged_definition_stores_no_authority() {
+    use crate::registry::{CodeWriter, DeclaredGrants, DeployedVerb, HeldGrants, VerbSchemas};
+
+    each_world!(w, exec, {
+        let (alice, _at) = person("alice");
+        let (bob, _bt) = person("bob");
+        let o = uniq("co");
+        let route = format!("{o}/42:view");
+        let call = format!("{o}/other:x");
+        let schema = json!({"type": "string"});
+        let http = HttpDecl {
+            produces: vec!["text/plain".into()],
+            verify: Some(VerifyDecl {
+                scheme: "github".into(),
+                secret: "ws/a/secrets/hook".into(),
+                accepted_by: alice.clone(),
+            }),
+            ..Default::default()
+        };
+        let held = HeldGrants { compose: true, data: true, event: true, llm: true };
+        let inherited = DeployedVerb {
+            sha256: "a".repeat(64),
+            kind: VerbKind::Action,
+            limits: Limits { fuel: u64::MAX, memory_bytes: usize::MAX, wall_clock_ms: u64::MAX },
+            imports: vec!["rest-act:plugin/event@0.1.0".into()],
+            allowed_calls: [call.clone()].into(),
+            action_calls: Default::default(),
+            call_owners: [(call.clone(), alice.clone())].into(),
+            policy: Policy {
+                owner: alice.clone(),
+                read: vec![Subject::Public, Subject::Owner],
+                execute: vec![Subject::Public],
+                write: vec![Subject::Public],
+            },
+            granted_compose: true,
+            granted_data: true,
+            granted_event: true,
+            granted_llm: true,
+            declared: DeclaredGrants { compose: true, data: true, event: true, llm: true, held, settled: true },
+            http: Some(http.clone()),
+            source_media_type: JS.into(),
+            source_sha256: Some("b".repeat(64)),
+            produces: Some("text/plain".into()),
+            description: Some("the inherited one".into()),
+            requires: vec!["object-delete".into()],
+            schemas: VerbSchemas { input: Some(Arc::new(schema.clone())), output: Some(Arc::new(schema.clone())) },
+            data_properties: Vec::new(),
+            runs_as_owner: true,
+            invoker_grant: true,
+            elevated: Some(crate::store::DelegatedWrite {
+                grant: "g1".into(),
+                actor: "agent".into(),
+                subject: alice.clone(),
+            }),
+            paused: true,
+            owner_authored: true,
+            code_writer: CodeWriter::OwnerFull,
+            code_fault: None,
+            native: None,
+        };
+        let from = InheritedDefinition::new(&route, Arc::new(inherited));
+        let copy = OverrideWrite {
+            owner: bob.clone(),
+            media_type: None,
+            ceiling: Limits { fuel: 1_000, memory_bytes: 1 << 20, wall_clock_ms: 500 },
+            deployed_by: Some(bob.clone()),
+            via: None,
+        };
+        let bytes = comp(2);
+        exec.commit_override(&from, &copy, &bytes, None).map(|_| ()).expect("override");
+
+        let got = record(&w, &route).expect("stored");
+        let mut kept_http = http;
+        kept_http.verify = None;
+        let want = DeploymentRecord {
+            route: route.clone(),
+            kind: "action".into(),
+            sha256: crate::store::sha256_hex(&bytes),
+            fuel: 1_000,
+            memory_bytes: 1 << 20,
+            wall_clock_ms: 500,
+            allowed_calls: vec![call.clone()],
+            action_calls: vec![call],
+            call_owners: Default::default(),
+            imports: Vec::new(),
+            source_media_type: WASM.into(),
+            created_at_unix: got.created_at_unix,
+            owner: bob.clone(),
+            read: vec!["public".into(), "owner".into()],
+            execute: vec!["public".into()],
+            write: vec!["owner".into()],
+            granted_compose: true,
+            granted_data: true,
+            granted_event: false,
+            granted_llm: false,
+            grants_held: Some(vec!["compose".into(), "object".into(), "event".into(), "llm".into()]),
+            requires: crate::http_verb::stamped(&["object-delete".into()], Some(&kept_http)),
+            http: Some(kept_http),
+            produces: Some("text/plain".into()),
+            description: Some("the inherited one".into()),
+            input_schema: Some(schema.clone()),
+            output_schema: Some(schema),
+            source_sha256: None,
+            component: true,
+            data_properties: Vec::new(),
+            runs_as_owner: false,
+            invoker_grant: false,
+            paused: false,
+            deployed_by: Some(bob.clone()),
+            first_deployed_at_unix: got.first_deployed_at_unix,
+            code_deployed_at_unix: got.code_deployed_at_unix,
+            history: Vec::new(),
+            delegation: Default::default(),
+            code_written_by: Some(bob.clone()),
+            code_full_authority: true,
+            code_written_delegated: false,
+            declarations_written_by: Some(bob.clone()),
+            props_written_by: Some(bob),
+        };
+        assert_eq!(serde_json::to_value(&got).expect("got"), serde_json::to_value(&want).expect("want"));
+    });
+}
+
+/// The definition checked is the one copied: a flag the parent gains after that does not reach the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_that_gains_runs_as_owner_after_the_check_lends_the_override_nothing() {
+    use crate::compile_cache::{GateStage, StageGate};
+
+    let gate = StageGate::new();
+    let setup =
+        |g: Arc<StageGate>| move |e: &mut WasmtimeExecutor| e.set_compile_stage_gate(GateStage::OverrideCommit, g);
+    each_world!(w, exec, ObjectBinding::Implicit, setup(gate.clone()), {
+        let (alice, at) = person("alice");
+        let (_b, bt) = person("bob");
+        let o = uniq("co");
+        let def = parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
+        let route = format!("{o}/42:view");
+        let parked = gate.entered();
+        gate.hold();
+        let (st, uri) = (w.st.clone(), format!("/act/{route}/code"));
+        let pending = tokio::spawn(async move {
+            let rq = Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bt}"))
+                .header(header::CONTENT_TYPE, JS)
+                .body(Body::from(label("bob")))
+                .expect("request");
+            crate::grants::test_router(&st).oneshot(rq).await.expect("response").status()
+        });
+        for _ in 0..2_000 {
+            if gate.entered() > parked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(gate.entered() > parked, "bob's write is parked between its checks and its commit");
+        let mut opt = opts(VerbKind::Action, true, true);
+        opt.policy = Policy::owner_only(&alice);
+        opt.runs_as_owner = true;
+        exec.deploy(&def, &comp(3), opt).expect("alice redeploys the parent");
+        gate.release();
+        assert_eq!(pending.await.expect("join"), StatusCode::CREATED);
+        assert!(record(&w, &def).expect("parent").runs_as_owner, "the parent took the flag");
+        assert!(!record(&w, &route).expect("override").runs_as_owner);
     });
 }

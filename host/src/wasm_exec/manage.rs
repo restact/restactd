@@ -15,6 +15,179 @@ struct RollbackPlan {
     opts: DeployOptions,
 }
 
+/// What a `PUT :verb/code` writes.
+pub enum CodeTarget {
+    /// The verb stored at the route.
+    Edit,
+    /// The saver's own definition, from the one the route inherits (ADR-0215).
+    Override(InheritedDefinition),
+    Nothing,
+}
+
+/// The definition a route inherits, taken once and passed by value from the checks to the commit (ADR-0215).
+pub struct InheritedDefinition {
+    route: String,
+    dv: Arc<DeployedVerb>,
+}
+
+/// What the saver of an override brings to it; none of it comes from the inherited definition.
+pub struct OverrideWrite {
+    pub owner: String,
+    /// `None` for a wasm component, else the source's media type.
+    pub media_type: Option<String>,
+    /// The host's per-verb limit ceiling now, which the kept limits are clamped to.
+    pub ceiling: Limits,
+    pub deployed_by: Option<String>,
+    pub via: Option<crate::store::DelegatedWrite>,
+}
+
+/// What an override stored.
+pub struct Overridden {
+    pub info: DeployInfo,
+    pub kind: VerbKind,
+    pub grants: DeclaredGrants,
+    pub http: Option<crate::http_verb::HttpDecl>,
+    pub produces: Option<String>,
+    pub fuel: u64,
+}
+
+impl InheritedDefinition {
+    pub(crate) fn new(route: &str, dv: Arc<DeployedVerb>) -> Self {
+        InheritedDefinition { route: route.to_string(), dv }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.dv.policy
+    }
+
+    /// The hash a default `GET …/code` tags the inherited code with.
+    pub fn code_sha(&self) -> &str {
+        self.dv.source_sha256.as_ref().unwrap_or(&self.dv.sha256)
+    }
+
+    /// The authority the inherited verb has that a copy of it cannot be given; `None` when it has none.
+    pub fn special_authority(&self) -> Option<String> {
+        let mut why = owner_only_reasons(
+            is_lifecycle_hook(split_route(&self.route).1),
+            self.dv.runs_as_owner,
+            self.dv.http.as_ref().is_some_and(|h| h.verify.is_some()),
+            self.dv.invoker_grant,
+        );
+        // Every grant is named, so a new capability stops the build until someone decides.
+        let DeclaredGrants { compose: _, data: _, event, llm, held: _, settled: _ } = self.dv.declared.carried();
+        if event {
+            why.push("is granted event");
+        }
+        if llm {
+            why.push("is granted llm");
+        }
+        if self.dv.native.is_some() {
+            why.push("is provided by the server");
+        }
+        (!why.is_empty()).then(|| why.join(", "))
+    }
+}
+
+/// Why a verb's code is its owner's alone to change: a lifecycle hook (ADR-0109 D6 c), `runs_as=owner`
+/// (ADR-0060 D3), a verify-gated receiver (ADR-0161 D22) or an invoker grant (ADR-0084).
+pub(crate) fn owner_only_reasons(hook: bool, runs_as_owner: bool, verify: bool, invoker: bool) -> Vec<&'static str> {
+    [
+        (hook, "is a lifecycle hook"),
+        (runs_as_owner, "runs as its owner"),
+        (verify, "is verify-gated"),
+        (invoker, "is granted invoker"),
+    ]
+    .into_iter()
+    .filter_map(|(on, why)| on.then_some(why))
+    .collect()
+}
+
+/// The options a copy of an inherited definition is stored with: what grants authority is the saver's or off, what
+/// declares the verb's shape is kept. Every field is named, with no `..`, so a new one stops the build.
+pub(crate) fn override_options(dv: &DeployedVerb, copy: &OverrideWrite) -> DeployOptions {
+    let DeployedVerb {
+        sha256: _,
+        kind,
+        limits,
+        imports: _,
+        allowed_calls,
+        action_calls: _,
+        call_owners: _,
+        policy,
+        granted_compose: _,
+        granted_data: _,
+        granted_event: _,
+        granted_llm: _,
+        declared,
+        http,
+        source_media_type: _,
+        source_sha256: _,
+        produces,
+        description,
+        requires,
+        schemas,
+        data_properties: _,
+        runs_as_owner: _,
+        invoker_grant: _,
+        elevated: _,
+        paused: _,
+        owner_authored: _,
+        code_writer: _,
+        code_fault: _,
+        native: _,
+    } = dv;
+    let Policy { owner: _, read, execute, write: _ } = policy;
+    let DeclaredGrants { compose, data, event: _, llm: _, held: _, settled: _ } = declared.carried();
+    let http = http.as_ref().map(|h| {
+        let crate::http_verb::HttpDecl {
+            request_headers,
+            request_query,
+            request_query_any,
+            produces,
+            redirects,
+            verify: _,
+        } = h;
+        crate::http_verb::HttpDecl {
+            request_headers: request_headers.clone(),
+            request_query: request_query.clone(),
+            request_query_any: *request_query_any,
+            produces: produces.clone(),
+            redirects: *redirects,
+            verify: None,
+        }
+    });
+    DeployOptions {
+        kind: *kind,
+        limits: limits.clamped_to(&copy.ceiling),
+        allowed_calls: allowed_calls.clone(),
+        source_media_type: copy.media_type.clone().unwrap_or_else(|| "application/wasm".to_string()),
+        policy: Policy {
+            owner: copy.owner.clone(),
+            read: read.clone(),
+            execute: execute.clone(),
+            write: vec![crate::policy::Subject::Owner],
+        },
+        grant_compose: compose,
+        grant_data: data,
+        grant_event: false,
+        grant_llm: false,
+        produces: produces.clone(),
+        description: description.clone(),
+        requires: requires.clone(),
+        schemas: schemas.clone(),
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: copy.deployed_by.clone(),
+        http,
+        stamp: crate::store::StampCtx {
+            via: copy.via.clone(),
+            rollback_of: None,
+            authored: crate::store::Authored::Deployment,
+        },
+    }
+}
+
 /// The route a definition at `def_path` is stored under.
 fn definition_route(def_path: &str, verb: &str) -> String {
     if def_path.is_empty() {
@@ -43,6 +216,65 @@ impl WasmtimeExecutor {
     pub fn verb_policy(&self, route: &str) -> Option<Policy> {
         let (op, v) = split_route(route);
         self.ctx.registry.resolve(op, v).map(|dv| dv.policy.clone())
+    }
+
+    /// What a `PUT :verb/code` at `route` writes. Decided from the stored record, since the registry holds
+    /// natives and can lag the store; `None` when the two disagree about the exact route.
+    pub fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>> {
+        let (op, v) = split_route(route);
+        let stored = self.store.deployment(&crate::registry::canonical_route(route))?.is_some();
+        Ok(match (stored, self.ctx.registry.resolve_exact(op, v).is_some()) {
+            (true, true) => Some(CodeTarget::Edit),
+            (false, false) => Some(
+                self.ctx
+                    .registry
+                    .resolve(op, v)
+                    .map_or(CodeTarget::Nothing, |dv| CodeTarget::Override(InheritedDefinition::new(route, dv))),
+            ),
+            _ => None,
+        })
+    }
+
+    /// [`Self::prepare_replace`] for an override.
+    pub fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace> {
+        let want_wasm = copy.media_type.is_none();
+        // A component compiles under the scheduler when a child does the work, never here.
+        if want_wasm && self.deploy_compiler().is_some() {
+            return None;
+        }
+        Some(self.prepare_for_replace(&from.route, bytes, want_wasm, &override_options(&from.dv, copy)))
+    }
+
+    /// Store the saver's own definition at the route `from` was inherited by. It is refused if a record is
+    /// already there.
+    pub fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<Overridden, DeployError> {
+        let opts = override_options(&from.dv, copy);
+        let prepared = self.prepared_or_fresh(&from.route, bytes, copy.media_type.is_none(), &opts, hint)?;
+        let grants = DeclaredGrants {
+            compose: opts.grant_compose,
+            data: opts.grant_data,
+            event: opts.grant_event,
+            llm: opts.grant_llm,
+            held: Default::default(),
+            settled: true,
+        };
+        let (kind, http, produces, fuel) = (opts.kind, opts.http.clone(), opts.produces.clone(), opts.limits.fuel);
+        #[cfg(test)]
+        self.ctx.seams.pass(crate::compile_cache::GateStage::OverrideCommit);
+        let held = Some(from.dv.declared.held);
+        let info = self.commit_deploy_with(&from.route, bytes, prepared, opts, EdgeKinds::Record, held)?;
+        Ok(Overridden { info, kind, grants, http, produces, fuel })
     }
 
     /// The verb registered EXACTLY at `route` — no ancestor walk (ADR-0060 D1).
@@ -162,7 +394,8 @@ impl WasmtimeExecutor {
     }
 
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
-    /// policy/grant. Returns None if the verb does not exist. `deployed_by`
+    /// policy/grant. Returns None without a registration at exactly `route`: an inherited
+    /// definition's owner and authority flags are never copied to another path. `deployed_by`
     /// (ADR-0089) is the identity performing THIS replace call — recorded only
     /// if the code actually changed (see `DeploymentRecord::apply_history`).
     /// `hint` is a [`Self::prepare_replace`] result computed ahead of the caller's locks;
@@ -176,7 +409,7 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
             dv.source_media_type.clone(),
@@ -199,7 +432,7 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
             media_type.to_string(),
@@ -224,14 +457,14 @@ impl WasmtimeExecutor {
 
     /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
     /// slow half runs outside them. `media_type` is `None` for a wasm component, else the
-    /// source language. `None` when the verb does not exist.
+    /// source language. `None` without a registration at exactly `route`.
     pub fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
         // A component compiles under the scheduler when a child does the work, never here.
         if media_type.is_none() && self.deploy_compiler().is_some() {
             return None;
         }
         let (op, v) = split_route(route);
-        let dv = self.ctx.registry.resolve(op, v)?;
+        let dv = self.ctx.registry.resolve_exact(op, v)?;
         let opts = Self::replace_options(
             &dv,
             media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
@@ -412,6 +645,7 @@ impl WasmtimeExecutor {
                 prepared,
                 opts,
                 EdgeKinds::Keep(dv.action_calls.clone(), dv.call_owners.clone()),
+                None,
             )
             .map(|_| ()),
         )

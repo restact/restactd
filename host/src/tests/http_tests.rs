@@ -13420,7 +13420,7 @@ async fn object_binding_cases() {
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
             .unwrap();
-        assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+        assert_eq!(send(&st, req).await.0, StatusCode::CREATED, "shadow-create allowed once the object exists");
     }
     crate::tests::test_support::run_async_cases!(
         object_binding_coupled_delete_cascades_to_verbs,

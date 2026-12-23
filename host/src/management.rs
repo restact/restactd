@@ -10,7 +10,7 @@ use super::*;
 use crate::discovery::verb_meta_json;
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
-use crate::wasm_exec::Retry;
+use crate::wasm_exec::{CodeTarget, Retry};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
     check_produces_media, effective_produces, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
@@ -1006,7 +1006,9 @@ fn bad_if_match(route: &str) -> Response {
 /// The `Restact-Warning` advisory for a `get`/`list` accessor narrower than the
 /// object read it fronts. The value is one of four fixed strings; the header is advisory only.
 fn insert_accessor_advisory(resp: &mut Response, advisory: Option<crate::executors::AccessorAdvisory>) {
-    insert_warning_members(resp, advisory.map(|a| a.header_member()).into_iter());
+    // Ahead of any member the response already carries, as a `POST` orders them.
+    let held = resp.headers().get("restact-warning").and_then(|v| v.to_str().ok()).map(str::to_string);
+    insert_warning_members(resp, advisory.map(|a| a.header_member()).into_iter().chain(held.as_deref()));
 }
 
 /// Sets `Restact-Warning` to the comma-separated members, or leaves it off when there are none.
@@ -1028,8 +1030,9 @@ const LARGE_JS_SOURCE_BYTES: usize = 163_840;
 const LARGE_PY_SOURCE_BYTES: usize = 65_536;
 
 /// The deploy warning for a source big enough that its per-call parse may use up the default run fuel.
-/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what a deploy without `fuel=`
-/// gets after the operator's `RESTACT_MAX_VERB_FUEL` clamp, and the size line scales with it.
+/// Absent when the deploy names its own `fuel=` (zero included). `default_fuel` is what the verb gets without
+/// one: the default, or the inherited verb's for an override, after the `RESTACT_MAX_VERB_FUEL` clamp. The size
+/// line scales with it.
 fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, default_fuel: u64) -> Option<String> {
     let (tier, base) = match media {
         Some("text/javascript") => ("JavaScript", LARGE_JS_SOURCE_BYTES),
@@ -1039,10 +1042,9 @@ fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, defa
     if fuel.is_some() {
         return None;
     }
-    // The parse cost is linear in the size, so a lower ceiling lowers the line in proportion. Without `fuel=`
-    // `default_fuel` is at most the default, so the line is at most `base` and fits a usize.
-    let limit =
-        (u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL)) as usize;
+    // The parse cost is linear in the size, so the line moves with the fuel in proportion.
+    let limit = u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     if len <= limit {
         return None;
     }
@@ -1281,12 +1283,7 @@ async fn upload_module_inner(
         return r.into_response();
     }
     if body.len() > MAX_MODULE_BYTES {
-        return problem(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload-too-large",
-            format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
-            &p.verb,
-        );
+        return module_too_large(body.len(), &p.verb);
     }
     let bytes = body.to_vec();
     let source_len = bytes.len();
@@ -1790,65 +1787,24 @@ async fn upload_module_inner(
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string(), Retry::Invited))));
     match result {
         Ok((info, advisory, extras)) => {
-            // `imports` lists what the verb holds: its declared imports less each gated interface this
-            // deployment withheld (ADR-0205). A script declares the runner's superset.
-            let recorded = extras.grants;
-            let held = info.script_grants.unwrap_or(crate::wasm_exec::ScriptGrants {
-                compose: crate::wasm_exec::declares_compose(&info.imports) && recorded.compose,
-                object: crate::wasm_exec::declares_data(&info.imports) && recorded.data,
-                event: crate::wasm_exec::declares_event(&info.imports) && recorded.event,
-                llm: crate::wasm_exec::effective_llm_grant(kind, &info.imports, recorded.llm),
-            });
-            let imports: Vec<String> = info
-                .imports
-                .iter()
-                .filter(|i| {
-                    let base = i.split('@').next().unwrap_or(i);
-                    base.strip_prefix("rest-act:plugin/").is_none_or(|n| held.holds(n))
-                })
-                .cloned()
-                .collect();
-            // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
-            // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
-            let mut warnings = extras.warnings;
-            warnings.extend(withheld_warnings(stated_grants, &info.imports, held, kind, llm_offered));
-            // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
-            let imports_object = imports.iter().any(|i| crate::wasm_exec::is_interface(i, "rest-act:plugin/object"));
-            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
-                warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
-            }
-            if kind == crate::wasm_exec::VerbKind::Function {
-                if let Some(h) = extras.http.as_ref().filter(|h| !h.request_query_any) {
-                    let html = |m: &str| crate::http_util::media_base(m) == "text/html";
-                    if p.produces.iter().chain(h.produces.iter()).any(|m| html(m)) {
-                        warnings.push("this function produces text/html and its request_query holds no '*': a shared link that gains a query parameter (a tracking or cache-busting one) is refused with 400; add '*' to request_query to accept and drop such parameters".to_string());
-                    }
-                }
-            }
-            warnings.extend(large_source_warning(p.lang.as_deref(), source_len, p.fuel, effective_fuel));
-            let name_notice = state.accessor_dispatch.then(|| accessor_name_notice(&p.verb)).flatten();
-            if let Some((text, _)) = &name_notice {
-                warnings.push(text.clone());
-            }
-            let mut body = serde_json::json!({
-                "verb": p.verb,
-                "kind": kind.as_str(),
-                "sha256": info.sha256,
-                "imports": imports,
-                "warnings": warnings,
-            });
-            if let (Some(h), Some(o)) = (&extras.http, body.as_object_mut()) {
-                o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
-            }
-            let mut resp = json_response(StatusCode::CREATED, body);
-            if let Ok(loc) = HeaderValue::from_str(&format!("/act/{}", p.verb)) {
-                resp.headers_mut().insert(axum::http::header::LOCATION, loc);
-            }
-            insert_warning_members(
-                &mut resp,
-                advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)),
-            );
-            resp
+            let created = CreatedVerb {
+                verb: &p.verb,
+                kind,
+                info,
+                grants: extras.grants,
+                http: extras.http,
+                warnings: extras.warnings,
+                stated_grants,
+                overriding: false,
+                llm_offered,
+                runs_as_owner,
+                produces: p.produces.as_deref(),
+                language: p.lang.as_deref(),
+                source_len,
+                stated_fuel: p.fuel,
+                effective_fuel,
+            };
+            created_response(state.accessor_dispatch, created, advisory)
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => refusal(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
@@ -1861,6 +1817,118 @@ async fn upload_module_inner(
     }
 }
 
+fn module_too_large(len: usize, route: &str) -> Response {
+    problem(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload-too-large",
+        format!("module is {len} bytes; limit is {MAX_MODULE_BYTES}"),
+        route,
+    )
+}
+
+/// What a write that created a definition reports: `POST /act/modules`, and an override by `PUT :verb/code`.
+struct CreatedVerb<'a> {
+    verb: &'a str,
+    kind: VerbKind,
+    info: crate::wasm_exec::DeployInfo,
+    /// The grants the record holds.
+    grants: crate::registry::DeclaredGrants,
+    http: Option<crate::http_verb::HttpDecl>,
+    /// What the write itself warned about.
+    warnings: Vec<String>,
+    stated_grants: crate::write_rules::Grants,
+    overriding: bool,
+    llm_offered: bool,
+    runs_as_owner: bool,
+    produces: Option<&'a str>,
+    language: Option<&'a str>,
+    source_len: usize,
+    stated_fuel: Option<u64>,
+    effective_fuel: u64,
+}
+
+/// The `201` for a created definition: its body, `Location` and `Restact-Warning`.
+fn created_response(
+    accessor_dispatch: bool,
+    created: CreatedVerb<'_>,
+    advisory: Option<crate::executors::AccessorAdvisory>,
+) -> Response {
+    let CreatedVerb {
+        verb,
+        kind,
+        info,
+        grants,
+        http,
+        mut warnings,
+        stated_grants,
+        overriding,
+        llm_offered,
+        runs_as_owner,
+        produces,
+        language,
+        source_len,
+        stated_fuel,
+        effective_fuel,
+    } = created;
+    // `imports` lists what the verb holds: its declared imports less each gated interface this
+    // write withheld (ADR-0205). A script declares the runner's superset.
+    let held = info.script_grants.unwrap_or(crate::wasm_exec::ScriptGrants {
+        compose: crate::wasm_exec::declares_compose(&info.imports) && grants.compose,
+        object: crate::wasm_exec::declares_data(&info.imports) && grants.data,
+        event: crate::wasm_exec::declares_event(&info.imports) && grants.event,
+        llm: crate::wasm_exec::effective_llm_grant(kind, &info.imports, grants.llm),
+    });
+    let imports: Vec<String> = info
+        .imports
+        .iter()
+        .filter(|i| {
+            let base = i.split('@').next().unwrap_or(i);
+            base.strip_prefix("rest-act:plugin/").is_none_or(|n| held.holds(n))
+        })
+        .cloned()
+        .collect();
+    warnings.extend(withheld_warnings(stated_grants, &info.imports, held, kind, llm_offered, overriding));
+    // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
+    let imports_object = imports.iter().any(|i| crate::wasm_exec::is_interface(i, "rest-act:plugin/object"));
+    if http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
+        warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
+    }
+    if kind == crate::wasm_exec::VerbKind::Function {
+        if let Some(h) = http.as_ref().filter(|h| !h.request_query_any) {
+            let html = |m: &str| crate::http_util::media_base(m) == "text/html";
+            if produces.into_iter().chain(h.produces.iter().map(String::as_str)).any(html) {
+                warnings.push("this function produces text/html and its request_query holds no '*': a shared link that gains a query parameter (a tracking or cache-busting one) is refused with 400; add '*' to request_query to accept and drop such parameters".to_string());
+            }
+        }
+    }
+    warnings.extend(large_source_warning(language, source_len, stated_fuel, effective_fuel));
+    let name_notice = accessor_dispatch.then(|| accessor_name_notice(verb)).flatten();
+    if let Some((text, _)) = &name_notice {
+        warnings.push(text.clone());
+    }
+    let mut body = serde_json::json!({
+        "verb": verb,
+        "kind": kind.as_str(),
+        "sha256": info.sha256,
+        "imports": imports,
+        "warnings": warnings,
+    });
+    if let (Some(h), Some(o)) = (&http, body.as_object_mut()) {
+        o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
+    }
+    let mut resp = json_response(StatusCode::CREATED, body);
+    // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110 §10.2.2) — its invocation path
+    // (the definition path for a `{id}` verb).
+    if let Ok(loc) = HeaderValue::from_str(&format!("/act/{verb}")) {
+        resp.headers_mut().insert(axum::http::header::LOCATION, loc);
+    }
+    insert_warning_members(
+        &mut resp,
+        advisory.map(|a| a.header_member()).into_iter().chain(name_notice.map(|(_, m)| m)),
+    );
+    resp
+}
+
 /// One warning for each capability the verb declares and does not hold because its flag was omitted (ADR-0205).
 /// A function can hold neither `event` nor `llm`, and a host without `llm-connector` has no `llm` to withhold.
 fn withheld_warnings(
@@ -1869,6 +1937,7 @@ fn withheld_warnings(
     held: crate::wasm_exec::ScriptGrants,
     kind: VerbKind,
     llm_offered: bool,
+    overriding: bool,
 ) -> Vec<String> {
     let action = kind == VerbKind::Action;
     [
@@ -1880,7 +1949,11 @@ fn withheld_warnings(
     .into_iter()
     .filter(|(_, stated, declared, held, grantable)| stated.is_none() && *declared && !*held && *grantable)
     .map(|(name, ..)| {
-        format!("{name} is withheld: the verb declares it and no {name} flag was sent; deploy with {name}=allow to grant it")
+        if overriding {
+            format!("{name} is withheld: the verb declares it, and saving code over an inherited verb does not grant it; deploy with POST /act/modules and {name}=allow")
+        } else {
+            format!("{name} is withheld: the verb declares it and no {name} flag was sent; deploy with {name}=allow to grant it")
+        }
     })
     .collect()
 }
@@ -2171,8 +2244,12 @@ pub(crate) fn property_op(
     });
     let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body, planned);
     // After the verb-key and anchor locks are released: the advisory reads several objects.
-    if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch
-    {
+    let advised = match prop {
+        "policy" => resp.status() == StatusCode::NO_CONTENT,
+        "code" => resp.status() == StatusCode::CREATED,
+        _ => false,
+    };
+    if advised && *method == Method::PUT && state.accessor_dispatch {
         let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
         insert_accessor_advisory(&mut resp, adv);
     }
@@ -2189,11 +2266,11 @@ pub(crate) fn property_op(
 
 /// ADR-0108 D11: every verb-MUTATING property write runs inside the verb's
 /// critical section; reads take no lock. The key is the request's OWN route,
-/// never the defining route: every write lands on the request's exact key (at an
-/// instance path of a wildcard definition `set_policy`/`replace_code` shadow-write
-/// a registration at the concrete key), which is the key a `POST /act/modules` to
-/// that path locks, so only the exact key serializes the two. A write at an
-/// instance path only READS the definition, so it needs no lock on it.
+/// never the defining route: every write lands on the request's exact key (at a path
+/// where the verb is only inherited, a policy write copies the definition there and
+/// a code write creates the saver's own), which is the key a `POST /act/modules` to
+/// that path locks, so only the exact key serializes the two. A write there only
+/// READS the inherited definition, so it needs no lock on it.
 #[allow(clippy::too_many_arguments)]
 fn property_op_inner(
     state: &Arc<AppState>,
@@ -2273,6 +2350,151 @@ fn property_op_inner(
     }
 }
 
+/// The executor's [`CodeTarget`], refusing what it cannot decide: resolving past a record that did not load
+/// would authorize overwriting it.
+#[allow(clippy::result_large_err)]
+fn code_write_target(state: &AppState, route: &str) -> Result<CodeTarget, Response> {
+    match state.exec.code_target(route) {
+        Ok(Some(target)) => Ok(target),
+        Ok(None) => Err(unavailable_problem(
+            "the verb stored at this path and the one loaded for it differ; retry".to_string(),
+            Retry::Invited,
+            route,
+        )),
+        Err(e) => {
+            tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "verb write: the stored record could not be read: {e}");
+            Err(invoke_error_to_problem(route, crate::wasm_exec::refresh_failure(&e)))
+        }
+    }
+}
+
+/// The source language a `PUT :verb/code` body is in; `None` for a component (ADR-0010).
+fn code_source_media(headers: &HeaderMap) -> Option<&str> {
+    let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+    let media = ct.split(';').next().unwrap_or(ct).trim();
+    (!(media.is_empty() || media == "application/wasm")).then_some(media)
+}
+
+/// What an override takes from its caller.
+fn override_write(
+    state: &AppState,
+    principal: &Principal,
+    media: Option<&str>,
+    via: Option<store::DelegatedWrite>,
+) -> crate::wasm_exec::OverrideWrite {
+    crate::wasm_exec::OverrideWrite {
+        owner: principal.label().to_string(),
+        media_type: media.map(str::to_string),
+        ceiling: WriteRules::from_state(state).ceiling(),
+        deployed_by: (!principal.is_anonymous()).then(|| principal.label().to_string()),
+        via,
+    }
+}
+
+/// What an override asks of the inherited verb: `read` on it, and nothing about it that the saver's own
+/// definition could not be given.
+#[allow(clippy::result_large_err)]
+fn override_refusal(
+    state: &AppState,
+    route: &str,
+    from: &crate::wasm_exec::InheritedDefinition,
+    principal: &Principal,
+) -> Option<Response> {
+    if let Some(r) = deny(state, from.policy(), policy::Action::Read, principal, route) {
+        return Some(r);
+    }
+    let why = from.special_authority()?;
+    Some(problem(
+        StatusCode::CONFLICT,
+        "conflict",
+        format!("the verb inherited at '{route}' {why}, which saving code cannot give a new definition; create it with POST /act/modules"),
+        route,
+    ))
+}
+
+/// `If-None-Match` cannot make a `PUT :verb/code` create-only, so it is refused, not ignored.
+fn create_only_refusal(headers: &HeaderMap, route: &str) -> Option<Response> {
+    headers.contains_key(IF_NONE_MATCH).then(|| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "PUT :verb/code takes no If-None-Match; to create only, use POST /act/modules with If-None-Match: *"
+                .to_string(),
+            route,
+        )
+    })
+}
+
+/// `PUT :verb/code` where the verb is only inherited: the saver's own definition, behind a create's
+/// checks. `from` is the one definition checked and copied.
+#[allow(clippy::too_many_arguments)]
+fn save_override(
+    state: &Arc<AppState>,
+    route: &str,
+    from: &crate::wasm_exec::InheritedDefinition,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: &Bytes,
+    via: Option<store::DelegatedWrite>,
+    hint: Option<crate::wasm_exec::PreparedReplace>,
+) -> Response {
+    if let Some(r) = override_refusal(state, route, from, principal) {
+        return r;
+    }
+    if let Some(r) = create_only_refusal(headers, route) {
+        return r;
+    }
+    if body.len() > MAX_MODULE_BYTES {
+        return module_too_large(body.len(), route);
+    }
+    if let Some(r) = verb_cap_refusal(state, route, principal.label()) {
+        return r;
+    }
+    if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(route, InvokeError::Quota(hit));
+    }
+    // Compared with the inherited code, which is what a `GET` of this address returns.
+    match parse_if_match(headers) {
+        Err(()) => return bad_if_match(route),
+        Ok(Some(im)) if !if_match_admits(im, &format!("\"{}\"", from.code_sha())) => return precondition_failed(route),
+        Ok(_) => {}
+    }
+    let media = code_source_media(headers);
+    let copy = override_write(state, principal, media, via);
+    let saved = {
+        let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
+        state.exec.commit_override(from, &copy, body, hint)
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(e) => return deploy_refusal(e, route, "persist the module"),
+    };
+    let etag = format!("\"{}\"", saved.info.sha256);
+    let created = CreatedVerb {
+        verb: route,
+        kind: saved.kind,
+        info: saved.info,
+        grants: saved.grants,
+        http: saved.http,
+        warnings: Vec::new(),
+        stated_grants: Default::default(),
+        overriding: true,
+        llm_offered: WriteRules::from_state(state).llm_offered(),
+        runs_as_owner: false,
+        produces: saved.produces.as_deref(),
+        language: media,
+        source_len: body.len(),
+        stated_fuel: None,
+        effective_fuel: saved.fuel,
+    };
+    // `property_op` adds the accessor advisory, once the locks are released.
+    let mut resp = created_response(state.accessor_dispatch, created, None);
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, v);
+    }
+    resp
+}
+
 /// The hint the locked half runs with. A write planned under the scheduler carries its own; one that carries
 /// nothing keeps the pre-lock preparation for source code. When a child compiles, the commit never compiles a
 /// component itself, so a write with no carried result answers the race instead (ADR-0164 D4).
@@ -2333,12 +2555,8 @@ pub(crate) async fn plan_property_write(
         return None;
     }
     let put_code = prop == "code";
-    if put_code {
-        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-        let media = ct.split(';').next().unwrap_or(ct).trim();
-        if !(media.is_empty() || media == "application/wasm") {
-            return None;
-        }
+    if put_code && code_source_media(headers).is_some() {
+        return None;
     }
     let free = {
         let (st, route, prop, principal, headers, body) =
@@ -2381,14 +2599,14 @@ fn plan_gates(
     body: &Bytes,
 ) -> crate::compile_cache::Free {
     use crate::compile_cache::{Free, StoredDigest};
-    // Multi-node: the exact key, when stored, is the most specific definition; otherwise every definition
-    // that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before any lock;
-    // a failure is the locked half's to answer.
+    // Multi-node: the exact key, when stored and loaded, is the most specific definition; otherwise every
+    // definition that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before
+    // any lock; a failure is the locked half's to answer.
     if state.coordinator.spans_nodes() {
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(_) => return Free::Skip,
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            Ok(Some(_)) if state.exec.verb_registration_at(route).is_some() => {}
+            Ok(_) => {
                 if state.exec.refresh_definitions(route).is_err() {
                     return Free::Skip;
                 }
@@ -2410,6 +2628,12 @@ fn plan_gates(
     {
         return Free::Skip;
     }
+    if put_code {
+        return match code_write_gate(state, route, principal, headers, body) {
+            Some(_) => Free::Go,
+            None => Free::Skip,
+        };
+    }
     let Some(policy) = state.exec.verb_policy(route) else { return Free::Skip };
     let action = if policy_write { policy::Action::Manage } else { policy::Action::Write };
     if deny(state, &policy, action, principal, route).is_some() {
@@ -2419,11 +2643,8 @@ fn plan_gates(
         let exec = state.exec.clone();
         Box::new(move || exec.read_stored_blob(&d))
     };
-    if put_code {
-        return Free::Go;
-    }
     if policy_write {
-        if parse_policy_body(body, &policy).is_err() || verb_cap_refusal(state, route, &policy).is_some() {
+        if parse_policy_body(body, &policy).is_err() || verb_cap_refusal(state, route, &policy.owner).is_some() {
             return Free::Skip;
         }
         return match state.exec.plan_policy_digest(route) {
@@ -2447,8 +2668,8 @@ fn plan_gates(
 
 /// The lock-free half of a code replacement (`PUT :verb/code`, `POST :verb/rollback`): compile
 /// the new code before the caller's locks are taken. Computed only for a caller who clears the
-/// cheap gates (root scope, write authority, quota), so a refused caller cannot make the host
-/// compile; the locked half runs every gate again and uses the result only if the verb's
+/// cheap gates (root scope, write authority or an override's own, quota), so a refused caller cannot
+/// make the host compile; the locked half runs every gate again and uses the result only if the verb's
 /// registration still matches.
 #[allow(clippy::too_many_arguments)]
 fn replace_hint(
@@ -2475,33 +2696,58 @@ fn replace_hint(
     {
         return None;
     }
+    if put_code {
+        let media = code_source_media(headers);
+        return match code_write_gate(state, route, principal, headers, body)? {
+            CodeTarget::Override(from) => {
+                state.exec.prepare_override(&from, &override_write(state, principal, media, None), body)
+            }
+            _ => state.exec.prepare_replace(route, body, media),
+        };
+    }
     let policy = state.exec.verb_policy(route)?;
     if deny(state, &policy, policy::Action::Write, principal, route).is_some() {
         return None;
     }
-    if put_code {
-        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-        let media = ct.split(';').next().unwrap_or(ct).trim();
-        let is_wasm = media.is_empty() || media == "application/wasm";
-        state.exec.prepare_replace(route, body, if is_wasm { None } else { Some(media) })
-    } else {
-        let target = parse_rollback_body(body).ok()?;
-        state.exec.prepare_rollback(
-            route,
-            &target.sha256,
-            target.source_sha256.as_deref(),
-            target.source_media_type.as_deref(),
-        )
-    }
+    let target = parse_rollback_body(body).ok()?;
+    state.exec.prepare_rollback(
+        route,
+        &target.sha256,
+        target.source_sha256.as_deref(),
+        target.source_media_type.as_deref(),
+    )
 }
 
-/// RESTACT_QUOTA_VERBS on the verb-property plane: a `PUT :verb/code` or `PUT :verb/policy` at a
-/// concrete instance path of a wildcard definition shadow-writes a NEW record (ADR-0108 D11), owned
-/// by the definition's owner. Refused `429 quota` when that owner is at the cap. Whether the write
-/// creates is decided from the STORED record, never the registry. A write to a stored record is not
-/// counted; a failing count answers the store-error response.
-fn verb_cap_refusal(state: &Arc<AppState>, route: &str, policy: &Policy) -> Option<Response> {
-    match state.exec.verb_creation_gate(route, &policy.owner) {
+/// The case a `PUT :verb/code` is in, for a caller who clears that case's gates; `None` compiles nothing.
+fn code_write_gate(
+    state: &AppState,
+    route: &str,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<CodeTarget> {
+    let kind = code_write_target(state, route).ok()?;
+    let admitted = !headers.contains_key(IF_NONE_MATCH)
+        && match &kind {
+            CodeTarget::Edit => state
+                .exec
+                .verb_policy(route)
+                .is_some_and(|p| deny(state, &p, policy::Action::Write, principal, route).is_none()),
+            CodeTarget::Override(from) => {
+                body.len() <= MAX_MODULE_BYTES && override_refusal(state, route, from, principal).is_none()
+            }
+            CodeTarget::Nothing => false,
+        };
+    admitted.then_some(kind)
+}
+
+/// RESTACT_QUOTA_VERBS on the verb-property plane, for a write that creates a record: an override by
+/// `PUT :verb/code` counts against `owner` the caller, a `PUT :verb/policy` at an instance path of a
+/// wildcard definition (ADR-0108 D11) against the definition's owner. Refused `429 quota` at the cap.
+/// Whether the write creates is decided from the STORED record, never the registry; a failing count
+/// answers the store-error response.
+fn verb_cap_refusal(state: &Arc<AppState>, route: &str, owner: &str) -> Option<Response> {
+    match state.exec.verb_creation_gate(route, owner) {
         Ok(()) => None,
         Err(crate::quota::VerbCapRefusal::AtCap) => {
             Some(invoke_error_to_problem(route, InvokeError::Quota(crate::quota::QuotaHit::verbs())))
@@ -2529,7 +2775,7 @@ fn property_op_locked(
     if let Err(r) = check_canonical_route(route) {
         return r.into_response();
     }
-    // #862: PUT :code / PUT :policy shadow-create a registration at the concrete route.
+    // PUT :code / PUT :policy may create a registration at the concrete route.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
         if let Err(r) = crate::write_rules::check_route_len(state.max_route_bytes, route) {
             return r.into_response();
@@ -2563,23 +2809,41 @@ fn property_op_locked(
         && crate::secrets::is_mount_path(state, object_path);
     // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
     let mut shadowed_etag = None;
+    let code_write = match (prop, method) {
+        ("code", &Method::PUT) => match code_write_target(state, route) {
+            Ok(kind) => Some(kind),
+            Err(r) => return r,
+        },
+        _ => None,
+    };
     let found = if removes_on_mount {
         state.exec.verb_registration_at(route).map(|r| {
             shadowed_etag = Some(format!("\"{}\"", r.code_sha));
             r.policy
         })
     } else {
-        state.exec.verb_policy(route)
+        match &code_write {
+            Some(CodeTarget::Override(from)) => Some(from.policy().clone()),
+            Some(CodeTarget::Nothing) => None,
+            _ => state.exec.verb_policy(route),
+        }
     };
     let policy = match found {
         Some(p) => p,
-        None => return problem(StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{route}'"), route),
+        None => {
+            let detail = if code_write.is_some() {
+                format!("no verb is defined or inherited at '{route}'; create one with POST /act/modules")
+            } else {
+                format!("no verb deployed at '{route}'")
+            };
+            return problem(StatusCode::NOT_FOUND, "not-found", detail, route);
+        }
     };
     // A verb-MUTATING property write (PUT :code/:policy/:props, DELETE :code)
     // defines, replaces, or removes a verb on the specific object in the path — so
     // in a coupled object-binding mode it must clear the same object-ownership gate
     // as a fresh deploy (ADR-0030), in addition to the verb's own write policy
-    // below. Without this, `PUT :verb/code` could shadow-create or modify a verb on
+    // below. Without this, `PUT :verb/code` could create or modify a verb on
     // an object the caller doesn't own, bypassing the deploy gate. Only the real
     // mutating (prop, method) pairs are gated — reads and non-existent method/prop
     // combos fall through to their read/404/405 path with no side effect (SEC-5).
@@ -2687,20 +2951,20 @@ fn property_op_locked(
             resp
         }
         ("code", &Method::PUT) => {
+            if let Some(CodeTarget::Override(from)) = &code_write {
+                return save_override(state, route, from, principal, headers, &body, via, hint);
+            }
             if let Some(r) = code_write_refusal(state, &policy, principal, route, "replace its code") {
+                return r;
+            }
+            if let Some(r) = create_only_refusal(headers, route) {
                 return r;
             }
             // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
             // component, replaced directly; any other media type is SOURCE for a
             // host runtime (ADR-0024) — `replace_source`, which 415s if the
-            // language is unregistered. Parameters (`; charset=…`) are stripped.
-            let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
-            let media = ct.split(';').next().unwrap_or(ct).trim();
-            let is_wasm = media.is_empty() || media == "application/wasm";
-            // RESTACT_QUOTA_VERBS: after every 403 above, so a refused caller sees the authorization answer.
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
-                return r;
-            }
+            // language is unregistered.
+            let media = code_source_media(headers);
             // The over-quota refusal comes before the `If-Match` answer: a replacement the
             // caller is already charged for must not be answerable as a free 412 probe.
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
@@ -2712,7 +2976,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let sha = if is_wasm {
+                let sha = if media.is_none() {
                     state.exec.try_verb_code(route).map(|c| c.map(|(_, sha)| sha))
                 } else {
                     state.exec.try_verb_source(route).map(|s| s.map(|(_, sha, _)| sha))
@@ -2744,10 +3008,11 @@ fn property_op_locked(
             // (`server/dispatch.rs`, taken before the verb lock like POST /act/modules).
             let put_result = {
                 let _load_key = crate::wasm_exec::LoadKeyScope::enter(crate::wasm_exec::load_key_of(principal));
-                if is_wasm {
-                    state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
-                } else {
-                    state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                match media {
+                    None => state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint),
+                    Some(media) => {
+                        state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
+                    }
                 }
             };
             match put_result {
@@ -2832,7 +3097,7 @@ fn property_op_locked(
                     )
                 }
             };
-            if let Some(r) = verb_cap_refusal(state, route, &policy) {
+            if let Some(r) = verb_cap_refusal(state, route, &policy.owner) {
                 return r;
             }
             // A policy write re-validates the stored code or source, so it is metered like a
@@ -3055,23 +3320,19 @@ fn deny(state: &AppState, policy: &Policy, action: policy::Action, p: &Principal
     })
 }
 
-/// Why `route`'s code is its owner's alone to change, or `None` when a `write` grantee may change it too: a
-/// lifecycle hook (ADR-0109 D6 c), `runs_as=owner` (ADR-0060 D3), a verify-gated receiver (ADR-0161 D22) or an
-/// invoker grant (ADR-0084).
+/// Why `route`'s code is its owner's alone to change, or `None` when a `write` grantee may change it too
+/// ([`crate::wasm_exec::owner_only_reasons`]).
 fn owner_only_code(exec: &dyn crate::executors::Executor, route: &str) -> Option<&'static str> {
-    if route_is_lifecycle_hook(route) {
-        return Some("is a lifecycle hook");
-    }
-    let info = exec.verb_info(route)?;
-    if info.runs_as_owner {
-        Some("runs as its owner")
-    } else if info.http.as_ref().is_some_and(|h| h.verify.is_some()) {
-        Some("is verify-gated")
-    } else if info.invoker_grant {
-        Some("is granted invoker")
-    } else {
-        None
-    }
+    let info = exec.verb_info(route);
+    let info = info.as_ref();
+    crate::wasm_exec::owner_only_reasons(
+        route_is_lifecycle_hook(route),
+        info.is_some_and(|i| i.runs_as_owner),
+        info.is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some())),
+        info.is_some_and(|i| i.invoker_grant),
+    )
+    .first()
+    .copied()
 }
 
 /// Why `principal` may not replace or roll back `route`'s code: its `write` policy, then the owner-only rules.

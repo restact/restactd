@@ -1467,6 +1467,8 @@ pub enum GateStage {
     BeforeHandoff,
     DuringHandoff,
     InClosure,
+    /// An override, prepared and about to commit.
+    OverrideCommit,
     /// The deploy's cache-hit hop, once its lookup is about to open an entry.
     HitOpen,
 }

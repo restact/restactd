@@ -506,6 +506,11 @@ impl WriteRules {
             .clamped_to(&self.ceiling))
     }
 
+    /// The ceiling a definition copied from another is clamped to, as an upload's limits are.
+    pub(crate) fn ceiling(&self) -> Limits {
+        self.ceiling
+    }
+
     /// Whether this host implements the `llm` capability (it offers `llm-connector`).
     pub(crate) fn llm_offered(&self) -> bool {
         self.llm_connector
