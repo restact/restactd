@@ -1834,7 +1834,10 @@ async fn upload_module_inner(
             let held = info.script_grants.unwrap_or(crate::wasm_exec::ScriptGrants {
                 compose: crate::wasm_exec::declares_compose(&info.imports) && recorded.compose,
                 object: crate::wasm_exec::declares_data(&info.imports) && recorded.data,
-                event: crate::wasm_exec::declares_event(&info.imports) && recorded.event,
+                event: crate::wasm_exec::effective_event_grant(
+                    kind,
+                    crate::wasm_exec::declares_event(&info.imports) && recorded.event,
+                ),
                 llm: crate::wasm_exec::effective_llm_grant(kind, &info.imports, recorded.llm),
             });
             let imports: Vec<String> = info

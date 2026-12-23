@@ -702,8 +702,10 @@ every server.
 The `201` body's `imports` lists the interfaces the verb holds: what it declares, less each gated
 interface the deployment withheld. Its `warnings` has one string for each declared capability
 withheld because its flag was omitted (`event is withheld: …`). A function can hold neither
-`event` nor `llm`, so neither is named for one; deploy refuses a `function`-kind wasm component
-that declares `llm` at all.
+`event` nor `llm`, whatever its flags say, so neither is listed or named for one, and its
+`event.publish` gets `403` `forbidden-side-effect`. A stated `event=allow` is still stored, so a
+redeploy of the route as an action holds it. Deploy refuses a `function`-kind wasm component that
+declares `llm` at all.
 
 A redeploy to a route that already holds a verb keeps the stored grant, granted or withheld, for
 each flag it omits; only a stated flag changes it. The omitted-flag rule above applies at the first
