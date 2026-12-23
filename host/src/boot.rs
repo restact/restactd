@@ -1251,7 +1251,8 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     }
     let dir = std::env::var("RESTACT_DATA_DIR")
         .map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?);
+    let store = FsStore::open(crate::store::fs_store_root(std::path::Path::new(&dir)))?.without_folding();
+    let store: Arc<dyn Store> = Arc::new(store);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(
         store,

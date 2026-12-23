@@ -465,13 +465,11 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
 }
 
 /// Whether dead lines are worth rewriting away. Creates alone never are.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wants_fold(view: &LogView) -> bool {
     view.tail().end > view.live.saturating_mul(2).saturating_add(FOLD_SLACK)
 }
 
 /// Replace the file with one holding only the live paths, returning its length.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fold(path: &Path, view: &LogView) -> io::Result<u64> {
     let paths: Vec<&str> = view.paths.iter().map(String::as_str).collect();
     let bytes = encode(&paths)?;

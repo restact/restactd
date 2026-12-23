@@ -3489,6 +3489,12 @@ pub struct FsStore {
     index_gen: std::sync::atomic::AtomicU64,
     /// An isolation worker's handle: a torn last line may be another process's unfinished write.
     worker: bool,
+    /// Whether this handle may rewrite the log: a server's, never a worker's or a read-only command's.
+    folds: bool,
+    /// Whether the view last read wants a fold, so that asking costs no lock.
+    fold_due: std::sync::atomic::AtomicBool,
+    /// `index_gen + 1` as a fold failed (0: none did): the next waits for the stamp to move.
+    fold_failed_at: std::sync::atomic::AtomicU64,
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
@@ -3933,6 +3939,9 @@ impl FsStore {
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
             index_gen: std::sync::atomic::AtomicU64::new(0),
             worker: tolerate_damaged_index,
+            folds: !tolerate_damaged_index,
+            fold_due: Default::default(),
+            fold_failed_at: Default::default(),
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -3996,6 +4005,12 @@ impl FsStore {
         // The first listing reads the file again: another handle may have written since.
         self.index.lock_safe().generation = None;
         Ok(())
+    }
+
+    /// For a command that only reads, beside a live server: the log stays the server's to rewrite.
+    pub(crate) fn without_folding(mut self) -> Self {
+        self.folds = false;
+        self
     }
 
     /// The replay log a live checkpoint copies beside `store/` (the parent's data-directory file).
@@ -4138,6 +4153,7 @@ impl FsStore {
         #[cfg(test)]
         self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
         view.generation = Some(generation);
+        self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
         Ok(done)
     }
 
@@ -4185,7 +4201,63 @@ impl FsStore {
         }
         #[cfg(test)]
         self.index_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.catch_up_unlocked(false)
+        let paths = self.catch_up_unlocked(false)?;
+        self.maybe_fold();
+        Ok(paths)
+    }
+
+    /// Rewrite the log without its dead lines, once they dominate it. The caller holds neither the index
+    /// lock nor the view. Best effort: a busy lock leaves it to a later call, and a failure is a warning.
+    fn maybe_fold(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if !self.folds || !self.fold_due.load(Relaxed) {
+            return;
+        }
+        let stamp = self.index_gen.load(Acquire) + 1;
+        if self.fold_failed_at.load(Relaxed) == stamp {
+            return;
+        }
+        if let Err(e) = self.fold_index() {
+            self.fold_failed_at.store(stamp, Relaxed);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: {} could not be folded: {e}",
+                self.log_path.display()
+            );
+        }
+    }
+
+    fn fold_index(&self) -> io::Result<()> {
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // A worker may have appended since the view that decided: folding that view would drop its records.
+        self.index_for_write()?;
+        let log = self.index.lock_safe().log.clone();
+        if !object_log::wants_fold(&log) {
+            return Ok(());
+        }
+        let new = object_log::fold(&self.log_path, &log)?;
+        #[cfg(test)]
+        self.index_bytes.1.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            target: crate::telemetry::facade::TARGET_STORE,
+            "folded {}: {} bytes to {new}",
+            self.log_path.display(),
+            log.tail().end()
+        );
+        let mut view = self.index.lock_safe();
+        // A position in the old file means nothing in the new one.
+        view.torn_at = None;
+        let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
+        // The fold is stored: if this read fails, the next one reads the file again.
+        if self.catch_up_view(&mut view, generation).is_err() {
+            view.generation = None;
+        }
+        Ok(())
     }
 
     /// Catch the view up before a write, so a damaged index refuses before anything is written. Caller
@@ -4235,22 +4307,24 @@ impl FsStore {
     /// Each call opens its own descriptor, so it excludes other threads, other handles on the
     /// directory and other processes alike.
     fn index_lock(&self) -> io::Result<fs::File> {
+        let f = self.open_index_lock()?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// The index lock file, not yet locked.
+    fn open_index_lock(&self) -> io::Result<fs::File> {
         if let Some(dir) = self.index_lock_path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
-        f.lock()?;
-        Ok(f)
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
     }
 
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
     /// shared holder. The lock-free write paths hold it across their check and their write, so a
     /// writer that moves a count or a reference can never have its row overwritten from a stale read.
     fn index_lock_shared(&self) -> io::Result<fs::File> {
-        if let Some(dir) = self.index_lock_path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
+        let f = self.open_index_lock()?;
         f.lock_shared()?;
         Ok(f)
     }
@@ -4718,6 +4792,8 @@ impl FsStore {
             apply_owner_deltas(&mut counts, &falls);
             self.write_counts(&counts)?;
         }
+        drop(_guard);
+        self.maybe_fold();
         indexed
     }
 
@@ -4833,6 +4909,8 @@ impl FsStore {
                 );
             }
         }
+        drop(_guard);
+        self.maybe_fold();
         Ok(())
     }
     /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
@@ -5539,7 +5617,10 @@ impl Store for FsStore {
             self.write_counts(&counts)?;
         }
         // The state filename is a hash of the path, so without this record the path would stay listed.
-        self.index_record(Change::del(&[object_path]))
+        let unlisted = self.index_record(Change::del(&[object_path]));
+        drop(_guard);
+        self.maybe_fold();
+        unlisted
     }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
@@ -5604,6 +5685,7 @@ impl Store for FsStore {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
         let index = self.catch_up_unlocked(false)?;
+        self.maybe_fold();
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {

@@ -718,3 +718,261 @@ fn a_second_handle_sees_a_whole_batch_or_none_of_it() {
     assert_eq!(mixed, None, "a listing saw part of a batch");
     assert!(during >= 20, "too few listings overlapped the writer: {during}");
 }
+
+/// Appends add and delete pairs past the fold threshold, as a history of short-lived objects leaves
+/// them. No handle may be writing.
+fn bloat(root: &Path) {
+    let dead: Vec<String> = (0..500).map(|i| format!("dead/{i:0>100}")).collect();
+    let dead: Vec<&str> = dead.iter().map(String::as_str).collect();
+    let pair = [encode_line(&Change::add(&dead)).unwrap(), encode_line(&Change::del(&dead)).unwrap()].concat();
+    let mut file = fs::OpenOptions::new().append(true).open(root.join(OBJECT_LOG_FILE)).unwrap();
+    for _ in 0..24 {
+        file.write_all(&pair).unwrap();
+    }
+    assert!(log_bytes(root).len() as u64 > 2 * 1024 * 1024, "control: the log is past the threshold");
+}
+
+/// The header line, which names the file's epoch: a fold changes it.
+fn first_line(root: &Path) -> Vec<u8> {
+    log_bytes(root).split_inclusive(|b| *b == b'\n').next().unwrap().to_vec()
+}
+
+#[track_caller]
+fn assert_folded(root: &Path, header_before: &[u8], what: &str) {
+    let len = log_bytes(root).len();
+    assert!(len < 4096, "{what}: the log was not folded, it is {len} bytes");
+    assert_ne!(first_line(root), header_before, "{what}: a fold starts a new epoch");
+}
+
+/// A server handle on a directory listing \`keep/1\` and \`keep/2\`.
+fn kept() -> (tempfile::TempDir, FsStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    s.put_attrs("keep/1", &row("1")).unwrap();
+    s.put_attrs("keep/2", &row("1")).unwrap();
+    (dir, s)
+}
+
+#[test]
+fn the_server_folds_after_deletes() {
+    type Op = fn(&FsStore);
+    let cases: [(&str, Op, &[&str]); 4] = [
+        (
+            "a listing",
+            |s| {
+                s.note_foreign_write();
+                s.list_objects().unwrap();
+            },
+            &["keep/1", "keep/2"],
+        ),
+        ("a create", |s| s.put_attrs("new", &row("1")).unwrap(), &["keep/1", "keep/2", "new"]),
+        ("a delete", |s| s.delete_attrs("keep/2").unwrap(), &["keep/1"]),
+        ("a batch", |s| s.put_delete_batch(&batch(&["new"]), &gone(&["keep/2"])).unwrap(), &["keep/1", "new"]),
+    ];
+    for (what, op, want) in cases {
+        let (dir, s) = kept();
+        bloat(dir.path());
+        let header = first_line(dir.path());
+        op(&s);
+        assert_folded(dir.path(), &header, what);
+        assert_lists(&s, want, what);
+        assert_lists(&open(dir.path()), want, what);
+    }
+}
+
+#[test]
+fn the_server_folds_what_workers_wrote() {
+    let (dir, parent) = kept();
+    parent.list_objects().unwrap();
+    let w = worker(dir.path());
+    bloat(dir.path());
+    w.put_attrs("w/1", &row("1")).unwrap();
+    w.delete_attrs("keep/2").unwrap();
+    let header = first_line(dir.path());
+
+    parent.note_foreign_write();
+    assert_lists(&parent, &["keep/1", "w/1"], "the listing that folds");
+    assert_folded(dir.path(), &header, "one server listing");
+    assert_lists(&open(dir.path()), &["keep/1", "w/1"], "reopened");
+}
+
+#[test]
+fn a_worker_never_folds() {
+    let (dir, parent) = kept();
+    let w = worker(dir.path());
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    let len = log_bytes(dir.path()).len();
+
+    w.note_foreign_write();
+    w.list_objects().unwrap();
+    w.put_attrs("w/1", &row("1")).unwrap();
+    w.put_delete_batch(&batch(&["w/2"]), &gone(&["keep/2"])).unwrap();
+    w.delete_attrs("w/1").unwrap();
+    assert_lists(&worker(dir.path()), &["keep/1", "w/2"], "a new worker");
+    assert_eq!(first_line(dir.path()), header, "a worker rewrote the log");
+    assert!(log_bytes(dir.path()).len() > len, "a worker only appends");
+
+    // Control: this log is one the server folds.
+    parent.note_foreign_write();
+    assert_lists(&parent, &["keep/1", "w/2"], "the server");
+    assert_folded(dir.path(), &header, "control: the server");
+}
+
+#[test]
+fn a_handle_opened_only_to_read_never_folds() {
+    let (dir, _server) = kept();
+    let reader = open(dir.path()).without_folding();
+    bloat(dir.path());
+    let before = log_bytes(dir.path());
+    reader.note_foreign_write();
+    assert_lists(&reader, &["keep/1", "keep/2"], "the reader");
+    assert!(log_bytes(dir.path()) == before, "a read-only handle rewrote the log");
+}
+
+#[test]
+fn a_worker_from_before_a_fold_still_writes_correctly() {
+    // The log stays shorter than what the worker had read, or grows past it again before it writes.
+    for regrown in [false, true] {
+        let what = format!("regrown={regrown}");
+        let (dir, parent) = kept();
+        let w = worker(dir.path());
+        bloat(dir.path());
+        w.put_attrs("w/before", &row("1")).unwrap();
+        let header = first_line(dir.path());
+        let read_to = log_bytes(dir.path()).len();
+
+        parent.note_foreign_write();
+        parent.list_objects().unwrap();
+        assert_folded(dir.path(), &header, &what);
+        parent.put_attrs("p/after", &row("1")).unwrap();
+        if regrown {
+            bloat(dir.path());
+            bloat(dir.path());
+            assert!(log_bytes(dir.path()).len() > read_to, "control: longer than the worker had read");
+        }
+
+        w.put_attrs("w/after", &row("1")).unwrap();
+        w.delete_attrs("keep/2").unwrap();
+        let want = ["keep/1", "p/after", "w/after", "w/before"];
+        assert_lists(&open(dir.path()), &want, &what);
+        for handle in [&parent, &w] {
+            handle.note_foreign_write();
+            assert_lists(handle, &want, &what);
+        }
+    }
+}
+
+#[test]
+fn a_fold_keeps_what_a_worker_writes_meanwhile() {
+    let (dir, parent) = kept();
+    let w = worker(dir.path());
+    let mut want = vec!["keep/1".to_string(), "keep/2".to_string()];
+    let mut folds = 0;
+    for i in 0..20 {
+        bloat(dir.path());
+        let header = first_line(dir.path());
+        let path = format!("w/{i:02}");
+        // The worker has read the bloat, so its next write is quick enough to land inside the listing.
+        w.put_attrs("keep/1", &owned(&path)).unwrap();
+        parent.note_foreign_write();
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                // Later each round, to fall at different points of the listing.
+                std::thread::sleep(Duration::from_millis(2 * i));
+                w.put_attrs(&path, &row("1")).unwrap();
+            });
+            start.wait();
+            parent.list_objects().unwrap();
+        });
+        want.push(path);
+        want.sort();
+        folds += usize::from(first_line(dir.path()) != header);
+        assert_eq!(open(dir.path()).list_objects().unwrap(), want, "round {i}: a fold lost a record");
+        parent.note_foreign_write();
+        assert_eq!(parent.list_objects().unwrap(), want, "round {i}");
+    }
+    assert!(folds > 0, "the server never folded");
+}
+
+#[test]
+fn a_fold_waits_for_the_index_lock_without_blocking_the_caller() {
+    for shared in [false, true] {
+        let what = format!("shared={shared}");
+        let (dir, s) = kept();
+        let s = Arc::new(s);
+        bloat(dir.path());
+        let before = log_bytes(dir.path());
+        let header = first_line(dir.path());
+        // Another process's hold on the index lock.
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock"))
+            .unwrap();
+        if shared {
+            lock.lock_shared().unwrap();
+        } else {
+            lock.lock().unwrap();
+        }
+
+        s.note_foreign_write();
+        let (done, listed) = std::sync::mpsc::channel();
+        let reader = s.clone();
+        // Not joined: a listing that waits for the lock would never return while it is held.
+        std::thread::spawn(move || done.send(reader.list_objects().unwrap()));
+        let listed = listed.recv_timeout(Duration::from_secs(30)).expect("the listing waited for the lock");
+        assert_eq!(listed, ["keep/1", "keep/2"], "{what}");
+        assert!(log_bytes(dir.path()) == before, "{what}: folded while the lock was held");
+
+        lock.unlock().unwrap();
+        s.note_foreign_write();
+        assert_lists(&s, &["keep/1", "keep/2"], &what);
+        assert_folded(dir.path(), &header, &what);
+    }
+}
+
+/// Makes a directory unwritable until dropped, so a file cannot be replaced in it but those there can
+/// still be appended to.
+#[cfg(unix)]
+struct ReadOnlyDir(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyDir {
+    fn new(path: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(fs::File::create(path.join("probe")).is_err(), "the directory is still writable (running as root?)");
+        ReadOnlyDir(path.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_fold_does_not_fail_the_write() {
+    let (dir, s) = kept();
+    bloat(dir.path());
+    let header = first_line(dir.path());
+    {
+        let _unwritable = ReadOnlyDir::new(dir.path());
+        s.put_attrs("new", &row("1")).expect("a create whose fold fails");
+        s.delete_attrs("keep/2").expect("a delete whose fold fails");
+        s.note_foreign_write();
+        assert_lists(&s, &["keep/1", "new"], "a listing whose fold fails");
+        assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+    }
+    assert_lists(&open(dir.path()), &["keep/1", "new"], "reopened");
+
+    s.note_foreign_write();
+    assert_lists(&s, &["keep/1", "new"], "the next listing");
+    assert_folded(dir.path(), &header, "once the directory is writable again");
+}
