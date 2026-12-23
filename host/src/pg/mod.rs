@@ -901,6 +901,29 @@ fn plaintext_optout() -> io::Result<bool> {
 /// statement would hide them. The pin is a startup parameter, so it holds for every pool
 /// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
+    let mut opts = url_options(url)?;
+    if matches!(opts.get_ssl_mode(), PgSslMode::Require) {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
+            "warning: postgresql sslmode=require encrypts but does NOT verify the server \
+             certificate; use sslmode=verify-full with a CA for MITM protection"
+        );
+    }
+    opts = opts.options([("default_transaction_isolation", "read committed".to_string())]);
+    let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
+    if stmt_ms > 0 {
+        opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
+    }
+    Ok(opts)
+}
+
+/// The URL's own rules, without connecting: a worker handed a URL they refuse was spawned wrong.
+pub(crate) fn check_url(url: &str) -> io::Result<()> {
+    url_options(url).map(drop)
+}
+
+/// The options `url` names, refused when they allow a plaintext connection without the opt-out.
+fn url_options(url: &str) -> io::Result<PgConnectOptions> {
     let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
     if !url.contains("sslmode=") {
@@ -913,18 +936,6 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
              (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
              RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
         ));
-    }
-    if matches!(mode, PgSslMode::Require) {
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_STORE_PG,
-            "warning: postgresql sslmode=require encrypts but does NOT verify the server \
-             certificate; use sslmode=verify-full with a CA for MITM protection"
-        );
-    }
-    opts = opts.options([("default_transaction_isolation", "read committed".to_string())]);
-    let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
-    if stmt_ms > 0 {
-        opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
     }
     Ok(opts)
 }

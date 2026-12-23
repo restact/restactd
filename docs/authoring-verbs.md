@@ -207,6 +207,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
+  A write that would create an object with more than 32 path segments is `invalid-input` too, as
+  from every other way of creating one.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`

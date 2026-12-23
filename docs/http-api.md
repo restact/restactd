@@ -317,6 +317,13 @@ Boundaries:
   object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
   cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
   longer be read or deleted over HTTP.
+- **A new object's path has at most 32 segments.** A `PUT`, a verb's write, a `seal` or a seed that
+  would create a deeper object is refused `400 invalid-input` (a seed refuses startup), and nothing is
+  stored or published. The detail names the limit, never the path, and a caller who may neither read
+  nor write an object stored there is refused a write as at an absent path. A verb's write is refused at the call;
+  if the object it writes is deleted before the commit, the commit does not create it again. An object
+  already stored deeper stays readable, writable and deletable. A `shared` property's value is not an
+  object and has no such limit.
 - **Per-object caps:** at most 1024 properties, 1 MiB of data and 24 MiB once parsed per object
   (`413` `object-too-large` beyond), and data-plane writes are metered against the per-tenant quota
   (`RESTACT_QUOTA_CALLS`). The parsed size is the host's estimate of the memory the object takes; a
