@@ -57,6 +57,8 @@ The runner deploys fixture verbs through `POST /act/modules` before it checks an
 
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
+The delegation checks make many grants as one subject. When a grant creation is refused `429`, the runner waits for its `Retry-After` (at most 75 s; 1 s without one) and tries again, at most three times.
+
 The authorization checks need one token per subject, signed so the server accepts them. Without a token, the checks that use it are skipped.
 
 | Variable | Subject |
@@ -97,7 +99,7 @@ The runner prints the target and the advertised features to stderr, then one lin
 |---|---|
 | `PASS` | The behavior matched. A check may add a note in parentheses: which of several allowed outcomes the server gave, or a leg it did not run. |
 | `FAIL` | A must-level or advertised-feature check did not match. The line gives the status and a body excerpt. |
-| `WARN` | A should-level check did not match. |
+| `WARN` | A should-level check, or a recommendation inside another check, did not match. |
 | `SKIP` | The server does not advertise the feature, or a token or fixture was not supplied. |
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start: the server was unreachable, a fixture deploy failed, or two checks shared an id. A skipped or warned check does not change the exit status.

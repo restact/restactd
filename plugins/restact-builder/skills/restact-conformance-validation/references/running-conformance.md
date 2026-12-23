@@ -115,6 +115,16 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
   refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP; with no `RESTACT_CONFORMANCE_TOKEN` it skips if the repeat re-executes, because a server may ignore an anonymous caller's key.
+- **Keyed asynchronous repeats** (`OPT/IDEM-ASYNC`): a `Prefer: respond-async` repeat under the same key
+  returns the original result without running the action again, under the same operation name or another one;
+  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN` and when the
+  server answers synchronously.
+- **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
+  missing `errors` entry is a WARN); on the verb-property plane `%7Bid%7D` names the wildcard
+  (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
+  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends within 30 s (`OPT/HOOK-CHAIN-BOUND`); under strict
+  binding an object `DELETE` needs the authority a direct delete of each bound verb needs
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens).
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
@@ -153,7 +163,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
 - **Exit 0, a mix of PASS + SKIP** — conformant. The SKIPs are features this server doesn't
   advertise; they are not gaps.
 - **Any FAIL** — a real violation (a MUST, or an advertised feature that misbehaves). Fix it.
-- **A WARN** — a `SHOULD` not met; review, but the run still passes.
+- **A WARN** — a `SHOULD` not met, whole check or one part of it; review, but the run still passes.
 - **All-SKIP for a feature you expected** — the server isn't advertising it. Check
   `service.features` in discovery and the host's config/build (an env kill-switch, a missing Cargo
   feature). To get a feature *tested*, advertise it — then it must actually work.

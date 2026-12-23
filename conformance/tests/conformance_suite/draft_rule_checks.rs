@@ -1,0 +1,1088 @@
+//! Checks for rules the drafts state, each run against a stub that keeps the rule and against stubs that differ
+//! from it in one fault. The `*_stubs_differ_only_in_the_fault` tests prove the stubs without the runner.
+
+use crate::stub::{self, dummy_fixture, run_conformance, run_conformance_args, serve, Reply, Req};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+const ALICE: (&str, &str) = ("authorization", "Bearer alice-tok");
+const BOB: (&str, &str) = ("authorization", "Bearer bob-tok");
+const COUNTER: &str = include_str!("../../../examples/playground/examples/counter.js");
+
+// ---- harness -----------------------------------------------------------------------------------
+
+fn run_with(srv: &stub::Stub, only: &str, signed_in: bool, args: &[&str]) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("counter.js");
+    std::fs::write(&counter, COUNTER).unwrap();
+    let owned: Vec<(&str, String)> = vec![
+        ("RESTACT_FIX_DEMO", dummy_fixture(dir.path(), "demo.wasm")),
+        ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")),
+        ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm")),
+        ("RESTACT_FIX_COUNTER", counter.to_string_lossy().into_owned()),
+        ("RESTACT_CONFORMANCE_NO_SETUP", "1".into()),
+        ("RESTACT_CONFORMANCE_ONLY", only.into()),
+    ];
+    let mut env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if signed_in {
+        env.extend([
+            ("RESTACT_CONFORMANCE_TOKEN", "alice-tok"),
+            ("RESTACT_TOKEN_ALICE", "alice-tok"),
+            ("RESTACT_TOKEN_BOB", "bob-tok"),
+        ]);
+    }
+    if args.is_empty() {
+        run_conformance(&srv.base, &env)
+    } else {
+        run_conformance_args(&srv.base, &env, args)
+    }
+}
+
+fn run(srv: &stub::Stub, only: &str) -> stub::Report {
+    run_with(srv, only, true, &[])
+}
+
+#[track_caller]
+fn assert_skip_names(rep: &stub::Report, id: &str, needle: &str) {
+    assert_eq!(rep.tag(id), "SKIP", "{}", rep.dump());
+    assert!(rep.detail(id).contains(needle), "the skip must say why ('{needle}'): {}", rep.dump());
+}
+
+/// A FAIL whose detail holds one of `words`.
+#[track_caller]
+fn assert_fail_naming(rep: &stub::Report, id: &str, words: &[&str], mode: &str) {
+    assert_eq!(rep.tag(id), "FAIL", "{mode}: {}", rep.dump());
+    let detail = rep.detail(id).to_lowercase();
+    assert!(
+        words.iter().any(|w| detail.contains(&w.to_lowercase())),
+        "{mode}: the detail must name the fault (one of {words:?}): {}",
+        rep.dump()
+    );
+}
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn logged(log: &Log, method: &str, part: &str) -> bool {
+    log.lock().unwrap().iter().any(|l| l.starts_with(&format!("{method} ")) && l.contains(part))
+}
+
+fn note(log: &Log, req: &Req) {
+    log.lock().unwrap().push(format!("{} {}", req.method, req.target));
+}
+
+fn features_doc(features: &[&str], verbs: Vec<Value>) -> Value {
+    json!({"service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {},
+        "features": features}, "verbs": verbs})
+}
+
+fn entry(route: &str, kind: &str) -> Value {
+    json!({"route": route, "verb": {"name": route.rsplit(':').next().unwrap_or(""), "kind": kind}})
+}
+
+fn problem(status: u16, code: &str, detail: &str) -> Reply {
+    Reply {
+        content_type: "application/problem+json",
+        ..Reply::json(status, json!({"title": "refused", "status": status, "restact_code": code, "detail": detail}))
+    }
+}
+
+fn not_found() -> Reply {
+    problem(404, "not-found", "no such resource")
+}
+
+/// The decoded path below `/act/`.
+fn act_path(req: &Req) -> Option<String> {
+    req.path().strip_prefix("/act/").map(stub::percent_decode)
+}
+
+/// Whether a definition route (`ns/{id}:v`) serves a concrete invocation path.
+fn serves(route: &str, path: &str) -> bool {
+    let (Some((ro, rv)), Some((po, pv))) = (route.rsplit_once(':'), path.rsplit_once(':')) else { return false };
+    let (r, p): (Vec<_>, Vec<_>) = (ro.split('/').collect(), po.split('/').collect());
+    rv == pv && r.len() == p.len() && r.iter().zip(&p).all(|(r, p)| *r == "{id}" || r == p)
+}
+
+/// The property a script verb writes with `obj.set("<name>", ..)`.
+fn written_prop(body: &[u8]) -> Option<String> {
+    let src = String::from_utf8_lossy(body);
+    let rest = src.split_once("obj.set(\"")?.1;
+    Some(rest.split_once('"')?.0.to_string())
+}
+
+fn props_options() -> Reply {
+    Reply::empty(204).with_header("allow", "GET, HEAD, PUT, OPTIONS")
+}
+
+// ---- transcripts -------------------------------------------------------------------------------
+
+type Step<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
+fn send(base: &str, (method, target, headers, body): Step) -> (u16, String) {
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n{extra}content-length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    let location = head.lines().find(|l| l.starts_with("location:")).unwrap_or("");
+    (status, format!("{location} {body}"))
+}
+
+/// The steps whose answers differ between two servers.
+fn differing(a: &stub::Stub, b: &stub::Stub, steps: &[Step]) -> Vec<usize> {
+    let left: Vec<_> = steps.iter().map(|s| send(&a.base, *s)).collect();
+    let right: Vec<_> = steps.iter().map(|s| send(&b.base, *s)).collect();
+    (0..steps.len()).filter(|i| left[*i] != right[*i]).collect()
+}
+
+// ---- OPT/DEPLOY-UNKNOWN-PARAM ------------------------------------------------------------------
+
+const UNKNOWN: &str = "OPT/DEPLOY-UNKNOWN-PARAM";
+const DEPLOY_FEATURES: &[&str] = &["verb-reference-deployment", "code-management", "source-languages"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Deploy {
+    Compliant,
+    /// No `errors` entry, which is only a SHOULD.
+    NoErrorsEntry,
+    Ignores,
+    DeploysThenRefuses,
+    DetailSilent,
+    WrongStatus,
+    WrongCode,
+}
+
+const KNOWN: &[&str] = &[
+    "verb",
+    "kind",
+    "exec",
+    "lang",
+    "wall_ms",
+    "fuel",
+    "mem_mb",
+    "object",
+    "compose",
+    "event",
+    "llm",
+    "webhook",
+    "description",
+    "http",
+    "input_schema",
+    "output_schema",
+    "runs_as",
+    "calls",
+    "public",
+    "produces",
+];
+
+fn deploy_server(mode: Deploy, features: &'static [&'static str], log: Log) -> stub::Stub {
+    let verbs: Mutex<BTreeMap<String, String>> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = verbs.iter().map(|(r, k)| entry(r, k)).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let kind = req.query("kind").unwrap_or_else(|| "action".into());
+            let query = req.target.split_once('?').map_or("", |(_, q)| q);
+            let unknown = query
+                .split('&')
+                .map(|kv| stub::percent_decode(kv.split('=').next().unwrap_or("")))
+                .find(|k| !k.is_empty() && !KNOWN.contains(&k.as_str()));
+            if let Some(name) = unknown.filter(|_| mode != Deploy::Ignores) {
+                let detail = match mode {
+                    Deploy::DetailSilent => "the query is not valid".to_string(),
+                    _ => format!("unrecognized query parameter '{name}'"),
+                };
+                let status = if mode == Deploy::WrongStatus { 422 } else { 400 };
+                let code = if mode == Deploy::WrongCode { "forbidden" } else { "invalid-input" };
+                let mut body = json!({"title": "refused", "status": status, "restact_code": code, "detail": detail});
+                if !matches!(mode, Deploy::NoErrorsEntry | Deploy::DetailSilent) {
+                    body["errors"] = json!([{"source": {"parameter": name}}]);
+                }
+                if mode == Deploy::DeploysThenRefuses {
+                    verbs.insert(route, kind);
+                }
+                return Reply { content_type: "application/problem+json", ..Reply::json(status, body) };
+            }
+            let replaced = verbs.insert(route, kind).is_some();
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let (route, facet) = match path.rsplit_once('/') {
+            Some((r, f @ ("code" | "meta" | "policy"))) if r.contains(':') => (r.to_string(), Some(f.to_string())),
+            _ => (path.clone(), None),
+        };
+        let Some(found) = verbs.keys().find(|r| serves(r, &route)).cloned() else { return not_found() };
+        match (req.method.as_str(), facet.as_deref()) {
+            ("DELETE", Some("code")) => {
+                verbs.remove(&found);
+                Reply::empty(204)
+            }
+            ("OPTIONS", _) => Reply::empty(204).with_header("allow", "GET, HEAD, POST, OPTIONS"),
+            _ => Reply::json(200, json!("ok")),
+        }
+    })
+}
+
+#[test]
+fn deploy_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=a/b:v&kind=action", &[], "src"),
+        ("POST", "/act/modules?verb=a/b:v&kind=action", &[], "src"),
+        ("POST", "/act/a/b:v", &[], ""),
+        ("POST", "/act/modules?verb=a/c:v&kind=action&nope=1", &[], "src"),
+        ("POST", "/act/a/c:v", &[], ""),
+        ("GET", "/.well-known/restact", &[], ""),
+    ];
+    for (mode, want) in [
+        (Deploy::Compliant, vec![]),
+        (Deploy::NoErrorsEntry, vec![3]),
+        (Deploy::Ignores, vec![3, 4, 5]),
+        (Deploy::DeploysThenRefuses, vec![4, 5]),
+        (Deploy::DetailSilent, vec![3]),
+        (Deploy::WrongStatus, vec![3]),
+        (Deploy::WrongCode, vec![3]),
+    ] {
+        let good = deploy_server(Deploy::Compliant, DEPLOY_FEATURES, Log::default());
+        let other = deploy_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn an_unknown_deploy_parameter_refused_and_named_passes() {
+    let log = Log::default();
+    let srv = deploy_server(Deploy::Compliant, DEPLOY_FEATURES, log.clone());
+    let rep = run(&srv, UNKNOWN);
+    assert_eq!(rep.tag(UNKNOWN), "PASS", "{}", rep.dump());
+    assert!(
+        rep.stdout.lines().any(|l| l.contains(UNKNOWN) && l.contains("core §The reference upload")),
+        "{}",
+        rep.dump()
+    );
+    assert!(logged(&log, "POST", "/act/modules?"), "the check never deployed: {:?}", log.lock().unwrap());
+}
+
+#[test]
+fn a_refusal_without_an_errors_entry_is_at_most_a_warning() {
+    let srv = deploy_server(Deploy::NoErrorsEntry, DEPLOY_FEATURES, Log::default());
+    let rep = run(&srv, UNKNOWN);
+    assert!(matches!(rep.tag(UNKNOWN), "PASS" | "WARN"), "{}", rep.dump());
+}
+
+#[test]
+fn a_server_that_mishandles_an_unknown_deploy_parameter_fails() {
+    for (mode, words) in [
+        (Deploy::Ignores, &["201"][..]),
+        (Deploy::DeploysThenRefuses, &["deploy"]),
+        (Deploy::DetailSilent, &["detail", "name"]),
+        (Deploy::WrongStatus, &["422"]),
+        (Deploy::WrongCode, &["invalid-input"]),
+    ] {
+        let srv = deploy_server(mode, DEPLOY_FEATURES, Log::default());
+        assert_fail_naming(&run(&srv, UNKNOWN), UNKNOWN, words, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn unknown_deploy_parameter_skips_without_the_reference_profile() {
+    let srv = deploy_server(Deploy::Compliant, &["code-management"], Log::default());
+    assert_skip_names(&run(&srv, UNKNOWN), UNKNOWN, "verb-reference-deployment");
+}
+
+// ---- OPT/PROPDEF-01: the non-inherit member ----------------------------------------------------
+
+const PROPDEF: &str = "OPT/PROPDEF-01";
+const PROPDEF_FEATURES: &[&str] = &["property-inheritance", "data-plane", "data-properties"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Defaults {
+    Compliant,
+    AppliesNonInherit,
+    NullsNonInherit,
+}
+
+fn propdef_server(mode: Defaults, put_status: u16, features: &'static [&'static str], log: Log) -> stub::Stub {
+    type State = (BTreeMap<String, Vec<Value>>, BTreeMap<String, Map<String, Value>>);
+    let state: Mutex<State> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let (decls, objects) = &mut *state.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            return Reply::json(200, features_doc(features, vec![]));
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        if let Some(route) = path.strip_suffix("/props") {
+            if req.method == "OPTIONS" {
+                return props_options();
+            }
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let carrier = route.split(':').next().unwrap_or("").to_string();
+            decls.insert(carrier, v["dataProperties"].as_array().cloned().unwrap_or_default());
+            return Reply::empty(204);
+        }
+        match req.method.as_str() {
+            "PUT" => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                objects.insert(path, v.as_object().cloned().unwrap_or_default());
+                Reply::empty(put_status)
+            }
+            "GET" => {
+                let Some(mut data) = objects.get(&path).cloned() else { return not_found() };
+                for d in decls.iter().filter(|(c, _)| path.starts_with(c.as_str())).flat_map(|(_, d)| d) {
+                    let name = d["name"].as_str().unwrap_or("").to_string();
+                    if data.contains_key(&name) || d.get("default").is_none() {
+                        continue;
+                    }
+                    if d["inherit"] == true || mode == Defaults::AppliesNonInherit {
+                        data.insert(name, d["default"].clone());
+                    } else if mode == Defaults::NullsNonInherit {
+                        data.insert(name, Value::Null);
+                    }
+                }
+                Reply::json(200, Value::Object(data))
+            }
+            _ => Reply::empty(204),
+        }
+    })
+}
+
+#[test]
+fn propdef_stubs_differ_only_in_the_fault() {
+    let decls = r#"{"dataProperties":[{"name":"hue","default":"amber","inherit":true},{"name":"own","default":"x"}]}"#;
+    let steps: &[Step] = &[
+        ("PUT", "/act/dp-default:carry/props", &[], decls),
+        ("PUT", "/act/dp-default/1", &[], r#"{"x":"1"}"#),
+        ("GET", "/act/dp-default/1", &[], ""),
+    ];
+    for mode in [Defaults::AppliesNonInherit, Defaults::NullsNonInherit] {
+        let good = propdef_server(Defaults::Compliant, 201, PROPDEF_FEATURES, Log::default());
+        let bad = propdef_server(mode, 201, PROPDEF_FEATURES, Log::default());
+        assert_eq!(differing(&good, &bad, steps), [2], "{mode:?}");
+    }
+}
+
+#[test]
+fn an_absent_non_inherit_property_passes_under_every_store_status() {
+    for status in [200, 201, 204] {
+        let log = Log::default();
+        let srv = propdef_server(Defaults::Compliant, status, PROPDEF_FEATURES, log.clone());
+        let rep = run(&srv, PROPDEF);
+        assert_eq!(rep.tag(PROPDEF), "PASS", "{status}: {}", rep.dump());
+        assert!(logged(&log, "GET", "/act/dp-default/"), "{:?}", log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_default_read_on_a_non_inherit_property_fails() {
+    for mode in [Defaults::AppliesNonInherit, Defaults::NullsNonInherit] {
+        let srv = propdef_server(mode, 201, PROPDEF_FEATURES, Log::default());
+        assert_fail_naming(&run(&srv, PROPDEF), PROPDEF, &["non-inherit"], &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn propdef_skips_without_property_inheritance() {
+    let srv = propdef_server(Defaults::Compliant, 201, &["data-plane"], Log::default());
+    assert_skip_names(&run(&srv, PROPDEF), PROPDEF, "property-inheritance");
+}
+
+// ---- OPT/WILDCARD-PROP-01 and CORE/WILDCARD-NAME-01 --------------------------------------------
+
+const WILD_WRITE: &str = "OPT/WILDCARD-PROP-01";
+const WILD_NAME: &str = "CORE/WILDCARD-NAME-01";
+const WILD_FEATURES: &[&str] = &["code-management", "verb-reference-deployment"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wildcard {
+    Compliant,
+    /// A policy write at `%7Bid%7D` also makes a definition for the literal object.
+    LiteralPolicy,
+    /// A code delete at `%7Bid%7D` removes nothing the wildcard serves.
+    LiteralDelete,
+    /// An invocation on an object named `{id}` does not resolve through the wildcard.
+    LiteralObject,
+}
+
+fn wildcard_server(mode: Wildcard, policy_status: u16, features: &'static [&'static str], log: Log) -> stub::Stub {
+    // (definition route, kind); `conf/{id}:item` is the fixture setup deploys.
+    let verbs: Mutex<Vec<(String, String)>> = Mutex::new(vec![("conf/{id}:item".into(), "function".into())]);
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut verbs = verbs.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = verbs.iter().map(|(r, k)| entry(r, k)).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let replaced = verbs.iter().any(|(r, _)| *r == route);
+            if !replaced {
+                verbs.push((route, req.query("kind").unwrap_or_else(|| "action".into())));
+            }
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        match (req.method.as_str(), path.rsplit_once('/')) {
+            ("PUT", Some((route, "policy"))) => {
+                if mode == Wildcard::LiteralPolicy {
+                    verbs.push((route.replace("{id}", "%7Bid%7D"), "action".into()));
+                }
+                Reply::empty(policy_status)
+            }
+            ("GET", Some((route, "policy"))) => match verbs.iter().any(|(r, _)| r == route) {
+                true => Reply::json(200, json!({"execute": "public"})),
+                false => not_found(),
+            },
+            ("DELETE", Some((route, "code"))) => {
+                if mode != Wildcard::LiteralDelete {
+                    verbs.retain(|(r, _)| r != route);
+                }
+                Reply::empty(204)
+            }
+            _ => {
+                let literal = mode == Wildcard::LiteralObject && path.contains("{id}");
+                if literal || !verbs.iter().any(|(r, _)| serves(r, &path)) {
+                    return not_found();
+                }
+                let words = req.query("input").unwrap_or_default().split_whitespace().count();
+                Reply::json(200, json!(words))
+            }
+        }
+    })
+}
+
+#[test]
+fn wildcard_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=w/%7Bid%7D:v&kind=action", &[], "src"),
+        ("PUT", "/act/w/%7Bid%7D:v/policy", &[], r#"{"execute":"public"}"#),
+        ("GET", "/.well-known/restact", &[], ""),
+        ("DELETE", "/act/w/%7Bid%7D:v/code", &[], ""),
+        ("POST", "/act/w/1:v", &[], ""),
+        ("GET", "/act/conf/%7Bid%7D:item?input=a%20b", &[], ""),
+    ];
+    for (mode, want) in [
+        (Wildcard::Compliant, vec![]),
+        (Wildcard::LiteralPolicy, vec![2]),
+        (Wildcard::LiteralDelete, vec![4]),
+        (Wildcard::LiteralObject, vec![5]),
+    ] {
+        let good = wildcard_server(Wildcard::Compliant, 204, WILD_FEATURES, Log::default());
+        let other = wildcard_server(mode, 204, WILD_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_property_write_at_the_encoded_wildcard_passes_under_either_policy_status() {
+    for status in [200, 204] {
+        let log = Log::default();
+        let srv = wildcard_server(Wildcard::Compliant, status, WILD_FEATURES, log.clone());
+        let rep = run(&srv, WILD_WRITE);
+        assert_eq!(rep.tag(WILD_WRITE), "PASS", "{status}: {}", rep.dump());
+        assert!(logged(&log, "PUT", "%7Bid%7D") && logged(&log, "DELETE", "%7Bid%7D"), "{:?}", log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_property_write_that_takes_the_wildcard_as_a_literal_fails() {
+    for mode in [Wildcard::LiteralPolicy, Wildcard::LiteralDelete] {
+        let srv = wildcard_server(mode, 204, WILD_FEATURES, Log::default());
+        let words = &["{id}", "%7Bid%7D", "wildcard", "sibling"];
+        assert_fail_naming(&run(&srv, WILD_WRITE), WILD_WRITE, words, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn an_object_named_like_the_wildcard_resolves_through_it() {
+    let log = Log::default();
+    let srv = wildcard_server(Wildcard::Compliant, 204, WILD_FEATURES, log.clone());
+    let rep = run(&srv, WILD_NAME);
+    assert_eq!(rep.tag(WILD_NAME), "PASS", "{}", rep.dump());
+    assert!(logged(&log, "GET", "/act/conf/%7Bid%7D:item"), "{:?}", log.lock().unwrap());
+
+    let srv = wildcard_server(Wildcard::LiteralObject, 204, WILD_FEATURES, Log::default());
+    assert_fail_naming(&run(&srv, WILD_NAME), WILD_NAME, &["404"], "LiteralObject");
+}
+
+#[test]
+fn the_wildcard_write_skips_without_code_management_and_the_name_check_still_runs() {
+    let srv = wildcard_server(Wildcard::Compliant, 204, &[], Log::default());
+    assert_skip_names(&run(&srv, WILD_WRITE), WILD_WRITE, "code-management");
+    let rep = run(&srv, WILD_NAME);
+    assert_eq!(rep.tag(WILD_NAME), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn both_wildcard_checks_belong_to_the_core_profile() {
+    let srv = wildcard_server(Wildcard::Compliant, 204, WILD_FEATURES, Log::default());
+    for id in [WILD_WRITE, WILD_NAME] {
+        let rep = run_with(&srv, id, true, &["--profile", "core"]);
+        assert!(rep.stdout.lines().any(|l| l.contains(id) && l.contains("core §Grammar")), "{}", rep.dump());
+    }
+}
+
+// ---- OPT/HOOK-CHAIN-BOUND ----------------------------------------------------------------------
+
+const CHAIN: &str = "OPT/HOOK-CHAIN-BOUND";
+const HOOK_FEATURES: &[&str] = &["lifecycle-hooks", "source-languages", "object-data-access", "data-plane"];
+
+/// How many times one data-plane write fires the hook.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Chain {
+    /// The chain ends at this depth; 1 is a server that fires hooks on the data plane only.
+    Bounded(u64),
+    /// The same, one firing per later read.
+    Later(u64),
+    Never,
+    Unbounded,
+    /// The server stops answering reads once a hook has fired.
+    Wedged,
+}
+
+#[derive(Default)]
+struct Hooks {
+    /// Hook route to the property its source writes.
+    deployed: BTreeMap<String, String>,
+    ever_deployed: usize,
+    objects: BTreeMap<String, Map<String, Value>>,
+    /// Object path to the property and firing count of its hook.
+    fired: BTreeMap<String, (String, u64)>,
+}
+
+fn hook_server(mode: Chain, features: &'static [&'static str], state: Arc<Mutex<Hooks>>) -> stub::Stub {
+    serve(move |req: &Req| {
+        let mut st = state.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = st.deployed.keys().map(|r| entry(r, "action")).collect();
+            return Reply::json(200, features_doc(features, listed));
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let prop = written_prop(&req.body).unwrap_or_else(|| "n".into());
+            st.ever_deployed += 1;
+            let replaced = st.deployed.insert(route, prop).is_some();
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        if let Some(route) = path.strip_suffix("/code").filter(|_| req.method == "DELETE") {
+            return match st.deployed.remove(route) {
+                Some(_) => Reply::empty(204),
+                None => not_found(),
+            };
+        }
+        match req.method.as_str() {
+            "PUT" if !path.contains(':') => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let new = st.objects.insert(path.clone(), v.as_object().cloned().unwrap_or_default()).is_none();
+                let name = format!("{path}:{}", if new { "onCreate" } else { "onChange" });
+                let prop = st.deployed.iter().find(|(r, _)| serves(r, &name)).map(|(_, p)| p.clone());
+                if let Some(prop) = prop.filter(|_| mode != Chain::Never) {
+                    let count = match mode {
+                        Chain::Bounded(n) => n,
+                        _ => 1,
+                    };
+                    st.fired.insert(path, (prop, count));
+                }
+                Reply::empty(if new { 201 } else { 204 })
+            }
+            "GET" if !path.contains(':') => {
+                if mode == Chain::Wedged && !st.fired.is_empty() {
+                    return problem(503, "unavailable", "busy");
+                }
+                let Some(mut data) = st.objects.get(&path).cloned() else { return not_found() };
+                if let Some((prop, count)) = st.fired.get_mut(&path) {
+                    data.insert(prop.clone(), Value::String(count.to_string()));
+                    match mode {
+                        Chain::Unbounded => *count += 1,
+                        Chain::Later(n) if *count < n => *count += 1,
+                        _ => {}
+                    }
+                }
+                Reply::json(200, Value::Object(data))
+            }
+            "DELETE" => {
+                st.fired.remove(&path);
+                match st.objects.remove(&path) {
+                    Some(_) => Reply::empty(204),
+                    None => not_found(),
+                }
+            }
+            "PUT" => Reply::empty(204),
+            "OPTIONS" => props_options(),
+            _ => not_found(),
+        }
+    })
+}
+
+#[test]
+fn hook_stubs_differ_only_in_the_fault() {
+    let src = r#"function invoke(i){ obj.set("n", "1"); }"#;
+    let steps: &[Step] = &[
+        ("POST", "/act/modules?verb=h/%7Bid%7D:onChange&kind=action", &[], src),
+        ("PUT", "/act/h/1", &[], "{}"),
+        ("PUT", "/act/h/1", &[], r#"{"a":"1"}"#),
+        ("GET", "/act/h/1", &[], ""),
+        ("GET", "/act/h/1", &[], ""),
+    ];
+    for (mode, want) in [
+        (Chain::Bounded(1), vec![]),
+        (Chain::Never, vec![3, 4]),
+        (Chain::Unbounded, vec![4]),
+        (Chain::Wedged, vec![3, 4]),
+    ] {
+        let good = hook_server(Chain::Bounded(1), HOOK_FEATURES, Arc::default());
+        let other = hook_server(mode, HOOK_FEATURES, Arc::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[track_caller]
+fn assert_cleaned(state: &Arc<Mutex<Hooks>>, rep: &stub::Report) {
+    let st = state.lock().unwrap();
+    assert!(st.ever_deployed > 0, "the check deployed no hook: {}", rep.dump());
+    assert!(st.deployed.is_empty(), "hooks left deployed: {:?}\n{}", st.deployed, rep.dump());
+}
+
+#[test]
+fn a_hook_chain_that_ends_passes() {
+    for mode in [Chain::Bounded(1), Chain::Bounded(8), Chain::Later(5)] {
+        let state: Arc<Mutex<Hooks>> = Arc::default();
+        let srv = hook_server(mode, HOOK_FEATURES, state.clone());
+        let rep = run(&srv, CHAIN);
+        assert_eq!(rep.tag(CHAIN), "PASS", "{mode:?}: {}", rep.dump());
+        assert!(rep.stdout.lines().any(|l| l.contains(CHAIN) && l.contains("events §")), "{}", rep.dump());
+        assert_cleaned(&state, &rep);
+    }
+}
+
+#[test]
+fn a_hook_chain_without_a_bound_fails_and_removes_its_hook() {
+    for (mode, words) in [(Chain::Unbounded, &["chain", "settle", "bound"][..]), (Chain::Wedged, &["503"])] {
+        let state: Arc<Mutex<Hooks>> = Arc::default();
+        let srv = hook_server(mode, HOOK_FEATURES, state.clone());
+        let rep = run(&srv, CHAIN);
+        assert_fail_naming(&rep, CHAIN, words, &format!("{mode:?}"));
+        assert_cleaned(&state, &rep);
+    }
+}
+
+#[test]
+fn a_hook_that_never_fires_skips_the_chain_check() {
+    let state: Arc<Mutex<Hooks>> = Arc::default();
+    let srv = hook_server(Chain::Never, HOOK_FEATURES, state.clone());
+    let rep = run(&srv, CHAIN);
+    assert_skip_names(&rep, CHAIN, "fire");
+    assert_cleaned(&state, &rep);
+}
+
+#[test]
+fn the_chain_check_skips_without_lifecycle_hooks() {
+    let srv = hook_server(Chain::Bounded(1), &["source-languages", "data-plane"], Arc::default());
+    assert_skip_names(&run(&srv, CHAIN), CHAIN, "lifecycle-hooks");
+}
+
+// ---- OPT/IDEM-ASYNC ----------------------------------------------------------------------------
+
+const IDEM: &str = "OPT/IDEM-ASYNC";
+const IDEM_FEATURES: &[&str] =
+    &["idempotency-key", "async-operations", "source-languages", "object-data-access", "data-plane"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Retry {
+    /// Replays the first `202`, whatever the repeat's body.
+    Replays,
+    /// The same, but refuses another body with `422`.
+    Refuses422,
+    /// The same, but answers the first repeat `409 request-in-flight`.
+    InFlightOnce,
+    /// Names a new operation for a repeat, holding the first result without running the action again.
+    NewOperationSameResult,
+    /// Ignores the preference and answers synchronously.
+    Synchronous,
+    NewOperation,
+    RunsTwice,
+    RunsOtherBody,
+}
+
+#[derive(Default)]
+struct Ops {
+    /// Verb route to the property its source writes.
+    props: BTreeMap<String, String>,
+    /// Object path to its counter.
+    counts: BTreeMap<String, (String, u64)>,
+    /// (route, principal, key) to the request body and operation.
+    keys: BTreeMap<(String, String, String), (Vec<u8>, usize)>,
+    results: Vec<Value>,
+    busy_sent: bool,
+}
+
+impl Ops {
+    fn execute(&mut self, route: &str) -> Value {
+        let object = route.split(':').next().unwrap_or("").to_string();
+        let prop = self.props.iter().find(|(r, _)| serves(r, route)).map(|(_, p)| p.clone());
+        let slot = self.counts.entry(object).or_insert_with(|| (prop.unwrap_or_else(|| "n".into()), 0));
+        slot.1 += 1;
+        json!({"count": slot.1})
+    }
+    fn start(&mut self, route: &str) -> usize {
+        let out = self.execute(route);
+        self.results.push(out);
+        self.results.len()
+    }
+}
+
+fn accepted(op: usize) -> Reply {
+    Reply::located(202, &format!("/operations/{op}"), json!({"name": format!("operations/{op}"), "done": false}))
+}
+
+fn idem_server(mode: Retry, features: &'static [&'static str], log: Log) -> stub::Stub {
+    let state: Mutex<Ops> = Mutex::default();
+    serve(move |req: &Req| {
+        note(&log, req);
+        let mut st = state.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            return Reply::json(200, features_doc(features, vec![]));
+        }
+        let op = req.path().strip_prefix("/act/operations/").or_else(|| req.path().strip_prefix("/operations/"));
+        if let Some(n) = op.and_then(|n| n.parse::<usize>().ok()) {
+            return match st.results.get(n.wrapping_sub(1)) {
+                Some(r) => Reply::json(200, json!({"name": format!("operations/{n}"), "done": true, "result": r})),
+                None => not_found(),
+            };
+        }
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            let replaced = st.props.insert(route, written_prop(&req.body).unwrap_or_else(|| "n".into())).is_some();
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        if path.ends_with("/props") {
+            return if req.method == "OPTIONS" { props_options() } else { Reply::empty(204) };
+        }
+        if !path.contains(':') {
+            return match (req.method.as_str(), st.counts.get(&path)) {
+                ("GET", Some((prop, n))) => Reply::json(200, json!({ prop.as_str(): n.to_string() })),
+                ("GET", None) => not_found(),
+                _ => Reply::empty(204),
+            };
+        }
+        if req.method != "POST" {
+            return Reply::empty(204);
+        }
+        let principal = req.header("authorization").unwrap_or("").to_string();
+        let background =
+            mode != Retry::Synchronous && req.header("prefer").is_some_and(|p| p.contains("respond-async"));
+        if !background {
+            return Reply::json(200, st.execute(&path));
+        }
+        let key = req.header("idempotency-key").map(|k| (path.clone(), principal, k.to_string()));
+        let prior = key.as_ref().and_then(|k| st.keys.get(k).cloned());
+        let op = match prior {
+            None => st.start(&path),
+            Some((body, op)) => match mode {
+                Retry::Refuses422 if body != req.body => {
+                    return problem(422, "invalid-input", "the key was used with another body")
+                }
+                Retry::InFlightOnce if !st.busy_sent => {
+                    st.busy_sent = true;
+                    return problem(409, "request-in-flight", "still running").with_header("retry-after", "1");
+                }
+                Retry::NewOperation => return accepted(st.start(&path)),
+                Retry::NewOperationSameResult => {
+                    let same = st.results[op - 1].clone();
+                    st.results.push(same);
+                    return accepted(st.results.len());
+                }
+                Retry::RunsTwice => {
+                    st.execute(&path);
+                    return accepted(op);
+                }
+                Retry::RunsOtherBody if body != req.body => return accepted(st.start(&path)),
+                _ => return accepted(op),
+            },
+        };
+        if let Some(k) = key {
+            st.keys.insert(k, (req.body.clone(), op));
+        }
+        accepted(op)
+    })
+}
+
+#[test]
+fn idempotency_stubs_differ_only_in_the_fault() {
+    let h: &[(&str, &str)] = &[ALICE, ("prefer", "respond-async"), ("idempotency-key", "k")];
+    let steps: &[Step] = &[
+        ("POST", "/act/c/1:bump", h, "a"),
+        ("POST", "/act/c/1:bump", h, "a"),
+        ("GET", "/act/c/1", &[], ""),
+        ("POST", "/act/c/1:bump", h, "b"),
+        ("GET", "/act/c/1", &[], ""),
+    ];
+    for (mode, want) in [
+        (Retry::Replays, vec![]),
+        (Retry::Refuses422, vec![3]),
+        (Retry::InFlightOnce, vec![1]),
+        (Retry::NewOperationSameResult, vec![1, 3]),
+        (Retry::NewOperation, vec![1, 2, 3, 4]),
+        (Retry::RunsTwice, vec![2, 4]),
+        (Retry::RunsOtherBody, vec![3, 4]),
+    ] {
+        let good = idem_server(Retry::Replays, IDEM_FEATURES, Log::default());
+        let other = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_keyed_async_repeat_that_replays_or_refuses_passes() {
+    for mode in [Retry::Replays, Retry::Refuses422, Retry::InFlightOnce, Retry::NewOperationSameResult] {
+        let log = Log::default();
+        let srv = idem_server(mode, IDEM_FEATURES, log.clone());
+        let rep = run(&srv, IDEM);
+        assert_eq!(rep.tag(IDEM), "PASS", "{mode:?}: {}", rep.dump());
+        assert!(logged(&log, "POST", ":"), "the check invoked nothing: {:?}", log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_keyed_async_repeat_that_starts_or_runs_again_fails() {
+    for (mode, words) in [
+        (Retry::NewOperation, &["operation"][..]),
+        (Retry::RunsTwice, &["twice", "again", "ran", "count"]),
+        (Retry::RunsOtherBody, &["operation", "body", "payload"]),
+    ] {
+        let srv = idem_server(mode, IDEM_FEATURES, Log::default());
+        assert_fail_naming(&run(&srv, IDEM), IDEM, words, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn async_idempotency_skips_a_server_that_answers_synchronously() {
+    let srv = idem_server(Retry::Synchronous, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run(&srv, IDEM), IDEM, "respond-async");
+}
+
+#[test]
+fn async_idempotency_skips_without_either_token_or_a_caller() {
+    let both: [(&[&str], &str); 2] = [
+        (&["async-operations", "source-languages"], "idempotency-key"),
+        (&["idempotency-key", "source-languages"], "async-operations"),
+    ];
+    for (features, missing) in both {
+        let features: &'static [&'static str] = Box::leak(features.to_vec().into_boxed_slice());
+        let srv = idem_server(Retry::Replays, features, Log::default());
+        assert_skip_names(&run(&srv, IDEM), IDEM, missing);
+    }
+    let srv = idem_server(Retry::Replays, IDEM_FEATURES, Log::default());
+    assert_skip_names(&run_with(&srv, IDEM, false, &[]), IDEM, "TOKEN");
+}
+
+// ---- AUTHZ/CASCADE-PARITY ----------------------------------------------------------------------
+
+const PARITY: &str = "AUTHZ/CASCADE-PARITY";
+const BINDING_FEATURES: &[&str] = &["object-binding", "code-management", "verb-reference-deployment"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Parity {
+    /// A write grant on a verb does not let its holder delete it, and the object stays with it.
+    Refused,
+    /// A write grant does: the object delete is allowed too.
+    Allowed,
+    /// The direct delete is refused and the cascade removes the verb anyway.
+    Cascades,
+    /// The object delete is refused after the verb is gone.
+    DropsVerbThenRefuses,
+    /// The object delete is refused after the object is gone.
+    DropsObjectThenRefuses,
+}
+
+#[derive(Default)]
+struct Tree {
+    objects: BTreeMap<String, Value>,
+    /// Verb route to its policy.
+    verbs: BTreeMap<String, Value>,
+    granted: BTreeSet<String>,
+    bob_deletes: Vec<(String, u16)>,
+}
+
+fn grants(policy: &Value, action: &str) -> bool {
+    let named = policy[action].to_string();
+    named.contains("bob") || named.contains("public")
+}
+
+fn parity_server(mode: Parity, features: &'static [&'static str], state: Arc<Mutex<Tree>>) -> stub::Stub {
+    serve(move |req: &Req| {
+        let mut st = state.lock().unwrap();
+        if req.path() == "/.well-known/restact" {
+            let listed = st.verbs.keys().map(|r| entry(r, "action")).collect();
+            let mut doc = features_doc(features, listed);
+            // The token is only advertised under the strict mode.
+            if features.contains(&"object-binding") {
+                doc["service"]["objectBinding"] = json!("strict");
+            }
+            return Reply::json(200, doc);
+        }
+        let bob = req.header("authorization") == Some("Bearer bob-tok");
+        if (req.method.as_str(), req.path()) == ("POST", "/act/modules") {
+            let route = req.query("verb").unwrap_or_default();
+            if bob && !st.verbs.get(&route).is_some_and(|p| grants(p, "write")) {
+                return problem(403, "forbidden", "no write on the verb");
+            }
+            let replaced = st.verbs.contains_key(&route);
+            st.verbs.entry(route).or_insert_with(|| json!({}));
+            return Reply::empty(if replaced { 200 } else { 201 });
+        }
+        let Some(path) = act_path(req) else { return not_found() };
+        let property = path.rsplit_once('/').filter(|(r, _)| r.contains(':'));
+        if let Some((route, facet @ ("code" | "policy" | "meta"))) = property {
+            let Some(policy) = st.verbs.get(route).cloned() else { return not_found() };
+            return match (req.method.as_str(), facet) {
+                ("PUT", "policy") if !bob => {
+                    let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    if grants(&v, "write") {
+                        st.granted.insert(route.to_string());
+                    }
+                    st.verbs.insert(route.to_string(), v);
+                    Reply::empty(204)
+                }
+                ("PUT", "code") if !bob || grants(&policy, "write") => Reply::empty(204),
+                ("DELETE", "code") => {
+                    let allowed = !bob || (mode == Parity::Allowed && grants(&policy, "write"));
+                    if bob {
+                        st.bob_deletes.push((path.clone(), if allowed { 204 } else { 403 }));
+                    }
+                    if !allowed {
+                        return problem(403, "forbidden", "no delete on the verb");
+                    }
+                    st.verbs.remove(route);
+                    Reply::empty(204)
+                }
+                ("GET", _) if !bob => Reply::json(200, policy),
+                _ => problem(403, "forbidden", "not allowed"),
+            };
+        }
+        if path.contains(':') {
+            return match st.verbs.contains_key(&path) {
+                true => Reply::json(200, json!("ok")),
+                false => not_found(),
+            };
+        }
+        match req.method.as_str() {
+            "PUT" => {
+                let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let new = st.objects.insert(path, v).is_none();
+                Reply::empty(if new { 201 } else { 204 })
+            }
+            "GET" => match st.objects.get(&path) {
+                Some(v) => Reply::json(200, v.clone()),
+                None => not_found(),
+            },
+            "DELETE" => {
+                let Some(object) = st.objects.get(&path).cloned() else { return not_found() };
+                if bob && !grants(&object["$policy"], "delete") {
+                    return problem(403, "forbidden", "no delete on the object");
+                }
+                let prefix = format!("{path}:");
+                let bound: Vec<String> = st.verbs.keys().filter(|r| r.starts_with(&prefix)).cloned().collect();
+                let may = |r: &String| mode == Parity::Allowed && grants(&st.verbs[r], "write");
+                let blocked = bob && mode != Parity::Cascades && !bound.iter().all(may);
+                if bob {
+                    st.bob_deletes.push((path.clone(), if blocked { 403 } else { 204 }));
+                }
+                if !blocked || mode == Parity::DropsVerbThenRefuses {
+                    st.verbs.retain(|r, _| !bound.contains(r));
+                }
+                if !blocked || mode == Parity::DropsObjectThenRefuses {
+                    st.objects.remove(&path);
+                }
+                if blocked {
+                    problem(403, "forbidden", "a bound verb may not be removed")
+                } else {
+                    Reply::empty(204)
+                }
+            }
+            _ => not_found(),
+        }
+    })
+}
+
+#[test]
+fn cascade_stubs_differ_only_in_the_fault() {
+    let steps: &[Step] = &[
+        ("PUT", "/act/o", &[ALICE], r#"{"$policy":{"delete":["public"]}}"#),
+        ("POST", "/act/modules?verb=o:v&kind=action", &[ALICE], "src"),
+        ("PUT", "/act/o:v/policy", &[ALICE], r#"{"write":["owner","bob"]}"#),
+        ("DELETE", "/act/o:v/code", &[BOB], ""),
+        ("DELETE", "/act/o", &[BOB], ""),
+        ("GET", "/act/o", &[ALICE], ""),
+        ("GET", "/act/o:v/meta", &[ALICE], ""),
+    ];
+    for (mode, want) in [
+        (Parity::Refused, vec![]),
+        (Parity::Allowed, vec![3, 4, 5, 6]),
+        (Parity::Cascades, vec![4, 5, 6]),
+        (Parity::DropsVerbThenRefuses, vec![6]),
+        (Parity::DropsObjectThenRefuses, vec![5]),
+    ] {
+        let good = parity_server(Parity::Refused, BINDING_FEATURES, Arc::default());
+        let other = parity_server(mode, BINDING_FEATURES, Arc::default());
+        assert_eq!(differing(&good, &other, steps), want, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_cascade_refused_like_the_direct_delete_passes() {
+    let state: Arc<Mutex<Tree>> = Arc::default();
+    let srv = parity_server(Parity::Refused, BINDING_FEATURES, state.clone());
+    let rep = run(&srv, PARITY);
+    assert_eq!(rep.tag(PARITY), "PASS", "{}", rep.dump());
+    assert!(rep.stdout.lines().any(|l| l.contains(PARITY) && l.contains("objects §Object Binding")), "{}", rep.dump());
+    let st = state.lock().unwrap();
+    assert!(!st.granted.is_empty(), "bob got no write grant on a verb: {}", rep.dump());
+    // Both refusals were asked for, the verb first.
+    assert!(st.bob_deletes.first().is_some_and(|(p, s)| p.ends_with("/code") && *s == 403), "{:?}", st.bob_deletes);
+    assert!(st.bob_deletes.iter().any(|(p, s)| !p.ends_with("/code") && *s == 403), "{:?}", st.bob_deletes);
+}
+
+#[test]
+fn a_direct_delete_that_is_allowed_is_reported_and_does_not_fail() {
+    let state: Arc<Mutex<Tree>> = Arc::default();
+    let srv = parity_server(Parity::Allowed, BINDING_FEATURES, state.clone());
+    let rep = run(&srv, PARITY);
+    assert!(matches!(rep.tag(PARITY), "PASS" | "SKIP"), "{}", rep.dump());
+    assert!(rep.stdout.lines().any(|l| l.to_lowercase().contains("delete")), "the check must say so: {}", rep.dump());
+    let st = state.lock().unwrap();
+    assert!(st.bob_deletes.iter().any(|(p, s)| p.ends_with("/code") && *s == 204), "{:?}", st.bob_deletes);
+}
+
+#[test]
+fn a_cascade_that_removes_more_than_a_direct_delete_could_fails() {
+    for (mode, words) in [
+        (Parity::Cascades, &["204", "cascade"][..]),
+        (Parity::DropsVerbThenRefuses, &["verb"]),
+        (Parity::DropsObjectThenRefuses, &["object"]),
+    ] {
+        let srv = parity_server(mode, BINDING_FEATURES, Arc::default());
+        assert_fail_naming(&run(&srv, PARITY), PARITY, words, &format!("{mode:?}"));
+    }
+}
+
+#[test]
+fn cascade_parity_skips_without_object_binding_or_a_second_caller() {
+    let srv = parity_server(Parity::Refused, &["code-management"], Arc::default());
+    assert_skip_names(&run(&srv, PARITY), PARITY, "object-binding");
+    let srv = parity_server(Parity::Refused, BINDING_FEATURES, Arc::default());
+    assert_skip_names(&run_with(&srv, PARITY, false, &[]), PARITY, "TOKEN");
+}

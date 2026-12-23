@@ -34,6 +34,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Added
 
+- Conformance checks for rules that had none: a deploy with an unknown parameter is refused (`OPT/DEPLOY-UNKNOWN-PARAM`); a property write at `%7Bid%7D` changes the wildcard definition, and an object named `{id}` resolves through it (`OPT/WILDCARD-PROP-01`, `CORE/WILDCARD-NAME-01`); a hook chain ends (`OPT/HOOK-CHAIN-BOUND`); a keyed `respond-async` repeat does not run again (`OPT/IDEM-ASYNC`); and an object `DELETE` removes no verb the caller could not delete (`AUTHZ/CASCADE-PARITY`). `OPT/PROPDEF-01` also requires a non-`inherit` property with a default to read as absent. The runner waits and tries again when a grant creation is throttled.
 - Conformance checks for the JavaScript and Python guest contracts (`OPT/JSG-*`, `OPT/PYG-*`): entry points, input, return mapping, coroutines and errors, each run only where discovery lists the language.
 - The conformance archive carries `http_probe_query.wasm`, so a packaged runner runs `OPT/HTTPV-QUERY-READ`, `-STAR` and `-FRAMES` without `RESTACT_FIX_HTTP_QUERY`.
 - The `/mcp` facet has a `get_operation` tool, which reads an asynchronous operation the caller started, named `operations/<id>`, as `GET /operations/<id>` does. Its six tools are annotated: all but `call_action` carry `readOnlyHint: true`. On a host with a secrets mount the facet neither lists nor calls a `seal` verb at the mount's own depth; a call of a deployed one is `403` `forbidden`.

@@ -87,6 +87,16 @@ applies only to the table.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
   (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
+- **Keyed asynchronous repeats** (`OPT/IDEM-ASYNC`): a `Prefer: respond-async` repeat under the same key
+  returns the original result and does not run the action again, under the same operation name or another one;
+  a repeat with another body may be refused `422`. It skips with no `RESTACT_CONFORMANCE_TOKEN` and when the
+  server answers synchronously.
+- **Single rules:** an unknown deploy parameter is refused and deploys nothing (`OPT/DEPLOY-UNKNOWN-PARAM`; a
+  missing `errors` entry is a warning); on the verb-property plane `%7Bid%7D` names the wildcard
+  (`OPT/WILDCARD-PROP-01`) and elsewhere an object named `{id}` is an ordinary object
+  (`CORE/WILDCARD-NAME-01`); a hook→write→hook chain ends within 30 s (`OPT/HOOK-CHAIN-BOUND`); under strict
+  binding an object `DELETE` needs the authority a direct delete of each bound verb needs
+  (`AUTHZ/CASCADE-PARITY`, with the two-subject tokens).
 - **Repeats of a running request** (`OPT/IDEM-IN-FLIGHT`, `OPT/WEBHOOK-IN-FLIGHT`): a repeat under the key
   of a request still running does not execute; it waits, or is refused `409` `request-in-flight` with
   `Retry-After`. A second delivery of a signed webhook still running is refused that way at once, so a
@@ -167,7 +177,7 @@ Against a server whose discovery document reports `objectBinding` `strict`, the 
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
-`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
+`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/CASCADE-PARITY`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
 description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the delegated secret-value check and the `OPT/SECRETS-*` checks (the `seal` verb, the `PUT` refusal and the owner-only birth policy).
 
