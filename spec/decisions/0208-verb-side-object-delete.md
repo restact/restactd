@@ -132,9 +132,9 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - In a worker, the captured `onDelete` carries its encoded pre-delete read set. The parent accepts an unmarked
     `onDelete` from a worker and decodes the set fail-closed (`deny_all`).
   - A tombstone written in a worker is a `pending` mark (ADR-0158 D11) that the parent replaces.
-  - The host's own worker `onDelete` is never dropped (ADR-0143 D2): withheld, over budget or with a bad read set, it
-    is recorded with a deny-all read set and one gap. A gap on a deleted topic reaches only principals the delete's
-    read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
+  - The host's own worker `onDelete` is never dropped (ADR-0143 D2): over budget, with a bad read set or in a reply
+    whose events are not allowed, it is recorded with a deny-all read set and one gap. A gap on a deleted topic
+    reaches only principals the delete's read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
     ADR-0156 D8). A run's own `pending` mark withholds its other events, not its `onDelete` (ADR-0158, amended
     2026-12-23).
   - `RESTACT_OBJECT_BINDING` reaches a worker as its resolved value, and a worker without a valid one refuses to
@@ -152,7 +152,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **ADR-0127.** The reserved-tombstone refusal exempts the three blob keys tombstoned together by `remove-bytes`.
 - **ADR-0157.** A binary-value removal publishes `onChange` like a binary write.
 - **ADR-0158.** D11's pending marks cover a tombstone written in a worker, and the host's own worker `onDelete` is
-  never dropped: it is recorded with a deny-all read set and one gap when withheld.
+  never dropped: it is recorded with a deny-all read set and one gap when it is over budget, its read set is bad or
+  the reply's events are not allowed.
 - **ADR-0199.** D6's "No verb capability deletes an object today" no longer holds. The verb delete calls the same
   body, so D1-D4 apply to it unchanged, and the governing-anchor check counts creates pending in the same atomic
   frame. A discarded set holding a delete answers 409.

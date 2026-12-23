@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: withheld, over budget or with a bad read set it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits.
+Amended by [ADR-0208](0208-verb-side-object-delete.md) (2026-12-20): under process isolation the host's own worker `onDelete` is never dropped: over budget, with a bad read set or in a reply whose events are not allowed, it is recorded with a deny-all read set and one gap, and a gap on a deleted topic reaches only principals the delete's read set admits.
 
 **Amended 2026-12-23 (restactd#2294): a worker's own `onDelete` is not held to the floor at the republish.** D7's republish check applies to every event of a run except the host's own `onDelete` on an addressable object. That event carries the read set computed under the delete lock (ADR-0159 D1), which says who could read the object just before it was removed, so the set alone decides who receives it, as at the delivery gate. The parent still records it with a set that admits no one, and sends one gap, when the set is missing, oversized or undecodable, when the reply is over its lifecycle budget, or when its events are not allowed. Every other event of the run stays held to the floor, its own `onCreate`, `onChange` and verb events included: a worker's `pending` mark replaces whatever mark was stored, so the parent cannot tell the run's own change from another principal's.
 
@@ -291,7 +291,7 @@ predicate holds both (D8).
   dropped, except the host's own `onDelete`, which its read set decides. The topic's exact-topic
   subscribers on this node that can read it get one seq-0 `gap`. Subtree
   streams get nothing, and verb subscriptions never see the events. If the reservation fails, `S0` is 0, which
-  drops the run's events on every marked topic.
+  drops the run's events on every marked topic, except the host's own `onDelete`.
 
   The republished events take new seqs, above any mark stamped during the run, so the delivery gate cannot see a
   change the run overlapped; this check can. The delivery gate then covers the time from the republish to each
