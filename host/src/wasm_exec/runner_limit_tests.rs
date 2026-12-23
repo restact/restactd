@@ -219,6 +219,23 @@ fn a_script_parent_passing_on_a_childs_limit_is_counted_as_that_limit() {
     }
 }
 
+// Catches: letting a trap that a composed child returned outrank the refusal, as the frame's own trap does.
+#[test]
+fn a_composed_childs_trap_that_a_script_passes_on_yields_to_a_refused_setter() {
+    for be in BACKENDS {
+        let Some((exec, _dir)) = rig(be) else { return };
+        // Deployed without `http=true`, so its setter call traps.
+        let child = "function invoke(i){ response.setStatus(201); return ''; }";
+        deploy_js(&exec, "rlt:kid", VerbKind::Action, false, &[], child);
+        for (refuse, want) in [("", "trap"), (REFUSE, "invalid-verb-response")] {
+            let caller = format!("function handle(i){{ {refuse} return compose('rlt:kid', ''); }}");
+            deploy_js(&exec, "rlt:run", VerbKind::Action, true, &["rlt:kid"], &caller);
+            let r = run(&exec, "rlt:run", true);
+            assert_eq!(r.code(), (500, want), "[{be:?}] {:?}", r.served);
+        }
+    }
+}
+
 /// A compiled verb that composes `child` and returns what it answered, an error included, unchanged.
 fn compiled_passing_on(child: &str) -> Vec<u8> {
     let len = child.len();
