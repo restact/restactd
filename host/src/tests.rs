@@ -596,3 +596,6 @@ pub(crate) mod seed_apply_tests;
 /// `Allow` on a verb path names the methods the path serves.
 #[cfg(test)]
 mod allow_head_tests;
+/// A policy write refused for its stored code answers as a deploy does, not as a store fault.
+#[cfg(test)]
+mod policy_write_graph_tests;

@@ -615,7 +615,7 @@ impl WasmtimeExecutor {
         if declares_llm(&imports) && !crate::egress::llm_connector_available(self.ctx.egress_config()) {
             let bad = imports
                 .iter()
-                .find(|i| i.starts_with("rest-act:plugin/llm"))
+                .find(|i| is_interface(i, "rest-act:plugin/llm"))
                 .cloned()
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
@@ -656,7 +656,7 @@ impl WasmtimeExecutor {
         use wasmtime::component::types::ComponentItem;
         let engine = &self.ctx.engine;
         component.component_type().imports(engine).find_map(|(name, item)| {
-            if name.split('@').next() != Some("rest-act:plugin/object") {
+            if !is_interface(name, "rest-act:plugin/object") {
                 return None;
             }
             let ComponentItem::ComponentInstance(inst) = item.ty else { return None };

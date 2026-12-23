@@ -1336,7 +1336,7 @@ Both use the invocation surface the route's own dynamic tool uses (`HostClient::
 ### D18 — arguments: the RAW route, exactly as discovery spells it
 
 `call_function` takes `{route, input?, query?}` and `call_action` `{route, input?, idempotency_key?, query?}` (`query`
-with `verb-http-query`; plus the shared multi-host `host?` — see D21). `call_function` refuses an `idempotency_key` as an unexpected argument. `route` is
+with `verb-http-query`; plus the shared multi-host `host?` — see D21). Every built-in tool refuses an argument its schema does not list with `-32602`, sending nothing, so `call_function` refuses an `idempotency_key`. The one exception is `random_string` on a tool whose schema lists no property, a filler parameter that a client may show a model there: it is ignored. The check reads the schema built with every gate and feature on, so an option the host lacks still gets the refusal that names the feature. A discovered verb's own tool is not checked: its arguments are the verb's. The host's `/mcp` facet answers the same call with a `400` `invalid-input` tool error instead; the bridge keeps the protocol error it gives for every other bad argument. `route` is
 the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
 `task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
 the identifier space REST:ACT itself declares stable (M0's own contested-name residual says encoded

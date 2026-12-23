@@ -57,7 +57,10 @@ string or a nonempty OR-list of up to **64 matchers**, each at most **512 bytes*
 (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`, and
 `readers:<path>` with feature `readers-matchers`). An unknown key, a non-string
 owner, an invalid action value or matcher, or either limit exceeded returns
-`400 invalid-input` without changing the policy.
+`400 invalid-input` without changing the policy. The write also checks the stored
+code as a deploy does: calls a deploy now refuses are `400 invalid-call-graph`
+and an import the host no longer offers is `403 disallowed-import`, with no
+`Retry-After`. Deploy the verb again; retrying the write does not help.
 
 With `verb-private-default`, a new verb starts owner-only for every action
 unless you request `exec=public` to open execution. Older hosts default to

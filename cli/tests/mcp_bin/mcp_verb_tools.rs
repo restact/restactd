@@ -33,12 +33,17 @@ impl Bridge {
 
     /// A bridge whose target comes from one variable (`RESTACT_MCP_HOST_URL` or `_HOSTS`).
     pub(crate) fn start_env(var: &str, value: &str) -> Bridge {
+        Bridge::start_vars(&[(var, value)])
+    }
+
+    /// A bridge with exactly these variables; a `RESTACT_MCP_FOREIGN_ACTIONS` among them wins.
+    pub(crate) fn start_vars(vars: &[(&str, &str)]) -> Bridge {
         let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
             .arg("mcp")
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env(var, value)
             .env("RESTACT_MCP_FOREIGN_ACTIONS", "allow")
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
