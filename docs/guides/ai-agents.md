@@ -176,8 +176,8 @@ See the [bridge reference](../../cli/docs/mcp/README.md#tools-and-limits).
 | `RESTACT_MCP_BEARER` | Supply a bearer for a chosen server. Over stdio, without this override the bridge can use `RESTACT_TOKEN`, a stored context token or the grant selected by a context. A grant context refuses either token variable. |
 | `RESTACT_MCP_SHARED_BEARER` | With two or more hosts, set to `1` only if you intend to send `RESTACT_MCP_BEARER` to every host without its own token. Otherwise the bridge refuses that configuration. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | Set to `1` to allow sending tokens to a non-loopback HTTP address named by a bridge host setting. Contexts use their own `allow-plaintext` option. This setting never covers `RESTACT_URL` or `--url`. |
-| `RESTACT_MCP_ALLOW_DEPLOY` | Set to `0` to disable deploy, rollback and verb deletion. Object writes have a separate switch. |
-| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set to `0` to disable `put_object`, `delete_object`, `put_blob` and overwrites by `get_blob`. |
+| `RESTACT_MCP_ALLOW_DEPLOY` | Set to `0` to disable deploy, rollback and verb deletion. Object writes have a separate switch, and on a server with strict object binding deleting an object still deletes the verbs stored on it. |
+| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set to `0` to disable `put_object`, `delete_object`, `put_blob` and overwrites by `get_blob`. To keep the bridge from deleting verbs on a server with strict object binding, set both this and `RESTACT_MCP_ALLOW_DEPLOY` to `0`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. Enable each with `1` to manage verb policy and properties or create schedules and subscriptions. |
 | `RESTACT_MCP_FOREIGN_ACTIONS` | `read-only` by default. `refuse` blocks foreign actions. `allow` leaves their authorization to the server. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. Requires an explicitly selected server. |

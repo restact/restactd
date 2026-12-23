@@ -1657,6 +1657,46 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    /// A `tools/list` with id 7 and each of `headers` appended, so a name given twice is sent twice.
+    async fn list_with_headers(headers: &[(&str, &str)]) -> (StatusCode, Value) {
+        let state = with_mcp_enabled(fresh_state());
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        for (name, value) in headers {
+            b = b.header(*name, *value);
+        }
+        send(&state, b.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await
+    }
+
+    /// A proxy and the host may read different copies of a repeated header, so it is refused even when the
+    /// values agree.
+    #[tokio::test]
+    async fn a_repeated_protocol_version_header_is_refused() {
+        let version = ("mcp-protocol-version", "2025-11-25");
+        let (status, resp) = list_with_headers(&[version]).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        let (status, resp) = list_with_headers(&[version, version]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+        assert_eq!(resp["error"]["code"], -32020, "{resp}");
+        assert_eq!(resp["id"], 7, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_session_id_header_is_refused() {
+        let session = ("mcp-session-id", "s-1");
+        let (status, resp) = list_with_headers(&[session]).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        let (status, resp) = list_with_headers(&[session, session]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    }
+
     /// A `2026-07-28` `tools/call`: the version rides the header and the per-request `_meta`.
     async fn mcp_call_2026(state: &Arc<AppState>, route: &str) -> (StatusCode, Value) {
         let body = json!({

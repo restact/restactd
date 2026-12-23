@@ -1230,6 +1230,12 @@ independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator running a read-only demo 
 want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
 want agents mutating seeded data directly), so the two knobs don't imply each other either way.
 
+They overlap in one place. Under strict object binding the host deletes an object's verbs with the object, so
+`delete_object` can delete a verb while `RESTACT_MCP_ALLOW_DEPLOY` is off. The host still asks for the authority a direct
+delete of each verb needs, and refuses while one of them runs as its owner or has the invoker grant. The bridge does not
+close the rest itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete, so
+only the host can decide it (restactd#2336).
+
 ### D16 — `list_objects`'s `prefix`: head server-side, tail bridge-side (SPEC-GAPS j)
 
 `GET /act` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument

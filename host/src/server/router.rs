@@ -14,6 +14,7 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .with_state(state)
         // ADR-0187: a probe takes no write scope, so the field is refused `400` here as on any other route.
         .layer(axum::middleware::from_fn(crate::write_scope::gate_layer))
+        .layer(axum::middleware::from_fn(bodyless_length_middleware))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
         // ADR-0165 D11: outermost, as in `serve()`.
         .layer(axum::middleware::from_fn(crate::unread_body::layer))
@@ -356,6 +357,8 @@ pub(crate) fn build_router_assembled(
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // ADR-0187: outermost, so every response to a scoped request that reached a reading route echoes the scope.
         .layer(axum::middleware::from_fn(crate::write_scope::echo_layer))
+        // Router-wide, so no handler has to know which statuses take no length.
+        .layer(axum::middleware::from_fn(bodyless_length_middleware))
         .with_state(state)
 }
 

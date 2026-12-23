@@ -32151,7 +32151,8 @@ async fn management_write_retry_after_cases() {
         deploy_demo_as(&st, "verb=f/a:fn&kind=function&calls=f/b:x", &alice, &version(1)).await;
         deploy_demo_as(&st, "verb=f/b:x&kind=action", &alice, &version(2)).await;
         let r = call(&st, "PUT", "/act/f/a:fn/policy", &alice, &[], br#"{"execute":"public"}"#).await;
-        assert_lasting("call graph", StatusCode::SERVICE_UNAVAILABLE, &r);
+        assert_lasting("call graph", StatusCode::BAD_REQUEST, &r);
+        assert!(r.2.contains("invalid-call-graph"), "{}", r.2);
     }
 
     async fn a_props_write_over_code_that_cannot_be_indexed_says_no_retry() {

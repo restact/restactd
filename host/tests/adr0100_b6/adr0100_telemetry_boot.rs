@@ -45,13 +45,13 @@ use std::time::{Duration, Instant};
 /// `LOG_PASSTHROUGH`.
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
-fn http() -> ureq::Agent {
+pub(crate) fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
 const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
 
-fn js_runner_path() -> Option<PathBuf> {
+pub(crate) fn js_runner_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
         let pb = PathBuf::from(p);
         if pb.exists() {
@@ -117,10 +117,11 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_JWT_SECRET");
 }
 
-struct HostProc {
+pub(crate) struct HostProc {
     child: Child,
-    base: String,
+    pub(crate) base: String,
     log: Arc<Mutex<Vec<u8>>>,
+    stdout: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
 }
 
@@ -128,7 +129,7 @@ impl HostProc {
     /// Start the real `restactd` binary with a fresh data dir on its own
     /// ephemeral port, and wait for `/healthz` to answer — i.e. for a normal
     /// (non-fatal) boot to complete.
-    fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
+    pub(crate) fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
@@ -192,10 +193,14 @@ impl HostProc {
             std::thread::sleep(Duration::from_millis(50));
         }
         warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
-        Self { child, base, log, _data: data }
+        Self { child, base, log, stdout: stdout_log, _data: data }
     }
 
-    fn stderr_text(&self) -> String {
+    pub(crate) fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout.lock().expect("log mutex")).into_owned()
+    }
+
+    pub(crate) fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
     }
 
@@ -205,7 +210,7 @@ impl HostProc {
 
     /// Poll until the captured buffer stops growing, instead of guessing a
     /// fixed sleep (identical rationale to the sibling suite's `settle`).
-    fn settle(&self) {
+    pub(crate) fn settle(&self) {
         let mut last = self.stderr_len();
         let mut stable = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -221,7 +226,7 @@ impl HostProc {
         }
     }
 
-    fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
+    pub(crate) fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/act/modules", self.base);
         let req = http()
             .post(&url)
