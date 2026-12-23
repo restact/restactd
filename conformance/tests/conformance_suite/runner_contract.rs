@@ -2091,19 +2091,30 @@ fn readers_matcher_refusal_leaves_out_only_its_props_leg() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// When a stub wrongly accepts what a policy leg expects it to refuse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Accepts {
+    Never,
+    OnceDeclared,
+    Always,
+}
+
 /// The policy legs of these two checks need no props, so a server without props still fails on a policy fault.
 #[test]
 fn policy_legs_run_and_can_fail_without_props() {
+    use Accepts::{Always, Never, OnceDeclared};
     const FACETS: &str = "AUTHZ/COND-VERB-FACETS";
     const MATCHER: &str = "ACL/PROP-MATCHER";
-    // (check, OPTIONS status on props, the policy leg's fault is present, tag, what the detail names)
+    // (check, OPTIONS status on props, when the policy leg wrongly accepts, tag, what the detail names)
     let cases = [
-        (FACETS, 404, false, "PASS", "props leg not run"),
-        (FACETS, 404, true, "FAIL", "412"),
-        (FACETS, 500, false, "FAIL", "500"),
-        (FACETS, 204, false, "PASS", ""),
-        (MATCHER, 404, false, "SKIP", "props"),
-        (MATCHER, 404, true, "FAIL", "wanted 400"),
+        (FACETS, 404, Never, "PASS", "props leg not run"),
+        (FACETS, 404, Always, "FAIL", "412"),
+        (FACETS, 500, Never, "FAIL", "500"),
+        (FACETS, 204, Never, "PASS", ""),
+        (MATCHER, 404, Never, "SKIP", "props"),
+        (MATCHER, 404, Always, "FAIL", "wanted 400"),
+        (MATCHER, 204, Never, "PASS", ""),
+        (MATCHER, 204, OnceDeclared, "FAIL", "wanted 400"),
     ];
     let mut wrong = Vec::new();
     for (id, code, fault, want, needle) in cases {
@@ -2115,20 +2126,26 @@ fn policy_legs_run_and_can_fail_without_props() {
             let path = stub::percent_decode(req.path());
             seen.lock().unwrap().push((req.method.clone(), path.clone()));
             let mut versions = versions.lock().unwrap();
+            let declared = versions.get("/act/confmail/{id}:op/props").is_some_and(|writes| *writes > 0);
+            let accepts = fault == Always || fault == OnceDeclared && declared;
             let v = versions.entry(path.clone()).or_default();
             let bad = |status| Reply::json(status, json!({"title": "refused", "restact_code": "invalid-input"}));
             match (req.method.as_str(), path.as_str()) {
                 (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
                 ("POST", "/act/modules") => Reply::json(201, json!({})),
                 ("OPTIONS", _) => Reply::empty(code).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
-                ("PUT", _) if !fault && String::from_utf8_lossy(&req.body).contains("{\"execute\":[\"prop:") => {
+                ("PUT", _) if !accepts && String::from_utf8_lossy(&req.body).contains("{\"execute\":[\"prop:") => {
                     bad(400)
                 }
-                ("PUT", _) if !fault && req.header("if-match").is_some_and(|t| t != format!("\"v{v}\"")) => bad(412),
+                ("PUT", _) if !accepts && req.header("if-match").is_some_and(|t| t != format!("\"v{v}\"")) => bad(412),
                 ("PUT", _) => {
                     *v += 1;
                     Reply::empty(204).with_header("etag", &format!("\"v{v}\""))
                 }
+                ("GET", "/act/confmail/1") if req.header("authorization") == Some("Bearer bob-tok") => {
+                    Reply::json(200, json!({"for": "bob", "body": "private note"}))
+                }
+                ("GET", "/act/confmail/1") => Reply::json(200, json!({"for": "bob"})),
                 ("GET", p) if p.starts_with("/act/conf:cvf/") => {
                     Reply::json(200, json!({})).with_header("etag", &format!("\"v{v}\""))
                 }
@@ -2139,7 +2156,7 @@ fn policy_legs_run_and_can_fail_without_props() {
         let put = requests.lock().unwrap().iter().any(|(m, p)| m == "PUT" && p.ends_with("/props"));
         if r.tag(id) != want || !r.detail(id).contains(needle) || put != (code == 204) {
             wrong.push(format!(
-                "{id}, OPTIONS {code}, policy fault {fault}: want {want} naming {needle:?}; got {} {}, props PUT = {put}",
+                "{id}, OPTIONS {code}, policy fault {fault:?}: want {want} naming {needle:?}; got {} {}, props PUT = {put}",
                 r.tag(id),
                 r.detail(id)
             ));
@@ -2464,7 +2481,7 @@ fn wscope_addressable_decodes_each_member_exactly_once() {
 
 // ---- schedules a failing delegated-schedule check registered ---------------------------------------
 
-/// What the delegated-schedule stub holds: `(target, principal)` per live schedule, the targets ever registered, and
+/// What the delegated-schedule stub holds: `(id, principal)` per live registration, the targets ever scheduled, and
 /// whether the delegated token still works.
 #[derive(Default)]
 struct Schedules {
@@ -2473,8 +2490,8 @@ struct Schedules {
     delegated: bool,
 }
 
-/// The delegated-schedule checks up to their first grant PATCH, which answers `500`. A schedule is deleted only by its
-/// own principal, and the delegated token stops with its grant.
+/// The delegated-schedule checks up to their first grant PATCH, which answers `500`. A registration is deleted only by
+/// its own principal, and the delegated token stops with its grant.
 fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
     let doc = compose_doc(false, &["schedules", "verb-subscriptions", "runs-as-owner"]);
     let no_store = |r: Reply| r.with_header("cache-control", "no-store");
@@ -2488,7 +2505,11 @@ fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
         };
         match (req.method.as_str(), req.path()) {
             (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
-            ("POST", "/act/modules" | "/act/subscriptions") => Reply::json(201, json!({"id": "sub1"})),
+            ("POST", "/act/modules") => Reply::json(201, json!({})),
+            ("POST", "/act/subscriptions") => {
+                st.live.push(("sub1".into(), who));
+                Reply::json(201, json!({"id": "sub1"}))
+            }
             ("POST", "/act/tokens/grants") => no_store(Reply::json(201, json!({"id": "g1"}))),
             ("POST", "/act/tokens/exchange") => {
                 st.delegated = true;
@@ -2511,8 +2532,8 @@ fn schedule_server(state: Arc<Mutex<Schedules>>) -> stub::Stub {
                 st.live.push((id.clone(), who));
                 Reply::located(201, &format!("/act/schedules/{id}"), json!({"id": id}))
             }
-            ("DELETE", p) if p.starts_with("/act/schedules/") => {
-                let id = p.trim_start_matches("/act/schedules/");
+            ("DELETE", p) if p.starts_with("/act/schedules/") || p.starts_with("/act/subscriptions/") => {
+                let id = p.rsplit('/').next().unwrap_or_default();
                 let before = st.live.len();
                 st.live.retain(|(live, owner)| live != id || *owner != who);
                 Reply::empty(if st.live.len() < before { 204 } else { 404 })

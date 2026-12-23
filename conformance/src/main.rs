@@ -10754,7 +10754,7 @@ fn authz_checks(
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware, as in NARROW-01: the holder exists before the deploy.
         stored(&c.send("PUT", "/act/cnar", &h_json, Some(br#"{"seed":"0"}"#))?)?;
-        let _ = c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?;
+        status(&c.send("POST", "/act/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         props_exposed_as(c, &ah, "cnar/%7Bid%7D:op", &["PUT"])?;
         status(
             &c.send(
@@ -10962,10 +10962,11 @@ fn authz_checks(
         status(&c.send("POST", "/act/modules?verb=confmail/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         // Verb policy must reject the per-instance matcher; this needs no `props`.
-        status(
-            &c.send("PUT", "/act/confmail/%7Bid%7D:op/policy", &h_json, Some(br#"{"execute":["prop:for"]}"#))?,
-            400,
-        )?;
+        let policy_refused = || {
+            let body = br#"{"execute":["prop:for"]}"#;
+            status(&c.send("PUT", "/act/confmail/%7Bid%7D:op/policy", &h_json, Some(body))?, 400)
+        };
+        policy_refused()?;
         props_exposed_as(c, &ah, "confmail/%7Bid%7D:op", &["PUT"])?;
         status(
             &c.send(
@@ -10986,7 +10987,8 @@ fn authz_checks(
         if ra.body.contains("private note") {
             return Err("a non-addressee must not read a prop:for-gated property".to_string());
         }
-        Ok(())
+        // Again with `for` declared: a declared name is no more a verb-policy matcher than an unknown one.
+        policy_refused()
     });
 
     let has_js = r.features.contains("source-languages");
