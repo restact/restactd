@@ -59,6 +59,19 @@ start_host() {
   bad "host failed to start (see $LOG)"; return 1
 }
 
+# allow_is <label> <want> <path> [refused method...]: OPTIONS and each 405 name exactly <want>.
+allow_is() {
+  local d="$1" w="$2" u="$B/act/$3" g m; shift 3
+  g="$(curl -gs -o /dev/null -D - -X OPTIONS "$u" | tr -d '\r' | sed -n 's/^[Aa]llow: //p')"
+  [ "$g" = "$w" ] && ok "$d: OPTIONS" || bad "$d: OPTIONS Allow wanted '$w', got '$g'"
+  for m in "$@"; do
+    g="$(curl -gs -o /dev/null -D - -X "$m" --data-binary x "$u" | tr -d '\r')"
+    case "$g" in *" 405 "*) ok "$d: $m is 405";; *) bad "$d: $m wanted 405";; esac
+    g="$(printf '%s\n' "$g" | sed -n 's/^[Aa]llow: //p')"
+    [ "$g" = "$w" ] && ok "$d: the $m 405 Allow" || bad "$d: the $m 405 Allow wanted '$w', got '$g'"
+  done
+}
+
 # suite <backend-label> — the full ADR-0031 matrix, parameterized only by the label.
 suite() {
   local m="$1"
@@ -179,6 +192,11 @@ suite() {
   hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/act/st/1"
   code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/act/modules?verb=up/{id}:update&kind=action&$WALL"
   body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/act/up/1"
+  say "[$m] A bare object path names HEAD in Allow"
+  allow_is "[$m] no accessor" 'GET, HEAD, PUT, DELETE, OPTIONS' plain/1 POST PATCH
+  allow_is "[$m] :create adds POST" 'GET, HEAD, POST, PUT, DELETE, OPTIONS' acc/1 PATCH
+  allow_is "[$m] :set adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' st/1 POST
+  allow_is "[$m] :update adds PATCH" 'GET, HEAD, PUT, PATCH, DELETE, OPTIONS' up/1 POST
   code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:list&kind=action&$WALL"
   code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/act/modules?verb=x:set&kind=function&$WALL"
   code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/act/modules?verb=x:get&kind=action&$WALL"
