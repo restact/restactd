@@ -391,7 +391,7 @@ fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOu
 /// `code` is an owned `String`, so the match recovers the `'static` constant
 /// rather than trying to leak the owned one. Every OTHER `InvokeError`
 /// variant is a should-never-happen host fault (a reserved-name collision, a
-/// store I/O error surfacing through `write_object_props_pre`) — refused
+/// store I/O error surfacing through `write_host_row`) — refused
 /// rather than `unwrap`/`panic`ed (the host's own zero-panic-on-request-paths
 /// rule), as `internal` (500), or `unavailable` (503) when the store or backend failed.
 fn budget_err(e: InvokeError) -> LlmError {

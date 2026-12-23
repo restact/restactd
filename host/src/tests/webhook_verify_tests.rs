@@ -1134,6 +1134,42 @@ async fn a_delivery_flight_commits_fault_action_cases() {
     );
 }
 
+/// A worker that cannot start its executor ran nothing, so the delivery is `503` with `Retry-After`, its claim is
+/// released and the sender's redelivery runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_to_a_worker_that_cannot_start_is_released_and_redelivered() {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    let make = Box::new(move |dir: &Path| {
+        let p = dir.join("counted-worker.sh");
+        let text =
+            format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), real.display());
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    });
+    let Some(rig) = Rig::open(Opts { worker: Some((make, 30_000)), ..Opts::new(Be::Proc) }) else { return };
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let body = br#"{"d":1}"#;
+    let key = crate::store::fs_store_root(rig.dir.path()).join("page-token.key");
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).expect("the key is where the test removes it");
+
+    let before = rig.spawns();
+    let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(rig.spawns(), before + 1, "the delivery reached a worker: the fault is the worker's");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.header("retry-after"), Some("1"), "{:?}", r.headers);
+    assert_eq!(rig.held("alice"), 0, "the claim was released");
+
+    std::fs::rename(&aside, &key).unwrap();
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "nothing ran");
+    let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(again.status, StatusCode::OK, "the same delivery is accepted: {}", again.text);
+    assert!(again.header("restact-webhook-replay").is_none(), "it ran, it is not a replay: {:?}", again.headers);
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "one commit");
+}
+
 /// A store fault on the reference read is audited `secret-unavailable`, not `secret-denied`; the delivery is the
 /// same `503`, takes no claim and runs nothing.
 async fn a_store_fault_reading_the_reference_is_audited_secret_unavailable() {

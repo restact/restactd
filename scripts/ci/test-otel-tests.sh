@@ -42,6 +42,10 @@ rm "$T/adr0100_stray.rs"
 echo '#![cfg(feature = "otel")]' > "$T/protocol_misc/planted.rs"
 TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && bad "an otel-gated module outside the table passed" || ok "an otel-gated module outside the table fails"
 rm "$T/protocol_misc/planted.rs"
+# and one gated on openbao, which only this job runs
+echo '#[cfg(feature = "openbao")]' > "$T/protocol_misc/planted.rs"
+TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && bad "an openbao-gated module outside the table passed" || ok "an openbao-gated module outside the table fails"
+rm "$T/protocol_misc/planted.rs"
 # so does a module that names a helper module (a dir with no main.rs) that mentions otel
 mkdir "$T/support"; echo 'fn boot() { let _ = "OTEL_EXPORTER_OTLP_ENDPOINT"; }' > "$T/support/planted_host.rs"
 echo 'mod planted_host;' > "$T/protocol_misc/planted_user.rs"

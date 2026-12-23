@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# The `otel` job's test selection (restact#873): run only what `--features otel` adds or changes.
-# Every other test is already run without the feature by host-tests.sh, and clippy --features otel
-# --all-targets compiles every target under it, so a full `cargo test --features otel` re-ran ~2700
+# The `otel` job's test selection (restact#873): run only what `--features otel,openbao` adds or changes.
+# openbao rides along because no other job runs its tests; it adds no dependency.
+# Every other test is already run without the features by host-tests.sh, and clippy --features otel
+# --all-targets compiles every target under otel, so a full `cargo test --features otel` re-ran ~2700
 # tests for ~20 new ones.
 #
-#   lib tests   the set that exists with the feature and not without it, computed at run time from
+#   lib tests   the set that exists with the features and not without them, computed at run time from
 #               two `--lib -- --list` runs (never a committed list, so it cannot go stale), plus the
 #               `telemetry::` and `spans_tests::` modules whole (dual-build tests that behave
 #               differently under the feature). An empty diff FAILS: the feature then gates no test,
@@ -13,8 +14,8 @@
 #               modules that read the feature in binaries that are otherwise feature-neutral. A
 #               table entry whose binary or module file is gone FAILS, and so does an adr0100_*
 #               binary the table does not name. A module that mentions otel (any case, so OTEL_*
-#               env names count) or that names a helper module that does, in a binary the table
-#               does not run whole, must be in the table or it FAILS too. So must a module that names an item
+#               env names count), is gated on `feature = "openbao"` or names a helper module that mentions
+#               otel, in a binary the table does not run whole, must be in the table or it FAILS too. So must a module that names an item
 #               its binary's main.rs defines over such a helper (transitively), or that names a module
 #               the table runs. A new otel test
 #               cannot be left out and a rename cannot empty the selection. Binaries pinned in thread-pins.sh keep their thread count.
@@ -94,6 +95,15 @@ unselected() {
     done
   done
   unselected_otel_text
+  unselected_openbao
+}
+# a module gated on openbao runs only here
+unselected_openbao() {
+  local f files
+  files=$(g -rlIF --include='*.rs' 'feature = "openbao"' "$tests") || return 2
+  while IFS= read -r f; do
+    [ -z "$f" ] || is_helper "$f" || unselected_one "$f"
+  done <<< "$files"
 }
 unselected_otel_text() {
   local f u m files users
@@ -201,12 +211,12 @@ select_integration() {
     b="$(basename "$f" .rs)"; [ "$b" = main ] && b="$(basename "$(dirname "$f")")"
     case " ${WHOLE[*]} " in *" $b "*) ;; *) echo "otel-tests: $b is an adr0100_* binary the WHOLE table does not name" >&2; rc=2 ;; esac
   done
-  # a module that mentions otel must be run: base's text search selected it, so the table may not drop it
+  # a module that mentions otel or gates on openbao must be run, so the table may not drop it
   local miss
   miss=$(unselected | sort -u) || rc=2
   if [ -n "$miss" ]; then
     # shellcheck disable=SC2086  # one binary::module per line, none with spaces
-    printf 'otel-tests: %s mentions otel but the table does not run it\n' $miss >&2
+    printf 'otel-tests: %s mentions otel or gates on openbao but the table does not run it\n' $miss >&2
     rc=2
   fi
   return "$rc"
@@ -240,24 +250,24 @@ done <<< "$sel"
 
 list() { cargo test -p restactd "$@" --lib -- --list | sed -n 's/: test$//p' | sort; }
 off=$(list)
-on=$(list --features otel)
+on=$(list --features otel,openbao)
 only=$(comm -13 <(printf '%s\n' "$off") <(printf '%s\n' "$on"))
-[ -n "$only" ] || { echo "otel-tests: no lib test is otel-only; the feature gates nothing or the listing broke" >&2; exit 2; }
-echo "otel-only lib tests: $(echo "$only" | wc -l | tr -d ' ')"
+[ -n "$only" ] || { echo "otel-tests: no lib test is feature-only; the features gate nothing or the listing broke" >&2; exit 2; }
+echo "feature-only lib tests: $(echo "$only" | wc -l | tr -d ' ')"
 echo "otel integration binaries: $(echo "$sel" | wc -l | tr -d ' ')"
 
 rc=0
 run() { echo "==> $*"; "$@" || rc=$?; }
 # shellcheck disable=SC2086  # $only is one test path per line, none with spaces
-run cargo test -p restactd --features otel --no-fail-fast --lib -- telemetry:: spans_tests:: $only
-[ "${#rest[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${rest[@]}"
-[ "${#ser[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${ser[@]}" -- --test-threads=1
-[ "${#four[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${four[@]}" -- --test-threads=4
+run cargo test -p restactd --features otel,openbao --no-fail-fast --lib -- telemetry:: spans_tests:: $only
+[ "${#rest[@]}" -eq 0 ] || run cargo test -p restactd --features otel,openbao --no-fail-fast "${rest[@]}"
+[ "${#ser[@]}" -eq 0 ] || run cargo test -p restactd --features otel,openbao --no-fail-fast "${ser[@]}" -- --test-threads=1
+[ "${#four[@]}" -eq 0 ] || run cargo test -p restactd --features otel,openbao --no-fail-fast "${four[@]}" -- --test-threads=4
 # a filter applies to every selected target, so each filtered binary is its own run; `module::` is a
 # path prefix, so a module name that prefixes another's does not select it
 for line in "${filtered[@]}"; do
   read -r -a w <<< "$line"
   f=(); for m in "${w[@]:1}"; do f+=("$m::"); done
-  run cargo test -p restactd --features otel --no-fail-fast --test "${w[0]}" -- "${f[@]}"
+  run cargo test -p restactd --features otel,openbao --no-fail-fast --test "${w[0]}" -- "${f[@]}"
 done
 exit "$rc"

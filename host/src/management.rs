@@ -3355,7 +3355,11 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             "dataProperties would take more than {cap} bytes (2 MiB) once parsed, the limit for one verb's declarations"
         ));
     }
-    for d in arr.as_array().into_iter().flatten().filter_map(|d| d.as_object()) {
+    for d in arr.as_array().into_iter().flatten() {
+        // serde also reads a record from an array, by position, which would skip the member checks below.
+        let Some(d) = d.as_object() else {
+            return Err("a declaration in dataProperties must be an object, for example {\"name\": \"title\"}".into());
+        };
         let name = d.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let name = esc(&name[..name.floor_char_boundary(MAX_PROP_NAME_BYTES)]);
         if let Some(k) = d
@@ -3367,16 +3371,23 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
                 esc(k)
             ));
         }
-        if let Some(k) = d
-            .get("acl")
-            .and_then(|a| a.as_object())
-            .and_then(|a| a.keys().find(|k| !matches!(k.as_str(), "read" | "write")))
-        {
-            return Err(format!("property '{name}': unknown acl member '{}'; the members are read and write", esc(k)));
+        if let Some(acl) = d.get("acl") {
+            let Some(acl) = acl.as_object() else {
+                return Err(format!("property '{name}': acl must be an object with the members read and write"));
+            };
+            if let Some(k) = acl.keys().find(|k| !matches!(k.as_str(), "read" | "write")) {
+                return Err(format!(
+                    "property '{name}': unknown acl member '{}'; the members are read and write",
+                    esc(k)
+                ));
+            }
         }
     }
-    let mut props: Vec<store::PropertyDefRecord> =
-        serde_json::from_value(arr.clone()).map_err(|e| format!("invalid data properties: {e}"))?;
+    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(arr.clone()).map_err(|e| {
+        // serde quotes a value of the wrong type whole (escaped).
+        let e: String = e.to_string().chars().take(200).collect();
+        format!("invalid data properties: {e}")
+    })?;
     // #1134: bound what every discovery surface repeats; refuse, never truncate.
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));
@@ -3625,6 +3636,74 @@ mod parse_props_tests {
         }
         assert_eq!(parse_props_body(br#"{"dataProperties":[]}"#).expect("empty list").len(), 0);
         assert_eq!(parse_props_body(br#"{"dataProperties":[{"name":"x"}]}"#).expect("one").len(), 1);
+    }
+
+    /// The record structs derive `Deserialize`, which also reads a struct from an array by position, so
+    /// a declaration or `acl` that is not an object has to be refused on the raw JSON.
+    #[test]
+    fn an_array_in_place_of_an_object_is_refused() {
+        for (body, named) in [
+            (r#"{"dataProperties":[{"name":"p","acl":[["sub:alice"],["sub:alice"]]}]}"#, true),
+            (r#"{"dataProperties":[{"name":"p","acl":[]}]}"#, true),
+            (r#"{"dataProperties":[["q","instance",true]]}"#, false),
+            (r#"{"dataProperties":[{"name":"ok"},["q"]]}"#, false),
+        ] {
+            let err = parse_props_body(body.as_bytes()).expect_err(body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+            if named {
+                assert!(err.contains("property 'p'") && err.contains("acl"), "{body}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scalar_in_place_of_an_object_is_refused_naming_the_shape() {
+        for decl in [r#""x""#, "1", "true", "null"] {
+            let body = format!(r#"{{"dataProperties":[{decl}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("object"), "{body}: say an object is expected: {err}");
+        }
+        for acl in [r#""public""#, "1", "true", "null"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","acl":{acl}}}]}}"#);
+            let err = parse_props_body(body.as_bytes()).expect_err(&body);
+            assert!(err.contains("property 'p'") && err.contains("acl") && err.contains("object"), "{body}: {err}");
+        }
+    }
+
+    /// serde quotes a value of the wrong type whole, so the detail is cut.
+    #[test]
+    fn a_value_of_the_wrong_type_is_not_echoed_whole() {
+        for member in ["final", "inherit"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","{member}":"\n{}"}}]}}"#, "x".repeat(100_000));
+            let err = parse_props_body(body.as_bytes()).expect_err(member);
+            assert!(err.starts_with("invalid data properties: ") && err.len() < 300, "[{member}] {} bytes", err.len());
+            assert!(!err.contains(char::is_control), "[{member}] a control character is escaped");
+        }
+    }
+
+    /// The name is the caller's text, so the refusal echoes it escaped and cut.
+    #[test]
+    fn a_non_object_acl_refusal_escapes_and_cuts_the_name() {
+        let body = format!(r#"{{"dataProperties":[{{"name":"a\n\t{}","acl":[]}}]}}"#, "x".repeat(200));
+        let err = parse_props_body(body.as_bytes()).expect_err("an array acl");
+        assert!(err.contains(r"property 'a\n\t"), "{err}");
+        assert!(!err.contains(char::is_control), "{err:?}");
+        assert!(!err.contains(&"x".repeat(65)) && err.len() < 300, "the name is not cut: {} bytes", err.len());
+    }
+
+    #[test]
+    fn the_object_forms_of_a_declaration_and_its_acl_parse() {
+        let got = parse_props_body(
+            br#"{"dataProperties":[{"name":"a"},{"name":"b","acl":{}},{"name":"c","acl":{"read":["sub:alice"]}},{"name":"d","final":true,"default":[1,[2]],"acl":{"read":[],"write":["owner"]}}]}"#,
+        )
+        .expect("object forms");
+        assert_eq!(got.len(), 4);
+        for p in &got[..2] {
+            assert!(p.acl.read.is_empty() && p.acl.write.is_empty(), "{}", p.name);
+        }
+        assert_eq!(got[2].acl.read, ["sub:alice"]);
+        assert_eq!(got[3].acl.write, ["owner"]);
+        assert_eq!(got[3].default, Some(serde_json::json!([1, [2]])));
     }
 
     #[test]
