@@ -3739,6 +3739,7 @@ impl HostState {
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
         // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        // A frame on lent authority remembers none (ADR-0112).
         let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
@@ -3746,13 +3747,18 @@ impl HostState {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    match found.and_then(|hv| d.keep_inherited(name.clone(), hv).err()) {
-                        Some(hv) => {
-                            unkept.insert(name.clone(), hv);
+                    let unfit = match found {
+                        found if self.lent => found,
+                        found => {
+                            let unfit = found.and_then(|hv| d.keep_inherited(name.clone(), hv).err());
+                            if unfit.is_none() {
+                                d.inherit_checked.insert(name.clone());
+                            }
+                            unfit
                         }
-                        None => {
-                            d.inherit_checked.insert(name.clone());
-                        }
+                    };
+                    if let Some(hv) = unfit {
+                        unkept.insert(name.clone(), hv);
                     }
                 }
             }
@@ -7147,7 +7153,7 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                match try_load_frame_snapshot(ctx, object_path, &def_path, &dv, principal, lent) {
                     Ok(d) => Some(d),
                     Err(e) => {
                         call_stack.lock_safe().pop();
@@ -7454,13 +7460,15 @@ mod worker_deadline_tests {
 ///
 /// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
 /// 503): the invocation fails before the verb runs rather than seeing an empty object
-/// (restact#1011). A never-created object is `Ok` with empty attrs.
-fn try_load_object_snapshot(
+/// (restact#1011). A never-created object is `Ok` with empty attrs. A `lent` frame is seeded with no
+/// inherited value (ADR-0112).
+fn try_load_frame_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
+    lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
@@ -7496,7 +7504,7 @@ fn try_load_object_snapshot(
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
-        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+        if lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
@@ -7533,6 +7541,18 @@ fn try_load_object_snapshot(
         let _ = data.keep_inherited(name, found);
     }
     Ok(data)
+}
+
+/// [`try_load_frame_snapshot`] of a frame that runs as its caller.
+#[cfg(test)]
+fn try_load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> std::result::Result<ObjData, InvokeError> {
+    try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, false)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -7598,7 +7618,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+        match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
             Err(e) => {
                 call_stack.lock_safe().pop();

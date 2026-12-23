@@ -14,7 +14,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
 - Per-property write ACLs and `final` (write-once) are honored per field.
-- Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write.
+- Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
 

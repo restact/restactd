@@ -204,7 +204,9 @@ The three conditions of A1 and the rules A2 and A3 are unchanged.
   it declares are over the bound together, none is loaded before it runs and each `get` resolves its
   own value when asked, also one that alone is over the bound. A running verb keeps at most the bound
   of them for repeated gets: a value that does not fit is returned and resolved again by the next
-  `get`, so repeated gets may then see a concurrent write.
+  `get`, so repeated gets may then see a concurrent write. A frame that runs with lent authority keeps no
+  inherited value: each get resolves it again, so what it returns does not depend on the size of a value its
+  caller may not read. (Sentence amended 2026-12-23, restactd#2360, accepted by Christopher Byrd.)
 - The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames
   deep can hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by
   the tree. It is not shared, because a child's answer would then depend on what its caller inherited.

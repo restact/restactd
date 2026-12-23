@@ -234,4 +234,5 @@ still reads committed state, so after a held `delete()` it compares a child agai
 (Paragraph approved by Nathan Byrd, 2026-12-22.)
 
 - A composed call's writes are its own, not its caller's. A `get` keeps the inherited value the call loaded or first
-  read: one the running verb declares is loaded before it runs. `get-at` sees the stored one.
+  read: one the running verb declares is loaded before it runs. This holds for a frame that runs as its caller,
+  up to the 32 MiB bound of ADR-0112. (Sentence amended 2026-12-23, restactd#2360, accepted by Christopher Byrd.) `get-at` sees the stored one.
