@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the seven conformance wasm fixtures (demo.wasm, word_count.wasm, netizen.wasm, http_probe.wasm, obj_probe_wscope_sdk.wasm,
+# Build the eight conformance wasm fixtures (demo.wasm, word_count.wasm, netizen.wasm, http_probe.wasm, http_probe_query.wasm, obj_probe_wscope_sdk.wasm,
 # obj_probe_sdk.wasm, bytes_sdk.wasm) and copy counter.js next to them, into OUT (default dist/fixtures). They are target-independent, so one build serves every
 # conformance tarball. On Linux with Docker they are built in release/build.Dockerfile (stage `fixtures`, the
 # same pinned toolchain as the runners); otherwise natively with cargo-component and the wasm32-wasip2 target (macOS).

@@ -1342,6 +1342,7 @@ pub(crate) struct BoundSeams {
     pause: Mutex<Option<Arc<StageGate>>>,
     abandon: AtomicU64,
     abandoned: AtomicU64,
+    lock_polls: AtomicU64,
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
     holds: Mutex<Vec<Duration>>,
@@ -1397,6 +1398,15 @@ impl BoundSeams {
 
     pub(crate) fn budget(&self) -> Option<Duration> {
         *self.budget.lock_safe()
+    }
+
+    /// Counted each time a taker finds the bound lock held and sleeps before it tries again.
+    pub(crate) fn record_lock_poll(&self) {
+        self.lock_polls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_polls(&self) -> u64 {
+        self.lock_polls.load(Ordering::SeqCst)
     }
 
     /// A parking point between the reserve and the bulk write: the writer calls `pass()` on `gate`

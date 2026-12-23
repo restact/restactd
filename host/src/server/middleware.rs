@@ -24,6 +24,40 @@ pub(crate) async fn body_limit_problem_middleware(
     resp
 }
 
+/// A status that takes no `Content-Length` but the one its handler states (RFC 9110 §8.6).
+pub(crate) fn is_bodyless(status: StatusCode) -> bool {
+    status.is_informational() || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+}
+
+/// After every layer, axum gives a body of exact size a `Content-Length`, `0` on an empty `204` or `304`. So the body
+/// of a bodyless status states no size; hyper adds none for those either.
+pub(crate) async fn bodyless_length_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    if is_bodyless(resp.status()) {
+        return resp.map(|_| axum::body::Body::new(UnsizedEmpty));
+    }
+    resp
+}
+
+/// An empty body that does not say it is zero bytes long.
+struct UnsizedEmpty;
+
+impl http_body::Body for UnsizedEmpty {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        true
+    }
+}
+
 tokio::task_local! {
     /// ADR-0109 D4: whether the router serving this request recognises delegated
     /// tokens. Set by [`build_router_assembled`]'s layer; absent (outside any

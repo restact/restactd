@@ -292,6 +292,9 @@ pub(crate) mod anchor_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
+// restactd#2329: a creation holds its missing parents against their creation.
+#[cfg(test)]
+pub(crate) mod creation_parent_lock_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]
