@@ -3383,8 +3383,11 @@ pub(crate) fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefReco
             }
         }
     }
-    let mut props: Vec<store::PropertyDefRecord> =
-        serde_json::from_value(arr.clone()).map_err(|e| format!("invalid data properties: {e}"))?;
+    let mut props: Vec<store::PropertyDefRecord> = serde_json::from_value(arr.clone()).map_err(|e| {
+        // serde quotes a value of the wrong type whole (escaped).
+        let e: String = e.to_string().chars().take(200).collect();
+        format!("invalid data properties: {e}")
+    })?;
     // #1134: bound what every discovery surface repeats; refuse, never truncate.
     if props.len() > MAX_DECLARED_PROPS {
         return Err(format!("props exceed {MAX_DECLARED_PROPS} declarations (got {})", props.len()));
@@ -3660,24 +3663,21 @@ mod parse_props_tests {
             let err = parse_props_body(body.as_bytes()).expect_err(&body);
             assert!(err.contains("object"), "{body}: say an object is expected: {err}");
         }
-        for acl in [r#""public""#, "1", "true"] {
+        for acl in [r#""public""#, "1", "true", "null"] {
             let body = format!(r#"{{"dataProperties":[{{"name":"p","acl":{acl}}}]}}"#);
             let err = parse_props_body(body.as_bytes()).expect_err(&body);
             assert!(err.contains("property 'p'") && err.contains("acl") && err.contains("object"), "{body}: {err}");
         }
     }
 
+    /// serde quotes a value of the wrong type whole, so the detail is cut.
     #[test]
-    fn a_non_object_is_refused_whatever_the_detail() {
-        for body in [
-            r#"{"dataProperties":["x"]}"#,
-            r#"{"dataProperties":[1]}"#,
-            r#"{"dataProperties":[null]}"#,
-            r#"{"dataProperties":[{"name":"p","acl":"public"}]}"#,
-            r#"{"dataProperties":[{"name":"p","acl":1}]}"#,
-            r#"{"dataProperties":[{"name":"p","acl":null}]}"#,
-        ] {
-            assert!(parse_props_body(body.as_bytes()).is_err(), "{body}");
+    fn a_value_of_the_wrong_type_is_not_echoed_whole() {
+        for member in ["final", "inherit"] {
+            let body = format!(r#"{{"dataProperties":[{{"name":"p","{member}":"\n{}"}}]}}"#, "x".repeat(100_000));
+            let err = parse_props_body(body.as_bytes()).expect_err(member);
+            assert!(err.starts_with("invalid data properties: ") && err.len() < 300, "[{member}] {} bytes", err.len());
+            assert!(!err.contains(char::is_control), "[{member}] a control character is escaped");
         }
     }
 
