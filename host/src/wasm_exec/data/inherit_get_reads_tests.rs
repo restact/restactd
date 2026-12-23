@@ -396,6 +396,46 @@ fn a_fault_on_any_ancestor_fails_closed(store: &dyn Fn() -> Arc<dyn Store>) {
     }
 }
 
+/// An ancestor the frame deleted, the bound object or one with an emptied buffer, holds nothing, and a farther
+/// holder still answers. The nearest holder's gate has by then memoised the stored records of both, which
+/// never stand in for what the frame holds.
+fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn Store>) {
+    let r = rig(store(), Subject::Prop("reader".into()));
+    let marked = policy_json(true, "public");
+    r.put(&r.at(1), &[("$policy", &marked), ("p", "far"), ("reader", "bob")]);
+    r.put(&r.at(2), &[("p", "buffered away"), ("reader", "bob")]);
+    r.put(&r.at(3), &[("p", "deleted"), ("reader", "bob")]);
+    r.put(&r.at(4), &[("p", "near"), ("reader", "nobody")]);
+    let leaf = r.at(5);
+    r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+    let deleted_buffer = ForeignBuf {
+        attrs: BTreeMap::new(),
+        stored: r.exec.ctx.store.get_attrs(&r.at(2)).expect("stored"),
+        wrote: Default::default(),
+        pending_create: false,
+        ancestry_admitted: false,
+        deleted: true,
+    };
+    let buffered = ForeignBufs::from([(r.at(2), deleted_buffer)]);
+    let bound = r.at(3);
+    let held = Held { foreign: &buffered, deleted_bound: Some(&bound) };
+    let attrs = r.exec.ctx.store.get_attrs(&leaf).expect("the bound record");
+    let get_at = || r.exec.ctx.object_get_at_checked(&leaf, "p", &bob(), held).expect("get-at");
+    let bound_get = || {
+        let found = r.exec.ctx.inherit_candidate(&leaf, &attrs, &bob(), "p", held).expect("bound get");
+        found.expect("p is an inheritable declaration").map(|(_, v)| v)
+    };
+    assert_eq!(get_at(), Some(s("far")));
+    assert_eq!(bound_get(), Some(s("far")));
+    let _memo = AncestorMemoScope::open_for("p");
+    assert_eq!(get_at(), Some(s("far")), "under the test's own scope");
+    for (at, stored) in [(r.at(2), "buffered away"), (r.at(3), "deleted")] {
+        let (verdict, record) = memoised(&at);
+        let kept = record.and_then(|a| a.get("p").cloned());
+        assert_eq!((verdict, kept), ("ungoverned", Some(s(stored))), "{at}: the memo holds what is stored");
+    }
+}
+
 // ---- `$policy` parses ----
 
 /// A chain of `depth` segments whose ancestors in the upper half store an unmarked `$policy`, the root a marked
@@ -606,6 +646,73 @@ fn a_fault_on_any_ancestor_fails_closed_mem() {
     a_fault_on_any_ancestor_fails_closed(&mem);
 }
 
+#[test]
+fn a_deleted_ancestor_holds_nothing_for_the_frame_mem() {
+    a_deleted_ancestor_holds_nothing_for_the_frame(&mem);
+}
+
+// ---- what the memo keeps ----
+
+/// The memo's entry for `path`: the walk's verdict, and the record if the entry kept it.
+fn memoised(path: &str) -> (&'static str, Option<crate::store::Attrs>) {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let (_, entry) = m.as_ref().expect("a scope is open").entries.get(path).expect("memoised");
+        let verdict = match entry.governance {
+            Governance::Absent => "absent",
+            Governance::Ungoverned => "ungoverned",
+            Governance::Anchor(_) => "anchor",
+            Governance::Malformed(_) => "malformed",
+        };
+        (verdict, entry.record.as_deref().cloned())
+    })
+}
+
+/// A marked anchor at `at(1)`, an unmarked policy at `at(2)`, nothing at `at(3)`, and holders that refuse bob
+/// at `at(4)` and `at(5)`. None of the first three holds `p`.
+fn mixed_chain() -> (Rig, String) {
+    let r = rig(mem(), Subject::Owner);
+    r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
+    r.put(&r.at(2), &[("$policy", &policy_json(false, "public"))]);
+    r.put(&r.at(4), &[("p", "held")]);
+    r.put(&r.at(5), &[("p", "held")]);
+    let leaf = r.at(6);
+    r.put(&leaf, &[("note", "n")]);
+    (r, leaf)
+}
+
+#[test]
+fn a_one_property_memo_keeps_the_records_of_holders_and_anchors_only() {
+    let (r, leaf) = mixed_chain();
+    let _memo = AncestorMemoScope::open_for("p");
+    assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None, "every holder refuses bob");
+    let (verdict, record) = memoised(&r.at(1));
+    assert_eq!((verdict, record.is_some()), ("anchor", true));
+    // A dropped record still tells a stored one from nothing stored.
+    assert_eq!(memoised(&r.at(2)), ("ungoverned", None));
+    assert_eq!(memoised(&r.at(3)), ("absent", None));
+    for holder in [4, 5] {
+        let (verdict, record) = memoised(&r.at(holder));
+        assert_eq!((verdict, record.is_some_and(|a| a.contains_key("p"))), ("ungoverned", true), "{holder}");
+    }
+    // A visitor reads records, so a dropped one is read again for it.
+    let mut seen = Vec::new();
+    let mut visit = |at: &str, a: &crate::store::Attrs| seen.push((at.to_string(), a.contains_key("$policy")));
+    r.exec.ctx.walk_governing_ancestors(&leaf, Some(&mut visit)).expect("walk");
+    assert!(seen.contains(&(r.at(2), true)), "{seen:?}");
+}
+
+#[test]
+fn a_one_property_scope_under_an_outer_one_drops_nothing() {
+    let (r, leaf) = mixed_chain();
+    let _outer = AncestorMemoScope::open();
+    let _inner = AncestorMemoScope::open_for("p");
+    assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None);
+    for i in 1..=5 {
+        assert!(memoised(&r.at(i)).1.is_some(), "{i}");
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use super::*;
@@ -656,5 +763,6 @@ mod pg {
         a_fault_on_any_ancestor_fails_closed(&store);
         a_malformed_ancestor_fails_closed_for_every_holder(&store);
         a_policy_parsed_earlier_does_not_judge_a_record_read_later(&store);
+        a_deleted_ancestor_holds_nothing_for_the_frame(&store);
     }
 }

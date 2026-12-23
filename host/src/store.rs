@@ -772,23 +772,27 @@ pub(crate) mod policy_parses {
     }
 }
 
+/// One parse of a stored `$policy` string: `None` when it is not a well-formed
+/// [`ObjectPolicyRecord`], else its `inherit` marker (ADR-0062).
+pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
+    #[cfg(test)]
+    policy_parses::note();
+    serde_json::from_str::<ObjectPolicyRecord>(raw).ok().map(|r| r.inherit)
+}
+
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
 /// (`"inherit": true`, ADR-0062) — the resolver's ancestor-walk predicate. A
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
-    #[cfg(test)]
-    policy_parses::note();
-    serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.inherit).unwrap_or(false)
+    object_policy_inherit_marker(raw) == Some(true)
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
 /// An unparseable value is "cannot evaluate": the object plane resolves it to
 /// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
-    #[cfg(test)]
-    policy_parses::note();
-    serde_json::from_str::<ObjectPolicyRecord>(raw).is_ok()
+    object_policy_inherit_marker(raw).is_some()
 }
 
 /// The object's effective policy from its attribute map: parse the reserved

@@ -916,8 +916,11 @@ impl crate::policy::ReadersResolver for ExecCtx {
     }
 }
 
+/// Called with each ancestor record a governance walk reads.
+type AncestorVisitor<'a> = dyn FnMut(&str, &crate::store::Attrs) + 'a;
+
 /// A governing anchor: its path and stored attributes.
-type AnchorRecord = (String, crate::store::Attrs);
+type AnchorRecord = (String, std::rc::Rc<crate::store::Attrs>);
 
 /// Why the governing-anchor walk could not resolve: the store failed (the server's fault, 503), or a
 /// stored record is malformed (data its owner controls, so it denies rather than faulting).
@@ -1960,27 +1963,42 @@ impl ExecCtx {
         }
     }
 
-    /// A strict ancestor's raw attrs: a memo hit only when stamped after `floor`, the record judged so far,
-    /// else a fresh store read (see [`AncestorMemo`]). A plain read with no [`AncestorMemoScope`] open;
-    /// faults are never memoised, so they fail closed on every call.
-    fn ancestor_attrs(&self, path: &str, floor: &mut u64) -> std::io::Result<std::rc::Rc<crate::store::Attrs>> {
-        if let Some((stamp, hit)) = ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).cloned()))
-        {
-            if stamp > *floor {
-                *floor = stamp;
-                return Ok(hit);
-            }
+    /// A strict ancestor: a memo hit only when stamped after `floor`, the record judged so far, and holding
+    /// what `need` asks for, else a fresh store read (see [`AncestorMemo`]). A plain read with no
+    /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call.
+    fn ancestor(&self, path: &str, floor: &mut u64, need: Need<'_>) -> std::io::Result<Ancestor> {
+        let hit = ANCESTOR_MEMO.with(|m| {
+            let m = m.borrow();
+            let m = m.as_ref()?;
+            let (stamp, entry) = m.entries.get(path)?;
+            let answers = entry.record.is_some()
+                || match need {
+                    Need::Governance => true,
+                    Need::Holding(name) => m.only.as_deref() == Some(name),
+                    Need::Record => false,
+                };
+            (*stamp > *floor && answers).then(|| (*stamp, entry.clone()))
+        });
+        if let Some((stamp, entry)) = hit {
+            *floor = stamp;
+            return Ok(entry);
         }
-        let fresh = std::rc::Rc::new(self.store.get_attrs(path)?);
+        let record = std::rc::Rc::new(self.store.get_attrs(path)?);
+        let found = Ancestor { governance: Governance::of(&record, self.policy_inheritance), record: Some(record) };
         ANCESTOR_MEMO.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
+                let mut entry = found.clone();
+                if let Some(name) = m.only.as_deref() {
+                    let anchor = matches!(entry.governance, Governance::Anchor(_));
+                    entry.record = entry.record.filter(|r| anchor || r.contains_key(name));
+                }
                 m.misses += 1;
                 m.next += 1;
-                m.attrs.insert(path.to_string(), (m.next, fresh.clone()));
+                m.entries.insert(path.to_string(), (m.next, entry));
                 *floor = m.next;
             }
         });
-        Ok(fresh)
+        Ok(found)
     }
 
     /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
@@ -2014,8 +2032,9 @@ impl ExecCtx {
         principal: &Principal,
         held: Held<'_>,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
-        // Each candidate holder's read gate walks the same ancestors again; the memo keeps its store reads linear.
-        let _memo = AncestorMemoScope::open();
+        // Each candidate holder's read gate walks the same ancestors again; the memo keeps its store reads and
+        // `$policy` parses linear.
+        let _memo = AncestorMemoScope::open_for(&decl.name);
         let mut floor = ancestor_memo_stamp(object_path);
         for ancestor in ancestor_paths(object_path) {
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
@@ -2030,8 +2049,12 @@ impl ExecCtx {
             let attrs = match buf {
                 Some(b) => &b.attrs,
                 None => {
-                    stored =
-                        self.ancestor_attrs(&ancestor, &mut floor).map_err(|e| store_fault(&ancestor, "read", &e))?;
+                    let found = self
+                        .ancestor(&ancestor, &mut floor, Need::Holding(&decl.name))
+                        .map_err(|e| store_fault(&ancestor, "read", &e))?;
+                    // No record: the memo dropped it because it does not hold the property.
+                    let Some(record) = found.record else { continue };
+                    stored = record;
                     &*stored
                 }
             };
@@ -4381,44 +4404,33 @@ impl ExecCtx {
         &self,
         object_path: &str,
     ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
-        self.walk_governing_ancestors(object_path, &mut |_, _| {})
+        self.walk_governing_ancestors(object_path, None)
     }
 
     /// The walk behind [`nearest_marked_anchor`](Self::nearest_marked_anchor), with `visit` called on each
-    /// ancestor record the walk reads, nearest first, the anchor included. One walk serves the read gate and
-    /// the replay floor (ADR-0158 D5), so the two always agree about who governs and fail closed alike.
+    /// ancestor record the walk reads, nearest first, the anchor included; records are asked of the memo only
+    /// when there is a visitor. One walk serves the read gate and the replay floor (ADR-0158 D5), so the two
+    /// always agree about who governs and fail closed alike.
     fn walk_governing_ancestors(
         &self,
         object_path: &str,
-        visit: &mut dyn FnMut(&str, &crate::store::Attrs),
+        mut visit: Option<&mut AncestorVisitor<'_>>,
     ) -> std::result::Result<Option<AnchorRecord>, AnchorWalkError> {
         if !self.policy_inheritance {
             return Ok(None);
         }
         let mut floor = ancestor_memo_stamp(object_path);
+        let need = if visit.is_some() { Need::Record } else { Need::Governance };
         for anc in ancestor_paths(object_path) {
-            let a_attrs = self.ancestor_attrs(&anc, &mut floor).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            let a_attrs = &*a_attrs;
-            visit(&anc, a_attrs);
-            if let Some(raw) = a_attrs.get("$policy") {
-                // A present but malformed `$policy` is "cannot complete the
-                // evaluation", never "not an anchor". Fixed text: no record content.
-                // A non-string `$policy` is malformed (ADR-0136 D6).
-                let Some(raw) = raw.as_str() else {
-                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
-                };
-                if !crate::store::object_policy_parseable(raw) {
-                    return Err(AnchorWalkError::Malformed("an ancestor's stored $policy is malformed"));
-                }
-                if crate::store::object_policy_marked_inherit(raw) {
-                    // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every
-                    // gate (data plane AND bound-verb creation) answers the same 503, never "anonymous".
-                    if a_attrs.get("$owner").is_some_and(|v| !v.is_string()) {
-                        return Err(AnchorWalkError::Malformed("an ancestor's stored $owner is malformed"));
-                    }
-                    return Ok(Some((anc, a_attrs.clone())));
-                }
-                // Unmarked ancestor policy → governs only itself; keep walking.
+            let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
+            if let (Some(visit), Some(record)) = (visit.as_mut(), &found.record) {
+                visit(&anc, record);
+            }
+            match found.governance {
+                // An unmarked ancestor policy governs only itself; keep walking.
+                Governance::Absent | Governance::Ungoverned => {}
+                Governance::Anchor(record) => return Ok(Some((anc, record))),
+                Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
         }
         Ok(None)
@@ -4451,7 +4463,7 @@ impl ExecCtx {
             // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
             // walk crosses, present or not, so a re-created anchor cannot lift it.
             let mut fault: Option<std::io::Error> = None;
-            self.walk_governing_ancestors(topic, &mut |anc, a| {
+            let mut visit = |anc: &str, a: &crate::store::Attrs| {
                 marked |= a.contains_key(crate::replay_floor::ATTR);
                 floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
                 if fault.is_none() {
@@ -4463,8 +4475,8 @@ impl ExecCtx {
                         Err(e) => fault = Some(e),
                     }
                 }
-            })
-            .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
+            };
+            self.walk_governing_ancestors(topic, Some(&mut visit)).map_err(|e| self.anchor_walk_refusal(topic, &e))?;
             if let Some(e) = fault {
                 return Err(store_fault(topic, "read", &e));
             }
@@ -4662,7 +4674,7 @@ impl ExecCtx {
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(own_attrs),
                 owner: std::borrow::Cow::Borrowed(owner),
-                ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+                ctx_attrs: CtxAttrs::Own(own_attrs),
                 source: PolicySource::SelfPolicy,
             };
         }
@@ -4671,7 +4683,7 @@ impl ExecCtx {
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(&a_attrs),
                 owner: std::borrow::Cow::Owned(owner),
-                ctx_attrs: std::borrow::Cow::Owned(a_attrs),
+                ctx_attrs: CtxAttrs::Anchor(a_attrs),
                 source: PolicySource::Inherited(anchor),
             };
         }
@@ -4679,7 +4691,7 @@ impl ExecCtx {
         EffectivePolicy {
             policy: crate::policy::ObjectPolicy::default(),
             owner: std::borrow::Cow::Borrowed(owner),
-            ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+            ctx_attrs: CtxAttrs::Own(own_attrs),
             source: PolicySource::Default,
         }
     }
@@ -5206,16 +5218,33 @@ pub(crate) enum PolicySource {
     Unresolvable,
 }
 
+/// The record a policy's `prop:` matchers read: the object's own, or the anchor's, shared with the walk.
+enum CtxAttrs<'a> {
+    Own(&'a crate::store::Attrs),
+    Anchor(std::rc::Rc<crate::store::Attrs>),
+}
+
+impl std::ops::Deref for CtxAttrs<'_> {
+    type Target = crate::store::Attrs;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            CtxAttrs::Own(attrs) => attrs,
+            CtxAttrs::Anchor(attrs) => attrs,
+        }
+    }
+}
+
 /// The effective object policy for a path (ADR-0062): the record that governs
 /// plus the identity its `owner`/`prop:` matchers resolve against (the object's
 /// own for a self/default policy, the ANCHOR's for an inherited one). Borrows the
 /// object's own attrs in the common (self/default) case — no allocation beyond
-/// the parsed [`ObjectPolicy`] every gate already built — and owns the anchor's
-/// attrs only when a policy is actually inherited.
+/// the parsed [`ObjectPolicy`] every gate already built — and shares the anchor's
+/// record only when a policy is actually inherited.
 pub(crate) struct EffectivePolicy<'a> {
     policy: crate::policy::ObjectPolicy,
     owner: std::borrow::Cow<'a, str>,
-    ctx_attrs: std::borrow::Cow<'a, crate::store::Attrs>,
+    ctx_attrs: CtxAttrs<'a>,
     pub source: PolicySource,
 }
 
@@ -5226,7 +5255,7 @@ impl<'a> EffectivePolicy<'a> {
         Self {
             policy: crate::policy::ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
             owner: std::borrow::Cow::Borrowed("anonymous"),
-            ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+            ctx_attrs: CtxAttrs::Own(own_attrs),
             source: PolicySource::Unresolvable,
         }
     }
@@ -5358,19 +5387,74 @@ fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), I
     Ok(())
 }
 
+/// How the governance walk reads one ancestor record. It is judged once, when the record is read.
+#[derive(Clone)]
+enum Governance {
+    /// Nothing is stored at the path.
+    Absent,
+    /// A record is stored and no policy of it governs a descendant.
+    Ungoverned,
+    /// A marked anchor.
+    Anchor(std::rc::Rc<crate::store::Attrs>),
+    /// The walk cannot be completed here. Fixed text: no record content.
+    Malformed(&'static str),
+}
+
+impl Governance {
+    fn of(record: &std::rc::Rc<crate::store::Attrs>, inherits: bool) -> Self {
+        const POLICY: &str = "an ancestor's stored $policy is malformed";
+        if record.is_empty() {
+            return Governance::Absent;
+        }
+        let Some(raw) = record.get("$policy").filter(|_| inherits) else { return Governance::Ungoverned };
+        // A present but malformed `$policy` is "cannot complete the evaluation", never "not an anchor".
+        // A non-string `$policy` is malformed (ADR-0136 D6).
+        match raw.as_str().and_then(crate::store::object_policy_inherit_marker) {
+            None => Governance::Malformed(POLICY),
+            Some(false) => Governance::Ungoverned,
+            // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every gate (data plane
+            // AND bound-verb creation) answers the same 503, never "anonymous".
+            Some(true) if record.get("$owner").is_some_and(|v| !v.is_string()) => {
+                Governance::Malformed("an ancestor's stored $owner is malformed")
+            }
+            Some(true) => Governance::Anchor(record.clone()),
+        }
+    }
+}
+
+/// One ancestor as read: what it decides for the walk, and its record.
+#[derive(Clone)]
+struct Ancestor {
+    governance: Governance,
+    /// `None` only in a memo entry a one-property scope has no use for.
+    record: Option<std::rc::Rc<crate::store::Attrs>>,
+}
+
+/// What a caller of the memo reads out of an ancestor.
+#[derive(Clone, Copy)]
+enum Need<'a> {
+    Governance,
+    /// The record, if it holds this property.
+    Holding(&'a str),
+    Record,
+}
+
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
 /// nearest-first walk does. Entries carry a growing stamp and a walk keeps a floor, the stamp of the record
 /// judged so far, using a cached ancestor only above it. A batch row or direct read starts at floor 0, or at
-/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads.
+/// its own memo stamp when an earlier row memoised it as an ancestor, which only costs re-reads. An entry's
+/// judgement shares its stamp, so it is never used where its record could not be.
 #[derive(Default)]
 struct AncestorMemo {
-    attrs: std::collections::HashMap<String, (u64, std::rc::Rc<crate::store::Attrs>)>,
+    entries: std::collections::HashMap<String, (u64, Ancestor)>,
+    /// The one property a single lookup reads: entries keep no other record except a marked anchor's.
+    only: Option<String>,
     next: u64,
     misses: usize,
 }
 
 thread_local! {
-    /// Raw ancestor records of the one read-only operation running on this thread; `None` outside one.
+    /// Ancestors of the one read-only operation running on this thread; `None` outside one.
     static ANCESTOR_MEMO: std::cell::RefCell<Option<AncestorMemo>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -5381,12 +5465,22 @@ pub(super) struct AncestorMemoScope(bool);
 
 impl AncestorMemoScope {
     pub(super) fn open() -> Self {
+        Self::open_over(None)
+    }
+
+    /// A scope for one lookup of `property`, which drops the records that do not hold it. Under an outer
+    /// scope, whose readers need every record, it changes nothing.
+    fn open_for(property: &str) -> Self {
+        Self::open_over(Some(property))
+    }
+
+    fn open_over(only: Option<&str>) -> Self {
         AncestorMemoScope(ANCESTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.is_some() {
                 return false;
             }
-            *m = Some(AncestorMemo::default());
+            *m = Some(AncestorMemo { only: only.map(str::to_string), ..Default::default() });
             true
         }))
     }
@@ -5404,7 +5498,7 @@ impl Drop for AncestorMemoScope {
 fn ancestor_memo_clear() {
     ANCESTOR_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.attrs.clear();
+            m.entries.clear();
         }
     });
 }
@@ -5412,7 +5506,7 @@ fn ancestor_memo_clear() {
 /// The memo's stamp for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
 /// before every memo entry, so any cached ancestor is fresh for it.
 fn ancestor_memo_stamp(path: &str) -> u64 {
-    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.attrs.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
+    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.entries.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
 }
 
 fn ancestor_memo_misses() -> usize {
@@ -8654,11 +8748,13 @@ mod tests {
             seed_chain(&exec, &path);
             let dv = snapshot_dv(3);
             let probe = |label: &str| {
-                let a = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+                let read =
+                    || exec.ctx.ancestor("t", &mut 0, super::Need::Record).expect("read").record.expect("a record");
+                let a = read();
                 let mut changed = (*a).clone();
                 changed.insert("probe".into(), serde_json::Value::from(label.to_string()));
                 mem.put_attrs("t", &changed).expect("change the ancestor");
-                let b = exec.ctx.ancestor_attrs("t", &mut 0).expect("read");
+                let b = read();
                 assert_eq!(
                     b.get("probe").and_then(|v| v.as_str()),
                     Some(label),
