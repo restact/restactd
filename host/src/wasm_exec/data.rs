@@ -3846,8 +3846,6 @@ impl ExecCtx {
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
-            self.mount_own_grant_gate(object_path, instance_attrs, principal)
-                .map_err(|e| Deny::Forbidden(e.to_string()))?;
             // A birth is an absent object, as on the data plane (restact#418).
             let creating = pending_create || instance_attrs.is_empty();
             // Creation admission was decided above, at the call, so a creator the anchor
@@ -3862,16 +3860,16 @@ impl ExecCtx {
     }
 
     /// A held write stamps no `$policy`, so it cannot pass the creation rule: on the secrets mount a caller who
-    /// may not read a reference writes it only by its own `$policy` (ADR-0087 D6).
+    /// may not read a reference writes it only by its own `$policy` (ADR-0087 D6). Runs before the `final`
+    /// check, on a policy the caller has already resolved, so it never hides a store fault.
     pub(crate) fn mount_own_grant_gate(
         &self,
         object_path: &str,
         current: &crate::store::Attrs,
+        effective: &EffectivePolicy<'_>,
         principal: &Principal,
     ) -> std::result::Result<(), InvokeError> {
-        if self.is_secret_mount_path(object_path)
-            && self.effective_object_policy(object_path, current).judged_as_creation(current, principal)
-        {
+        if self.is_secret_mount_path(object_path) && effective.judged_as_creation(current, principal) {
             return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
         }
         Ok(())
@@ -3884,6 +3882,7 @@ impl ExecCtx {
         &self,
         object_path: &str,
         instance_attrs: &'a crate::store::Attrs,
+        principal: &Principal,
         pending_create: bool,
     ) -> Result<Option<EffectivePolicy<'a>>, Deny> {
         let stored = !pending_create && !instance_attrs.is_empty();
@@ -3894,6 +3893,8 @@ impl ExecCtx {
                 InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
                 other => Deny::Forbidden(other.to_string()),
             })?;
+            self.mount_own_grant_gate(object_path, instance_attrs, e, principal)
+                .map_err(|e| Deny::Forbidden(e.to_string()))?;
         }
         Ok(eff)
     }
@@ -4004,7 +4005,7 @@ impl ExecCtx {
                     decl_owner
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                    let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                    let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                     if !data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None) {
                         return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                     }
@@ -4029,7 +4030,7 @@ impl ExecCtx {
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
                 self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
-                let eff = self.bound_policy(object_path, instance_attrs, pending_create)?;
+                let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
                 let write_allowed = data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
                     return Err(Deny::Forbidden(format!("may not write '{object_path}'")));

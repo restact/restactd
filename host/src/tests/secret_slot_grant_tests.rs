@@ -8,6 +8,7 @@ use axum::http::{header, StatusCode};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::Attrs;
 use crate::tests::grants_tests::{backends, uniq, Backend};
 use crate::tests::secret_seal_tests::*;
@@ -498,6 +499,26 @@ fn writes(store: Arc<dyn crate::store::Store>) -> NativeHandler {
     })
 }
 
+/// A write-once member any caller's ACL admits, so only the object's own gates and `final` decide.
+fn once() -> PropertyDef {
+    PropertyDef {
+        name: "once".into(),
+        scope: PropScope::Instance,
+        final_: true,
+        ty: None,
+        default: None,
+        inherit: false,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }
+}
+
+/// Stores a value in `once`, so a further write of it is `property-final`.
+fn set_once(r: &Rig, path: &str) {
+    let mut stored = attrs(r, path);
+    stored.insert("once".into(), json!("set"));
+    r.store.put_attrs(path, &stored).expect("seed");
+}
+
 /// A rig with `poke` deployed on `{tag}`'s references, on an ordinary object and on a runner beside them.
 fn held_rig(b: &Backend, tag: &str, atomic: bool) -> Rig {
     let opts = Opts { governed: true, store: Some(b.store.clone()), atomic, ..Opts::default() };
@@ -506,6 +527,7 @@ fn held_rig(b: &Backend, tag: &str, atomic: bool) -> Rig {
         for pattern in ["secrets", "plain", "runner"] {
             let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
             spec.granted_data = true;
+            spec.data_properties = vec![once()];
             e.register_native_verb(&format!("{tag}/{pattern}/{{id}}:poke"), spec, writes(store.clone()));
         }
     })
@@ -537,10 +559,11 @@ async fn a_held_write_gives_an_inherited_writer_who_cannot_read_no_grant() {
         let r = held_rig(b, &tag, atomic);
         mark_anchor(&r, &tag).await;
         let premount = seed_premount_object(&r, &tag);
+        set_once(&r, &premount);
         let absent = format!("{tag}/secrets/s2");
-        for ((on, script), (free_on, free_script)) in
-            held_calls(&tag, &premount, "note").into_iter().zip(held_calls(&tag, &absent, "note"))
-        {
+        let calls =
+            |p: &str| ["note", "once"].into_iter().flat_map(|name| held_calls(&tag, p, name)).collect::<Vec<_>>();
+        for ((on, script), (free_on, free_script)) in calls(&premount).into_iter().zip(calls(&absent)) {
             let what = format!("{} atomic={atomic} {script}", b.name);
             let before = state_of(&r, &premount);
             let got = poke(&r, &on, "wanda", &script).await;
@@ -595,22 +618,83 @@ async fn a_held_write_by_a_grantee_a_reader_or_off_the_mount_is_stored() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A grantee may tell that `once` is set. A non-reader's bound `remove` still answers as at an absent object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_of_a_set_final_member_tells_a_grantee_it_is_final() {
+    let mut bad = Vec::new();
+    for (b, atomic) in backends().iter().flat_map(|b| [(b, false), (b, true)]) {
+        let tag = uniq("slot-grant");
+        let _scratch = b.scratch(&tag);
+        let r = held_rig(b, &tag, atomic);
+        mark_anchor(&r, &tag).await;
+        let slot = granted_slot(&r, &tag).await;
+        set_once(&r, &slot);
+        for (who_, reads) in GRANTEES {
+            for (on, script) in held_calls(&tag, &slot, "once") {
+                let before = state_of(&r, &slot);
+                let got = poke(&r, &on, who_, &script).await;
+                let code = if script.starts_with("remove") && !reads { "not-found" } else { "property-final" };
+                check(
+                    &mut bad,
+                    got.1.starts_with(&format!("ERR:{code}:")) && state_of(&r, &slot) == before,
+                    format!("{} atomic={atomic} {who_} {script}: {got:?}", b.name),
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A policy that cannot be resolved is a store fault before any grant rule, a set `final` member included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_to_an_unresolvable_reference_is_a_store_fault() {
+    let mut bad = Vec::new();
+    for (b, atomic) in backends().iter().flat_map(|b| [(b, false), (b, true)]) {
+        let tag = uniq("slot-grant");
+        let _scratch = b.scratch(&tag);
+        let r = held_rig(b, &tag, atomic);
+        mark_anchor(&r, &tag).await;
+        let broken = seed_premount_object(&r, &tag);
+        set_once(&r, &broken);
+        let mut seeded = attrs(&r, &broken);
+        seeded.insert("$policy".into(), json!("nonsense"));
+        r.store.put_attrs(&broken, &seeded).expect("seed");
+        for who_ in ["wanda", "dave"] {
+            for (on, script) in held_calls(&tag, &broken, "once") {
+                let before = state_of(&r, &broken);
+                let got = poke(&r, &on, who_, &script).await;
+                check(
+                    &mut bad,
+                    got.1.starts_with("ERR:unavailable:") && state_of(&r, &broken) == before,
+                    format!("{} atomic={atomic} {who_} {script}: {got:?}", b.name),
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// The commit decides again: a writer who loses `read` while the write is held has it discarded there.
+/// Bound writes are held at either consistency level, foreign ones under `atomic-invocation` only.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_write_is_decided_again_at_commit() {
     let mut bad = Vec::new();
     for b in backends() {
-        for n in 0..4 {
+        for (atomic, n) in [(false, 0), (false, 1), (true, 0), (true, 1), (true, 2), (true, 3)] {
             let tag = uniq("slot-grant");
             let _scratch = b.scratch(&tag);
-            let r = held_rig(&b, &tag, true);
+            let r = held_rig(&b, &tag, atomic);
             mark_anchor(&r, &tag).await;
             let premount = seed_premount_object(&r, &tag);
             let (on, script) = held_calls(&tag, &premount, "note")[n].clone();
             let before = state_of(&r, &premount);
             let got = poke(&r, &on, "ed", &format!("{script}\nunread {tag}")).await;
             // A discarded set with no delete answers as a stored one (ADR-0046).
-            check(&mut bad, state_of(&r, &premount) == before, format!("{} {script}: it was written, {got:?}", b.name));
+            check(
+                &mut bad,
+                state_of(&r, &premount) == before,
+                format!("{} atomic={atomic} {script}: it was written, {got:?}", b.name),
+            );
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");

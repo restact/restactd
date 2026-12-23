@@ -130,7 +130,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - On a secrets mount, a caller whom a reference's own `$policy` admits in `write` can `seal` it and set its members
   without being able to read it, including under a policy anchor that does not admit the caller. Before, such a call was
   refused as if it created the reference. A grant on a reference therefore reaches past the anchor. Setting `$policy`
-  under an anchor stays the anchor owner's act.
+  under an anchor stays the anchor owner's act. A verb's held writes (bound `set` and `remove`; `set-at` and `remove-at`
+  under atomic invocation) follow the same rule, so an inherited `write` no longer changes a reference its caller
+  cannot read.
 
 ### Compatibility
 

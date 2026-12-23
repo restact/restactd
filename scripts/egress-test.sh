@@ -220,7 +220,7 @@ for ISO in "" "process"; do
   start_host "RESTACT_DATA_DIR=$keep RESTACT_SECRETS_MOUNT=elsewhere/{x}/secrets/{name}" "$ISO" \
     || { bad "$LABEL: host with the mount elsewhere failed to start"; continue; }
   put ws/7 "$ALICE" '{"$policy":{"inherit":true,"read":["owner"],"write":["owner","sub:dave"],"delete":["owner"]}}' >/dev/null
-  has "$LABEL: an object is written before the mount covers its path" "$(put ws/7/secrets/ref-pre "$ALICE" '{"note":"plain"}')" "HTTP:201"
+  has "$LABEL: an object is written before the mount covers its path" "$(put ws/7/secrets/ref-pre "$ALICE" '{"note":"plain","once":"set"}')" "HTTP:201"
   stop_host
   start_host "RESTACT_DATA_DIR=$keep" "$ISO" || { bad "$LABEL: host with the mount moved failed to start"; continue; }
   before=$(curl -s "http://$B/act/ws/7/secrets/ref-pre" -H "Authorization: Bearer $ALICE")
@@ -251,10 +251,17 @@ for ISO in "" "process"; do
       put "ws/$w/secrets" "$ALICE" '{"k":"v"}' >/dev/null  # strict binding: the verbs' parent must exist
       deploy "ws/$w/secrets/{id}:hset" 'obj.set("note","held")'
       deploy "ws/$w/secrets/{id}:hremove" 'obj.remove("note")'
+      deploy "ws/$w/secrets/{id}:hsetOnce" 'obj.set("once","held")'
+      deploy "ws/$w/secrets/{id}:hremoveOnce" 'obj.remove("once")'
+      chk "$LABEL: ws/$w declares a write-once member" "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/$w/secrets/{id}:hsetOnce/props" \
+        -H "$JA" -H "Authorization: Bearer $ALICE" -d '{"dataProperties":[{"name":"once","final":true,"acl":{"read":["owner"],"write":["owner","sub:dave"]}}]}')" "204"
     done
+    put ws/9/secrets/held "$ALICE" '{"once":"set"}' >/dev/null
     for t in pre:ws/7/secrets/ref-pre abs:ws/7/secrets/ref-abs own:ws/9/secrets/held; do
       deploy "ws/8/vp:${t%%:*}Set" "obj.setAt('${t#*:}','note','held')"
       deploy "ws/8/vp:${t%%:*}Remove" "obj.removeAt('${t#*:}','note')"
+      deploy "ws/8/vp:${t%%:*}SetOnce" "obj.setAt('${t#*:}','once','held')"
+      deploy "ws/8/vp:${t%%:*}RemoveOnce" "obj.removeAt('${t#*:}','once')"
     done
     stop_host
     for CONS in per-object atomic-invocation; do
@@ -276,6 +283,21 @@ for ISO in "" "process"; do
         has "$LABEL: ... and it is stored" "$(seen ws/9/secrets/held)" '"note":"held"'
         has "$LABEL: ... $removev removes" "$(run "$obj:$removev")" "HTTP:200"
         hasnt "$LABEL: ... and it is gone" "$(seen ws/9/secrets/held)" '"note"'
+      done
+      # A set write-once member: the inherited writer still gets the absent-path answer, the grantee is told it is final.
+      for t in set:403:Set remove:404:Remove; do
+        IFS=: read -r op st cap <<<"$t"
+        stored=$(run "ws/7/secrets/ref-pre:h${op}Once"); free=$(run "ws/7/secrets/ref-abs:h${op}Once")
+        has "$LABEL: $CONS: inherited write alone: bound $op of a set final member is refused" "$stored" "HTTP:$st"
+        chk "$LABEL: ... as at an absent path" "$stored" "${free//ref-abs/ref-pre}"
+        stored=$(run "ws/8/vp:pre${cap}Once"); free=$(run "ws/8/vp:abs${cap}Once"); free=${free//ref-abs/ref-pre}
+        has "$LABEL: $CONS: inherited write alone: $op-at of a set final member is refused" "$stored" "HTTP:$st"
+        chk "$LABEL: ... as at an absent path" "$stored" "${free//:abs/:pre}"
+      done
+      for at in ws/9/secrets/held:hsetOnce ws/8/vp:ownSetOnce; do
+        resp=$(run "$at")
+        has "$LABEL: $CONS: the slot's own grant: ${at##*:} of a set final member is 409" "$resp" "HTTP:409"
+        has "$LABEL: ... answering property-final" "$resp" '"restact_code":"property-final"'
       done
       stop_host
     done
