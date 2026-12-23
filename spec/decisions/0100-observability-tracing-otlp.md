@@ -277,7 +277,7 @@ verb-authored strings such as an LLM `model` name (span-only if at all).
 **Never exported: a third-party crate's own `tracing` instrumentation, at any level.**
 `telemetry::export_filter()` is a TARGET allowlist, not a level floor: it admits only spans/events this
 crate's facade mints or targets under `restact.<area>`, whatever `RESTACT_LOG` says. (`rmcp` emits tool
-arguments at `debug`; a level gate would hand them to the exporter when an operator raised the level.)
+arguments at `trace`; a level gate would hand them to the exporter when an operator raised the level.)
 The `restact.` prefix alone is not enough: the reserved guest-log target `restact.guest` is excluded by
 name, ahead of the prefix rule.
 

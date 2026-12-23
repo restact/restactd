@@ -9,6 +9,7 @@
 //! at another level or target.
 
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -124,13 +125,16 @@ fn a_tool_call_leaves_no_argument_or_answer_in_the_most_verbose_log() {
         assert_eq!(response["result"]["isError"], false, "{version}: {body}");
         assert!(body.contains(ANSWER_MARK), "{version}: the answer must reach the caller: {body}");
     }
+    // The SDK prints one `debug` line per answer; waiting for both shows its log reaches this test.
+    let answered = || host.stderr_text().lines().filter(|l| l.contains(r#""response message""#)).count();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while answered() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     host.settle();
 
     let (stdout, stderr) = (host.stdout_text(), host.stderr_text());
-    assert!(
-        stderr.lines().any(|l| l.contains(r#""level":"TRACE""#) || l.contains(r#""level":"DEBUG""#)),
-        "no line below info, so an absent marker proves nothing:\n{stderr}"
-    );
+    assert_eq!(answered(), 2, "one answer line per call, or an absent marker proves nothing:\n{stderr}");
     let leaked: Vec<(&str, &str)> = stdout
         .lines()
         .chain(stderr.lines())
