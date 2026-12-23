@@ -956,16 +956,10 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// BY NAME even though it is `restact.`-prefixed (D6: the guest-log target
 /// must be excluded structurally ahead of stage C ever minting it, never
 /// merely by relying on the generic prefix rule to happen not to admit it).
-/// Nothing else passes: `rmcp`
-/// (3.1.4, `service.rs:1535`)
-/// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
-/// carrying a tool call's raw arguments — under the OLD `install_capture()`
-/// `LevelFilter::INFO` floor (reverted by an earlier change) that line would
-/// have been silently absent from every capture at the default level, but a
-/// host run with `RESTACT_LOG=debug` would have hung it straight off stage
-/// C's future exporter. This filter closes that gap at the SOURCE (the
-/// target, not the level) rather than relying on an operator never raising
-/// `RESTACT_LOG`. The `otel` trace layer (`otlp::trace_layer`) wraps this
+/// Nothing else passes: `rmcp` prints each request whole at `trace` on target
+/// `rmcp::service`, a tool call's raw arguments included, so a level gate would hand
+/// them to the exporter once an operator raised `RESTACT_LOG`. The target decides,
+/// not the level. The `otel` trace layer (`otlp::trace_layer`) wraps this
 /// SAME filter rather than inventing its own allowlist, and
 /// `spans_tests.rs`'s `install_capture()` exercises it in tests, so a
 /// third-party target showing up in a captured test means this allowlist —

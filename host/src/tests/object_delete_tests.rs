@@ -1215,8 +1215,7 @@ mod atomic {
             assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
             let err = res.expect_err("the commit refuses");
             let (status, _, restact_code, _) = answer(&home, err).await;
-            // The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
-            assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
+            assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "[{n}]");
             assert!(fx.exists(&p), "[{n}] the delete was not applied");
             assert_eq!(fx.members(&q).await, json!({"b":"1"}), "[{n}] the write beside it was not applied");
             assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
@@ -1590,7 +1589,7 @@ async fn od_implicit_delete_leaves_verbs() {
 }
 
 /// A verb that returns the refusal as its own error keeps the code (the host minted it in the tree, so it is
-/// attested). The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
+/// attested).
 async fn od_verb_propagated_object_binding_keeps_code() {
     let fx = Fx::new(Arc::new(crate::store::MemStore::new()), Cfg::implicit().strict()).await;
     let o = fx.p("pb");
@@ -1599,7 +1598,7 @@ async fn od_verb_propagated_object_binding_keeps_code() {
     let err =
         fx.try_run("alice", "run", &fx.home(), &format!("propdelat {o}")).expect_err("the verb ends with the refusal");
     let (status, retry, restact_code, detail) = answer(&fx.home(), err).await;
-    assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "{detail}");
+    assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "{detail}");
     assert_eq!(retry, None, "not retryable");
     assert!(fx.exists(&o), "nothing removed");
 }
@@ -1634,7 +1633,7 @@ async fn od_conditional_commit_time_refusal_fails_the_invocation() {
         assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
         let err = res.expect_err("the commit refuses");
         let (status, _, restact_code, _) = answer(&o, err).await;
-        assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
+        assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "[{n}]");
         assert!(fx.exists(&o), "[{n}] the delete was not applied");
         assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] and the buffered write was dropped");
         assert_eq!(fx.count(&o, "onDelete"), 0, "[{n}] no onDelete");
