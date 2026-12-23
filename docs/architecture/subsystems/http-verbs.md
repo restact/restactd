@@ -101,10 +101,10 @@ record by `management::resolve_verify`, inside the verb's critical section:
   refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
 - `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
   closures: the deployer's own read of the reference and the backend's resolve.
-- Each refusal type carries the parameter that caused it, set where the rule knows it, and
-  `http_util::problem_naming` alone renders `errors[0].source.parameter`. A value kept from the stored verb is
-  named only through a parameter the request sent. `:verb` writes and the data plane render the same refusals
-  without it.
+- Each deploy refusal type carries the parameter that caused it, set where the rule knows it, and
+  `http_util::problem_naming` renders `errors[0].source.parameter` for deploys and verb calls. A value kept
+  from the stored verb is named only through a parameter the request sent, except the `exec` that `verify`
+  needs. `:verb` writes and the data plane render the same refusals without it.
 
 The deploy response carries `warnings` (always) and the effective `http`.
 
