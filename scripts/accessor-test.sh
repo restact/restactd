@@ -171,7 +171,7 @@ suite() {
   say "[$m] Inherited values too large to return together (507 memory-limit)"
   local big="$RUN_DIR/big" n
   for n in x y z; do
-    awk -v k="$n" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<400000;i++)printf ",0"; print "]}"}' >"$big.$n"
+    awk -v k="$n" -v len="$([[ $n == y ]] && echo 200000 || echo 400000)" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<len;i++)printf ",0"; print "]}"}' >"$big.$n"
   done
   local props='{"dataProperties":[{"name":"x","inherit":true},{"name":"y","inherit":true},{"name":"z","inherit":true}]}'
   code "[$m] deploy big:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
