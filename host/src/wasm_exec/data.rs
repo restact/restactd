@@ -9,6 +9,7 @@ use super::*;
 use crate::ancestry_guard::CreateOrigin;
 use crate::policy::Subject;
 use crate::store::AttrsExt;
+use crate::telemetry::facade::TARGET_MGMT;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
@@ -1084,6 +1085,69 @@ impl ExecCtx {
         Err(InvokeError::Refused { code: "object-binding".into(), detail: OBJECT_BINDING_VERB_DELETE_DETAIL.into() })
     }
 
+    /// A cascade removes verbs, so it asks of the object what a direct delete of each asks (ADR-0030): ownership, and
+    /// write access to it. Decided from the row read under the object's lock.
+    fn cascade_object_authority(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+        can_read: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let admitted = match stored_owner(attrs) {
+            Some(owner) => crate::policy::owner_may_bind(&owner, principal, || {
+                self.object_write_allowed_over(object_path, attrs, principal)
+            })?,
+            None => false,
+        };
+        if admitted {
+            return Ok(());
+        }
+        if !can_read {
+            return Err(InvokeError::NotFound);
+        }
+        Err(InvokeError::Forbidden(format!(
+            "object '{object_path}' carries a verb, and removing it with the object needs ownership of the object and \
+             write access to it"
+        )))
+    }
+
+    /// Every definition the cascade removes must be one the caller may remove directly, which is `manage`
+    /// (ADR-0060 D3). The refusal names a verb only when the caller's discovery would list it.
+    fn cascade_verb_authority(
+        &self,
+        object_path: &str,
+        recs: &[crate::store::DeploymentRecord],
+        principal: &Principal,
+        can_read: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        let readers_resolver = crate::discovery::RequestReaders::new(self);
+        let mut unmanaged: Vec<&crate::store::DeploymentRecord> = recs
+            .iter()
+            .filter(|r| !r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver))
+            .collect();
+        if unmanaged.is_empty() {
+            return Ok(());
+        }
+        // A caller who may not read the object is answered as for an absent one.
+        if !can_read {
+            return Err(InvokeError::NotFound);
+        }
+        unmanaged.sort_by(|a, b| a.route.cmp(&b.route));
+        let advertised = self.advertised.lock_safe().clone();
+        let named = unmanaged.iter().find(|r| {
+            crate::discovery::listed_to(&r.requires, &r.policy(), advertised.as_deref(), principal, &readers_resolver)
+        });
+        let verb = match named {
+            Some(r) => format!("a verb ('{}')", r.route),
+            None => "a verb".to_string(),
+        };
+        Err(InvokeError::Forbidden(format!(
+            "object '{object_path}' carries {verb} you may not manage, so you may not remove it; its owner must remove \
+             it before the object can be deleted"
+        )))
+    }
+
     /// The refusals of a verb's delete of `object_path` that need no lock, in the locked body's order, against
     /// `attrs` as the frame saw them. The call surfaces them to the guest at once; the commit runs the locked body
     /// again against the stored state.
@@ -1188,10 +1252,10 @@ impl ExecCtx {
     }
 
     /// The refusals of the locked delete body, in its order, against the row stored now: existence, delete
-    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check` and the governing anchor. It
-    /// writes nothing and publishes nothing, so a refusal leaves the store as it was. The caller holds the
-    /// object's lock; an atomic commit runs this for every delete before it writes any, with `departing` the other
-    /// paths it deletes.
+    /// authority, (cascading modes) the anchored verbs, preconditions, `pre_check`, the elevated verbs (ADR-0217)
+    /// and the governing anchor. It writes nothing and publishes nothing, so a refusal leaves the store as it was.
+    /// The caller holds the object's lock; an atomic commit runs this for every delete before it writes any, with
+    /// `departing` the other paths it deletes.
     pub(crate) fn delete_checks_locked(
         &self,
         object_path: &str,
@@ -1211,6 +1275,7 @@ impl ExecCtx {
         }
         let DeleteAuthority { read_set, can_read, anchor } = self.delete_authority(object_path, &attrs, principal)?;
         let mut routes: Vec<String> = Vec::new();
+        let mut elevated: Vec<String> = Vec::new();
         let mut span = None;
         if mode.cascades() {
             // The definitions come from the STORE (not this node's registry), so one
@@ -1224,25 +1289,13 @@ impl ExecCtx {
             // ADR-0100 D4: `restact.object.delete` is recorded ONLY when the deleted object actually binds a
             // verb here (a coupled-mode cascade), so a plain object's delete creates no such span.
             span = (!routes.is_empty()).then(crate::telemetry::facade::object_delete_span);
-            // Fail-closed precheck: every definition anchored at the object (bound
-            // to it, or a pattern beneath it) must be one the caller may remove
-            // directly, which is `manage` (ADR-0060 D3), not `write`.
-            let readers_resolver: &dyn crate::policy::ReadersResolver = self;
+            // RefuseIfAnchored has returned above unless nothing is anchored, so these bind the data plane's cascade.
             let _entered = span.as_ref().map(|s| s.enter());
-            for rec in &recs {
-                if !rec.policy().allows(crate::policy::Action::Manage, principal, readers_resolver) {
-                    // A caller who may not read the object is answered as for an
-                    // absent one; a reader gets the honest refusal.
-                    if !can_read {
-                        return Err(InvokeError::NotFound);
-                    }
-                    return Err(InvokeError::Forbidden(format!(
-                        "object '{object_path}' carries a verb ('{}') you may not manage, so you may not remove it; \
-                         its owner must remove it before the object can be deleted",
-                        rec.route
-                    )));
-                }
+            if !recs.is_empty() {
+                self.cascade_object_authority(object_path, &attrs, principal, can_read)?;
+                self.cascade_verb_authority(object_path, &recs, principal, can_read)?;
             }
+            elevated = recs.iter().filter(|r| r.runs_as_owner || r.invoker_grant).map(|r| r.route.clone()).collect();
         }
         // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane `If-Match` / `If-None-Match` run inside
         // the lock, after the existence, delete-authority and (coupled mode) bound-verb authority gates, so a
@@ -1251,6 +1304,9 @@ impl ExecCtx {
             self.check_http_preconditions(object_path, principal, &attrs, pre)?;
         }
         pre_check(&attrs)?;
+        if !elevated.is_empty() {
+            return Err(elevated_cascade_refusal(object_path, principal, elevated));
+        }
         // ADR-0199: the last refusal, so only a caller every other check admits learns of it.
         if anchor {
             self.refuse_delete_of_governing_anchor(object_path, principal, departing)?;
@@ -4862,14 +4918,24 @@ impl ExecCtx {
         if attrs.is_empty() {
             return Ok(false);
         }
+        self.object_write_allowed_over(path, &attrs, principal)
+    }
+
+    /// [`Self::object_write_allowed_checked`] over an existing object's row that the caller already holds.
+    fn object_write_allowed_over(
+        &self,
+        path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         if principal.sub_scope.is_some() {
             return Ok(false);
         }
         let eff = self
-            .effective_object_policy_checked(path, &attrs)
+            .effective_object_policy_checked(path, attrs)
             .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
         eff.require_resolved()?;
-        Ok(data_member_object_grant(&attrs, Some(&eff), principal, &mut None))
+        Ok(data_member_object_grant(attrs, Some(&eff), principal, &mut None))
     }
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
@@ -5410,10 +5476,15 @@ pub(crate) fn object_write_grant_unrecorded(
 /// only at commit, C1) — `creator`, the invocation's effective writer who becomes the
 /// owner, is supplied by the caller. Callers pass `Some` ONLY for a creating write.
 pub(super) fn acl_owner_of(attrs: &crate::store::Attrs, creator: Option<&str>) -> String {
+    stored_owner(attrs).unwrap_or_else(|| creator.unwrap_or("anonymous").to_string())
+}
+
+/// The object's `$owner` as stored; a non-string one matches no caller (ADR-0136 D6).
+pub(super) fn stored_owner(attrs: &crate::store::Attrs) -> Option<String> {
     match attrs.get("$owner") {
-        Some(serde_json::Value::String(o)) => o.clone(),
-        Some(_) => crate::store::UNMATCHABLE_OWNER.to_string(),
-        None => creator.unwrap_or("anonymous").to_string(),
+        Some(serde_json::Value::String(o)) => Some(o.clone()),
+        Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+        None => None,
     }
 }
 
@@ -5756,6 +5827,40 @@ struct DeleteAuthority {
 /// The detail of a strict-mode refusal of a verb's delete: names no verb and no route.
 const OBJECT_BINDING_VERB_DELETE_DETAIL: &str =
     "a verb is bound to this object, so a verb may not delete it (strict object binding)";
+
+/// The most definition paths the refusal of an elevated cascade lists.
+const MAX_BLOCKING_VERBS: usize = 16;
+
+/// An object delete never removes a verb that runs as its owner or has the invoker grant (ADR-0217): the refusal
+/// lists them, sorted and bounded, so the caller can delete each one.
+fn elevated_cascade_refusal(object_path: &str, principal: &Principal, mut verbs: Vec<String>) -> InvokeError {
+    verbs.sort();
+    verbs.dedup();
+    let total = verbs.len();
+    verbs.truncate(MAX_BLOCKING_VERBS);
+    let first = verbs.first().cloned().unwrap_or_default();
+    let x = crate::egress::escape_field(object_path);
+    let who = crate::egress::escape_field(principal.label());
+    tracing::warn!(
+        target: TARGET_MGMT,
+        "object-binding: refused delete of '{x}' by {who}: {total} verbs run as their owner or have the invoker grant, first {first:?}"
+    );
+    let what = match total {
+        1 => "1 verb that runs as its owner or has the invoker grant".to_string(),
+        n if n > MAX_BLOCKING_VERBS => {
+            format!("more than {MAX_BLOCKING_VERBS} verbs that run as their owner or have the invoker grant")
+        }
+        n => format!("{n} verbs that run as their owner or have the invoker grant"),
+    };
+    InvokeError::BlockedByVerbs {
+        detail: format!(
+            "object '{object_path}' was not deleted: {what} would be removed with it, '{first}' first. This is not \
+             retryable: resubmitting the request unchanged will not succeed. Delete each verb in \
+             restact_blocking_verbs (DELETE /act/<verb>/code), then delete the object."
+        ),
+        verbs,
+    }
+}
 
 /// The step [`ExecCtx::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<(), InvokeError> + 'a;

@@ -10,6 +10,8 @@ summary: >-
 
 Amended by [ADR-0189](0189-remove-auto-create-binding.md): the `auto-create` mode is removed, so the modes are `implicit` and `strict`, "coupled" means `strict`, and the first-deploy exemption and the `404` for an upload no longer apply.
 
+Amended by [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): the `DELETE` cascade is refused `409` `object-binding` while it would remove a verb that runs as its owner or has the invoker grant, and it needs the authority of a direct verb delete.
+
 ## Context
 
 A verb and the object it binds to live in two **independent planes**. Deploying `zzz:yyy` indexes a

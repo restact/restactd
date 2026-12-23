@@ -240,7 +240,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
   without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
   anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
-  definition is anchored to is refused `object-binding` (`422`), whatever the caller's authority over that verb, and nothing is deleted.
+  definition is anchored to is refused `object-binding` (`409`), whatever the caller's authority over that verb, and nothing is deleted.
   Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,

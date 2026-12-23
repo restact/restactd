@@ -750,32 +750,29 @@ fn object_binding_gate_decide(
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         // The owner must also be allowed to write the object, as the data plane would decide it
         // (effective `$policy.write`, no path-confined credential); a fault is 503, not a denial.
-        Some(owner) if owner.as_str() == principal.label() => {
-            match exec.object_write_allowed_checked(&obj, principal) {
-                Err(_) => binding_gate_unavailable(),
-                Ok(true) => GateDecision::Proceed,
-                Ok(false) => GateDecision::Reject {
-                    status: StatusCode::FORBIDDEN,
-                    code: "forbidden",
-                    detail: format!("may not define or modify a verb on object '{obj}'"),
-                },
-            }
-        }
-        // A non-owner who may not read the object is answered as for an absent one.
-        // One read decides it: a fault in that read is not "cannot read". Answering it as absent
-        // would answer an object that exists as an absent one.
-        Some(_) => match exec.object_directly_readable_checked(&obj, principal) {
-            Err(_) => binding_gate_unavailable(),
-            Ok(false) => {
-                let (status, code, detail) = absent_object_refusal(&obj);
-                GateDecision::Hidden { status, code, detail }
-            }
-            Ok(true) => GateDecision::Reject {
+        Some(owner) => {
+            let refused = || GateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 code: "forbidden",
                 detail: format!("may not define or modify a verb on object '{obj}'"),
-            },
-        },
+            };
+            let may_write = || exec.object_write_allowed_checked(&obj, principal);
+            match crate::policy::owner_may_bind(&owner, principal, may_write) {
+                Err(_) => binding_gate_unavailable(),
+                Ok(true) => GateDecision::Proceed,
+                Ok(false) if owner.as_str() == principal.label() => refused(),
+                // A non-owner who may not read the object is answered as for an absent one. One read decides it: a
+                // fault in that read is not "cannot read", which would answer an existing object as an absent one.
+                Ok(false) => match exec.object_directly_readable_checked(&obj, principal) {
+                    Err(_) => binding_gate_unavailable(),
+                    Ok(false) => {
+                        let (status, code, detail) = absent_object_refusal(&obj);
+                        GateDecision::Hidden { status, code, detail }
+                    }
+                    Ok(true) => refused(),
+                },
+            }
+        }
         None => {
             let (status, code, detail) = absent_object_refusal(&obj);
             GateDecision::Reject { status, code, detail }
