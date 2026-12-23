@@ -19,7 +19,7 @@ isolation-test.sh 131 5
 lent-authority-test.sh 266 2
 lifecycle-test.sh 190 6
 llm-test.sh 23 0
-native-test.sh 100 2
+native-test.sh 116 2
 object-binding-test.sh 437 7
 object-delete-test.sh 121 6
 oidc-test.sh 36 0
@@ -29,7 +29,7 @@ postgres-test.sh 756 6
 py-parity-test.sh 317 2
 query-test.sh 284 5
 quota-deploy-test.sh 63 0
-quota-test.sh 353 13
+quota-test.sh 364 14
 read-limit-test.sh 71 0
 replay-floor-test.sh 314 6
 response-budget-test.sh 95 2

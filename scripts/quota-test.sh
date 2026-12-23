@@ -60,6 +60,29 @@ code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
 code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=qd:op&$WALL"
 
+# Route and method are judged before the quota on both backends: an over-quota caller still gets the 404 or
+# 405, and the 429 only for a call that would have run.
+order_matrix() { # order_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-order.XXXXXX")"
+  env RESTACT_DATA_DIR="$data" RESTACT_QUOTA_CALLS=1 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
+  code "[$p] the one allowed call -> 200" 200 -X POST --data-binary 'echo a' "$B/act/demo:run"
+  code "[$p] control: over quota, the right call -> 429" 429 -X POST --data-binary 'echo b' "$B/act/demo:run"
+  code "[$p] over quota, an absent route -> 404" 404 -X POST --data-binary x "$B/act/no:such"
+  local r; r="$(curl -gs -X POST --data-binary x "$B/act/no:such")"
+  case "$r" in *'"restact_code":"verb-not-deployed"'*) ok "[$p] ... with restact_code=verb-not-deployed" ;; *) bad "[$p] absent route: $r" ;; esac
+  code "[$p] over quota, the wrong method -> 405" 405 "$B/act/demo:run"
+  rm -rf "$data"
+}
+say "Route and method before quota: in-process, then process isolation"
+order_matrix "order-inproc"
+order_matrix "order-iso" RESTACT_ISOLATION=process
+grep -q 'per-request worker process' "$LOG" && ok "[order-iso] worker isolation enabled" || bad "[order-iso] isolation not enabled (see $LOG)"
+
 # Windowed quota (ADR-0057): with RESTACT_QUOTA_WINDOW_SECS set, a tripped tenant
 # recovers once the window elapses (lazy reset — no restart / admin reset needed),
 # and the cap re-enforces inside the new window.

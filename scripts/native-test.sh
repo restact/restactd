@@ -38,6 +38,26 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 miss() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — did NOT want *$w*, got '$g'";; *) ok "$d";; esac; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+field() { printf '%s' "$1" | tr -d '\r' | awk -v n="$2:" 'tolower($1)==n{$1="";print substr($0,2)}'; }
+varies() { field "$1" vary | tr 'A-Z, ' 'a-z\n\n' | grep -qx accept; }
+nvary() { local d="$1"; shift; local h; h="$(curl -gs -o /dev/null -D - "$@")"; varies "$h" && bad "$d — got Vary: $(field "$h" vary)" || ok "$d"; }
+
+# `sys:objects` negotiates on Accept: it varies on it, and the media type is part of its ETag.
+vary_cells() { # vary_cells <label>
+  local label="$1" A='Accept: application/activity+json' plain act again nm cross
+  plain="$(curl -gs -o /dev/null -D - "$B/act/sys:objects")"
+  act="$(curl -gs -o /dev/null -D - -H "$A" "$B/act/sys:objects")"
+  varies "$plain" && ok "[$label] Vary lists Accept with no Accept sent" || bad "[$label] 200 with no Accept: Vary: $(field "$plain" vary)"
+  varies "$act" && ok "[$label] Vary lists Accept on a negotiated 200" || bad "[$label] negotiated 200: Vary: $(field "$act" vary)"
+  [ "$(field "$plain" etag)" != "$(field "$act" etag)" ] && ok "[$label] the two media types have different ETags" \
+    || bad "[$label] same ETag for both media types: $(field "$act" etag)"
+  cross="$(curl -gs -o /dev/null -w '%{http_code}' -H "$A" -H "If-None-Match: $(field "$plain" etag)" "$B/act/sys:objects")"
+  [ "$cross" = 200 ] && ok "[$label] the other type's ETag does not match (200)" || bad "[$label] cross-type If-None-Match: wanted 200, got $cross"
+  again="$(curl -gs -o /dev/null -D - -H "$A" -H "If-None-Match: $(field "$act" etag)" "$B/act/sys:objects")"
+  nm="$(printf '%s' "$again" | head -1)"
+  case "$nm" in *" 304"*) varies "$again" && ok "[$label] 304 lists Accept in Vary" || bad "[$label] 304: Vary: $(field "$again" vary)" ;; *) bad "[$label] own ETag: wanted 304, got $nm" ;; esac
+  nvary "[$label] control: a verb that never read Accept does not vary on it" -H "$A" -X GET "$B/act/notes/5"
+}
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
@@ -128,6 +148,10 @@ run_matrix() {  # run_matrix <label> [extra env...]
     hdr "[$label] default Content-Type application/json" "application/json" -X GET "$B/act/sys:objects"
     hdr "[$label] Accept activity+json negotiated" "application/activity+json" \
         -X GET -H 'Accept: application/activity+json' "$B/act/sys:objects"
+    vary_cells "$label"
+  else
+    # A worker is not given Accept, so nothing varies on it there.
+    nvary "[$label] no Vary: Accept where Accept is not read" -X GET -H 'Accept: application/activity+json' "$B/act/sys:objects"
   fi
   # ADR-0052 Phase 2: the native `sys:query` FUNCTION exposes the ordered/predicate
   # query primitive (the cross-backend SQL is rigorously checked in postgres-test.sh;

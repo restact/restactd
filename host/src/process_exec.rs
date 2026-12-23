@@ -3905,24 +3905,86 @@ mod tests {
                 pe.invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec()).expect_err("memory bomb");
             assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
 
-            // A method mismatch (function required on an action) → Remote 405.
+            // A method mismatch (function required on an action) is the parent's own answer.
             let err = pe
                 .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
                 .expect_err("method mismatch");
-            assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+            assert!(matches!(err, InvokeError::MethodMismatch(VerbKind::Action)), "got {err:?}");
 
-            // An unknown route → Remote 404.
+            // So is an unknown route.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("unknown route");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "got {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "got {err:?}");
+        }
+        /// Route, then method, then quota, on both backends (ADR-0138 D7): an over-quota caller still
+        /// learns that a route is absent or takes another method.
+        fn route_and_method_are_judged_before_the_quota_on_both_backends() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let (action, function) = (Some(VerbKind::Action), Some(VerbKind::Function));
+            let cases: [(&str, &str, Option<VerbKind>, &str); 7] = [
+                ("absent route", "no:such", action, "absent"),
+                ("absent route, no method", "no:such", None, "absent"),
+                ("unaddressable object", "a/../b:act", action, "not-found"),
+                ("function call on an action", "mq:act", function, "takes-action"),
+                ("action call on a function", "mq:fn", action, "takes-function"),
+                ("right action", "mq:act", action, "run"),
+                ("right function", "mq:fn", function, "run"),
+            ];
+            let anon = Principal::anonymous();
+            let mut wrong = Vec::new();
+            for (isolated, over) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let mut inner = WasmtimeExecutor::new(store).unwrap();
+                if over {
+                    inner.set_quotas(None, Some(0));
+                }
+                let exec: Box<dyn Executor> = if isolated {
+                    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                    pe.set_confinement(None);
+                    pe.with_test_compile_child();
+                    pe.set_exe(host.clone());
+                    Box::new(pe)
+                } else {
+                    Box::new(inner)
+                };
+                exec.deploy("mq:act", &demo, opts()).expect("deploy action");
+                exec.deploy("mq:fn", &demo, DeployOptions { kind: VerbKind::Function, ..opts() })
+                    .expect("deploy function");
+                for (name, route, required, want) in cases {
+                    let want = if want == "run" && over { "quota" } else { want };
+                    let got = exec.invoke(route, required, &anon, b"echo hi".to_vec());
+                    let answered = match &got {
+                        Ok(_) => "run",
+                        Err(InvokeError::VerbNotDeployed) => "absent",
+                        Err(InvokeError::NotFound) => "not-found",
+                        Err(InvokeError::MethodMismatch(VerbKind::Action)) => "takes-action",
+                        Err(InvokeError::MethodMismatch(VerbKind::Function)) => "takes-function",
+                        Err(InvokeError::Quota(_)) => "quota",
+                        Err(_) => "other",
+                    };
+                    if answered != want {
+                        wrong.push(format!(
+                            "[isolated={isolated} over={over}] {name}: want {want}, got {:?}",
+                            got.map(|_| "run")
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
         crate::tests::test_support::run_cases!(
             management_and_data_planes_delegate_to_inner,
             worker_refuses_a_verb_requiring_an_unadvertised_feature,
             a_worker_of_an_executor_without_a_confinement_decision_refuses,
             worker_invocation_round_trips_through_real_host_binary,
+            route_and_method_are_judged_before_the_quota_on_both_backends,
         );
     }
 
@@ -4017,6 +4079,54 @@ mod tests {
         }
     }
 
+    /// A function's publish is `forbidden-side-effect` whatever its `event` grant; an action without the grant
+    /// is `forbidden`. The same on both backends.
+    #[test]
+    fn a_functions_publish_is_a_side_effect_refusal_on_both_backends() {
+        let Some(runner) = js_runner_bytes() else {
+            require_llm_test_artifacts_or_skip("js runner not built");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let src = br#"function invoke(i){ publish("pf/t","ping","{}"); return "published"; }"#;
+        let anon = Principal::anonymous();
+        let mut wrong = Vec::new();
+        for isolated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let exec: Box<dyn Executor> = if isolated {
+                let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                pe.with_test_compile_child();
+                pe.set_exe(host.clone());
+                Box::new(pe)
+            } else {
+                Box::new(inner)
+            };
+            exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+            for (route, kind, grant_event, want) in [
+                ("pf/a:fn", VerbKind::Function, true, "forbidden-side-effect"),
+                ("pf/b:fn", VerbKind::Function, false, "forbidden-side-effect"),
+                ("pf/c:act", VerbKind::Action, false, "forbidden"),
+            ] {
+                exec.deploy_source(route, src, DeployOptions { kind, grant_event, ..js_llm_opts() }).expect("deploy");
+                let code = match exec.invoke(route, Some(kind), &anon, Vec::new()) {
+                    Ok(_) => "ran".to_string(),
+                    Err(InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. }) => code,
+                    Err(e) => format!("{e:?}"),
+                };
+                if code != want {
+                    wrong.push(format!("[isolated={isolated}] {route} grant={grant_event}: want {want}, got {code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_workers_verb_cases() {
         /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
@@ -4041,12 +4151,9 @@ mod tests {
             pe.set_exe(host);
             let anon = Principal::anonymous();
 
-            // The intercept fired: the worker speaks the code when neither side resolves the route.
+            // A route the parent does not resolve is answered by the parent.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "both agree the route is absent: {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "the route is absent: {err:?}");
 
             // Deployed through the parent, then removed from the store behind its back: the worker finds
             // nothing, the parent's registry still resolves the route.
