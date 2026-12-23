@@ -27,6 +27,14 @@ fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
             importing("request", "header", r#"(param "name" string) (result (result (option string) (error $e2)))"#),
         ),
         (
+            "request.query",
+            importing("request", "query", r#"(param "name" string) (result (result (option string) (error $e2)))"#),
+        ),
+        (
+            "request.query-all",
+            importing("request", "query-all", r#"(param "name" string) (result (result (list string) (error $e2)))"#),
+        ),
+        (
             "response.set-status",
             importing("response", "set-status", r#"(param "status" u16) (result (result (error $e2)))"#),
         ),
@@ -242,11 +250,9 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
     );
 }
 
-/// A script verb that never deployed with `http=true` holds neither global: its setter call ends the
-/// invocation as `500 trap`, even if the script catches the error. Needs the built JavaScript runner's
-/// `response` global.
-#[test]
-fn a_non_http_script_verb_calling_a_setter_traps() {
+/// A script verb that never deployed with `http=true` holds neither global: its call ends the invocation as
+/// `500 trap`, even if the script catches the error. Needs the built JavaScript runner's globals.
+fn non_http_script_call_traps(route: &str, src: &str, want_in_message: &str) {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
@@ -258,13 +264,26 @@ fn a_non_http_script_verb_calling_a_setter_traps() {
     let mut o = opts(VerbKind::Action, false, false);
     o.source_media_type = "text/javascript".to_string();
     o.limits = Limits { wall_clock_ms: 30_000, ..Limits::default() };
-    let src = r#"function invoke(i){ try { response.setStatus(201); } catch (e) {} return "ok"; }"#;
-    exec.deploy_source("http:trapProbe", src.as_bytes(), o).expect("deploy");
+    exec.deploy_source(route, src.as_bytes(), o).expect("deploy");
     let alice = Principal { subject: Some("alice".into()), ..Default::default() };
-    let err = exec
-        .invoke("http:trapProbe", Some(VerbKind::Action), &alice, Vec::new())
-        .expect_err("the setter call ends the invocation");
+    let err = exec.invoke(route, Some(VerbKind::Action), &alice, Vec::new()).expect_err("the call ends the invocation");
     let (status, code, message) = crate::http_util::invoke_error_parts(err);
     assert_eq!(status.as_u16(), 500, "{code}: {message}");
     assert_eq!(code, "trap", "{message}");
+    assert!(message.contains(want_in_message), "{message}");
+}
+
+#[test]
+fn a_non_http_script_verb_calling_a_setter_traps() {
+    let src = r#"function invoke(i){ try { response.setStatus(201); } catch (e) {} return "ok"; }"#;
+    non_http_script_call_traps("http:trapProbe", src, "setStatus");
+}
+
+/// `request.query` and `request.queryAll` sit behind the same guard as `header` (ADR-0161 D6).
+#[test]
+fn a_non_http_script_verb_reading_a_query_parameter_traps() {
+    for call in ["query", "queryAll"] {
+        let src = format!(r#"function invoke(i){{ try {{ request.{call}("x"); }} catch (e) {{}} return "ok"; }}"#);
+        non_http_script_call_traps(&format!("http:queryTrap{call}"), &src, call);
+    }
 }

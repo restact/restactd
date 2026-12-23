@@ -279,6 +279,9 @@ impl Store for RecordingStore {
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
+    fn put_delete_batch(&self, w: &[(String, crate::store::Attrs)], d: &[String]) -> io::Result<()> {
+        self.inner.put_delete_batch(w, d)
+    }
     fn delete_attrs(&self, p: &str) -> io::Result<()> {
         self.inner.delete_attrs(p)
     }

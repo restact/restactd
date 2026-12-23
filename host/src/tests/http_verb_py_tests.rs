@@ -814,3 +814,62 @@ async fn a_lifecycle_hook_verb_callee_cases() {
         a_caught_callee_trap_keeps_the_callers_writes_in_python,
     );
 }
+
+// ---- relative Location and request.api_root() (features `verb-relative-location`, `request-api-root`) ----
+
+/// A relative Location is resolved against the route's URL and the resolved value is what the client gets.
+async fn a_python_relative_location_is_resolved_and_the_resolved_value_is_sent() {
+    for (value, want) in [("orders/17", "/act/orders/17"), ("./orders:view", "/act/orders:view"), ("../../x", "/x")] {
+        let src = format!(
+            "def handle(i):\n    return {{'status': 201, 'headers': {{'Location': '{value}'}}, 'body': 'ok'}}\n"
+        );
+        each_backend!("t13r1", HTTP_ACTION, &src, |st, route, be| {
+            let o = post_route(&st, &route).await;
+            assert_eq!(o.status, StatusCode::CREATED, "[{be}] {value}: {}", o.text);
+            let loc = o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| v.as_str());
+            assert_eq!(loc, Some(want), "[{be}] {value}: {:?}", o.headers);
+        });
+    }
+}
+
+async fn a_python_relative_location_the_rules_refuse_is_a_500_naming_the_dot_slash_form() {
+    let src = "def handle(i):\n    return {'status': 201, 'headers': {'Location': 'orders:view'}}\n";
+    each_backend!("t13r2", HTTP_ACTION, src, |st, route, be| {
+        let o = post_route(&st, &route).await;
+        assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "[{be}] {}", o.text);
+        assert!(o.text.contains("invalid-verb-response") && o.text.contains("./"), "[{be}] {}", o.text);
+        assert!(!o.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("location")), "[{be}] {:?}", o.headers);
+    });
+    let src = "def handle(i):\n    return {'status': 201, 'headers': {'Location': '..//evil.example/'}}\n";
+    each_backend!("t13r3", HTTP_ACTION, src, |st, route, be| {
+        let o = post_route(&st, &route).await;
+        assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "[{be}] {}", o.text);
+        assert!(!o.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("location")), "[{be}] {:?}", o.headers);
+    });
+}
+
+/// `request.api_root()` is `/act` in the root frame and in a composed frame.
+async fn request_api_root_is_act_in_the_root_and_a_composed_frame_in_python() {
+    let src = "def handle(i):\n    return {'body': request.api_root()}\n";
+    each_backend!("t13r4", HTTP_ACTION, src, |st, route, be| {
+        assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "/act", "[{be}]");
+    });
+    let kid = "def invoke(i):\n    return request.api_root()\n";
+    each_backend!("t13r5", HTTP_FUNCTION, kid, |st, kid_route, be| {
+        let parent = format!("{}:run", uniq("t13r6").replace('-', ""));
+        let src =
+            format!("def handle(i):\n    return {{'body': request.api_root() + ';' + compose('{kid_route}', '')}}\n");
+        deploy(&st, &parent, &format!("{HTTP_ACTION}&calls={kid_route}"), &src).await;
+        let body = body_of(&ok(run(&st, &parent, "POST", ""), be));
+        assert!(body.starts_with("/act;") && body.matches("/act").count() == 2, "[{be}] {body}");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_location_and_api_root_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_python_relative_location_is_resolved_and_the_resolved_value_is_sent,
+        a_python_relative_location_the_rules_refuse_is_a_500_naming_the_dot_slash_form,
+        request_api_root_is_act_in_the_root_and_a_composed_frame_in_python,
+    );
+}

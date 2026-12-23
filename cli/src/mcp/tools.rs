@@ -274,6 +274,107 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
+/// The reserved argument carrying an HTTP verb's declared query parameters (ADR-0161, feature
+/// `verb-http-query`); a reserved key, so it cannot collide with the verb's own input fields.
+pub(crate) const QUERY_ARG_NAME: &str = "__query";
+
+/// The `__query` property for a verb that declares names; `*` adds nothing since the verb cannot read
+/// what it did not name. `None` when no name is declared.
+fn query_argument_schema(declared: &[String]) -> Option<Value> {
+    let names: Vec<&String> = declared.iter().filter(|n| n.as_str() != "*").collect();
+    if names.is_empty() {
+        return None;
+    }
+    let one_or_many =
+        serde_json::json!({"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+    let props: serde_json::Map<String, Value> = names.into_iter().map(|n| (n.clone(), one_or_many.clone())).collect();
+    Some(serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Query parameters the verb reads, sent in the URL (a repeated parameter as a list).",
+        "properties": props
+    }))
+}
+
+/// Check a caller's query object against the verb's declaration and flatten it to repeated URL
+/// parameters. Nothing is sent when a name is refused: the credential and protocol names are never a
+/// verb's parameter, and an undeclared name is the host's `400` caught early (a `*` verb takes any other).
+pub(crate) fn query_pairs(
+    verb: Option<&restact::discovery::VerbDescriptor>,
+    raw: &Value,
+) -> Result<Vec<(String, String)>, McpError> {
+    let declared: &[String] =
+        verb.and_then(|v| v.http_verb.as_ref()).map(|h| h.request_query.as_slice()).unwrap_or(&[]);
+    flatten_query(Some(declared), raw)
+}
+
+/// The same, for a route the caller's discovery does not list: the bridge cannot know what that verb
+/// declares, so only the checks the request alone decides apply and the host answers for the rest.
+pub(crate) fn query_pairs_unlisted(raw: &Value) -> Result<Vec<(String, String)>, McpError> {
+    flatten_query(None, raw)
+}
+
+/// `declared` is `None` when the verb's declaration is unknown.
+fn flatten_query(declared: Option<&[String]>, raw: &Value) -> Result<Vec<(String, String)>, McpError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(McpError::invalid_params(
+            "the query argument must be an object of name to string or list of strings",
+            None,
+        ));
+    };
+    let star = declared.is_none_or(|d| d.iter().any(|x| x == "*"));
+    let declared = declared.unwrap_or(&[]);
+    let mut out = Vec::new();
+    for (name, value) in obj {
+        let shown = restact::output::sanitize_line(name);
+        if name == "access_token" {
+            return Err(McpError::invalid_params(
+                format!("the query parameter '{shown}' is the credential's name and is reserved by the protocol; the bearer is configured on the bridge, never sent as a parameter. Nothing was sent."),
+                None,
+            ));
+        }
+        if name.starts_with('_') {
+            return Err(McpError::invalid_params(
+                format!("the query parameter '{shown}' is reserved by the protocol: names that start with '_' are never a verb's parameter. Nothing was sent."),
+                None,
+            ));
+        }
+        if name == "input" {
+            return Err(McpError::invalid_params(
+                "the query parameter 'input' is reserved by the protocol; the verb's input goes in the input argument. Nothing was sent.",
+                None,
+            ));
+        }
+        if !star && !declared.iter().any(|d| d == name) {
+            let list = if declared.is_empty() {
+                "none".to_string()
+            } else {
+                restact::output::sanitize_line(&declared.join(", "))
+            };
+            return Err(McpError::invalid_params(
+                format!(
+                    "the verb does not declare the query parameter '{shown}' (declared: {list}). Nothing was sent."
+                ),
+                None,
+            ));
+        }
+        let values: Vec<&Value> = match value {
+            Value::Array(a) => a.iter().collect(),
+            v => vec![v],
+        };
+        for v in values {
+            let Some(s) = v.as_str() else {
+                return Err(McpError::invalid_params(
+                    format!("the query parameter '{shown}' takes a string or a list of strings. Nothing was sent."),
+                    None,
+                ));
+            };
+            out.push((name.clone(), s.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// The host feature that provides the secrets mount and its `seal` action.
 const SECRETS_FEATURE: &str = "secrets-management";
 
@@ -612,6 +713,8 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     let ceilings: HashMap<usize, Option<Vec<String>>> =
         docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
+    let query_hosts: std::collections::HashSet<usize> =
+        docs.iter().filter(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY)).map(|hd| hd.host).collect();
     let secrets_hosts: Vec<usize> =
         docs.iter().filter(|hd| hd.doc.service.has_feature(SECRETS_FEATURE)).map(|hd| hd.host).collect();
     let name_entries: Vec<NameEntry<'_>> = entries
@@ -655,8 +758,36 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        let declares_query = !wrapped_input
+            && input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key(QUERY_ARG_NAME));
+        let mut offers_query = false;
         if let Some(http) = &verb.http_verb {
             description.push_str(HTTP_RESULT_NOTE);
+            if query_hosts.contains(&host) {
+                if let Some(schema) = query_argument_schema(&http.request_query) {
+                    offers_query = true;
+                    if declares_query {
+                        eprintln!(
+                            "restact mcp: route '{}''s input schema already declares a '{QUERY_ARG_NAME}' property; \
+                             the bridge's query argument shadows it and a value sent there never reaches the verb",
+                            restact::output::sanitize_line(route)
+                        );
+                    }
+                    let mut m = (*input_schema).clone();
+                    if let Some(props) = m.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
+                    {
+                        props.insert(QUERY_ARG_NAME.to_string(), schema);
+                    }
+                    input_schema = Arc::new(m);
+                    description.push_str(
+                        "\n\nThe query parameters this verb reads go in the `__query` argument (a name to a \
+                         string or a list of strings); they are sent in the URL, never in the body.",
+                    );
+                }
+            }
             let ceiling = ceilings.get(&host).and_then(Option::as_ref);
             if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
                 description.push_str(&format!(
@@ -688,9 +819,20 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
             tool.output_schema = Some(Arc::new(http_envelope_schema(verb.output_schema.as_ref())));
         }
         let declared_output_schema = declared_output;
+        // A tool that offers `__query` always takes the checked path; only a tool without it passes the verb's own `__query` input through.
+        let own_query = declares_query && !offers_query;
+        if own_query {
+            eprintln!(
+                "restact mcp: route '{}''s input schema declares a '{QUERY_ARG_NAME}' property and the bridge offers \
+                 no query argument on it, so the value goes to the verb in the body",
+                restact::output::sanitize_line(route)
+            );
+        }
         tools.push(tool);
-        by_name
-            .insert(name, CatalogEntry { host, route: route.to_string(), kind, wrapped_input, declared_output_schema });
+        by_name.insert(
+            name,
+            CatalogEntry { host, route: route.to_string(), kind, wrapped_input, own_query, declared_output_schema },
+        );
     }
 
     // `host_names` is every configured host, in declaration order (`docs` always has one
@@ -711,7 +853,14 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
         // advertises the token; the per-call check against the CHOSEN host is the bridge's.
         let verb_conditional =
             docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS));
-        tools.push(deploy_verb_tool(multi_host, &host_names, gates.allow_verb_admin, verb_conditional));
+        let verb_http_query = docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_HTTP_QUERY));
+        tools.push(deploy_verb_tool(
+            multi_host,
+            &host_names,
+            gates.allow_verb_admin,
+            verb_conditional,
+            verb_http_query,
+        ));
         tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
     }
 
@@ -722,8 +871,9 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     // clients the bridge cannot fix from this side: an MCP client that caches
     // `tools/list` at connect time never sees a post-connect dynamic tool, however
     // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
-    tools.push(call_verb_tool(VerbKind::Function, multi_host, &host_names));
-    tools.push(call_verb_tool(VerbKind::Action, multi_host, &host_names));
+    let any_query = !query_hosts.is_empty();
+    tools.push(call_verb_tool(VerbKind::Function, multi_host, &host_names, any_query));
+    tools.push(call_verb_tool(VerbKind::Action, multi_host, &host_names, any_query));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
     // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
@@ -976,7 +1126,13 @@ fn forge_tool_annotations() -> ToolAnnotations {
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool, verb_conditional: bool) -> Tool {
+fn deploy_verb_tool(
+    multi_host: bool,
+    host_names: &[&str],
+    allow_verb_admin: bool,
+    verb_conditional: bool,
+    verb_http_query: bool,
+) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -1121,6 +1277,16 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             "description": "The request header names an HTTP verb reads, e.g. [\"accept\"]; the host allows only names inside its own ceiling. [] declares none. Needs `http`."
         }),
     );
+    if verb_http_query {
+        properties.insert(
+            "request_query".to_string(),
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "The query parameter names an HTTP verb reads, e.g. [\"limit\"]; \"*\" also accepts and drops any other (the verb cannot read those). Undeclared names are refused 400 by default. [] declares none. Needs `http` and the host's `verb-http-query` feature; not allowed with `verify`."
+            }),
+        );
+    }
     properties.insert(
         "http_produces".to_string(),
         serde_json::json!({
@@ -1213,7 +1379,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
              either way the verb receives it decoded as a UTF-8 string. Its return \
              value becomes the response body: a string passes through verbatim, an \
              object/array is JSON-stringified, and null/undefined is an empty body.\n\n\
-             HTTP section: with `http: true` (plus `request_headers`, `http_produces` and \
+             HTTP section: with `http: true` (plus `request_headers`, `request_query`, `http_produces` and \
              `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
              {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
              and a status of 400 or more the verb set is a tool error with the same shape. \
@@ -1276,7 +1442,7 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
 /// The `call_function` / `call_action` definitions (M8): a real (not permissive) schema, see
 /// `exact_schema`; `multi_host`/`host_names` as in `deploy_verb_tool`. Only an action takes an
 /// `idempotency_key`, and only the function tool may claim to be read-only.
-fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str]) -> Tool {
+fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str], verb_http_query: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "route".to_string(),
@@ -1311,6 +1477,16 @@ fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str]) -> Tool
                     host that honors it. A 409 request-in-flight means the first call is still \
                     running: wait at least a second, then repeat it with the same key. Do not simply \
                     repeat a 409 conflict for a key: find out what happened first."
+            }),
+        );
+    }
+    if verb_http_query {
+        properties.insert(
+            "query".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                "description": "Query parameters for an HTTP verb that declares them (its discovery `requestQuery`), a name to a string or a list of strings. Sent in the URL, never in the body; an undeclared or reserved name is refused before anything is sent."
             }),
         );
     }
@@ -1563,6 +1739,9 @@ pub struct CallVerbArgs {
     pub route: String,
     #[serde(default)]
     pub input: Option<JsonObject>,
+    /// An HTTP verb's declared query parameters (checked against discovery by the bridge).
+    #[serde(default)]
+    pub query: Option<Value>,
 }
 
 /// Parse a `list_objects` `tools/call` argument object — see `forge::deserialize_args`.
@@ -4023,5 +4202,81 @@ mod tests {
             wd.contains("clearing verify on a verb that runs as its owner also needs runs_as")
                 && wd.contains("verify_secret")
         );
+    }
+    fn query_doc(features: &[&str], declared: Option<&[&str]>) -> DiscoveryDoc {
+        let mut http = json!({"requestHeaders": [], "produces": ["application/json"], "redirects": "none"});
+        if let Some(d) = declared {
+            http["requestQuery"] = json!(d);
+        }
+        serde_json::from_value(json!({"service": {"features": features}, "verbs": [
+            {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": http}},
+            {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+        ]}))
+        .unwrap()
+    }
+
+    fn query_arg(doc: &DiscoveryDoc, tool: &str) -> Option<Value> {
+        let cat = build_catalog(&[hd(0, "default", doc)], false, true, true);
+        tool_input(find_tool(&cat, tool)).get("properties").and_then(|p| p.get("__query")).cloned()
+    }
+
+    #[test]
+    fn a_star_only_verb_gets_no_query_argument() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        assert_eq!(query_arg(&query_doc(&on, Some(&["*"])), "demo__go"), None);
+    }
+
+    #[test]
+    fn declared_query_names_become_a_reserved_query_argument() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        let one_or_many = json!({"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+        let q = query_arg(&query_doc(&on, Some(&["a", "b"])), "demo__go").expect("a __query argument");
+        assert_eq!(q["type"], "object", "{q}");
+        assert_eq!(q["additionalProperties"], json!(false), "only the declared names: {q}");
+        let names: Vec<&str> = q["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "b"], "{q}");
+        assert_eq!(q["properties"]["a"], one_or_many, "{q}");
+        assert_eq!(q["properties"]["b"], one_or_many, "{q}");
+        let cat = build_catalog(&[hd(0, "default", &query_doc(&on, Some(&["a", "b"])))], false, true, true);
+        let required = tool_input(find_tool(&cat, "demo__go")).get("required").cloned().unwrap_or(json!([]));
+        assert!(!required.as_array().unwrap().contains(&json!("__query")), "never required: {required}");
+
+        // A star adds no property: the verb cannot read a name it does not list.
+        let q = query_arg(&query_doc(&on, Some(&["a", "*"])), "demo__go").expect("a __query argument");
+        let names: Vec<&str> = q["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(names, ["a"], "{q}");
+
+        // Absent: no declaration, a plain verb, and a host without the token (the descriptor member is ignored).
+        assert!(query_arg(&query_doc(&on, None), "demo__go").is_none());
+        assert!(query_arg(&query_doc(&on, Some(&[])), "demo__go").is_none());
+        assert!(query_arg(&query_doc(&on, Some(&["a"])), "demo__plain").is_none());
+        assert!(query_arg(&query_doc(&["verb-http-handler"], Some(&["a"])), "demo__go").is_none());
+    }
+
+    #[test]
+    fn call_tools_and_deploy_verb_offer_the_query_names_when_the_host_has_the_token() {
+        let on = ["verb-http-handler", "verb-http-query"];
+        let doc = query_doc(&on, Some(&["a"]));
+        let cat = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        for tool in ["call_function", "call_action"] {
+            let ip = &tool_input(find_tool(&cat, tool))["properties"];
+            assert_eq!(ip["query"]["type"], "object", "{tool} takes a query object: {ip}");
+        }
+        let dp = &tool_input(find_tool(&cat, "deploy_verb"))["properties"];
+        assert_eq!(
+            (&dp["request_query"]["type"], &dp["request_query"]["items"]["type"]),
+            (&json!("array"), &json!("string")),
+            "deploy_verb declares query names: {dp}"
+        );
+
+        let no_token = query_doc(&["verb-http-handler"], None);
+        let cat = build_catalog_with_gates(&[hd(0, "default", &no_token)], false, &all_open());
+        for tool in ["call_function", "call_action"] {
+            let ip = &tool_input(find_tool(&cat, tool))["properties"];
+            assert!(ip.get("query").is_none(), "{tool}: not offered without verb-http-query: {ip}");
+        }
+        let dp = &tool_input(find_tool(&cat, "deploy_verb"))["properties"];
+        assert!(dp.get("request_query").is_none(), "not offered without verb-http-query: {dp}");
+        assert!(dp.get("request_headers").is_some(), "the other HTTP options are unaffected");
     }
 }

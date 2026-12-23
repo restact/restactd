@@ -200,8 +200,11 @@ restact-js's CI pins one of them for its conformance runner until the first rele
 A nightly is not a release: it has no attestations, no images, no docs site and no non-x86_64 builds, whatever the visibility.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
-The version in the file names is the workspace version plus the same suffix, for example
-`0.0.0-nightly.20261112`, while the binaries inside still report the plain workspace version.
+The version in the file names is the workspace version followed by `nightly` and the same suffix. A workspace at
+`X.Y.Z` gives `X.Y.Z-nightly.YYYYMMDD[.N]`, for example `0.1.0-nightly.20261112`. A workspace at `X.Y.Z-rc.N` gives
+`X.Y.Z-rc.N.nightly.YYYYMMDD[.N]`, for example `0.1.0-rc.1.nightly.20261112`, which sorts after `rc.1` and before
+`rc.2`. No other workspace version builds a nightly. The binaries inside print the workspace version, the `rc` label
+included.
 
 To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`:
 

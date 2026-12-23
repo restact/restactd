@@ -331,13 +331,13 @@ N="$(fx_repo "$TMP" r-lock 0.1.0 rc-empty)"
   && "${GIT_T[@]}" commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_refused "nightly: lockstep drift is refused (bump-version.sh --check still runs)" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref $MAIN --date $D
 expect_refused "nightly: lockstep drift is refused for a non-main ref too" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref refs/heads/feature --date $D
-# No exact-version rule applies, so a plain 0.0.0 workspace is fine. A workspace prerelease or -dev version is refused here, early:
-# publish-nightly.sh accepts only X.Y.Z-nightly.<suffix>, so a build of 0.1.0-rc.1-nightly.D would die after the whole build.
+# No exact-version rule applies, so a plain 0.0.0 workspace is fine. A -dev or any other label than rc.N is refused here, early:
+# publish-nightly.sh takes a nightly of X.Y.Z or X.Y.Z-rc.N only, so another build would die after the whole build.
 N="$(fx_repo "$TMP" r-ws 0.0.0 missing)"
 expect_nightly "nightly: a 0.0.0 workspace gives 0.0.0-nightly.D" "$N" "0.0.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-for wsv in 0.1.0-rc.1 0.1.0-dev 0.1.0-beta; do
+for wsv in 0.1.0-dev 0.1.0-beta; do
   N="$(fx_repo "$TMP" "r-ws-$wsv" "$wsv" missing)"
-  expect_refused "nightly: a $wsv workspace is refused (only a plain X.Y.Z base can be published)" "$N" "$wsv|X\\.Y\\.Z|plain" --nightly --ref $MAIN --date $D
+  expect_refused "nightly: a $wsv workspace is refused (only an X.Y.Z or X.Y.Z-rc.N base can be published)" "$N" "$wsv" --nightly --ref $MAIN --date $D
 done
 # Stdout stays empty on every failure (a half-written GITHUB_OUTPUT must not be possible).
 N="$(fx_repo "$TMP" r-nomain 0.1.0 rc-empty)"
@@ -519,6 +519,34 @@ expect_refused "pins: filled pins on the first v* tag are refused" "$R" 'pins.*(
 # The existing modes still print exactly two lines (the nightly lines belong to --nightly alone).
 R="$(fx_repo "$TMP" two 0.1.0 final)"
 expect_ok "a tag run still prints exactly two lines" "$R" --tag v0.1.0 -- 0.1.0 false
+
+# ---- nightly from a release-candidate workspace ----------------------------------------------------
+# The label is dotted: with "-nightly" the last rc identifier turns alphanumeric and sorts after rc.2.
+for rcv in 0.1.0-rc.1 0.1.0-rc.0 0.1.0-rc.12; do
+  N="$(fx_repo "$TMP" "n-$rcv" "$rcv" rc-empty)"
+  expect_nightly "nightly: a $rcv workspace gives $rcv.nightly.D" "$N" "$rcv.nightly.$D" "nightly-$D" --ref $MAIN --date $D
+done
+N="$(fx_repo "$TMP" n-rc-2 0.1.0-rc.1 rc-empty)"; tag_at "$N" "nightly-$D"
+expect_nightly "nightly: an rc workspace's second nightly of a date is rc.1.nightly.D.2, tagged nightly-D.2" "$N" "0.1.0-rc.1.nightly.$D.2" "nightly-$D.2" --ref $MAIN --date $D
+# Any other label is refused, and the message names both shapes a nightly accepts.
+for lbl in beta.1 rc rc.01 rc.1.2 "rc.1.nightly.$D" dev; do
+  N="$(fx_repo "$TMP" "n-no-$lbl" "0.1.0-$lbl" rc-empty)"
+  pf "$N" --nightly --ref $MAIN --date $D
+  if [ "$RC" -eq 1 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q '^preflight: ' \
+     && printf '%s' "$ERR" | grep -qE 'X\.Y\.Z([^-]|$)' && printf '%s' "$ERR" | grep -qF 'X.Y.Z-rc.N'; then
+    ok "nightly: a 0.1.0-$lbl workspace is refused, naming both accepted shapes"
+  else bad "nightly: a 0.1.0-$lbl workspace is refused, naming both accepted shapes" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
+done
+# Semver order of what preflight prints, by bump-version.sh's own comparator.
+eval "$(sed -n '/^num_cmp()/,/^}/p;/^semver_cmp()/,/^}/p' "$HERE/bump-version.sh")"
+lt() { semver_cmp "$1" "$2"; [ "$CMP" = -1 ]; }
+N="$(fx_repo "$TMP" n-order 0.1.0-rc.1 rc-empty)"
+pf "$N" --nightly --ref $MAIN --date $D; O1="$(printf '%s\n' "$OUT" | sed -n 's/^version=//p')"
+tag_at "$N" "nightly-$D"
+pf "$N" --nightly --ref $MAIN --date $D; O2="$(printf '%s\n' "$OUT" | sed -n 's/^version=//p')"
+if [ -n "$O1" ] && [ -n "$O2" ] && lt 0.1.0-rc.1 "$O1" && lt "$O1" "$O2" && lt "$O2" 0.1.0-rc.2; then
+  ok "nightly: rc.1 < its first nightly < its second < rc.2 in semver order"
+else bad "nightly: rc.1 < its first nightly < its second < rc.2 in semver order" "first=[$O1] second=[$O2] stderr=[$ERR]"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
