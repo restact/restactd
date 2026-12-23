@@ -24,19 +24,23 @@ pub(crate) async fn body_limit_problem_middleware(
     resp
 }
 
-/// A status that takes no `Content-Length` but the one its handler states (RFC 9110 §8.6).
+/// A status whose response has no body, so an empty one says nothing about a length (RFC 9110 §8.6).
 pub(crate) fn is_bodyless(status: StatusCode) -> bool {
     status.is_informational() || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
 }
 
 /// After every layer, axum gives a body of exact size a `Content-Length`, `0` on an empty `204` or `304`. So the body
-/// of a bodyless status states no size; hyper adds none for those either.
+/// of a bodyless status states no size; hyper adds none for those either. A `304` may state the `200`'s length, and a
+/// `1xx` or `204` may state none.
 pub(crate) async fn bodyless_length_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let resp = next.run(req).await;
-    if is_bodyless(resp.status()) {
-        return resp.map(|_| axum::body::Body::new(UnsizedEmpty));
+    let mut resp = next.run(req).await;
+    if !is_bodyless(resp.status()) {
+        return resp;
     }
-    resp
+    if resp.status() != StatusCode::NOT_MODIFIED {
+        resp.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+    }
+    resp.map(|_| axum::body::Body::new(UnsizedEmpty))
 }
 
 /// An empty body that does not say it is zero bytes long.

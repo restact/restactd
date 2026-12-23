@@ -2851,13 +2851,6 @@ fn property_op_locked(
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
-                // A retry changes none of these refusals of the stored code, and they keep the store-fault answer.
-                Some(Err(
-                    e @ (DeployError::InvalidSource(_)
-                    | DeployError::InvalidAccessor(_)
-                    | DeployError::UnsupportedLanguage(_)
-                    | DeployError::FunctionEffectfulImport(_)),
-                )) => store_error_problem("update the policy", &e.to_string(), Retry::Withheld, route),
                 Some(Err(e)) => deploy_refusal(e, route, "update the policy"),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }

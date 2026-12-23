@@ -302,3 +302,22 @@ async fn head_names_the_gets_length_on_the_wire() {
         assert_eq!(head.all("content-length"), [get.body.len().to_string()], "{path}");
     }
 }
+
+/// A handler that states a length itself, as an embedder's route may: a `204` loses it, a `304` keeps it.
+#[tokio::test]
+async fn a_length_a_handler_states_stays_on_a_304_only() {
+    use axum::routing::get;
+    let stated = |s: StatusCode| async move { (s, [(header::CONTENT_LENGTH, "5")]) };
+    let app = axum::Router::new()
+        .route("/204", get(move || stated(StatusCode::NO_CONTENT)))
+        .route("/304", get(move || stated(StatusCode::NOT_MODIFIED)))
+        .layer(axum::middleware::from_fn(crate::server::middleware::bodyless_length_middleware));
+    for (path, want) in [("/204", None), ("/304", Some("5"))] {
+        for method in ["GET", "HEAD"] {
+            let req = Request::builder().method(method).uri(path).body(Body::empty()).expect("request");
+            let r = app.clone().oneshot(req).await.expect("response");
+            let got = r.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().expect("ascii"));
+            assert_eq!(got, want, "{method} {path}");
+        }
+    }
+}

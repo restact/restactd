@@ -746,7 +746,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
 // the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
-    let network_access = if interfaces.iter().any(|i| i == "rest-act:plugin/llm") { "outbound" } else { "none" };
+    let network_access = if crate::wasm_exec::declares_llm(interfaces) { "outbound" } else { "none" };
     let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
