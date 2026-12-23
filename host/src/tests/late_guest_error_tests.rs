@@ -40,6 +40,8 @@ struct Fix {
     refused_setter: bool,
     /// First buffer `object.set("title", "v")` on the bound object.
     write: bool,
+    /// Return this code as the verb's error, not `invalid-input`.
+    code: Option<&'static str>,
 }
 
 fn component(f: Fix) -> Vec<u8> {
@@ -76,14 +78,25 @@ fn component_wat(f: Fix) -> String {
         core_with += r#"(export "set" (func $oset))"#;
         first += "i32.const 3000 i32.const 5 i32.const 0 i32.const 3005 i32.const 1 i32.const 512 call $set ";
     }
+    // Extra data only when asked for, so the smoke fixture's bytes do not move.
+    let mut forged = String::new();
+    let (code_at, code_len) = match f.code {
+        Some(c) => {
+            forged = format!(r#"(data (i32.const 3200) "{c}")"#);
+            (3200, c.len())
+        }
+        None => (3100, "invalid-input".len()),
+    };
     // `local 1` is the input length. The result record is at 256.
     let wants_wait = if f.always { "i32.const 1" } else { "local.get 1" };
     let result = if f.succeed {
-        "i32.const 256 i32.const 0 i32.store"
+        "i32.const 256 i32.const 0 i32.store".to_string()
     } else {
-        "i32.const 256 i32.const 1 i32.store
-         i32.const 260 i32.const 3100 i32.store i32.const 264 i32.const 13 i32.store
+        format!(
+            "i32.const 256 i32.const 1 i32.store
+         i32.const 260 i32.const {code_at} i32.store i32.const 264 i32.const {code_len} i32.store
          i32.const 268 i32.const 3113 i32.store i32.const 272 i32.const 4 i32.store"
+        )
     };
     format!(
         r#"(component
@@ -100,6 +113,7 @@ fn component_wat(f: Fix) -> String {
     (memory (export "memory") 1)
     (data (i32.const 3000) "titlev")
     (data (i32.const 3100) "invalid-inputmine")
+    {forged}
     (global $bump (mut i32) (i32.const 4096))
     (func (export "realloc") (param i32 i32 i32 i32) (result i32) (local $p i32)
       global.get $bump local.set $p
@@ -269,6 +283,28 @@ fn a_late_guest_error_is_a_timeout_and_is_counted_as_one() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A limit code is a limit only when a script runner mints it: a compiled guest's own is its error.
+#[test]
+fn a_compiled_guests_late_forged_limit_is_a_timeout() {
+    let mut wrong = Vec::new();
+    for (backend, exec, _dir) in backends() {
+        for code in ["memory-limit", "cpu-budget"] {
+            for http in [false, true] {
+                let f = Fix { code: Some(code), ..Fix::default() };
+                deploy(&exec, "lge:run", &component(f), opts(30_000, http, false, None));
+                let (s, c, _) = call(&exec, "lge:run", http, b"");
+                assert_ne!((s, c.clone()), timeout(), "{backend} {code} http={http}: in time");
+                deploy(&exec, "lge:run", &component(f), opts(WALL_MS, http, false, None));
+                let (s, c, _) = call(&exec, "lge:run", http, b"wait");
+                if (s, c.clone()) != timeout() {
+                    wrong.push(format!("{backend} {code} http={http}: {s} {c}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_composed_childs_late_error_reaches_its_parent_as_a_timeout() {
     let mut wrong = Vec::new();
@@ -332,7 +368,7 @@ fn a_late_guest_error_drops_the_buffered_write() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-// ---- what a held record keeps -------------------------------------------------------------------------
+// ---- keyed and asynchronous calls ---------------------------------------------------------------------
 
 const OWNER: &str = "lge-owner";
 
@@ -354,41 +390,55 @@ fn states() -> Vec<(&'static str, Arc<AppState>, Option<tempfile::TempDir>)> {
     all
 }
 
-async fn upload(st: &Arc<AppState>, route: &str) {
-    let uri = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms={WALL_MS}");
+async fn upload(st: &Arc<AppState>, route: &str, wall_ms: u64, f: Fix) {
+    let uri = format!("/act/modules?verb={route}&kind=action&exec=public&wall_ms={wall_ms}");
     let req = Request::builder()
         .method("POST")
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {}", token(OWNER)))
         .header(header::CONTENT_TYPE, "application/wasm")
-        .body(Body::from(component(Fix::default())))
+        .body(Body::from(component(f)))
         .expect("request");
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
     assert_eq!(resp.status(), StatusCode::CREATED, "deploy {route}");
 }
 
-async fn post(st: &Arc<AppState>, route: &str, hs: &[(&str, &str)]) -> Resp {
+/// `body: None` sends an empty body, on which the fixture does not wait.
+async fn post(st: &Arc<AppState>, route: &str, hs: &[(&str, &str)], body: Option<Value>) -> Resp {
     let who = token(OWNER);
-    stock(st, "POST", &format!("/act/{route}"), Some(&who), hs, Some(json!({}))).await
+    stock(st, "POST", &format!("/act/{route}"), Some(&who), hs, body).await
 }
 
+/// A failed run with a known outcome keeps no record, so a retry under the same key runs the verb.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_idempotent_record_holds_the_timeout() {
+async fn a_late_keyed_call_releases_its_key() {
+    // Longer than `WALL_MS`: the same deployment also serves the in-time retry.
+    let wall_ms = 2_000;
     for (backend, st, _dir) in states() {
-        upload(&st, "lge:idem").await;
-        for attempt in ["first", "replay"] {
-            let r = post(&st, "lge:idem", &[("idempotency-key", "late-1")]).await;
-            assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{backend} {attempt}: {}", r.text);
-            assert_eq!(r.json["restact_code"], "timeout", "{backend} {attempt}: {}", r.text);
+        // Control: a key on this host is honoured, so a success is replayed and the second body never runs.
+        upload(&st, "lge:kept", wall_ms, Fix { succeed: true, ..Fix::default() }).await;
+        let key = [("idempotency-key", "kept-1")];
+        for body in [None, Some(json!({}))] {
+            let r = post(&st, "lge:kept", &key, body).await;
+            assert_eq!(r.status, StatusCode::OK, "{backend}: {}", r.text);
         }
+
+        upload(&st, "lge:idem", wall_ms, Fix::default()).await;
+        let key = [("idempotency-key", "late-1")];
+        let r = post(&st, "lge:idem", &key, Some(json!({}))).await;
+        assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{backend} late: {}", r.text);
+        assert_eq!(r.json["restact_code"], "timeout", "{backend} late: {}", r.text);
+        let r = post(&st, "lge:idem", &key, None).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{backend} retry: {}", r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "{backend} retry: {}", r.text);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_async_operation_holds_the_timeout() {
     for (backend, st, _dir) in states() {
-        upload(&st, "lge:async").await;
-        let r = post(&st, "lge:async", &[("prefer", "respond-async")]).await;
+        upload(&st, "lge:async", WALL_MS, Fix::default()).await;
+        let r = post(&st, "lge:async", &[("prefer", "respond-async")], Some(json!({}))).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{backend}: {}", r.text);
         let name = r.json["name"].as_str().expect("operation name").to_string();
         let who = token(OWNER);

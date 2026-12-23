@@ -15,6 +15,8 @@ use crate::tests::require_artifact::{missing, Artifact};
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
 const WALL_TICKS: u64 = 1_000;
+/// For the in-time case, so a loaded machine cannot make it late.
+const ROOMY_WALL_TICKS: u64 = 60_000;
 /// Spins past the one-second wall by the clock the script reads.
 const PASS_WALL: &str = "var t = Date.now(); while (Date.now() - t < 1500) {}";
 const REFUSE: &str = "try { response.setStatus(401); } catch (e) {}";
@@ -22,6 +24,10 @@ const HEAP: &str = "var a = []; for (;;) { a.push(new Array(100000).fill(1)); }"
 
 /// One HTTP script frame as a deployed one is run, its refusal and outcome handling included.
 fn run(body: &str) -> Option<std::result::Result<Vec<u8>, InvokeError>> {
+    run_within(WALL_TICKS, body)
+}
+
+fn run_within(wall_ticks: u64, body: &str) -> Option<std::result::Result<Vec<u8>, InvokeError>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL);
     let Ok(runner) = std::fs::read(path) else {
         missing(Artifact::Js, "js-runner.wasm");
@@ -48,7 +54,7 @@ fn run(body: &str) -> Option<std::result::Result<Vec<u8>, InvokeError>> {
     let script = format!("function handle(i){{ {body} }}");
     let payload = frame::frame(frame::FRAME_HTTP, script.as_bytes(), b"");
     // A wall tick of 1 ms under the engine's own epoch ticks.
-    let (r, _store, _) = instantiate_and_call(&ctx.engine, &pre, state, WALL_TICKS, 1, fuel, payload);
+    let (r, _store, _) = instantiate_and_call(&ctx.engine, &pre, state, wall_ticks, 1, fuel, payload);
     Some(frame_outcome(r, &mut Default::default(), Some(crate::failure::Language::JavaScript)))
 }
 
@@ -68,7 +74,7 @@ fn is(got: (u16, String), status: u16, code: &str, what: &str) {
 
 #[test]
 fn an_in_time_script_error_keeps_its_code() {
-    let Some(r) = run("throw new Error('boom');") else { return };
+    let Some(r) = run_within(ROOMY_WALL_TICKS, "throw new Error('boom');") else { return };
     is(status_and_code(r), 422, "script-error", "a throw inside the wall");
 }
 
@@ -96,4 +102,27 @@ fn a_late_script_error_after_a_refused_setter_is_a_timeout() {
 fn a_late_runner_memory_limit_keeps_its_code() {
     let Some(r) = run(&format!("{PASS_WALL} {HEAP}")) else { return };
     is(status_and_code(r), 507, "memory-limit", "a limit the runner mints past the wall");
+}
+
+/// Once a call was refused for the wall, a limit the runner mints afterwards does not stand. `obj.delete` is a
+/// refusal the script can catch, and the logged line shows it did and ran on to the heap limit.
+#[test]
+fn a_late_runner_memory_limit_after_a_refused_call_is_a_timeout() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let body =
+        format!("{PASS_WALL} try {{ obj.delete(); }} catch (e) {{ log('delete answered ' + e.message); }} {HEAP}");
+    let r = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || run(&body));
+    let Some(r) = r else { return };
+    let logged: Vec<_> = layer
+        .events()
+        .into_iter()
+        .filter(|e| e.target == crate::telemetry::facade::TARGET_GUEST)
+        .filter_map(|e| e.fields.get("message").cloned())
+        .collect();
+    assert!(
+        logged.iter().any(|m| m.contains("limit passed before this call started")),
+        "no wall refusal caught: {r:?} {logged:?}"
+    );
+    assert!(matches!(r, Err(InvokeError::Timeout)), "got {r:?}");
 }

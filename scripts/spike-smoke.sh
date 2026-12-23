@@ -559,8 +559,10 @@ check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/ac
 check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/act/slow:op"
 # A verb that returns its own error: any body makes it wait past its wall first, so the error comes back late.
 # The WAT is in host/src/tests/late_guest_error_tests.rs.
+# The in-time case has its own route with a wall it cannot miss under load.
+check_code "upload slow:errintime"  201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:errintime&wall_ms=30000"
+check_code "its error inside the wall keeps its code" 422 -X POST "$B/act/slow:errintime"
 check_code "upload slow:err"        201    -X POST --data-binary @scripts/fixtures/late_error.wasm "$B/act/modules?verb=slow:err&wall_ms=500"
-check_code "its error inside the wall keeps its code" 422 -X POST "$B/act/slow:err"
 check_code "its error past the wall -> 504"           504 -X POST --data-binary 'wait' "$B/act/slow:err"
 check_body "its error past the wall is a timeout" '"restact_code":"timeout"' -X POST --data-binary 'wait' "$B/act/slow:err"
 
