@@ -6,6 +6,7 @@ sources:
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
   - path: host/src/http_verb/request.rs
+  - path: host/src/query_params.rs
   - path: host/src/invoke.rs
   - path: host/src/server/dispatch.rs
   - path: host/src/wasm_exec.rs
@@ -158,15 +159,27 @@ detail names the rule and the field, never the value the verb supplied.
   browser's parser does and the resolution alone misses other clients. The absolute form needs the
   `listed-origins` grant and an exact origin match. The value sent is the `url` crate's serialization
   (path, query and fragment for the path form, the whole URL for a listed origin), not the verb's
-  text. A serialization over 2048 bytes is refused, and so is a path form whose serialization begins
-  `//` (a dot segment can leave one).
+  text. A value over 2048 bytes is refused (the bound is on the verb's text, not on what it resolves
+  to), and so is a path form whose serialization begins `//` (a dot segment can leave one).
+  A relative reference (feature `verb-relative-location`, `resolve_relative`) resolves with the same
+  crate against the placeholder origin plus a target, the request's path and query: refused when its first
+  segment holds `:` (the detail says to begin it with `./`), when the result leaves the origin or when the
+  resolved path begins `//`; what is sent is the resolved path, query and fragment. `LocationBase` is
+  `None` (a relative value stays refused) or `Target`. The target is the request's own at a route entry's
+  root (`HttpEntry::target`) and `route_target(route)` in every other frame: `/act/` plus the route
+  percent-encoded, so `?`, `#`, `%` and `\` in an object path cannot start a query, a fragment or an
+  escape, and no query. `HttpEntry::frame_target` picks between them for the parent and the engine alike, and
+  `invoke.rs` sets the request's target with `with_target`, and `wasm_exec` sets a frame's route target with `with_route` only for an HTTP verb.
+- **The API root.** `request.api-root` (feature `request-api-root`) answers `/act` from `HttpFrame::api_root`, a host constant, in the root frame and every synthetic one, so no frame derives it from the request. The JS
+  and Python runners and the SDK wrap the one import; both tokens are pushed in `discovery.rs` when
+  `http_verbs` is set.
 - **One setter entry.** `validate_header` runs the allowlist, the value characters and the field's
   own rule, and returns the exact value to store. `check_response` returns the stored fields. The
   8192-byte total is checked twice: on the verb's raw values first, before any field is parsed,
   then on the stored values. Every path that emits a header (the engine, the edge, the isolation
   parent) emits the stored value: for `Content-Disposition`, the host's own build; for `Cache-Control`
   and `Content-Language`, the validated text (`Cache-Control` trimmed); for `Location`, the checked
-  serialization.
+  and resolved serialization.
 - **Assembled checks.** `check_response` runs every field rule and the cross-field ones: a `204`
   has no body, `Location` comes only with `201`, `302` or `303`, and a `302` or `303` needs both a
   `Location` and a grant.
@@ -183,7 +196,7 @@ the debit are the ones `invoke` makes; the account changes the key they use, and
 bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the operator's listed redirect origins, the verified webhook mark (`"verified"`, sent only for a root
+kind, the request target (`WireHttpEntry.target`, a route entry's path and query, the query masked byte for byte so no value of it enters a worker), the operator's listed redirect origins, the verified webhook mark (`"verified"`, sent only for a root
 delivery that passed steps 1 to 8; the worker takes it from `WireRequest` alone), the cost account (a typed `CostAccount`, which keys the
 quota ledger, the guest-log bucket, the egress ledger and the in-flight slot) and the pin, the SHA-256 of the whole resolved
 `DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
@@ -191,10 +204,14 @@ from its environment. Before any guest code it computes the pin over the record 
 resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent
 serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`, the one error that
 means the verb never ran; an error return releases the edge's claim). The worker returns the
-response its frame assembled as `WireResponse.http` (status, header pairs, content type). The parent
+response its frame assembled as `WireResponse.http` (status, header pairs, content type, and
+`WireHttp.location`, the verb's own `Location` text). The parent
 never reads the status or an account from the reply: it checks `http` with `check_response` against
-the rules of the record it pinned, serves the checked fields, serves the pinned record's `produces`
-when the verb set no type, and publishes the worker's events only when that status is below 400. A
+the rules of the record it pinned, resolves `location` itself against the unmasked form of the
+worker's target (`HttpRun.target`, `HttpEntry::frame_target`; the worker holds the query masked,
+`masked_query`) and serves its own result, never the worker's resolved header, serves the checked
+fields, serves the pinned record's `produces` when the verb set no type, and publishes the worker's
+events only when that status is below 400. A
 breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
 drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
 accepts the claim with the unknown marker instead of releasing it, because the worker may have
@@ -275,6 +292,8 @@ and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pai
 `HttpFrame::call_header` answers a declared name from them and any other name with an `invalid-input` that names
 the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
 ceiling no longer holds.
+
+Declared query parameters (ADR-0207) follow the same pattern with one more layer. `query_params.rs` parses the raw query once (`ParsedQuery`, repeats kept in order) and `admit` decides: `input` on a function, a declared name kept, `*` drops the rest, anything else (and `access_token`, a `_` name, `input` on an action) refused as `InvokeError::BadParameter` (`400`, `errors[0].source.parameter`). The request-only names are refused at the top of the invocation arm in `dispatch.rs`; every verb-dependent refusal runs after execute, kind and quota through `Executor::query_refusal` in the blocking hop of each path that can answer without running the verb (plain call, the keyed claim hop before the claim and replay, the async start, the verify-gated pipeline before the replay claim), and `HttpEntry::extracted` admits again against the pinned record. A route or accessor entry carries the declared pairs only (`WireHttpEntry.query`); the worker never sees the raw query. `HttpFrame::call_query`/`call_query_all` answer from `FrameRules.request_query`, and only the root frame holds pairs. A bare-path accessor entry selects its declared names and drops the rest until restactd#2255.
 
 The `/mcp` facet's `call_function` and `call_action` are the second caller: they build an `HttpEntry` of the facet kind, with no request
 header fields, and `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs`

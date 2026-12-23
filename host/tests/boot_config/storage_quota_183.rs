@@ -125,6 +125,7 @@ fn worker(cap: Option<&str>) -> std::process::Output {
     c.env("RESTACT_WORKER", "1")
         .env("RESTACT_DATA_DIR", &dir)
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .env("RESTACT_OBJECT_BINDING", "implicit")
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove(VAR);

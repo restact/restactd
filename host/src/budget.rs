@@ -2671,7 +2671,8 @@ mod tests {
             let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
             // Delete the row to simulate a crash between the reserve CAS and the row
             // write — the accounting still lands, the ledger keeps a hole.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("delete the row");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("delete the row");
             let _ = r;
             reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
             let end = read_totals(&e, "ws/b", "alice");
@@ -2773,7 +2774,8 @@ mod tests {
             // always owns a row it just birthed), so the row is deleted outright
             // to stand in for "the row is gone" by ANY means — the totals side
             // must not care why.
-            e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("row deleted");
+            e.object_delete("ws/b/ledger/1", &owner_p("alice"), crate::wasm_exec::CascadeMode::None, None)
+                .expect("row deleted");
 
             // actual (200) != estimate (500) so a spurious second correction is
             // visible as a non-zero delta, not masked by a zero-magnitude one.

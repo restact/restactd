@@ -309,16 +309,25 @@ def disc_doc():
            "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
                      fn("docs/{id}:read", "function"), fn("docs/{id}:rebuild", "action"),
                      fn("amb/{id}:go", "function"), fn("amb/{a}:go", "action")]}
-    if v == "http":
+    if v in ("http", "httpnoq"):
         # HTTP-shaped verbs on: the token, the host's header ceiling, and one verb of each kind with its httpVerb.
+        # "httpnoq" is a host from before declared query parameters: no verb-http-query token, and no requestQuery.
         feats.append("verb-http-handler")
+        if v == "http":
+            feats.append("verb-http-query")
         doc["service"]["httpVerbs"] = {"requestHeaders": ["x-delivery-id", "x-event-type"]}
         recv, feed = fn("hooks:recv", "action"), fn("hooks:feed", "function")
         recv["verb"]["httpVerb"] = {"requestHeaders": ["x-event-type", "x-delivery-id"], "produces": ["text/plain"], "redirects": "same-origin"}
         feed["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["application/json"], "redirects": "same-origin"}
+        if v == "http":
+            # recv declares k and a star; feed declares a and c; quiet and form declare none.
+            recv["verb"]["httpVerb"]["requestQuery"] = ["k", "*"]
+            feed["verb"]["httpVerb"]["requestQuery"] = ["a", "c"]
         # quiet admits no redirect; form declares the two fields the CLI also sets itself.
         quiet, form = fn("hooks:quiet", "action"), fn("hooks:form", "action")
         quiet["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["text/plain"], "redirects": "none"}
+        if v == "http":
+            quiet["verb"]["httpVerb"]["requestQuery"] = []
         form["verb"]["httpVerb"] = {"requestHeaders": ["content-type", "accept", "idempotency-key"], "produces": ["text/plain"], "redirects": "none"}
         doc["verbs"] += [recv, feed, quiet, form]
     return doc
@@ -1387,12 +1396,39 @@ cli call jobs:run --input-file "$T7/in.txt"
 eq "--input-file sends the file" "from a file" "$(rlast POST /act/jobs:run body)"
 STDIN_DATA='from stdin' cli call jobs:run -
 eq "'-' reads the input from stdin" "from stdin" "$(rlast POST /act/jobs:run body)"; unset STDIN_DATA
-cli call docs:summarize --query a=b --query c=d
-eq "--query a=b" b "$(rlast GET /act/docs:summarize q:a)"
-eq "--query c=d" d "$(rlast GET /act/docs:summarize q:c)"
-cli call jobs:run --query 'k=v&w=x' --input z
-eq "a --query value with '&' is one value" 'v&w=x' "$(rlast POST /act/jobs:run q:k)"
-eq "...and injected no parameter" "<none>" "$(rlast POST /act/jobs:run q:w)"
+# --query is checked against the names the verb declares, so these two rows run on HTTP verbs that declare them.
+fdisc http
+cli call hooks:feed --query a=b --query c=d
+eq "--query a=b" b "$(rlast GET /act/hooks:feed q:a)"
+eq "--query c=d" d "$(rlast GET /act/hooks:feed q:c)"
+cli call hooks:recv --query 'k=v&w=x' --input z
+eq "a --query value with '&' is one value" 'v&w=x' "$(rlast POST /act/hooks:recv q:k)"
+eq "...and injected no parameter" "<none>" "$(rlast POST /act/hooks:recv q:w)"
+n0="$(rcount GET /act/hooks:feed)"; n1="$(rcount POST /act/hooks:recv)"
+cli call hooks:feed --query zz=1
+own_usage "--query with a name the verb does not declare is refused locally"
+err_has "...the refusal names the name" zz
+err_has "...and says nothing was sent" "nothing was sent"
+cli call hooks:feed --query a=1 --query zz=1
+own_usage "one undeclared name among declared ones refuses the whole call"
+cli call hooks:quiet --query a=1
+own_usage "--query on an HTTP verb that declares none is refused locally"
+cli call docs:summarize --query a=b
+own_usage "--query on a verb with no httpVerb is refused locally"
+cli call hooks:recv --query access_token=t --input z
+own_usage "--query access_token is refused locally, even on a verb that declares a star"
+cli call hooks:recv --query _x=1 --input z
+own_usage "--query with a _ name is refused locally, even on a verb that declares a star"
+cli call hooks:recv --query input=x
+own_usage "--query input on an action is refused locally"
+cli call hooks:feed --query access_token=t --get
+own_usage "--query access_token is refused locally on a forced method too"
+cli call hooks:recv --query anything=1 --input z
+rc_is "a star verb takes any other name" 0
+eq "...and it was sent" 1 "$(rlast POST /act/hooks:recv q:anything)"
+unsent "none of the refused calls sent a function call" GET /act/hooks:feed "$n0"
+[ "$(rcount POST /act/hooks:recv)" = "$((n1 + 1))" ] && ok "none of the refused calls sent an action call" || bad "a refused --query call reached the host: $(rcount POST /act/hooks:recv) POSTs, wanted $((n1 + 1))"
+fdisc full
 cli call docs:summarize --accept text/plain
 eq "--accept" text/plain "$(rlast GET /act/docs:summarize h:accept)"
 cli call jobs:run --idempotency-key key-123 --input z
@@ -2310,6 +2346,16 @@ unsent "none of the refused deploys sent a module" POST /act/modules "$n0"
 cli --json deploy "$T7/v.js" --verb docs:hv --http
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 3 and "verb-http-handler" in d["message"]'; then ok "--json: the refusal is an envelope with exit 3 naming the feature"; else bad "--json refusal: $(printf '%s' "$OUT" | head -c 200)"; fi
 
+say "HTTP verbs: --request-query needs verb-http-query, and only that flag"
+fdisc httpnoq; : > "$RLOG"
+cli deploy "$T7/v.js" --verb docs:hq --http --request-query a
+rc_is "--request-query without verb-http-query is exit 3" 3
+err_has "--request-query: the refusal names the feature" verb-http-query
+eq "the refused deploy sent no module" 0 "$(rcount POST /act/modules)"
+cli deploy "$T7/v.js" --verb docs:hq --http
+rc_is "--http alone still deploys on a host without verb-http-query" 0
+fdisc full
+
 say "HTTP verbs: --runs-as caller needs no token"
 cli deploy "$T7/v.js" --verb docs:rc --runs-as caller
 rc_is "deploy --runs-as caller" 0
@@ -2336,6 +2382,13 @@ eq "--request-header (repeated) is one comma list" x-event-type,x-delivery-id "$
 eq "--http-produces (repeated) is one comma list" text/csv,application/xml "$(rlast POST /act/modules q:http_produces)"
 eq "--redirects" same-origin "$(rlast POST /act/modules q:redirects)"
 eq "http=true rides along" true "$(rlast POST /act/modules q:http)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-query a --request-query b
+rc_is "deploy --http with --request-query" 0
+eq "--request-query (repeated) is one comma list" a,b "$(rlast POST /act/modules q:request_query)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-query a --request-query '*'
+eq "--request-query takes a '*'" 'a,*' "$(rlast POST /act/modules q:request_query)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http
+eq "--http alone declares no request query" "<none>" "$(rlast POST /act/modules q:request_query)"
 cli deploy "$T7/v.js" --verb hooks:recv --http --redirects none
 eq "--redirects none" none "$(rlast POST /act/modules q:redirects)"
 n0="$(rcount POST /act/modules)"
@@ -2345,6 +2398,8 @@ cli deploy "$T7/v.js" --verb hooks:recv --http --request-header $'x-a\r\nx-b: 1'
 cli deploy "$T7/v.js" --verb hooks:recv --http --http-produces 'text/csv,text/html'; own_usage "--http-produces takes one media type per flag"
 cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'x-*';            own_usage "--request-header with a '*' is refused locally, as the host does"
 cli deploy "$T7/v.js" --verb hooks:recv --update --http;                         own_usage "--update with --http is refused (an update replaces only the code)"
+cli deploy "$T7/v.js" --verb hooks:recv --request-query a;                       own_usage "--request-query without --http is refused locally"
+err_has "--request-query without --http: the refusal says to add --http" "add --http"
 unsent "none of the refused deploys sent a module" POST /act/modules "$n0"
 
 say "HTTP verbs: a human-mode deploy prints the host's warnings to stderr"

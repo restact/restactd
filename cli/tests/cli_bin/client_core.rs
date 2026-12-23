@@ -37,7 +37,14 @@ async fn discovery_host() -> MockHost {
 }
 
 fn entry(host: usize, route: &str, kind: VerbKind) -> CatalogEntry {
-    CatalogEntry { host, route: route.into(), kind, wrapped_input: false, declared_output_schema: false }
+    CatalogEntry {
+        host,
+        route: route.into(),
+        kind,
+        wrapped_input: false,
+        own_query: false,
+        declared_output_schema: false,
+    }
 }
 
 #[tokio::test]

@@ -189,6 +189,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "The guest contract",
             "Deployment parameters",
             "Request access",
+            "Declared query parameters",
             "Response control",
             "Status",
             "Response header fields",
@@ -448,6 +449,10 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/OBJBIND-TOKEN",
     "CORE/QINPUT-01",
     "CORE/QINPUT-02",
+    "CORE/QUERY-01",
+    "CORE/QUERY-02",
+    "CORE/QUERY-03",
+    "CORE/QUERY-04",
     "CORE/RES-01",
     "CORE/RES-02",
     "CORE/RES-03",
@@ -564,6 +569,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HOOK-READ-GATE",
     "OPT/HOOKNAME-01",
     "OPT/HTTPV-ABSENT",
+    "OPT/HTTPV-API-ROOT",
     "OPT/HTTPV-ASYNC",
     "OPT/HTTPV-CACHING",
     "OPT/HTTPV-COMMIT",
@@ -577,9 +583,16 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-IDEMPOTENCY",
     "OPT/HTTPV-LOCATION",
     "OPT/HTTPV-LOCATION-GRANT",
+    "OPT/HTTPV-LOCATION-RELATIVE",
     "OPT/HTTPV-MCP-BINARY",
     "OPT/HTTPV-MCP-RESPONSE",
     "OPT/HTTPV-REQUEST-ACCESS",
+    "OPT/HTTPV-QUERY-DEPLOY",
+    "OPT/HTTPV-QUERY-DISCOVERY",
+    "OPT/HTTPV-QUERY-FRAMES",
+    "OPT/HTTPV-QUERY-READ",
+    "OPT/HTTPV-QUERY-REFUSE",
+    "OPT/HTTPV-QUERY-STAR",
     "OPT/HTTPV-REQUEST-FRAMES",
     "OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS",
     "OPT/HTTPV-SETTER-STICKY",
@@ -626,6 +639,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJBIND-CASCADE",
     "OPT/OBJBIND-GATE",
     "OPT/OBJBIND-LEADING-WILDCARD",
+    "OPT/OBJDELETE-01",
+    "OPT/OBJDELETE-AUTHORITY",
+    "OPT/OBJDELETE-FUNCTION",
+    "OPT/OBJDELETE-NOTFOUND",
+    "OPT/OBJDELETE-PATTERN",
+    "OPT/OBJDELETE-READ",
+    "OPT/OBJDELETE-STRICT",
     "OPT/OBJLIST-01",
     "OPT/OBJLIST-PREFIX-01",
     "OPT/OBJLIST-TOKEN-01",
@@ -639,6 +659,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJQUERY-ORDER-02",
     "OPT/OBJQUERY-PREFIX-01",
     "OPT/OBJREMOVE-01",
+    "OPT/OBJREMOVEBYTES-01",
     "OPT/OBJSHAPE-COMMITTED-01",
     "OPT/OBJWRITE-RESERVED-NAME",
     "OPT/OPENAPI-01",
@@ -1044,8 +1065,9 @@ fn restactd_defined_rows_allowlist_and_profile_exclusion() {
 }
 
 /// The HTTP Verbs extension's checks, each with the section of `draft-byrd-restact-http-verbs-00`.
-const HTTP_VERB_ROWS: [(&str, &str); 22] = [
+const HTTP_VERB_ROWS: [(&str, &str); 30] = [
     ("OPT/HTTPV-ABSENT", "Feature tokens and absent servers"),
+    ("OPT/HTTPV-API-ROOT", "Request access"),
     ("OPT/HTTPV-ASYNC", "Other entries"),
     ("OPT/HTTPV-CACHING", "Caching and validators"),
     ("OPT/HTTPV-COMMIT", "The commit predicate"),
@@ -1059,10 +1081,17 @@ const HTTP_VERB_ROWS: [(&str, &str); 22] = [
     ("OPT/HTTPV-IDEMPOTENCY", "Other entries"),
     ("OPT/HTTPV-LOCATION", "The Location field"),
     ("OPT/HTTPV-LOCATION-GRANT", "The Location field"),
+    ("OPT/HTTPV-LOCATION-RELATIVE", "The Location field"),
     ("OPT/HTTPV-MCP-BINARY", "Other entries"),
     ("OPT/HTTPV-MCP-RESPONSE", "Other entries"),
     ("OPT/HTTPV-REQUEST-ACCESS", "Request access"),
     ("OPT/HTTPV-REQUEST-FRAMES", "Request access"),
+    ("OPT/HTTPV-QUERY-DEPLOY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-DISCOVERY", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-FRAMES", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-READ", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-REFUSE", "Declared query parameters"),
+    ("OPT/HTTPV-QUERY-STAR", "Declared query parameters"),
     ("OPT/HTTPV-SCRIPT-NO-HTTP-TRAPS", "The guest contract"),
     ("OPT/HTTPV-SETTER-STICKY", "The guest contract"),
     ("OPT/HTTPV-STATUS-BASELINE", "Status"),
@@ -1130,6 +1159,10 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
                 body.contains("has_token") && body.contains("is advertised"),
                 "{id} must skip when the token is advertised"
             );
+        } else if id == "OPT/HTTPV-LOCATION-RELATIVE" {
+            assert!(site.contains("rel_tok,"), "{id} is not gated on verb-relative-location: {site}");
+        } else if id == "OPT/HTTPV-API-ROOT" {
+            assert!(site.contains("Optional(api_tok)"), "{id} is not gated on request-api-root: {site}");
         } else {
             assert!(
                 site.contains("tok,") || site.contains("Optional(\"verb-http-handler\")"),
@@ -1169,7 +1202,9 @@ fn http_verb_webhook_and_idempotency_rows_and_token_gates() {
 }
 
 /// An op of the probe fixture that needs more than `verb-http-handler`, with the token that grants it.
-const HTTPV_GATED_OPS: [(&str, &str); 5] = [
+const HTTPV_GATED_OPS: [(&str, &str); 7] = [
+    ("query", "verb-http-query"),
+    ("query-all", "verb-http-query"),
     ("publish", "event-subscriptions"),
     ("set-bytes-at", "object-binary-write"),
     ("set-at-if", "object-cas"),

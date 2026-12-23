@@ -284,6 +284,25 @@ fn an_http_verb_names_its_http_flags() {
 }
 
 #[test]
+fn a_stored_request_query_is_named_unless_the_redeploy_passes_it() {
+    let stored = json!({"produces": "text/html", "httpVerb": {"requestHeaders": [],
+        "produces": ["text/html"], "redirects": "none", "requestQuery": ["page", "*"]}});
+    let mut disco = discovery();
+    let feats = disco["service"]["features"].as_array_mut().unwrap();
+    feats.push(json!("verb-http-handler"));
+    feats.push(json!("verb-http-query"));
+    let line = warned_flags_raw(stored.clone(), &["--kind", "function", "--http"], disco.clone());
+    assert!(line.contains("--request-query"), "a redeploy resets the declaration: {line}");
+    let line =
+        warned_flags_raw(stored.clone(), &["--kind", "function", "--http", "--request-query", "page"], disco.clone());
+    assert!(!line.contains("--request-query"), "{line}");
+    let only_own = json!({"produces": "text/html", "httpVerb": {"requestHeaders": [],
+        "produces": ["text/html"], "redirects": "none"}});
+    let line = warned_flags_raw(only_own, &["--kind", "function", "--http"], disco);
+    assert!(!line.contains("--request-query"), "nothing stored, nothing to name: {line}");
+}
+
+#[test]
 fn limits_at_the_servers_defaults_are_not_named_and_changed_ones_are() {
     let line = warned_flags(
         json!({"capabilities": {"maxComputeUnits": 200000000, "maxMemoryBytes": 33554432, "maxDurationSeconds": 2.0}}),
