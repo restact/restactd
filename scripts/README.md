@@ -33,7 +33,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
-  `egress-test.sh` (OS-chosen),
+  `egress-test.sh` (OS-chosen), `llm-test.sh`'s provider stub (OS-chosen),
   `checkpoint-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9-admin-reg`/`m10-auth-delegation` suites keep their dedicated ports.
 - Per-run files (host log, capture files, the origin stub) live in one private directory from
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap

@@ -884,7 +884,7 @@ pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates:
     tools.push(get_object_tool(multi_host, &host_names));
     if allow_data_writes {
         tools.push(put_object_tool(multi_host, &host_names));
-        tools.push(delete_object_tool(multi_host, &host_names));
+        tools.push(delete_object_tool(multi_host, &host_names, allow_deploy));
     }
 
     // M9: the read tools and whichever opt-in tools their flags open.
@@ -1671,7 +1671,11 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 
 /// `delete_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
-fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool) -> Tool {
+    // Never point the model at a tool this bridge does not list.
+    let remove = if allow_deploy { "remove each with `delete_verb` first" } else { "a person must remove those first" };
+    // RESTACT_MCP_ALLOW_DEPLOY=false hides `delete_verb` but does not stop the host's cascade.
+    let still = if allow_deploy { "" } else { ", although this bridge has no tool that deletes a verb directly" };
     let mut properties = serde_json::Map::new();
     properties.insert(
         "path".to_string(),
@@ -1689,9 +1693,10 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         DELETE_OBJECT_TOOL_NAME,
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
-             /act/<path>) — on a host running a coupled object-binding mode this can also \
-             cascade to the object's bound verbs and shared state (host-side decision). \
-             This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
+             /act/<path>). On a host with strict object binding this also deletes every verb \
+             stored on the object, with its shared state{still}. It is \
+             refused while the object has a verb that runs as its owner or has the invoker grant; \
+             `restact_blocking_verbs` lists them: {remove}. This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
         ),
         exact_schema(properties, &["path"]),
@@ -2512,6 +2517,20 @@ mod tests {
             allow_verb_admin: false,
             allow_registrations: false,
             file_root: false,
+        }
+    }
+
+    #[test]
+    fn delete_object_names_delete_verb_only_where_the_bridge_lists_it() {
+        let doc = doc_with_features(&[]);
+        for allow_deploy in [true, false] {
+            let gates = Gates { allow_deploy, allow_data_writes: true, ..all_closed() };
+            let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+            let description = find_tool(&catalog, "delete_object").description.clone().unwrap_or_default();
+            assert!(description.contains("restact_blocking_verbs"), "{description}");
+            assert_eq!(description.contains("delete_verb"), allow_deploy, "{description}");
+            assert!(description.contains("also deletes every verb"), "{description}");
+            assert_eq!(description.contains("no tool that deletes a verb directly"), !allow_deploy, "{description}");
         }
     }
 

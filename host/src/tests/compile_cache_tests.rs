@@ -1900,6 +1900,7 @@ mod bound {
         assert!(!present(&dir, &comp(1)), "a write that cannot take the lock writes nothing");
         assert!(took >= budget - Duration::from_millis(20), "it waited out its budget, polling: {took:?}");
         assert!(took < Duration::from_secs(3), "and then gave up within budget plus the compile: {took:?}");
+        assert!(cache.bound_seams().lock_polls() >= 1, "a held lock is polled, and the seam counts it");
         assert!(skipped_n(&cache, "busy") >= 1, "the skip is counted as busy: {:?}", cache.skipped_by_reason());
         drop(held);
         load(&cache, &engine, &comp(2));
@@ -1946,7 +1947,6 @@ mod bound {
             std::fs::set_permissions(outside.join("target.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
             let target_mtime = mtime(&outside.join("target.txt"));
             let cache = server(&cfg_cap(tmp.path(), 1 << 30), &engine);
-            cache.bound_seams().set_budget(Duration::from_secs(2));
             let dir = make_fp_dir(&cache);
             setup(&dir, &outside);
             match label {
@@ -1958,17 +1958,15 @@ mod bound {
                 }
                 _ => {}
             }
-            // Warm the compiler outside the timed window: a cold first compile under a loaded suite is not the lock wait this measures.
-            let _ = load_component(None, &engine, &comp(0));
-            let started = std::time::Instant::now();
             let (_, layer) = capturing(|| load(&cache, &engine, &comp(0)));
-            let took = started.elapsed();
             let mut check = |ok: bool, what: String| {
                 if !ok {
                     problems.push(format!("{label}: {what}"));
                 }
             };
-            check(took < Duration::from_secs(1), format!("an unusable lock skips at once, no polling: {took:?}"));
+            // Counted, not timed: the load also compiles, which can take seconds on a busy machine.
+            let polls = cache.bound_seams().lock_polls();
+            check(polls == 0, format!("an unusable lock skips at once, but it was polled {polls} times"));
             if label.starts_with("flock") {
                 check(
                     cache.bound_seams().fired(&FailPoint::Flock) >= 1,

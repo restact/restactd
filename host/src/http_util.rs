@@ -82,9 +82,20 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         InvokeError::BadParameter { parameter, .. } => Some(parameter.clone()),
         _ => None,
     };
+    let blocking = match &e {
+        InvokeError::BlockedByVerbs { verbs, .. } => Some(verbs.clone()),
+        _ => None,
+    };
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
-    let mut resp = problem_naming(status, &code, detail, verb, parameter.as_deref());
+    let mut resp = match blocking {
+        Some(verbs) => {
+            let mut body = problem_value(status, &code, detail, verb);
+            body["restact_blocking_verbs"] = serde_json::json!(verbs);
+            problem_response(status, &body)
+        }
+        None => problem_naming(status, &code, detail, verb, parameter.as_deref()),
+    };
     if retry_hint {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
@@ -163,6 +174,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.
         Refused { code, detail } => (restact_status(&code), code, detail),
+        BlockedByVerbs { detail, .. } => (restact_status("object-binding"), "object-binding".into(), detail),
     }
 }
 
@@ -341,7 +353,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("invalid-component", 422, false),
     ("invalid-filter", 422, false),
     ("invalid-source", 422, false),
-    ("object-binding", 422, false),
+    ("object-binding", 409, false),
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),

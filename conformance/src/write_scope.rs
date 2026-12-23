@@ -196,13 +196,9 @@ fn deny_then_allow(
     landed()
 }
 
-/// As `props_exposed`, read as the verb's owner, since a `props` read follows the verb's read policy.
+/// As `props_exposed`, asked as the verb's owner, who may see the verb.
 fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
-    let got = call(c, owner, "GET", &format!("/act/{route_q}/props"), None, None, None)?;
-    if got.status == 200 {
-        return Ok(());
-    }
-    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
+    crate::props_answer(&call(c, owner, "OPTIONS", &format!("/act/{route_q}/props"), None, None, None)?, &["PUT"])
 }
 
 fn gate_js(r: &mut Runner, has_js: bool, id: &'static str) -> bool {

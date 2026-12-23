@@ -62,6 +62,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     (
         "wasm_exec/data.rs",
         "",
+        "let who = crate::egress::escape_field(principal.label());",
+        1,
+        "operator warn line (tracing) only, never returned: an object delete refused over an elevated verb",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
         "None if current.is_empty() => Some(principal.label().to_string())",
         1,
         "$owner stamp on create",

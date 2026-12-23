@@ -16,6 +16,7 @@ use axum::http::{header, Request, StatusCode};
 use serde_json::Value;
 use tower::ServiceExt;
 
+use crate::ancestry_guard::AncestryGuard;
 use crate::app_state::AppState;
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::policy::Policy;
@@ -36,30 +37,30 @@ const STEP: Duration = Duration::from_secs(30);
 // ---- the coordinator double ------------------------------------------------
 
 #[derive(Debug)]
-enum Ev {
+pub(crate) enum Ev {
     /// A `with_locks` call, reported before it is delegated.
     Asked(Vec<String>),
     Done(&'static str),
 }
 
-struct Chan {
+pub(crate) struct Chan {
     tx: Mutex<Sender<Ev>>,
     rx: Mutex<Receiver<Ev>>,
 }
 
 impl Chan {
-    fn new() -> Arc<Chan> {
+    pub(crate) fn new() -> Arc<Chan> {
         let (tx, rx) = std::sync::mpsc::channel();
         Arc::new(Chan { tx: Mutex::new(tx), rx: Mutex::new(rx) })
     }
     fn send(&self, e: Ev) {
         let _ = self.tx.lock().unwrap().send(e);
     }
-    fn drain(&self) {
+    pub(crate) fn drain(&self) {
         while self.rx.lock().unwrap().try_recv().is_ok() {}
     }
     /// Read events until one satisfies `want`.
-    fn until(&self, what: &str, want: impl Fn(&Ev) -> bool) -> Ev {
+    pub(crate) fn until(&self, what: &str, want: impl Fn(&Ev) -> bool) -> Ev {
         let rx = self.rx.lock().unwrap();
         loop {
             let e = rx.recv_timeout(STEP).unwrap_or_else(|_| panic!("nothing reported while waiting for {what}"));
@@ -72,12 +73,16 @@ impl Chan {
 
 type Between = (Vec<String>, Box<dyn FnOnce() + Send>);
 
-struct Tap {
+pub(crate) struct Tap {
     inner: Arc<dyn Coordinator>,
     chan: Arc<Chan>,
     /// The keys of every body now running.
     held: Mutex<Vec<String>>,
     log: Mutex<Vec<Vec<String>>>,
+    /// The keys asked for shared, one entry per acquisition.
+    shared_log: Mutex<Vec<Vec<String>>>,
+    /// The most acquisitions any one thread has held at once.
+    pub(crate) max_depth: AtomicUsize,
     /// Runs once, before the first acquisition naming every listed key is delegated.
     between: Mutex<Option<Between>>,
     /// Acquisitions naming every listed key fail without running their body.
@@ -85,22 +90,44 @@ struct Tap {
     failed: AtomicUsize,
 }
 
+thread_local! {
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn names_all(keys: &[&str], want: &[String]) -> bool {
     want.iter().all(|w| keys.contains(&w.as_str()))
 }
 
 impl Tap {
-    fn holds(&self, key: &str) -> bool {
+    /// Run `hook` before the first acquisition that names every one of `keys`.
+    pub(crate) fn between(&self, keys: &[&str], hook: Box<dyn FnOnce() + Send>) {
+        *self.between.lock().unwrap() = Some((keys.iter().map(|k| k.to_string()).collect(), hook));
+    }
+    /// Whether any acquisition asked for `key` exclusively.
+    pub(crate) fn exclusive_asked(&self, key: &str) -> bool {
+        let (all, shared) = (self.log.lock().unwrap(), self.shared_log.lock().unwrap());
+        let count = |keys: &[String]| keys.iter().filter(|k| *k == key).count();
+        all.iter().zip(shared.iter()).any(|(a, s)| count(a) > count(s))
+    }
+    /// Drop a hook that never ran: it holds the fixture, which holds it.
+    pub(crate) fn forget_between(&self) {
+        self.between.lock().unwrap().take();
+    }
+    pub(crate) fn shared_asked(&self) -> Vec<Vec<String>> {
+        self.shared_log.lock().unwrap().clone()
+    }
+    pub(crate) fn holds(&self, key: &str) -> bool {
         self.held.lock().unwrap().iter().any(|k| k == key)
     }
-    fn asked(&self) -> Vec<Vec<String>> {
+    pub(crate) fn asked(&self) -> Vec<Vec<String>> {
         self.log.lock().unwrap().clone()
     }
     fn ever_asked(&self, key: &str) -> bool {
         self.asked().iter().any(|a| a.iter().any(|k| k == key))
     }
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.log.lock().unwrap().clear();
+        self.shared_log.lock().unwrap().clear();
     }
 }
 
@@ -127,6 +154,7 @@ impl Coordinator for Tap {
         let keys = keys.as_slice();
         let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         self.log.lock().unwrap().push(owned.clone());
+        self.shared_log.lock().unwrap().push(shared.iter().map(|k| k.to_string()).collect());
         self.chan.send(Ev::Asked(owned.clone()));
         let hook = {
             let mut g = self.between.lock().unwrap();
@@ -144,8 +172,14 @@ impl Coordinator for Tap {
             return Err(InvokeError::Trap("injected lock failure".into()));
         }
         self.inner.with_locks_shared(exclusive, shared, &mut || {
+            let depth = DEPTH.with(|d| {
+                d.set(d.get() + 1);
+                d.get()
+            });
+            self.max_depth.fetch_max(depth, Ordering::SeqCst);
             self.held.lock().unwrap().extend(owned.iter().cloned());
             let r = body();
+            DEPTH.with(|d| d.set(d.get() - 1));
             let mut held = self.held.lock().unwrap();
             for k in &owned {
                 if let Some(i) = held.iter().position(|h| h == k) {
@@ -171,17 +205,17 @@ impl Coordinator for Tap {
 
 // ---- stores ----------------------------------------------------------------
 
-struct Node {
-    name: &'static str,
-    store: Arc<dyn Store>,
-    coord: Arc<dyn Coordinator>,
+pub(crate) struct Node {
+    pub(crate) name: &'static str,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) coord: Arc<dyn Coordinator>,
     /// Removes what the case stored in a shared database; keeps the other backends' files alive.
     _keep: (crate::tests::grants_tests::Scratch, Backend),
 }
 
 /// Every backend with its own coordinator: in-process over Mem and Fs, the PostgreSQL one over
 /// PostgreSQL. `tag` prefixes every object the case stores.
-fn nodes(tag: &str) -> Vec<Node> {
+pub(crate) fn nodes(tag: &str) -> Vec<Node> {
     let (backends, spare) = backends_with_spare(1);
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables, unused_mut))]
     let mut spare = spare;
@@ -203,8 +237,22 @@ fn nodes(tag: &str) -> Vec<Node> {
         .collect()
 }
 
-/// Every path below a root that a case here locks.
-const LOCKED: [&str; 13] = [
+/// Every path below a root that a case with two writers locks.
+const LOCKED: [&str; 28] = [
+    "o",
+    "o/x",
+    "o/x/d",
+    "o/x/b/d",
+    "x",
+    "x/d",
+    "x/b/d",
+    "m1/m2/d",
+    "o/x/b",
+    "x/b",
+    "x/secrets/s",
+    "x/secrets",
+    "x/m/d",
+    "x/m",
     "a",
     "a/kid",
     "a/n",
@@ -215,6 +263,7 @@ const LOCKED: [&str; 13] = [
     "a/own",
     "b",
     "b/kid",
+    "beside",
     "drv",
     "keep",
     "plain/kid",
@@ -222,17 +271,17 @@ const LOCKED: [&str; 13] = [
 
 /// `base`, suffixed until no two of [`LOCKED`] share a stripe: a parked side would otherwise block a
 /// write on a key it never asked for, and the case would hang.
-fn distinct_root(coord: &dyn Coordinator, base: &str) -> String {
+pub(crate) fn distinct_root(coord: &dyn Coordinator, base: &str) -> String {
     std::iter::once(base.to_string())
         .chain((1..100).map(|i| format!("{base}r{i}")))
         .find(|root| {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::from([coord.stripe_of(root)]);
             LOCKED.iter().all(|p| seen.insert(coord.stripe_of(&format!("{root}/{p}"))))
         })
         .unwrap_or_else(|| panic!("no root near {base:?} keeps the locked paths on separate stripes"))
 }
 
-fn tag() -> String {
+pub(crate) fn tag() -> String {
     let t: String = uniq("acr").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     t.to_lowercase()
 }
@@ -240,26 +289,56 @@ fn tag() -> String {
 // ---- fixture ---------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Cfg {
-    atomic: bool,
-    inherit: bool,
-    governed: bool,
+pub(crate) struct Cfg {
+    pub(crate) atomic: bool,
+    pub(crate) inherit: bool,
+    pub(crate) governed: bool,
+    pub(crate) guard: AncestryGuard,
 }
 
-const CFG: Cfg = Cfg { atomic: false, inherit: true, governed: false };
-const ATOMIC: Cfg = Cfg { atomic: true, inherit: true, governed: false };
+pub(crate) const CFG: Cfg = Cfg { atomic: false, inherit: true, governed: false, guard: AncestryGuard::Off };
+pub(crate) const ATOMIC: Cfg = Cfg { atomic: true, inherit: true, governed: false, guard: AncestryGuard::Off };
 
-struct Fx {
-    st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
-    fault: Arc<FaultStore>,
-    tap: Arc<Tap>,
-    chan: Arc<Chan>,
-    root: String,
-    alice: String,
-    bob: String,
+pub(crate) struct Fx {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) exec: Arc<WasmtimeExecutor>,
+    pub(crate) fault: Arc<FaultStore>,
+    pub(crate) tap: Arc<Tap>,
+    pub(crate) chan: Arc<Chan>,
+    pub(crate) root: String,
+    pub(crate) alice: String,
+    pub(crate) bob: String,
     hooks: Arc<AtomicUsize>,
+    pub(crate) seals: Arc<Seals>,
     delete_hooks: Arc<AtomicUsize>,
+}
+
+/// The secrets backend of a fixture's mount, `<root>/{p}/secrets/{name}`, counting its writes.
+#[derive(Default)]
+pub(crate) struct Seals {
+    pub(crate) puts: AtomicUsize,
+}
+
+impl crate::secrets::SecretsBackend for Seals {
+    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+        let n = self.puts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        Ok(crate::secrets::SecretMeta { version: n, created_at_unix: 1_700_000_000, updated_at_unix: 1_700_000_000 })
+    }
+    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(None)
+    }
+    fn delete(&self, _key: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+    fn ping(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "counting (test)"
+    }
 }
 
 /// Runs `set <name> <value>`, `setat <path> <name> <value>`, `delat <path>` and `rmbat <path>` lines,
@@ -289,13 +368,13 @@ fn script() -> NativeHandler {
 
 /// What a write answered.
 #[derive(Debug, Clone, PartialEq)]
-enum Out {
+pub(crate) enum Out {
     Stored,
     Refused { code: String, detail: String },
 }
 
 impl Out {
-    fn code(&self) -> &str {
+    pub(crate) fn code(&self) -> &str {
         match self {
             Out::Stored => "stored",
             Out::Refused { code, .. } => code,
@@ -305,7 +384,7 @@ impl Out {
 
 /// The write paths that can make an object newly governed by creating it.
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Json,
     Binary,
     SetAt,
@@ -314,10 +393,11 @@ enum Kind {
     AtomicBound,
 }
 
-const KINDS: [Kind; 6] = [Kind::Json, Kind::Binary, Kind::SetAt, Kind::Bound, Kind::AtomicSetAt, Kind::AtomicBound];
+pub(crate) const KINDS: [Kind; 6] =
+    [Kind::Json, Kind::Binary, Kind::SetAt, Kind::Bound, Kind::AtomicSetAt, Kind::AtomicBound];
 
 impl Kind {
-    fn cfg(self) -> Cfg {
+    pub(crate) fn cfg(self) -> Cfg {
         match self {
             Kind::AtomicSetAt | Kind::AtomicBound => ATOMIC,
             _ => CFG,
@@ -330,13 +410,13 @@ fn run_async<F: std::future::Future>(f: F) -> F::Output {
 }
 
 impl Fx {
-    fn new(node: &Node, cfg: Cfg, tag: &str) -> Arc<Fx> {
+    pub(crate) fn new(node: &Node, cfg: Cfg, tag: &str) -> Arc<Fx> {
         let n = uniq("n").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let root = distinct_root(node.coord.as_ref(), &format!("{tag}x{n}"));
         Fx::on(node.store.clone(), node.coord.clone(), cfg, root, Chan::new(), true)
     }
 
-    fn on(
+    pub(crate) fn on(
         store: Arc<dyn Store>,
         coord: Arc<dyn Coordinator>,
         cfg: Cfg,
@@ -352,6 +432,8 @@ impl Fx {
             held: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             between: Mutex::new(None),
+            shared_log: Mutex::new(Vec::new()),
+            max_depth: AtomicUsize::new(0),
             fail: Mutex::new(None),
             failed: AtomicUsize::new(0),
         });
@@ -366,6 +448,10 @@ impl Fx {
         exec.set_governed_creation(cfg.governed);
         exec.set_atomic_invocation(cfg.atomic);
         exec.set_events_enabled(true);
+        exec.set_ancestry_guard(cfg.guard);
+        let seals = Arc::new(Seals::default());
+        exec.set_secrets_mount_pattern(Some(format!("{root}/{{p}}/secrets/{{name}}")));
+        exec.set_secrets_backend(seals.clone());
         // Unique per root: the owner object count is shared by every test on one database.
         let owner = format!("al{root}");
         let spec = || {
@@ -375,9 +461,23 @@ impl Fx {
             s
         };
         let hooks = Arc::new(AtomicUsize::new(0));
-        for pattern in [format!("{root}/{{id}}"), format!("{root}/{{p}}/{{c}}")] {
+        for pattern in ["{id}", "{p}/{c}", "{p}/{c}/{d}", "{p}/{c}/{d}/{e}"].map(|p| format!("{root}/{p}")) {
             exec.register_native_verb(&format!("{pattern}:run"), spec(), script());
         }
+        let mut wide = spec();
+        wide.data_properties = vec![crate::policy::PropertyDef {
+            name: "s".into(),
+            scope: crate::policy::PropScope::Shared,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: crate::policy::PropAcl {
+                read: vec![crate::policy::Subject::Public],
+                write: vec![crate::policy::Subject::Public],
+            },
+        }];
+        exec.register_native_verb(&format!("{root}/{{p}}/{{c}}/{{d}}/{{e}}:wide"), wide, script());
         let count = hooks.clone();
         exec.register_native_verb(
             &format!("{root}/{{p}}/{{c}}:onCreate"),
@@ -406,7 +506,8 @@ impl Fx {
         st.policy_inheritance = cfg.inherit;
         let alice = token(&owner);
         let bob = token(&format!("bo{root}"));
-        let fx = Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks, delete_hooks });
+        let fx =
+            Arc::new(Fx { st: Arc::new(st), exec, fault, tap, chan, root, alice, bob, hooks, delete_hooks, seals });
         if seed {
             // Keeps the scratch cleanup of a shared database from finding nothing.
             fx.must_put(&fx.p("keep"), &format!(r#"{{"$policy":{OWNER_ONLY}}}"#));
@@ -414,14 +515,21 @@ impl Fx {
         fx
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(crate) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
-    fn owner(&self) -> String {
+    pub(crate) fn owner(&self) -> String {
         format!("al{}", self.root)
     }
 
-    fn http(&self, method: &str, path: &str, who: Option<&str>, ctype: &str, body: &str) -> (StatusCode, String) {
+    pub(crate) fn http(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        ctype: &str,
+        body: &str,
+    ) -> (StatusCode, String) {
         let mut b = Request::builder().method(method).uri(format!("/act/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -437,17 +545,17 @@ impl Fx {
             (status, String::from_utf8_lossy(&bytes).to_string())
         })
     }
-    fn put(&self, path: &str, body: &str) -> Out {
+    pub(crate) fn put(&self, path: &str, body: &str) -> Out {
         self.answer(self.http("PUT", path, Some(&self.alice), "application/json", body))
     }
-    fn must_put(&self, path: &str, body: &str) {
+    pub(crate) fn must_put(&self, path: &str, body: &str) {
         let r = self.put(path, body);
         assert_eq!(r, Out::Stored, "setup PUT {path}");
     }
     fn anchor(&self, path: &str) {
         self.must_put(path, &format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#));
     }
-    fn answer(&self, (status, body): (StatusCode, String)) -> Out {
+    pub(crate) fn answer(&self, (status, body): (StatusCode, String)) -> Out {
         if status.is_success() {
             return Out::Stored;
         }
@@ -455,13 +563,13 @@ impl Fx {
         let code = v["restact_code"].as_str().map_or_else(|| status.as_u16().to_string(), str::to_string);
         Out::Refused { code, detail: v["detail"].as_str().unwrap_or_default().to_string() }
     }
-    fn delete(&self, path: &str) -> Out {
+    pub(crate) fn delete(&self, path: &str) -> Out {
         self.answer(self.http("DELETE", path, Some(&self.alice), "", ""))
     }
-    fn anon(&self, path: &str) -> StatusCode {
+    pub(crate) fn anon(&self, path: &str) -> StatusCode {
         self.http("GET", path, None, "", "").0
     }
-    fn exists(&self, path: &str) -> bool {
+    pub(crate) fn exists(&self, path: &str) -> bool {
         self.st.store.get_attrs(path).is_ok_and(|m| !m.is_empty())
     }
 
@@ -544,7 +652,11 @@ impl Fx {
     }
 }
 
-fn spawn(who: &'static str, fx: &Arc<Fx>, f: impl FnOnce(&Fx) -> Out + Send + 'static) -> std::thread::JoinHandle<Out> {
+pub(crate) fn spawn(
+    who: &'static str,
+    fx: &Arc<Fx>,
+    f: impl FnOnce(&Fx) -> Out + Send + 'static,
+) -> std::thread::JoinHandle<Out> {
     let fx = fx.clone();
     std::thread::spawn(move || {
         let r = f(&fx);
@@ -609,7 +721,7 @@ fn delete_first(
     Raced { write: w.join().expect("writer"), delete: d.join().expect("deleter"), held: matches!(e, Ev::Asked(_)) }
 }
 
-fn report(failures: Vec<String>) {
+pub(crate) fn report(failures: Vec<String>) {
     assert!(failures.is_empty(), "{} case(s) failed:\n{}", failures.len(), failures.join("\n"));
 }
 
@@ -1309,6 +1421,7 @@ fn control_an_update_and_a_creation_with_its_own_policy_take_no_anchor_lock() {
 fn control_a_creation_with_no_anchor_above_takes_one_pass() {
     each_node(CFG, |fx| {
         let c = fx.p("plain/kid");
+        // The ancestor-creation guard is off here, so the missing parents take no lock.
         let before = fx.fault.get_attrs_log().len();
         only(fx, &c, |fx| fx.put(&c, r#"{"k":"v"}"#))?;
         let reads = fx.fault.get_attrs_log()[before..].iter().filter(|p| **p == c).count();
@@ -1351,14 +1464,14 @@ fn control_a_refused_caller_never_reaches_the_anchors_lock() {
 
 /// Two executors over one data directory, as an isolating parent and its worker: separate
 /// `FsStore`s, so separate index caches, and file locks.
-struct Pair {
-    parent: Arc<Fx>,
-    worker: Arc<Fx>,
+pub(crate) struct Pair {
+    pub(crate) parent: Arc<Fx>,
+    pub(crate) worker: Arc<Fx>,
     parent_fs: Arc<crate::store::FsStore>,
     _dir: tempfile::TempDir,
 }
 
-fn isolated_pair(cfg: Cfg) -> Pair {
+pub(crate) fn isolated_pair(cfg: Cfg) -> Pair {
     use crate::coordinator::FileLockCoordinator;
     use crate::store::FsStore;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1375,7 +1488,7 @@ fn isolated_pair(cfg: Cfg) -> Pair {
 }
 
 /// List through the parent, so its index cache is warm when the worker writes.
-fn warm(pair: &Pair) {
+pub(crate) fn warm(pair: &Pair) {
     let _ = pair.parent_fs.list_objects().expect("warm the index");
 }
 

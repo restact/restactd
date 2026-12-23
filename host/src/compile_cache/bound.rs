@@ -453,6 +453,8 @@ impl CompileCache {
                     if Instant::now() >= end {
                         return Err(Skip::Busy);
                     }
+                    #[cfg(test)]
+                    self.bound_seams().record_lock_poll();
                     std::thread::sleep(POLL);
                 }
                 Err(e) => return Err(Skip::LockFailed(e)),

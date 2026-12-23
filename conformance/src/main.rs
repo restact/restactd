@@ -507,14 +507,31 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
     status(&c.send("PUT", &path, h, Some(body.as_bytes()))?, 204)
 }
 
-/// A server with data properties need not expose `props` (the draft: "A server that exposes
-/// `props` ..."): when a GET of it is not 200 the checks that declare through it do not apply.
-fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
-    let got = c.send("GET", &format!("/act/{route_q}/props"), &[], None)?;
-    if got.status == 200 {
-        return Ok(());
+/// A server with data properties need not expose `props`, and may restrict its methods (draft §Verb properties):
+/// a check that uses it does not apply unless `OPTIONS` names every method it `needs` there.
+fn props_exposed(c: &Client, route_q: &str, needs: &[&str]) -> Result<(), String> {
+    props_answer(&c.send("OPTIONS", &format!("/act/{route_q}/props"), &[], None)?, needs)
+}
+
+/// Judge the `OPTIONS` of a deployed verb's `props`. `404`, or an `Allow` without a needed method, says the check
+/// does not apply; any other refusal fails the check, so a server's own error is not taken for an absent property.
+fn props_answer(got: &Resp, needs: &[&str]) -> Result<(), String> {
+    match got.status {
+        404 => Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (OPTIONS answered 404)")),
+        200..=299 => {
+            let allow = got.allow.clone().unwrap_or_default();
+            match needs.iter().find(|n| !allow.split(',').any(|m| m.trim().eq_ignore_ascii_case(n))) {
+                None => Ok(()),
+                Some(n) => {
+                    Err(format!("{UNAVAILABLE}the server does not accept {n} on a verb's props (Allow: {allow})"))
+                }
+            }
+        }
+        s => Err(format!(
+            "OPTIONS on a deployed verb's props must answer 2xx, or 404 where props is not exposed; got {s}; body={}",
+            truncate(&got.body)
+        )),
     }
-    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
 }
 
 // ---- event integrity (draft §Publishing events, §Delivering events to clients) --------------
@@ -2674,7 +2691,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/OBJQUERY-ORDER-01", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
             dp_deploy(c, "confqord/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
-            props_exposed(c, "confqord/%7Bid%7D:decl")?;
+            props_exposed(c, "confqord/%7Bid%7D:decl", &["PUT"])?;
             dp_props(
                 c,
                 "confqord/%7Bid%7D:decl",
@@ -2727,7 +2744,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/OBJQUERY-ORDER-02", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
             dp_deploy(c, "confqordm/a/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
-            props_exposed(c, "confqordm/a/%7Bid%7D:decl")?;
+            props_exposed(c, "confqordm/a/%7Bid%7D:decl", &["PUT"])?;
             dp_props(
                 c,
                 "confqordm/a/%7Bid%7D:decl",
@@ -3106,10 +3123,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let meta_has_cm = r.features.contains("code-management");
     let meta_has_dp = r.features.contains("data-properties");
     let meta_has_src = r.features.contains("source-languages");
-    r.run_cond("CORE/META-ENTRY", |c| {
+    r.run("CORE/META-ENTRY", Must, |c| {
         let served = c.send("OPTIONS", "/act/conf:wc/meta", &[], None)?;
         if served.status == 404 || !served.allow.clone().unwrap_or_default().contains("GET") {
-            return Ok(Some("the server does not serve GET on a verb's meta".into()));
+            return Err(format!("{UNAVAILABLE}the server does not serve GET on a verb's meta"));
         }
         let wasm = [("content-type", "application/wasm")];
         let entry_of = |route: &str| -> Result<serde_json::Value, String> {
@@ -3174,7 +3191,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         };
         check("conf:wc", true)?;
         if !meta_has_cm {
-            return Ok(Some("one body for every reader needs code-management to open a verb's read".into()));
+            return Err(format!("{UNAVAILABLE}one body for every reader needs code-management to open a verb's read"));
         }
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         let up = |route: &str, query: &str, bytes: &[u8]| -> Result<(), String> {
@@ -3232,14 +3249,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err("grants must not name object for a verb deployed with object=deny".into());
             }
         }
+        let mut props_leg_not_run = None;
         if meta_has_dp {
             up("confmeta:props", "", &probe)?;
-            dp_props(
-                c,
-                "confmeta:props",
-                r#"[{"name":"apikey","default":"conf-secret","acl":{"read":["owner"],"write":["owner"]}}]"#,
-            )?;
-            check("confmeta:props", true)?;
+            match props_exposed(c, "confmeta:props", &["PUT"]) {
+                Ok(()) => {
+                    dp_props(
+                        c,
+                        "confmeta:props",
+                        r#"[{"name":"apikey","default":"conf-secret","acl":{"read":["owner"],"write":["owner"]}}]"#,
+                    )?;
+                    check("confmeta:props", true)?;
+                }
+                // Only this leg needs `props`: the legs after it still run.
+                Err(e) => props_leg_not_run = Some(e.strip_prefix(UNAVAILABLE).ok_or(&e)?.to_string()),
+            }
         }
         if meta_has_src {
             let js = c.send(
@@ -3258,8 +3282,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
-        Ok((!distinct_readers)
-            .then(|| "no two distinct readers (no credential): one-body equality not exercised".into()))
+        if !distinct_readers {
+            let props = props_leg_not_run.map(|p| format!("; {p}")).unwrap_or_default();
+            return Err(format!(
+                "{UNAVAILABLE}no two distinct readers (no credential): one-body equality not exercised{props}"
+            ));
+        }
+        Ok(props_leg_not_run.map(Note))
     });
 
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.
@@ -4068,7 +4097,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // may not read is absent from the representation (ADR-0023).
             r.run("OPT/DATAPLANE-04", Optional("data-properties"), |c| {
                 dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
-                props_exposed(c, "dp-read/%7Bid%7D:bump")?;
+                props_exposed(c, "dp-read/%7Bid%7D:bump", &["PUT"])?;
                 dp_props(
                     c,
                     "dp-read/%7Bid%7D:bump",
@@ -4103,7 +4132,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Some(&demo),
         )?;
         status(&dep, 201)?;
-        props_exposed(c, "dp-shape:op")?;
+        props_exposed(c, "dp-shape:op", &["GET", "PUT"])?;
         dp_props(c, "dp-shape:op", r#"[{"name":"a"},{"name":"b","scope":"shared"}]"#)?;
         let got = c.send("GET", "/act/dp-shape:op/props", &[], None)?;
         status(&got, 200)?;
@@ -4139,7 +4168,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Some(&demo),
         )?;
         status(&dep, 201)?;
-        props_exposed(c, "dp-shape2:op")?;
+        props_exposed(c, "dp-shape2:op", &["GET", "PUT"])?;
         dp_props(c, "dp-shape2:op", r#"[{"name":"keep","scope":"shared"}]"#)?;
         let before = c.send("GET", "/act/dp-shape2:op/props", &[], None)?;
         status(&before, 200)?;
@@ -4332,7 +4361,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
             let route = "conf-rtier/%7Bid%7D:read";
             dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
-            props_exposed(c, route)?;
+            props_exposed(c, route, &["PUT"])?;
             let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = &[("content-type", "application/json")];
             let declared = c.send("PUT", &format!("/act/{route}/props"), h, Some(decl.as_bytes()))?;
@@ -5130,6 +5159,61 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("GET", "/act/objcas2:v/meta", &[], None)?, 200)
             .map_err(|e| format!("another object's verb is untouched: {e}"))
     });
+    // A cascade never takes a verb that runs as its owner or has the invoker grant: the DELETE is refused
+    // `409` listing those verbs, and removing each one first lets it through.
+    if r.features.contains("runs-as-owner") && r.features.contains("code-management") {
+        let invoker = r.features.contains("identity-invoker");
+        r.run("OPT/OBJBIND-ELEVATED-DELETE", Optional("object-binding"), move |c| {
+            let wc = fixture("RESTACT_FIX_WC")?;
+            let ct = [("content-type", "application/wasm")];
+            let j = [("content-type", "application/json")];
+            stored(&c.send("PUT", "/act/objelev", &j, Some(br#"{"k":"v"}"#))?)?;
+            let deploy = |query: &str| {
+                status(&c.send("POST", &format!("/act/modules?kind=action&verb={query}"), &ct, Some(&wc))?, 201)
+            };
+            deploy("objelev:plain")?;
+            deploy("objelev:owned&runs_as=owner")?;
+            let mut elevated = vec!["objelev:owned"];
+            if invoker {
+                deploy("objelev/%7Bid%7D:seen&invoker=1")?;
+                elevated.insert(0, "objelev/{id}:seen");
+            }
+            let del = c.send("DELETE", "/act/objelev", &[], None)?;
+            status(&del, 409)?;
+            let problem: serde_json::Value =
+                serde_json::from_str(&del.body).map_err(|e| format!("not a problem document: {e}"))?;
+            if problem["restact_code"] != "object-binding" {
+                return Err(format!("restact_code must be object-binding: {}", truncate(&del.body)));
+            }
+            // The draft fixes no order and lets a server bound the list, so any part of the set answers it.
+            let listed = problem["restact_blocking_verbs"].as_array().filter(|a| !a.is_empty()).is_some_and(|a| {
+                let mut left = elevated.clone();
+                a.iter().all(|v| {
+                    let at = v.as_str().and_then(|v| left.iter().position(|e| *e == v));
+                    at.map(|i| left.swap_remove(i)).is_some()
+                })
+            });
+            if !listed {
+                return Err(format!("restact_blocking_verbs must list some of {elevated:?}: {}", truncate(&del.body)));
+            }
+            status(&c.send("GET", "/act/objelev", &[], None)?, 200)
+                .map_err(|e| format!("the object survives the refusal: {e}"))?;
+            let routes: Vec<String> = elevated.iter().map(|v| v.replace('{', "%7B").replace('}', "%7D")).collect();
+            for v in routes.iter().map(String::as_str).chain(["objelev:plain"]) {
+                status(&c.send("GET", &format!("/act/{v}/meta"), &[], None)?, 200)
+                    .map_err(|e| format!("{v} survives the refusal: {e}"))?;
+            }
+            for v in &routes {
+                status(&c.send("DELETE", &format!("/act/{v}/code"), &[], None)?, 204)?;
+            }
+            let del = c.send("DELETE", "/act/objelev", &[], None)?;
+            status(&del, 204).map_err(|e| format!("with the listed verbs gone the object deletes: {e}"))?;
+            status(&c.send("GET", "/act/objelev:plain/meta", &[], None)?, 404)
+                .map_err(|e| format!("the ordinary verb goes with its object: {e}"))
+        });
+    } else {
+        r.skip("OPT/OBJBIND-ELEVATED-DELETE", "runs-as-owner or code-management is not advertised");
+    }
     // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
     {
         let mode = binding_mode.clone();
