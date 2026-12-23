@@ -343,7 +343,8 @@ pub const MAX_TOPIC_BYTES: usize = crate::wasm_exec::MAX_OBJECT_PATH_BYTES;
 pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 const TOTAL_MAX_VAR: &str = "RESTACT_EVENT_TOTAL_MAX_BYTES";
 
-/// `RESTACT_EVENT_TOTAL_MAX_BYTES`, the budget across every topic's ring.
+/// `RESTACT_EVENT_TOTAL_MAX_BYTES`, the budget across every topic's ring, and for the lifecycle events of one
+/// worker reply.
 pub fn total_max_bytes() -> usize {
     event_bound_from_env(TOTAL_MAX_VAR, DEFAULT_EVENT_TOTAL_MAX_BYTES).unwrap_or(DEFAULT_EVENT_TOTAL_MAX_BYTES)
 }

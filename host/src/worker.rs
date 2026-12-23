@@ -505,7 +505,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         } else {
             marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
         };
-        let events = bus.drain_captured();
+        // The parent reads a bounded reply, and allows this much for the host's own events.
+        let events = process_exec::bound_lifecycle_events(bus.drain_captured(), crate::events::total_max_bytes());
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
