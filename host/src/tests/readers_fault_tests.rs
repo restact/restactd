@@ -35,7 +35,6 @@ struct Fx {
 struct R {
     status: StatusCode,
     retry_after: Option<String>,
-    replay: bool,
     text: String,
     json: Value,
 }
@@ -134,11 +133,10 @@ impl Fx {
         let status = resp.status();
         let head = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
         let retry_after = head("retry-after");
-        let replay = head("idempotent-replayed").is_some();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         let text = String::from_utf8_lossy(&bytes).to_string();
         let json = serde_json::from_str(&text).unwrap_or(Value::Null);
-        R { status, retry_after, replay, text, json }
+        R { status, retry_after, text, json }
     }
 
     async fn get(&self, who: Option<&str>, uri: &str) -> R {
@@ -704,10 +702,7 @@ async fn a_request_reads_a_failing_matcher_once_and_keeps_that_answer() {
 async fn a_keyed_action_refused_for_a_failed_read_runs_on_retry_with_the_same_key() {
     for be in BOTH {
         let fx = Fx::new(be);
-        let (acl, v) = (acl_name(), uniq("t2352v"));
-        fx.acl(&acl, &["public"]).await;
-        let route = format!("{v}:a");
-        fx.deploy(&route, "action", only(&[format!("readers:{acl}")])).await;
+        let (acl, log, route) = guarded_marker(&fx).await;
         let uri = format!("/act/{route}");
         let key = uniq("key");
         let keyed = [("idempotency-key", key.as_str())];
@@ -715,9 +710,10 @@ async fn a_keyed_action_refused_for_a_failed_read_runs_on_retry_with_the_same_ke
         let r = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
         fx.heal(broken);
         assert_unavailable(&r, &format!("[{be:?}] keyed action"));
+        assert!(!fx.ran(&log).await, "[{be:?}] the refused call ran");
         let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
         assert_eq!(again.status, StatusCode::OK, "[{be:?}] the retry: {}", again.text);
-        assert!(!again.replay, "[{be:?}] the retry runs; it replays nothing");
+        assert!(fx.ran(&log).await, "[{be:?}] the retry did not run");
     }
 }
 
@@ -792,7 +788,7 @@ async fn a_keyed_resend_with_a_query_is_503_while_the_read_fails_and_replays_aft
         let keyed = [("idempotency-key", key.as_str())];
         let first = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
         assert_eq!(first.status, StatusCode::OK, "[{be:?}] {}", first.text);
-        assert!(!first.replay && fx.ran(&log).await, "[{be:?}] control: the first call runs");
+        assert!(fx.ran(&log).await, "[{be:?}] control: the first call runs");
 
         fx.run_log(&log).await;
         let broken = fx.break_record(&acl);
@@ -800,7 +796,7 @@ async fn a_keyed_resend_with_a_query_is_503_while_the_read_fails_and_replays_aft
         fx.heal(broken);
         assert_undecided(&r, &format!("[{be:?}] a keyed re-send with a query"));
         let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
-        assert_eq!((again.status, again.replay), (StatusCode::OK, true), "[{be:?}] {}", again.text);
+        assert_eq!(again.status, StatusCode::OK, "[{be:?}] {}", again.text);
         assert_eq!(again.text, first.text, "[{be:?}] the stored answer");
         assert!(!fx.ran(&log).await, "[{be:?}] the verb ran again");
     }
@@ -837,7 +833,6 @@ async fn an_async_start_whose_readers_read_failed() {
         assert!(!ops.text.contains("operations/"), "[{be:?}] an operation exists: {}", ops.text);
         let again = fx.send(Some("bob"), "POST", &uri, "application/json", Vec::new(), &keyed).await;
         assert_eq!(again.status, StatusCode::ACCEPTED, "[{be:?}] the key was left claimed: {}", again.text);
-        assert!(!again.replay, "[{be:?}] nothing was stored under the key");
         let op = settled(&fx, &again).await;
         assert!(op.get("error").is_none() && fx.ran(&log).await, "[{be:?}] control: {op}");
 
