@@ -73,7 +73,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   reply's lifecycle budget: one narrowed to admit no one (withheld by the verdict, over the budget, or with a missing, oversized or
   undecodable read set) signals one gap; the object is gone, so the gap carries the
   decoded read set and reaches only those it admits. A missing, oversized or undecodable set carries none, so that gap
-  reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
+  reaches nobody unless the object is re-created, whose withheld events signal their own plain gap. The parent's reply limit has room for that lifecycle budget beside the run's other
+  output. A worker measures its whole reply before sending it and reduces its lifecycle events only when the reply
+  would pass the limit: every `onDelete` boundary first, then read sets, bodies and the other events in capture order.
+  A boundary sent without its body gets it back from the parent; one sent without its read set is the missing-set case
+  above. A reply whose events are not allowed (an HTTP answer the parent's record refuses) still records it, with a read set that
   admits no one; every other event of that reply is dropped. The run's own `pending` commit withholds it like
   any other event, and a path's own tombstone governs its descendants, not its own topic. A later event of the run on that topic is measured against the
   `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under

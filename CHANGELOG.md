@@ -136,6 +136,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A JavaScript `handle` that returns an object with its own symbol key is refused `500` `invalid-verb-response`.
 - `OPTIONS` and a `405` on a function's path list `HEAD` in `Allow` beside `GET`. The path already served it.
 - The `405` for a `POST` to an HTTP-shaped function carries `Allow`. It had none.
+- Under `RESTACT_ISOLATION=process`, a verb that deletes many objects with large read policies no longer ends in a `500` after the deletes happened because its events made the worker's reply too large. The reply limit now has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of those events, and past the limit the worker still reports every deletion and leaves out event content first.
 - A component that imports an interface whose name only begins like `request` or `response`, such as `rest-act:plugin/requests`, is refused `403` `disallowed-import` like any unknown interface, not with the HTTP-handler refusal.
 - A store read that fails while the host checks a connector, a secret reference or a budget now answers `503` `unavailable`, not a `403` refusal: a mediated outbound call, a model call, and a deploy that sets `verify_secret`. A webhook delivery already answered `503`; its audit line now says `secret-unavailable`, not `secret-denied`.
 - **Breaking:** the embedder method `RouteExecutor::object_get` returns `Result<Option<Attrs>, InvocationError>` instead of `Option<Attrs>`, so a store fault is an `Err` (`unavailable`) and no longer reads as an absent object.
