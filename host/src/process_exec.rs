@@ -7501,6 +7501,7 @@ mod tests {
             superseded: false,
             unknown_outcome: false,
             store_fault: None,
+            busy_retry_after: None,
             failure: None,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
@@ -7593,6 +7594,7 @@ mod tests {
             superseded: false,
             unknown_outcome: false,
             store_fault: None,
+            busy_retry_after: None,
             failure: None,
         }
     }
