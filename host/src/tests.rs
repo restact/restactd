@@ -357,6 +357,9 @@ mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+/// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
+#[cfg(test)]
+pub(crate) mod path_depth_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
@@ -510,6 +513,9 @@ pub(crate) mod wasm_threads_tests;
 /// A damaged object index under process isolation: the worker still opens.
 #[cfg(test)]
 pub(crate) mod worker_damaged_index_tests;
+/// A worker that cannot open the store answers a store fault; a broken spawn, or one without its write locks, does not.
+#[cfg(all(test, unix))]
+pub(crate) mod worker_start_failure_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not

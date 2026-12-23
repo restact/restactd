@@ -100,6 +100,9 @@ run_envelope_round() {
   [ "$RC" = 201 ] || bad "seed hv:text (RC=$RC)"
   dep hv:plain function "" "function invoke(i){ return {shout: 'HI!'}; }"
   [ "$RC" = 201 ] || bad "seed hv:plain (RC=$RC)"
+  dep 'hvacc/%7Bid%7D:update' action "http=true&http_produces=text/plain" \
+    "function handle(i){ return {status: 200, headers: {'content-type': 'text/plain'}, body: 'ACCESSOR-BODY'}; }"
+  [ "$RC" = 201 ] || bad "seed the hvacc accessor (RC=$RC)"
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
@@ -182,6 +185,18 @@ run_envelope_round() {
   call call_action '{"route":"hv:see"}'
   is_ok && sc_is '{"status":303,"location":"/act/notes/1"}' \
     && ok "call_action renders the same envelope for an HTTP verb" || bad "call_action on an HTTP verb: $BODY"
+
+  # put_object served by an accessor that answers in plain text: a success that says so
+  call put_object '{"path":"hvacc/1","value":{"k":"v"}}'
+  if is_ok && sc_is '{"path":"hvacc/1"}' && printf '%s' "$BODY" | jq -e \
+      --arg first "Wrote object data to 'hvacc/1' (merged into any existing stored properties)." '
+      [.result.content[].text] as $t | ($t | length) == 2 and $t[0] == $first
+      and ($t[1] | contains("text/plain") and contains("accessor"))
+      and (tojson | contains("ACCESSOR-BODY") | not)' >/dev/null 2>&1; then
+    ok "put_object answered by a plain-text accessor: the usual success plus one note"
+  else
+    bad "put_object answered by a plain-text accessor carries no note: $BODY"
+  fi
 
   mcp_stop
   stop_host
@@ -642,5 +657,5 @@ run_webhook_round
 run_query_round
 
 MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round run_query_round"
-MCP_EXPECT_ROWS=64
+MCP_EXPECT_ROWS=65
 summary
