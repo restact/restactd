@@ -102,6 +102,8 @@ pub(crate) struct FaultStore {
     panic_get: Mutex<Option<String>>,
     /// `(path, hook)`: the hook runs once, right after the next `get_attrs(path)` has read, before it returns.
     after_get: Mutex<Option<(String, AfterGet)>>,
+    /// Runs on every `get_attrs`, on the calling thread, before it reads.
+    each_get: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FaultStore {
@@ -149,6 +151,7 @@ impl FaultStore {
             query_calls: AtomicUsize::new(0),
             panic_get: Mutex::new(None),
             after_get: Mutex::new(None),
+            each_get: Mutex::new(None),
             panic_faults: std::sync::atomic::AtomicBool::new(false),
             fail_delete_registration: std::sync::atomic::AtomicBool::new(false),
             fail_grant: std::sync::atomic::AtomicBool::new(false),
@@ -199,6 +202,10 @@ impl FaultStore {
     /// so a test can change the world between a caller's read and what it does next.
     pub(crate) fn after_next_get_attrs(&self, path: &str, f: AfterGet) {
         *self.after_get.lock().unwrap() = Some((path.to_string(), f));
+    }
+    /// Run `f` on every `get_attrs` until replaced; `None` removes it.
+    pub(crate) fn on_each_get_attrs(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.each_get.lock().unwrap() = f;
     }
     /// Arm a ONE-SHOT panic: the next `get_attrs(path)` panics instead of answering.
     pub(crate) fn panic_next_get_attrs(&self, path: &str) {
@@ -413,6 +420,10 @@ impl Store for FaultStore {
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
         self.get_log.lock().unwrap().push(p.to_string());
         self.note_read("get_attrs", p);
+        let each = self.each_get.lock().unwrap().clone();
+        if let Some(f) = each {
+            f();
+        }
         if self.panic_get.lock().unwrap().as_deref() == Some(p) {
             *self.panic_get.lock().unwrap() = None;
             panic!("injected get_attrs panic");

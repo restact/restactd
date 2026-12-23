@@ -8,6 +8,7 @@ use super::*;
 use crate::policy::{PropAcl, Subject};
 use crate::store::{MemStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
+use std::collections::HashSet;
 
 fn bob() -> Principal {
     Principal { subject: Some("bob".into()), ..Default::default() }
@@ -397,8 +398,8 @@ fn a_fault_on_any_ancestor_fails_closed(store: &dyn Fn() -> Arc<dyn Store>) {
 }
 
 /// An ancestor the frame deleted, the bound object or one with an emptied buffer, holds nothing, and a farther
-/// holder still answers. The nearest holder's gate has by then memoised the stored records of both, which
-/// never stand in for what the frame holds.
+/// holder still answers. The nearest holder's gate reads the stored records of both, which never stand in for
+/// what the frame holds.
 fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn Store>) {
     let r = rig(store(), Subject::Prop("reader".into()));
     let marked = policy_json(true, "public");
@@ -425,15 +426,20 @@ fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn St
         let found = r.exec.ctx.inherit_candidate(&leaf, &attrs, &bob(), "p", held).expect("bound get");
         found.expect("p is an inheritable declaration").map(|(_, v)| v)
     };
+    let before = r.fs.get_attrs_log().len();
     assert_eq!(get_at(), Some(s("far")));
     assert_eq!(bound_get(), Some(s("far")));
-    let _memo = AncestorMemoScope::open_for("p");
-    assert_eq!(get_at(), Some(s("far")), "under the test's own scope");
+    let read = r.fs.get_attrs_log()[before..].to_vec();
+    assert!(read.contains(&r.at(2)) && read.contains(&r.at(3)), "the stored records were never read: {read:?}");
+    // An outer scope keeps the stored records of both, and they still do not stand in.
+    let _memo = AncestorMemoScope::open();
+    assert_eq!(get_at(), Some(s("far")), "under an outer scope");
     for (at, stored) in [(r.at(2), "buffered away"), (r.at(3), "deleted")] {
-        let (verdict, record) = memoised(&at);
-        let kept = record.and_then(|a| a.get("p").cloned());
-        assert_eq!((verdict, kept), ("ungoverned", Some(s(stored))), "{at}: the memo holds what is stored");
+        let kept = memoised_record(&at).and_then(|a| a.get("p").cloned());
+        assert_eq!(kept, Some(s(stored)), "{at}: the outer scope holds what is stored");
     }
+    assert_eq!(get_at(), Some(s("far")), "over the memoised records");
+    assert_eq!(bound_get(), Some(s("far")), "over the memoised records");
 }
 
 // ---- `$policy` parses ----
@@ -651,25 +657,125 @@ fn a_deleted_ancestor_holds_nothing_for_the_frame_mem() {
     a_deleted_ancestor_holds_nothing_for_the_frame(&mem);
 }
 
-// ---- what the memo keeps ----
+// ---- what a lookup holds ----
 
-/// The memo's entry for `path`: the walk's verdict, and the record if the entry kept it.
-fn memoised(path: &str) -> (&'static str, Option<crate::store::Attrs>) {
+/// The record in the memo's entry for `path`, if the entry kept one.
+fn memoised_record(path: &str) -> Option<crate::store::Attrs> {
     ANCESTOR_MEMO.with(|m| {
         let m = m.borrow();
         let (_, entry) = m.as_ref().expect("a scope is open").entries.get(path).expect("memoised");
-        let verdict = match entry.governance {
-            Governance::Absent => "absent",
-            Governance::Ungoverned => "ungoverned",
-            Governance::Anchor(_) => "anchor",
-            Governance::Malformed(_) => "malformed",
-        };
-        (verdict, entry.record.as_deref().cloned())
+        entry.record.as_deref().cloned()
     })
 }
 
+/// Distinct ancestor records the memo holds now; an anchor's is one record however it is reached.
+fn live_records() -> usize {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let mut seen = HashSet::new();
+        for (_, entry) in m.iter().flat_map(|m| m.entries.values()) {
+            if let Some(record) = &entry.record {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+            if let Governance::Anchor(record) = &entry.governance {
+                seen.insert(std::rc::Rc::as_ptr(record));
+            }
+        }
+        seen.len()
+    })
+}
+
+impl Rig {
+    /// The most ancestor records live at any store read of `call`, and how many reads were sampled.
+    fn peak_live(&self, call: impl FnOnce(&Self)) -> (usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (peak, sampled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (p, n) = (peak.clone(), sampled.clone());
+        self.fs.on_each_get_attrs(Some(Arc::new(move || {
+            p.fetch_max(live_records(), SeqCst);
+            n.fetch_add(1, SeqCst);
+        })));
+        call(self);
+        self.fs.on_each_get_attrs(None);
+        (peak.load(SeqCst), sampled.load(SeqCst))
+    }
+}
+
+/// At both depths, no more than `bound` ancestor records are live at once, whatever the depth.
+fn assert_live_bounded(shape: &str, bound: usize, chain: &dyn Fn(usize) -> (Rig, String)) {
+    let mut over = Vec::new();
+    for (what, call) in [("get-at", get_at_case as Call), ("bound get", bound_get_case)] {
+        for depth in [16, 32] {
+            let (r, leaf) = chain(depth);
+            let (peak, sampled) = r.peak_live(|r| call(r, &leaf));
+            assert!(sampled >= depth - 1, "{shape}, {what}: only {sampled} reads sampled at depth {depth}");
+            eprintln!("  {shape}, {what}: depth {depth} -> {peak} records live");
+            if peak > bound {
+                over.push(format!("{what}: {peak} records live at depth {depth}"));
+            }
+        }
+    }
+    assert!(over.is_empty(), "{shape}: want at most {bound} records live; {}", over.join("; "));
+}
+
+/// The gate reads nothing with inheritance off: the holder being judged, and at most the one just passed.
+#[test]
+fn records_of_judged_holders_are_released_without_policy_inheritance() {
+    assert_live_bounded("inheritance off", 2, &|depth| {
+        let (mut r, leaf) = refusing_chain(mem(), depth);
+        r.exec.set_policy_inheritance(false);
+        (r, leaf)
+    });
+}
+
+/// Every ancestor is a marked anchor and none holds `p`: nothing walked past is needed again.
+#[test]
+fn records_of_passed_anchors_are_released() {
+    assert_live_bounded("all anchors", 2, &|depth| {
+        let r = rig(mem(), Subject::Owner);
+        for i in 1..depth {
+            r.put(&r.at(i), &[("$policy", &policy_json(true, "public"))]);
+        }
+        let leaf = r.at(depth);
+        r.put(&leaf, &[("note", "n")]);
+        (r, leaf)
+    });
+}
+
+/// Holders between anchors four segments apart: a gate needs only the records from its holder to the anchor
+/// (at most four), plus the one just passed.
+#[test]
+fn only_the_records_up_to_the_governing_anchor_are_live() {
+    assert_live_bounded("anchored segments", 5, &|depth| {
+        let r = rig(mem(), Subject::Owner);
+        for i in 1..depth {
+            if i % 4 == 1 {
+                r.put(&r.at(i), &[("$policy", &policy_json(true, "public"))]);
+            } else {
+                r.put(&r.at(i), &[("p", "held")]);
+            }
+        }
+        let leaf = r.at(depth);
+        r.put(&leaf, &[("note", "n")]);
+        (r, leaf)
+    });
+}
+
+#[test]
+fn a_one_property_scope_under_an_outer_one_drops_nothing() {
+    let (r, leaf) = mixed_chain();
+    let _outer = AncestorMemoScope::open();
+    let _inner = AncestorMemoScope::open_for("p");
+    assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None);
+    for i in 1..=5 {
+        assert!(memoised_record(&r.at(i)).is_some(), "{i}");
+    }
+    // The probe the bounds above rest on sees what is kept.
+    assert!(live_records() >= 5, "{}", live_records());
+}
+
 /// A marked anchor at `at(1)`, an unmarked policy at `at(2)`, nothing at `at(3)`, and holders that refuse bob
-/// at `at(4)` and `at(5)`. None of the first three holds `p`.
+/// at `at(4)` and `at(5)`.
 fn mixed_chain() -> (Rig, String) {
     let r = rig(mem(), Subject::Owner);
     r.put(&r.at(1), &[("$policy", &policy_json(true, "public"))]);
@@ -681,36 +787,158 @@ fn mixed_chain() -> (Rig, String) {
     (r, leaf)
 }
 
+/// The replay floor reads a tombstone beside every ancestor its visitor is shown, absent ones included
+/// (ADR-0158 D4), even after a lookup has let records go.
 #[test]
-fn a_one_property_memo_keeps_the_records_of_holders_and_anchors_only() {
+fn the_governance_walk_visits_absent_and_stored_ancestors() {
     let (r, leaf) = mixed_chain();
     let _memo = AncestorMemoScope::open_for("p");
     assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None, "every holder refuses bob");
-    let (verdict, record) = memoised(&r.at(1));
-    assert_eq!((verdict, record.is_some()), ("anchor", true));
-    // A dropped record still tells a stored one from nothing stored.
-    assert_eq!(memoised(&r.at(2)), ("ungoverned", None));
-    assert_eq!(memoised(&r.at(3)), ("absent", None));
-    for holder in [4, 5] {
-        let (verdict, record) = memoised(&r.at(holder));
-        assert_eq!((verdict, record.is_some_and(|a| a.contains_key("p"))), ("ungoverned", true), "{holder}");
+    // Only a holder's or an anchor's record is kept.
+    for (i, kept) in [(1, true), (2, false), (3, false), (4, true), (5, true)] {
+        assert_eq!(memoised_record(&r.at(i)).is_some(), kept, "{i}");
     }
-    // A visitor reads records, so a dropped one is read again for it.
     let mut seen = Vec::new();
     let mut visit = |at: &str, a: &crate::store::Attrs| seen.push((at.to_string(), a.contains_key("$policy")));
     r.exec.ctx.walk_governing_ancestors(&leaf, Some(&mut visit)).expect("walk");
-    assert!(seen.contains(&(r.at(2), true)), "{seen:?}");
+    let want: Vec<_> = [(5, false), (4, false), (3, false), (2, true), (1, true)]
+        .into_iter()
+        .map(|(i, policied)| (r.at(i), policied))
+        .collect();
+    assert_eq!(seen, want);
+}
+
+// ---- guards: which holder answers ----
+
+/// A malformed ancestor between two holders refuses the nearer one only: the farther one answers, as direct
+/// reads of each holder do.
+fn a_malformed_ancestor_between_holders_refuses_only_the_nearer(store: &dyn Fn() -> Arc<dyn Store>) {
+    let marked = policy_json(true, "public");
+    let cases: [(&str, serde_json::Value, serde_json::Value); 3] = [
+        ("unparseable $policy", s("{not json"), s("alice")),
+        ("non-string $policy", serde_json::Value::from(7), s("alice")),
+        ("non-string $owner", s(&marked), serde_json::Value::from(7)),
+    ];
+    for (case, policy, owner) in cases {
+        let r = rig(store(), Subject::Prop("reader".into()));
+        r.put(&r.at(1), &[("$policy", &marked)]);
+        r.put(&r.at(2), &[("p", "far"), ("reader", "bob")]);
+        let bad = BTreeMap::from([("$policy".to_string(), policy), ("$owner".to_string(), owner)]);
+        r.exec.ctx.store.put_attrs(&r.at(3), &bad).expect("seed");
+        r.put(&r.at(4), &[("p", "near"), ("reader", "bob")]);
+        let leaf = r.at(5);
+        r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+        let none = ForeignBufs::new();
+        assert_eq!(r.get_at(&r.at(4), &none).expect("call"), None, "{case}: a direct read of the nearer holder");
+        assert_eq!(r.get_at(&r.at(2), &none).expect("call"), Some(s("far")), "{case}: of the farther one");
+        for (what, lookup) in LOOKUPS {
+            assert_eq!(lookup(&r, &leaf, &none).expect("call"), Some(s("far")), "{what}, {case}");
+        }
+    }
+}
+
+/// With inheritance off each ancestor is read once, and with no ancestor marked the answer is the one
+/// inheritance gives.
+fn inheritance_off_reads_once_and_answers_alike(store: &dyn Fn() -> Arc<dyn Store>) {
+    const DEPTH: usize = 6;
+    for (admits, want) in [(vec![1], Some("v1")), (vec![1, 4], Some("v4")), (vec![2], None), (vec![], None)] {
+        for (what, lookup) in LOOKUPS {
+            let answers = [false, true].map(|inherits| {
+                let mut r = rig(store(), Subject::Prop("reader".into()));
+                r.exec.set_policy_inheritance(inherits);
+                for i in 1..DEPTH {
+                    let (v, reader) = (format!("v{i}"), if admits.contains(&i) { "bob" } else { "nobody" });
+                    let mut fields = vec![("p", v.as_str()), ("reader", reader)];
+                    // Unmarked, so each governs its own holder alone: `at(2)` refuses bob.
+                    let policy = policy_json(false, if i == 2 { "owner" } else { "public" });
+                    if i == 2 || i == 3 {
+                        fields.push(("$policy", &policy));
+                    }
+                    r.put(&r.at(i), &fields);
+                }
+                let leaf = r.at(DEPTH);
+                r.put(&leaf, &[("note", "n")]);
+                let before = r.fs.get_attrs_log().len();
+                let got = lookup(&r, &leaf, &ForeignBufs::new()).expect("call");
+                if !inherits {
+                    let read = r.fs.get_attrs_log()[before..].to_vec();
+                    let nearest = (1..DEPTH).rev().find(|i| want == Some(format!("v{i}").as_str())).unwrap_or(1);
+                    for i in 1..DEPTH {
+                        let times = read.iter().filter(|p| **p == r.at(i)).count();
+                        assert_eq!(times, usize::from(i >= nearest), "{what}, {admits:?}: reads of ancestor {i}");
+                    }
+                }
+                got
+            });
+            assert_eq!(answers, [want.map(s), want.map(s)], "{what}, {admits:?}: inheritance off, on");
+        }
+    }
+}
+
+/// Nested anchors, the nearest holders refusing: the lookup answers with the holder and value that direct
+/// reads of each holder pick.
+fn the_answer_matches_direct_reads_under_nested_anchors(store: &dyn Fn() -> Arc<dyn Store>) {
+    const LEAF: usize = 13;
+    // `at(4)` and `at(10)` anchor owner-only regions, `at(1)` and `at(7)` public ones.
+    let cases: [(&[usize], Option<usize>); 6] = [
+        (&[1], Some(1)),
+        (&[2, 3], Some(3)),
+        (&[11, 6, 4, 2], Some(2)),
+        (&[12, 8, 3], Some(8)),
+        (&[9, 8, 3], Some(9)),
+        (&[11, 5], None),
+    ];
+    for (admits, holder) in cases {
+        let r = rig(store(), Subject::Prop("reader".into()));
+        for i in 1..LEAF {
+            let (v, reader) = (format!("v{i}"), if admits.contains(&i) { "bob" } else { "nobody" });
+            let policy = policy_json(true, if i == 4 || i == 10 { "owner" } else { "public" });
+            let mut fields = vec![("p", v.as_str()), ("reader", reader)];
+            if i % 3 == 1 {
+                fields.push(("$policy", &policy));
+            }
+            r.put(&r.at(i), &fields);
+        }
+        let leaf = r.at(LEAF);
+        r.put(&leaf, &[("$policy", &policy_json(false, "public"))]);
+        let none = ForeignBufs::new();
+        let direct = (1..LEAF).rev().find_map(|i| {
+            let value = r.get_at(&r.at(i), &none).expect("direct read")?;
+            Some((r.at(i), value))
+        });
+        assert_eq!(direct, holder.map(|i| (r.at(i), s(&format!("v{i}")))), "{admits:?}: direct reads");
+        let attrs = r.exec.ctx.store.get_attrs(&leaf).expect("the bound record");
+        let held = Held { foreign: &none, deleted_bound: None };
+        let found = r.exec.ctx.inherit_candidate(&leaf, &attrs, &bob(), "p", held).expect("bound get");
+        assert_eq!(found.expect("p is an inheritable declaration"), direct, "{admits:?}: bound get");
+        assert_eq!(r.get_at(&leaf, &none).expect("get-at"), direct.map(|(_, v)| v), "{admits:?}: get-at");
+    }
 }
 
 #[test]
-fn a_one_property_scope_under_an_outer_one_drops_nothing() {
-    let (r, leaf) = mixed_chain();
-    let _outer = AncestorMemoScope::open();
-    let _inner = AncestorMemoScope::open_for("p");
-    assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None);
-    for i in 1..=5 {
-        assert!(memoised(&r.at(i)).1.is_some(), "{i}");
-    }
+fn a_malformed_ancestor_between_holders_refuses_only_the_nearer_mem() {
+    a_malformed_ancestor_between_holders_refuses_only_the_nearer(&mem);
+}
+
+#[test]
+fn inheritance_off_reads_once_and_answers_alike_mem() {
+    inheritance_off_reads_once_and_answers_alike(&mem);
+}
+
+#[test]
+fn the_answer_matches_direct_reads_under_nested_anchors_mem() {
+    the_answer_matches_direct_reads_under_nested_anchors(&mem);
+}
+
+#[test]
+fn which_holder_answers_over_the_filesystem_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let store = move || fs.clone();
+    a_malformed_ancestor_between_holders_refuses_only_the_nearer(&store);
+    inheritance_off_reads_once_and_answers_alike(&store);
+    the_answer_matches_direct_reads_under_nested_anchors(&store);
+    a_deleted_ancestor_holds_nothing_for_the_frame(&store);
 }
 
 #[cfg(feature = "postgres")]
@@ -764,5 +992,8 @@ mod pg {
         a_malformed_ancestor_fails_closed_for_every_holder(&store);
         a_policy_parsed_earlier_does_not_judge_a_record_read_later(&store);
         a_deleted_ancestor_holds_nothing_for_the_frame(&store);
+        a_malformed_ancestor_between_holders_refuses_only_the_nearer(&store);
+        inheritance_off_reads_once_and_answers_alike(&store);
+        the_answer_matches_direct_reads_under_nested_anchors(&store);
     }
 }

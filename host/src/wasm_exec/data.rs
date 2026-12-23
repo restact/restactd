@@ -2033,10 +2033,16 @@ impl ExecCtx {
         held: Held<'_>,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         // Each candidate holder's read gate walks the same ancestors again; the memo keeps its store reads and
-        // `$policy` parses linear.
-        let _memo = AncestorMemoScope::open_for(&decl.name);
+        // `$policy` parses linear. With inheritance off the gate reads no ancestor, so there is nothing to share.
+        let memo = self.policy_inheritance.then(|| AncestorMemoScope::open_for(&decl.name));
         let mut floor = ancestor_memo_stamp(object_path);
-        for ancestor in ancestor_paths(object_path) {
+        let ancestors = ancestor_paths(object_path);
+        for (i, ancestor) in ancestors.iter().enumerate() {
+            // Released here so that every `continue` is covered, and only after that ancestor's own gate has read
+            // the entry's stamp.
+            if let (Some(memo), Some(passed)) = (&memo, i.checked_sub(1).and_then(|p| ancestors.get(p))) {
+                memo.release(passed);
+            }
             // Read before the mount skip, as an unmemoised walk does, so a fault on the
             // slot fails closed and the slot's read refreshes the anchors above it.
             // A buffer or a deleted object leaves `floor` as it was: neither is read here, and the frame loaded
@@ -2044,14 +2050,14 @@ impl ExecCtx {
             if held.deleted_bound == Some(ancestor.as_str()) {
                 continue;
             }
-            let buf = held.foreign.get(&ancestor);
+            let buf = held.foreign.get(ancestor);
             let stored;
             let attrs = match buf {
                 Some(b) => &b.attrs,
                 None => {
                     let found = self
-                        .ancestor(&ancestor, &mut floor, Need::Holding(&decl.name))
-                        .map_err(|e| store_fault(&ancestor, "read", &e))?;
+                        .ancestor(ancestor, &mut floor, Need::Holding(&decl.name))
+                        .map_err(|e| store_fault(ancestor, "read", &e))?;
                     // No record: the memo dropped it because it does not hold the property.
                     let Some(record) = found.record else { continue };
                     stored = record;
@@ -2059,11 +2065,11 @@ impl ExecCtx {
                 }
             };
             // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
-            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), ancestor, &decl.name) {
                 continue;
             }
             let Some(v) = attrs.get(&decl.name) else { continue };
-            if !self.object_read_allowed_checked(&ancestor, attrs, principal)? {
+            if !self.object_read_allowed_checked(ancestor, attrs, principal)? {
                 continue;
             }
             let h_owner = acl_owner_of(attrs, buf.is_some_and(|b| b.pending_create).then(|| principal.label()));
@@ -2074,7 +2080,7 @@ impl ExecCtx {
             for s in &decl.acl.read {
                 if let Subject::Prop(x) = s {
                     if let Some(xv) = attrs.get(x) {
-                        if self.member_read_permitted(&ancestor, attrs, &h_owner, x, principal) {
+                        if self.member_read_permitted(ancestor, attrs, &h_owner, x, principal) {
                             ctx.insert(x.clone(), xv.clone());
                         }
                     }
@@ -2084,10 +2090,10 @@ impl ExecCtx {
                 continue;
             }
             // Condition 3: a normal direct read of `H`.
-            if !self.member_read_permitted(&ancestor, attrs, &h_owner, &decl.name, principal) {
+            if !self.member_read_permitted(ancestor, attrs, &h_owner, &decl.name, principal) {
                 continue;
             }
-            return Ok(Some((ancestor, v.clone())));
+            return Ok(Some((ancestor.clone(), v.clone())));
         }
         Ok(None)
     }
@@ -4423,12 +4429,16 @@ impl ExecCtx {
         let need = if visit.is_some() { Need::Record } else { Need::Governance };
         for anc in ancestor_paths(object_path) {
             let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
-            if let (Some(visit), Some(record)) = (visit.as_mut(), &found.record) {
+            if let Some(visit) = visit.as_mut() {
+                // Skipping a record would leave the replay floor too low.
+                let Some(record) = &found.record else {
+                    return Err(AnchorWalkError::Store("an ancestor record is missing from the walk".to_string()));
+                };
                 visit(&anc, record);
             }
             match found.governance {
                 // An unmarked ancestor policy governs only itself; keep walking.
-                Governance::Absent | Governance::Ungoverned => {}
+                Governance::GovernsNothing => {}
                 Governance::Anchor(record) => return Ok(Some((anc, record))),
                 Governance::Malformed(why) => return Err(AnchorWalkError::Malformed(why)),
             }
@@ -5390,10 +5400,8 @@ fn wall_check(deadline: Option<std::time::Instant>) -> std::result::Result<(), I
 /// How the governance walk reads one ancestor record. It is judged once, when the record is read.
 #[derive(Clone)]
 enum Governance {
-    /// Nothing is stored at the path.
-    Absent,
-    /// A record is stored and no policy of it governs a descendant.
-    Ungoverned,
+    /// Nothing is stored at the path, or no policy of the record there governs a descendant.
+    GovernsNothing,
     /// A marked anchor.
     Anchor(std::rc::Rc<crate::store::Attrs>),
     /// The walk cannot be completed here. Fixed text: no record content.
@@ -5403,15 +5411,12 @@ enum Governance {
 impl Governance {
     fn of(record: &std::rc::Rc<crate::store::Attrs>, inherits: bool) -> Self {
         const POLICY: &str = "an ancestor's stored $policy is malformed";
-        if record.is_empty() {
-            return Governance::Absent;
-        }
-        let Some(raw) = record.get("$policy").filter(|_| inherits) else { return Governance::Ungoverned };
+        let Some(raw) = record.get("$policy").filter(|_| inherits) else { return Governance::GovernsNothing };
         // A present but malformed `$policy` is "cannot complete the evaluation", never "not an anchor".
         // A non-string `$policy` is malformed (ADR-0136 D6).
         match raw.as_str().and_then(crate::store::object_policy_inherit_marker) {
             None => Governance::Malformed(POLICY),
-            Some(false) => Governance::Ungoverned,
+            Some(false) => Governance::GovernsNothing,
             // ADR-0136 D6: a marked anchor's non-string `$owner` is malformed too, so every gate (data plane
             // AND bound-verb creation) answers the same 503, never "anonymous".
             Some(true) if record.get("$owner").is_some_and(|v| !v.is_string()) => {
@@ -5468,10 +5473,21 @@ impl AncestorMemoScope {
         Self::open_over(None)
     }
 
-    /// A scope for one lookup of `property`, which drops the records that do not hold it. Under an outer
-    /// scope, whose readers need every record, it changes nothing.
+    /// A scope for one lookup of `property`, which drops the records that do not hold it and releases those
+    /// it has passed. Under an outer scope, whose readers need every record, it changes nothing.
     fn open_for(property: &str) -> Self {
         Self::open_over(Some(property))
+    }
+
+    /// Forget an ancestor the lookup has moved past: a farther holder's walk never returns to it.
+    fn release(&self, path: &str) {
+        if self.0 {
+            ANCESTOR_MEMO.with(|m| {
+                if let Some(m) = m.borrow_mut().as_mut() {
+                    m.entries.remove(path);
+                }
+            });
+        }
     }
 
     fn open_over(only: Option<&str>) -> Self {
