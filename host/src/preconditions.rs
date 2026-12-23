@@ -4,6 +4,8 @@
 
 use axum::http::{HeaderMap, HeaderName};
 
+use crate::wasm_exec::{InvokeError, MALFORMED_PRECONDITION};
+
 /// One entity-tag: `"opaque"` or `W/"opaque"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityTag {
@@ -156,6 +158,9 @@ pub struct Preconditions {
     /// without authority gets `403` and never learns the header was bad
     /// (RFC 9110 13.2.1).
     pub invalid: Option<String>,
+    /// Set when the query is refused: the parameter's name. `invalid` then holds the refusal's detail, so it
+    /// is answered where a malformed header is, after the caller's authority (ADR-0216).
+    pub refused_parameter: Option<String>,
 }
 
 impl Preconditions {
@@ -165,6 +170,16 @@ impl Preconditions {
             if_match: EntityTags::from_headers(headers, &axum::http::header::IF_MATCH)?,
             if_none_match: EntityTags::from_headers(headers, &axum::http::header::IF_NONE_MATCH)?,
             invalid: None,
+            refused_parameter: None,
+        })
+    }
+
+    /// The `400` this request carries, for a caller whose authority is established.
+    pub(crate) fn refusal(&self) -> Option<InvokeError> {
+        let detail = self.invalid.clone()?;
+        Some(match &self.refused_parameter {
+            Some(parameter) => InvokeError::BadParameter { parameter: parameter.clone(), detail },
+            None => InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail },
         })
     }
 
@@ -187,13 +202,13 @@ impl Preconditions {
         } else {
             EntityTags::Tags(vec![EntityTag { weak: t.starts_with("W/"), opaque: opaque_of(t).to_string() }])
         };
-        Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
+        Preconditions { if_match: Some(tags), ..Preconditions::default() }
     }
 
     /// `If-None-Match: *` alone.
     #[cfg(test)]
     pub(crate) fn create_only() -> Preconditions {
-        Preconditions { if_match: None, if_none_match: Some(EntityTags::Star), invalid: None }
+        Preconditions { if_none_match: Some(EntityTags::Star), ..Preconditions::default() }
     }
 
     /// True when either header is present, whatever its value.

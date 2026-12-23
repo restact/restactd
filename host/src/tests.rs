@@ -46,6 +46,9 @@ pub(crate) mod component_charge_w1_tests;
 /// ADR-0213: the CORS lists against a pinned copy of the header field registry.
 #[cfg(test)]
 pub(crate) mod cors_registry_tests;
+/// Query parameters on an object path and on `GET /act` (ADR-0216).
+#[cfg(test)]
+pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
