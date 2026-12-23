@@ -1037,3 +1037,122 @@ fn a_failed_fold_does_not_fail_the_write() {
     assert_lists(&s, &["keep/1", "new"], "the next listing");
     assert_folded(dir.path(), &header, "once the directory is writable again");
 }
+
+/// Appends one-path `add` lines, as workers' creates would, until the log is at least `bytes` longer.
+/// `prefix` keeps each call's paths apart.
+fn grow(root: &Path, prefix: &str, bytes: u64) {
+    let mut added = Vec::new();
+    for i in 0.. {
+        if added.len() as u64 >= bytes {
+            break;
+        }
+        added.extend(encode_line(&Change::add(&[&format!("{prefix}/{i:06}")])).unwrap());
+    }
+    let mut file = fs::OpenOptions::new().append(true).open(root.join(OBJECT_LOG_FILE)).unwrap();
+    file.write_all(&added).unwrap();
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// What the parent does when a worker is reaped.
+fn reap(store: &FsStore) {
+    store.note_foreign_write();
+    store.fold_if_due();
+}
+
+#[test]
+fn the_server_folds_what_workers_created_without_a_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = open(dir.path());
+    let w = worker(dir.path());
+    w.put_attrs("w/first", &row("1")).unwrap();
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let header = first_line(dir.path());
+    w.put_attrs("w/last", &row("1")).unwrap();
+    assert_eq!(first_line(dir.path()), header, "control: the worker folded");
+    let grown = log_bytes(dir.path()).len();
+
+    reap(&parent);
+    let folded = log_bytes(dir.path());
+    assert!(first_line(dir.path()) != header, "not folded, {grown} bytes");
+    assert!(folded.len() < grown * 2 / 3, "{grown} -> {} bytes", folded.len());
+
+    let listed = open(dir.path()).list_objects().unwrap();
+    assert!(listed.iter().any(|p| p == "w/first") && listed.iter().any(|p| p == "w/last"));
+    assert_eq!(parent.list_objects().unwrap(), listed);
+}
+
+#[test]
+fn a_fold_check_on_a_log_that_is_not_due_reads_nothing() {
+    for base in [0, 40_000] {
+        let paths = numbered(base);
+        let dir = seeded(&paths);
+        let s = open(dir.path());
+        assert_eq!(s.list_objects().unwrap().len(), base);
+        let w = worker(dir.path());
+        w.put_attrs("w/one", &row("1")).unwrap();
+        // Past 1 MiB appended to the large base, and still under that base plus 1 MiB.
+        if base > 0 {
+            assert!(log_bytes(dir.path()).len() as u64 > 2 * MIB / 5, "setup: a large base");
+            grow(dir.path(), "under", MIB + 64 * 1024);
+        }
+        let header = first_line(dir.path());
+        let before = s.index_bytes();
+        reap(&s);
+        reap(&s);
+        assert_eq!(s.index_bytes(), before, "{base} in the base: a check that is not due read the log");
+        assert_eq!(first_line(dir.path()), header);
+
+        // Control: the same handle does fold once it is due.
+        grow(dir.path(), "over", 2 * MIB);
+        reap(&s);
+        assert!(first_line(dir.path()) != header, "{base} in the base: never folded");
+    }
+}
+
+#[test]
+fn a_fold_check_is_only_for_a_server_that_folds() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = open(dir.path());
+    server.put_attrs("keep/1", &row("1")).unwrap();
+    let w = worker(dir.path());
+    let plain = FsStore::open(dir.path()).unwrap();
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let before = log_bytes(dir.path());
+    for (what, handle) in [("a worker", &w), ("a handle that did not ask", &plain)] {
+        let read = handle.index_bytes();
+        reap(handle);
+        assert_eq!(handle.index_bytes(), read, "{what} read the log");
+        assert!(log_bytes(dir.path()) == before, "{what} changed the log");
+    }
+    reap(&server);
+    assert!(log_bytes(dir.path()).len() < before.len(), "control: the log was due");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fold_check_that_failed_waits_for_another_mebibyte() {
+    let (dir, s) = kept();
+    grow(dir.path(), "grown", MIB + 64 * 1024);
+    let header = first_line(dir.path());
+    let (layer, _guard) = capture();
+    let attempts = || logged(&layer, "WARN").iter().filter(|m| m.contains("could not be folded")).count();
+    {
+        let _unwritable = ReadOnlyDir::new(dir.path());
+        for _ in 0..5 {
+            reap(&s);
+        }
+        assert_eq!(attempts(), 1, "many checks of an unchanged log");
+        grow(dir.path(), "half", MIB / 2);
+        reap(&s);
+        assert_eq!(attempts(), 1, "half a MiB more");
+        grow(dir.path(), "rest", MIB / 2 + 64 * 1024);
+        reap(&s);
+        reap(&s);
+        assert_eq!(attempts(), 2, "a MiB more");
+        assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+    }
+    grow(dir.path(), "after", MIB + 64 * 1024);
+    reap(&s);
+    assert!(first_line(dir.path()) != header, "not folded once the directory is writable again");
+}

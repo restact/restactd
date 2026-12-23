@@ -3,8 +3,9 @@ status: accepted
 amends: [28, 77, 184]
 summary: >-
   The filesystem store's object index is `objects.log`, a header then one checksummed record per change. A create or
-  delete appends and syncs one line, and readers apply only new lines. A server folds a log that deletes dominate. A
-  bad last line is dropped with a warning; other damage refuses. Store format `restact-fsstore/3`, no migration.
+  delete appends and syncs one line, and readers apply only new lines. A server folds a log that deletes dominate or
+  creates have outgrown. A bad last line is dropped with a warning; other damage refuses. Store format
+  `restact-fsstore/3`, no migration.
 ---
 # ADR-0218 — The filesystem store's object index is an append-only log (restactd#2357)
 
@@ -51,13 +52,15 @@ release has not happened.
   rewritten. A server refuses to start on it; an isolation worker warns and refuses the requests that need the index.
 - **D8. An append in doubt** in a batch makes the batch torn (ADR-0184 D5), even when every row was put back. If the
   batch deleted rows, the server logs an error naming them.
-- **D9. Folding.** When the file is larger than twice the size of its live entries plus 1 MiB, it is rewritten with
-  only the live paths, at most 1,000 per line, under a new epoch, by temp file and rename. Creates alone never reach
-  the threshold. The fold runs after a create, delete, batch or listing read, takes the index lock only if it is free,
-  and catches up under it first. A failure is a warning and is not retried until the index changes. Only a server's
-  store asks to fold (`FsStore::with_folding`). Isolation workers and commands such as `restactd audit` never do,
-  because they can run beside a live server. The server folds after reads too, because under process isolation the
-  workers do the writing.
+- **D9. Folding.** A fold is due when the file is longer than the smaller of two lengths: twice the size of its live
+  entries plus 1 MiB, which catches deletes, and the end of its base plus the base again plus 1 MiB, which catches
+  creates. It rewrites the file with only the live paths, at most 1,000 per line, under a new epoch, by temp file and
+  rename. The fold runs after a create, delete, batch or listing read, takes the index lock only if it is free, and
+  catches up under it first. A failure is a warning, and these paths do not retry until the index changes. Only a
+  server's store asks to fold (`FsStore::with_folding`). Isolation workers and commands such as `restactd audit`
+  never do, because they can run beside a live server. Under process isolation the workers do the writing, so the
+  server also checks when it reaps one (`Store::fold_if_due`): one `stat` while nothing is due, and after a failed
+  fold nothing until the file has grown by another 1 MiB.
 - **D10. Checkpoint.** A live checkpoint copies `objects.log` under the shared index lock, so the copy cannot join two
   versions of a replaced line.
 - **D11. Store format.** The stamp is `restact-fsstore/3`. An older data directory is refused with the existing

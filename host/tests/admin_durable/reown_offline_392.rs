@@ -1094,6 +1094,36 @@ fn a_server_folds_the_object_index_log() {
     }
 }
 
+/// A worker never folds, so the server must after one has run, with no listing to prompt it.
+fn a_create_by_an_isolated_action_folds_the_object_index_log() {
+    require_js!();
+    let d = fresh(&plain_base());
+    let h = boot(d.path(), &auth_env(PROCESS, &[]));
+    let tok = mint("bob");
+    let make = r#"function invoke(i){ obj.setAt("made/by-action", "v", "1"); return "ok"; }"#;
+    assert_eq!(h.deploy(Some(&tok), "maker:make", make, ""), 201, "deploy");
+
+    // Appended behind the idle server, as earlier workers' creates would be: past its base plus 1 MiB.
+    let log = d.path().join("store/objects.log");
+    let mut added = String::new();
+    for i in 0..45_000 {
+        let json = format!(r#"{{"add":["grown/{i:06}"]}}"#);
+        added.push_str(&format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())));
+    }
+    std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(added.as_bytes()).unwrap();
+    let header = |b: &[u8]| b.split(|c| *c == b'\n').next().unwrap().to_vec();
+    let grown = std::fs::read(&log).unwrap();
+
+    // Nothing from here to the check may make the server read the index: no listing, no data-plane write.
+    let (code, body) = h.call(Some(&tok), "POST", "/act/maker:make", "application/json", b"{}");
+    assert_eq!(code, 200, "invoke: {body}");
+    let after = std::fs::read(&log).unwrap();
+    assert!(header(&after) != header(&grown), "the log was not folded: {} -> {} bytes", grown.len(), after.len());
+    assert!(after.len() < grown.len() * 2 / 3, "{} -> {} bytes", grown.len(), after.len());
+    assert!(String::from_utf8_lossy(&after).contains("\"made/by-action\""), "the action's create is listed");
+    h.stop();
+}
+
 /// ADR-0131 D3 step 4: busy is exit 6 and names the holder; when the holder reads `server` the
 /// message adds the `restact admin reown` route. A server keeps serving and its store is unchanged.
 fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
@@ -2293,6 +2323,7 @@ fn reown_offline_392_batch_04() {
     batch!(
         d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints,
         a_server_folds_the_object_index_log,
+        a_create_by_an_isolated_action_folds_the_object_index_log,
         d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint,
         a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it,
         d3_the_lock_is_held_through_the_prompt_with_the_holder_reown,

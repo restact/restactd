@@ -22,7 +22,7 @@ const PATHS_PER_LINE: usize = 1000;
 const HEADER_PROBE: u64 = 128;
 /// Eight hex digits and the space.
 const FRAME: usize = 9;
-const FOLD_SLACK: u64 = 1024 * 1024;
+pub(crate) const FOLD_SLACK: u64 = 1024 * 1024;
 
 /// One record: paths added and paths deleted, applied together. An empty list is left out, and a writer
 /// never sends both empty, or a path in both.
@@ -102,11 +102,19 @@ pub(crate) struct LogView {
     seen: Option<Seen>,
     /// What the live paths would take as one `add` line each.
     live: u64,
+    /// The end of the base, plus the base again and [`FOLD_SLACK`].
+    grown_above: u64,
 }
 
 impl LogView {
     pub(crate) fn tail(&self) -> LogTail {
         LogTail { exists: self.seen.is_some(), end: self.seen.as_ref().map_or(0, |s| s.end) }
+    }
+
+    /// The file length past which a fold is due: dead lines dominate it, or what was appended has
+    /// outgrown the base (ADR-0218 D9).
+    pub(crate) fn fold_above(&self) -> u64 {
+        self.live.saturating_mul(2).saturating_add(FOLD_SLACK).min(self.grown_above)
     }
 }
 
@@ -274,7 +282,8 @@ fn load(path: &Path, file: &mut fs::File, view: &mut LogView) -> io::Result<Catc
             paths.push(p.into_owned());
         }
     }
-    *view = LogView { paths: Arc::new(paths.into_iter().collect()), seen: Some(seen), live };
+    let grown_above = base_end.saturating_add(header.base).saturating_add(FOLD_SLACK);
+    *view = LogView { paths: Arc::new(paths.into_iter().collect()), seen: Some(seen), live, grown_above };
     Ok(CatchUp {
         bytes_read: buf.len() as u64,
         #[cfg(test)]
@@ -464,9 +473,9 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
     Ok(line.len() as u64)
 }
 
-/// Whether dead lines are worth rewriting away. Creates alone never are.
+/// Whether the file is worth rewriting.
 pub(crate) fn wants_fold(view: &LogView) -> bool {
-    view.tail().end > view.live.saturating_mul(2).saturating_add(FOLD_SLACK)
+    view.tail().end > view.fold_above()
 }
 
 /// Replace the file with one holding only the live paths, returning its length.

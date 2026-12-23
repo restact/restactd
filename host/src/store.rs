@@ -2192,6 +2192,12 @@ pub trait Store: Send + Sync {
     /// (whose view of `objects.log` is cached) overrides it.
     fn note_foreign_write(&self) {}
 
+    /// Compact what other processes have appended, if it is due. The server calls this after reaping a
+    /// worker, because a worker never compacts (ADR-0218 D9). Best effort; it may block.
+    ///
+    /// Default: a no-op.
+    fn fold_if_due(&self) {}
+
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
     /// applied above, in `Executor::query_objects`). The default is a full scan via
@@ -3496,6 +3502,10 @@ pub struct FsStore {
     fold_due: std::sync::atomic::AtomicBool,
     /// `index_gen + 1` as a fold failed (0: none did): the next waits for the stamp to move.
     fold_failed_at: std::sync::atomic::AtomicU64,
+    /// [`object_log::LogView::fold_above`] of the view last read, so [`Store::fold_if_due`] needs only the file's length.
+    fold_above: std::sync::atomic::AtomicU64,
+    /// The length [`Store::fold_if_due`] waits for after a failed fold (0: none failed).
+    fold_retry_above: std::sync::atomic::AtomicU64,
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
@@ -3943,6 +3953,8 @@ impl FsStore {
             folds: false,
             fold_due: Default::default(),
             fold_failed_at: Default::default(),
+            fold_above: Default::default(),
+            fold_retry_above: Default::default(),
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -4156,6 +4168,7 @@ impl FsStore {
         self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
         view.generation = Some(generation);
         self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
+        self.fold_above.store(view.log.fold_above(), std::sync::atomic::Ordering::Relaxed);
         Ok(done)
     }
 
@@ -4208,7 +4221,7 @@ impl FsStore {
         Ok(paths)
     }
 
-    /// Rewrite the log without its dead lines, once they dominate it. The caller holds neither the index
+    /// Rewrite the log, if the view last read wants it. The caller holds neither the index
     /// lock nor the view. Best effort: a busy lock leaves it to a later call, and a failure is a warning.
     fn maybe_fold(&self) {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
@@ -4219,8 +4232,15 @@ impl FsStore {
         if self.fold_failed_at.load(Relaxed) == stamp {
             return;
         }
+        self.try_fold(stamp);
+    }
+
+    fn try_fold(&self, stamp: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
         if let Err(e) = self.fold_index() {
             self.fold_failed_at.store(stamp, Relaxed);
+            let len = fs::metadata(&self.log_path).map_or(0, |m| m.len());
+            self.fold_retry_above.store(len.saturating_add(object_log::FOLD_SLACK), Relaxed);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
                 "warning: {} could not be folded: {e}",
@@ -4243,6 +4263,7 @@ impl FsStore {
             return Ok(());
         }
         let new = object_log::fold(&self.log_path, &log)?;
+        self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
         // The fold stands either way; a lost rename would bring back a file without the appends since.
         if let Err(e) = sync_dir(self.root_dir()) {
             tracing::warn!(
@@ -5654,6 +5675,17 @@ impl Store for FsStore {
         // and unconditional — one atomic increment, no filesystem call.
         self.bump_index_gen();
     }
+    fn fold_if_due(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if !self.folds {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&self.log_path) else { return };
+        if meta.len() <= self.fold_above.load(Relaxed).max(self.fold_retry_above.load(Relaxed)) {
+            return;
+        }
+        self.try_fold(self.index_gen.load(Acquire) + 1);
+    }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // A completed isolation-worker write always bumps the stamp (see the comment above
         // `ObjectIndexFault`). Sorted (BTreeSet).
@@ -5774,6 +5806,9 @@ impl Store for FsStore {
         manifest.clear();
         regs.clear();
         grants.clear();
+        // The emptied log's thresholds are unknown until it is read.
+        self.fold_above.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
         // An emptied store must stop listing objects (ADR-0077 amendment 2).
         *view = IndexView { generation: Some(self.bump_index_gen()), ..IndexView::default() };
         Ok(())

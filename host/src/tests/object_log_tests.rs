@@ -569,10 +569,10 @@ fn a_followed_delete_can_want_a_fold() {
 }
 
 #[test]
-fn folding_is_for_deletes() {
+fn dead_lines_fold_at_once_and_creates_later() {
     let (_dir, path) = scratch();
 
-    // Creates alone: far past 1 MiB, every line live.
+    // Creates alone: far past the empty base plus 1 MiB, every line live.
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = encode(&[]).unwrap();
     for i in 0..100_000usize {
@@ -583,7 +583,7 @@ fn folding_is_for_deletes() {
     let (view, _) = load(&path);
     assert_eq!(view.paths.len(), 100_000);
     assert!(bytes.len() as u64 > 2 * MIB);
-    assert!(!wants_fold(&view), "creates alone never want a fold");
+    assert!(wants_fold(&view), "creates alone want a fold past the base plus 1 MiB");
 
     // Dead lines under the 1 MiB allowance.
     let churn = |bytes: &mut Vec<u8>, upto: u64| {
@@ -746,10 +746,100 @@ fn the_live_count_follows_mixed_records() {
         refs(&old).chunks(1000).zip(refs(&new)).flat_map(|(gone, added)| mixed_line(&[added], gone)).collect();
     assert_eq!(follow(&old, tail), (20, true, true), "deletes in mixed records");
 
-    // Their adds are counted in: left out, this file would look mostly dead.
-    let added = long("new", 40_000);
-    let gone = long("old", 40);
+    // Their adds are counted in: left out, this file would look all dead. The base is large enough
+    // that what is appended stays under it plus 1 MiB, so growth alone wants no fold.
+    let gone = long("old", 19_000);
+    let added = long("new", 19_000);
     let tail: Vec<u8> =
-        refs(&added).chunks(1000).zip(refs(&gone)).flat_map(|(adds, del)| mixed_line(adds, &[del])).collect();
-    assert_eq!(follow(&gone, tail), (40_000, false, false), "adds in mixed records");
+        refs(&added).chunks(1000).zip(refs(&gone).chunks(1000)).flat_map(|(adds, del)| mixed_line(adds, del)).collect();
+    let base = encode(&refs(&gone)).unwrap().len();
+    assert!(tail.len() as u64 > MIB && (tail.len() as u64) < base as u64 + MIB, "setup: {} on {base}", tail.len());
+    assert_eq!(follow(&gone, tail), (19_000, false, false), "adds in mixed records");
+}
+
+/// The length past which creates alone want a fold: the end of the base, the base again, and 1 MiB.
+fn growth_limit(file: &[u8]) -> u64 {
+    let header: serde_json::Value = serde_json::from_str(&records(file)[0]).unwrap();
+    let header_len = file.iter().position(|b| *b == b'\n').unwrap() as u64 + 1;
+    let base = header["base"].as_u64().unwrap();
+    header_len + base + base + MIB
+}
+
+/// One-path `add` lines taking `file` to exactly `len` bytes, each naming a new path.
+fn grow_to(file: &mut Vec<u8>, len: u64, prefix: &str) -> usize {
+    let line = add_line(&[&format!("{prefix}/{:06}", 0)]).len() as u64;
+    let mut n = 0;
+    while file.len() as u64 + 3 * line < len {
+        file.extend(add_line(&[&format!("{prefix}/{n:06}")]));
+        n += 1;
+    }
+    // Two more lines, padded to land on the byte.
+    let rest = (len - file.len() as u64) as usize;
+    for bytes in [rest / 2, rest - rest / 2] {
+        // A line's length moves byte for byte with its path's digits.
+        let digits = 6 + bytes - line as usize;
+        file.extend(add_line(&[&format!("{prefix}/{n:0digits$}")]));
+        n += 1;
+    }
+    assert_eq!(file.len() as u64, len, "setup");
+    n
+}
+
+#[test]
+fn creates_want_a_fold_past_the_base_plus_a_mebibyte() {
+    for base_paths in [0, 2500] {
+        let (_dir, path) = scratch();
+        let mut file = encode(&refs(&numbered(base_paths))).unwrap();
+        let limit = growth_limit(&file);
+        for (len, want) in [(limit - 1, false), (limit, false), (limit + 1, true)] {
+            let mut bytes = file.clone();
+            let added = grow_to(&mut bytes, len, "new");
+            fs::write(&path, &bytes).unwrap();
+            let (view, _) = load(&path);
+            assert_eq!(view.paths.len(), base_paths + added, "setup: every line is live");
+            assert_eq!(wants_fold(&view), want, "{base_paths} in the base, {len} bytes, limit {limit}");
+        }
+
+        // The fold moves the base, and the next one is measured from it.
+        grow_to(&mut file, limit + 1, "new");
+        fs::write(&path, &file).unwrap();
+        let (mut view, _) = load(&path);
+        fold(&path, &view).expect("fold");
+        catch_up(&path, &mut view).unwrap();
+        assert!(!wants_fold(&view), "{base_paths}: a folded file wants no fold");
+        let folded = fs::read(&path).unwrap();
+        let next = growth_limit(&folded);
+        assert!(next > limit, "{base_paths}: the limit follows the base: {limit} then {next}");
+        for (len, want) in [(next, false), (next + 1, true)] {
+            let mut bytes = folded.clone();
+            grow_to(&mut bytes, len, "later");
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(wants_fold(&load(&path).0), want, "{base_paths}: after the fold, {len} of {next}");
+        }
+    }
+}
+
+#[test]
+fn growing_from_empty_folds_a_few_times() {
+    let (_dir, path) = scratch();
+    fs::write(&path, encode(&[]).unwrap()).unwrap();
+    let (mut view, _) = load(&path);
+    let mut folds = 0;
+    let paths = numbered(100_000);
+    // Appended without a sync each: only the folds sync.
+    for chunk in paths.chunks(100) {
+        let lines: Vec<u8> = chunk.iter().flat_map(|p| add_line(&[p])).collect();
+        push_raw(&path, &lines);
+        catch_up(&path, &mut view).unwrap();
+        if wants_fold(&view) {
+            fold(&path, &view).expect("fold");
+            catch_up(&path, &mut view).unwrap();
+            folds += 1;
+            assert!(folds <= 8, "folded a ninth time, at {} paths", view.paths.len());
+            assert!(!wants_fold(&view), "a folded file wants no fold");
+        }
+    }
+    assert!(folds >= 1, "never folded");
+    assert_eq!(*view.paths, set(&refs(&paths)));
+    assert_eq!(fresh(&path), set(&refs(&paths)));
 }

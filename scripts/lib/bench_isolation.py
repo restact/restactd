@@ -52,13 +52,31 @@ def write_file(path, data):
 
 
 def object_log(paths):
-    """A whole objects.log: a header, then one add line per path, each carrying the CRC-32 of its JSON."""
+    """A whole objects.log as a server leaves it at its worst: a base of 1,000-path lines, then one-path add lines
+    up to just under the length that makes a fold due (the base again plus 1 MiB, ADR-0218 D9)."""
     def frame(value):
         data = json.dumps(value, separators=(",", ":")).encode()
         return b"%08x %s\n" % (zlib.crc32(data), data)
 
-    body = b"".join(frame({"add": [p]}) for p in paths)
-    return frame({"format": "restact-objects/1", "epoch": os.urandom(16).hex(), "base": len(body)}) + body
+    lines = [frame({"add": [p]}) for p in paths]
+    after = [0] * (len(paths) + 1)  # after[k]: bytes of the one-path lines from k on
+    for k in range(len(paths) - 1, -1, -1):
+        after[k] = after[k + 1] + len(lines[k])
+
+    def base(k):
+        return b"".join(frame({"add": paths[i:min(i + 1000, k)]}) for i in range(0, k, 1000))
+
+    # The fewest paths in the base that leave the rest under the threshold, with a little room.
+    low, high = 0, len(paths)
+    while low < high:
+        mid = (low + high) // 2
+        if after[mid] <= len(base(mid)) + 1024 * 1024 - 4096:
+            high = mid
+        else:
+            low = mid + 1
+    body = base(low)
+    tail = b"".join(lines[low:])
+    return frame({"format": "restact-objects/1", "epoch": os.urandom(16).hex(), "base": len(body)}) + body + tail
 
 
 def cmd_now(_a):

@@ -758,6 +758,7 @@ impl ReapGuard<'_> {
         if !self.fired {
             self.fired = true;
             self.store.note_foreign_write();
+            self.store.fold_if_due();
             if let Err(e) = self.store.release_blob_pins(self.blob_scope, None) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE,
