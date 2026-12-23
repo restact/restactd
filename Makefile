@@ -168,7 +168,7 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh)
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate

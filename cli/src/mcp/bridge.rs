@@ -519,9 +519,9 @@ impl BridgeServer {
         }
 
         if admin_tools::is_admin_tool(name) {
-            let result = self.call_admin_tool_impl(name, params.arguments, bearer).await?;
+            let (result, changed) = self.call_admin_tool_flagged(name, params.arguments, bearer).await?;
             // A rollback swaps the verb's version, and with it the tool's schema.
-            if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
+            if changed {
                 self.announce_tools_changed(context, name).await;
             }
             return Ok(result.into());
@@ -874,7 +874,11 @@ impl BridgeServer {
                 ));
             }
             let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
-            return match call.list_objects(self.page_size, cursor.as_deref()).await {
+            let reply = call.list_objects(self.page_size, cursor.as_deref()).await;
+            if let Some(why) = reply.as_ref().ok().and_then(|i| tools::not_json_reason("GET", "/act", false, i)) {
+                return Err(McpError::internal_error(format!("cannot list objects: {why}"), None));
+            }
+            return match reply {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(format!("malformed object listing response: {err}"), None)
@@ -915,7 +919,14 @@ impl BridgeServer {
                 continue;
             }
             let call = crate::mcp::write_scope::apply_resource_class(host.with_bearer(bearer), "resources/list");
-            match call.list_objects(None, None).await {
+            let reply = call.list_objects(None, None).await;
+            if let Some(why) = reply.as_ref().ok().and_then(|i| tools::not_json_reason("GET", "/act", false, i)) {
+                return Err(McpError::internal_error(
+                    format!("cannot list objects on host '{host_name}': {why}"),
+                    None,
+                ));
+            }
+            match reply {
                 Ok(Invocation::Ok { body, .. }) => {
                     let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
                         McpError::internal_error(
@@ -1289,20 +1300,35 @@ impl BridgeServer {
         )
     }
 
-    /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
-    /// discovered-verb catalog. Layer two of the gate: a tool whose gate is closed is
-    /// `invalid_params` here whatever `tools/list` showed. Bodies live in `verb_admin`, `blobs` and
-    /// `registrations` (see the `admin_tools` module doc).
+    /// `call_admin_tool_flagged` without the flag.
+    #[cfg(test)]
     async fn call_admin_tool_impl(
         &self,
         name: &str,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        Ok(self.call_admin_tool_flagged(name, arguments, bearer).await?.0)
+    }
+
+    /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
+    /// discovered-verb catalog. Layer two of the gate: a tool whose gate is closed is
+    /// `invalid_params` here whatever `tools/list` showed. Bodies live in `verb_admin`, `blobs` and
+    /// `registrations` (see the `admin_tools` module doc).
+    ///
+    /// Returns the result, and whether it may have changed a verb (and so its tool's schema):
+    /// the host took the write, whatever the result says about its answer.
+    async fn call_admin_tool_flagged(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<(CallToolResult, bool), McpError> {
         let report = restact::host::EchoReport::default();
-        let mut result = self.admin_tool(name, arguments, bearer, &report).await?;
+        let mut changed = false;
+        let mut result = self.admin_tool(name, arguments, bearer, &report, &mut changed).await?;
         crate::mcp::write_scope::add_echo_warning(&mut result, &report);
-        Ok(result)
+        Ok((result, changed))
     }
 
     async fn admin_tool(
@@ -1311,6 +1337,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
         report: &restact::host::EchoReport,
+        changed: &mut bool,
     ) -> Result<CallToolResult, McpError> {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
@@ -1370,7 +1397,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options, report).await
+        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options, report, changed).await
     }
 
     /// Dispatch for the M8 static generic invokers (`call_function`, `call_action`), called by
@@ -1546,7 +1573,7 @@ impl BridgeServer {
                             let uri = resources::build_uri(host.base_url(), &args.route);
                             tools::body_result(&bytes, content_type.as_deref(), &uri)
                         }
-                        Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
+                        Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url(), &args.route)
                             .unwrap_or_else(|| problem.into_tool_error()),
                     },
                 };
@@ -1736,9 +1763,8 @@ impl BridgeServer {
                     }
                     // A REST:ACT problem is the tool having run and failed: a tool-level error the
                     // caller should see, not a protocol error (see `ServerHandler::call_tool`).
-                    (None, Invocation::Problem(problem)) => {
-                        tools::redirect_success(&problem, host.base_url()).unwrap_or_else(|| problem.into_tool_error())
-                    }
+                    (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url(), &route)
+                        .unwrap_or_else(|| problem.into_tool_error()),
                 };
                 if let Some(note) = note {
                     crate::mcp::foreign::append_note(&mut result, note);
@@ -10765,5 +10791,706 @@ mod http_query_tests {
         let r = invoked(&h, json!({"route": "demo:star", "query": {"anything": "1"}})).await;
         assert!(!refused(&r), "{r:?}");
         assert_eq!(pairs(&verb_calls(&h)[0].path), kv(&[("anything", "1")]));
+    }
+}
+
+#[cfg(test)]
+mod non_json_reply_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost, Reply};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const BINARY: &[u8] = b"\xff\xfe\x00BINARY-MARKER";
+    const FEATURES: [&str; 10] = [
+        "binary-values",
+        "verb-private-default",
+        "verb-conditional-requests",
+        "conditional-requests",
+        "object-policy-read",
+        "object-provenance",
+        "object-access-read",
+        "schedules",
+        "verb-subscriptions",
+        "async-operations",
+    ];
+
+    fn typed(status: u16, content_type: &str, body: &[u8]) -> Reply {
+        (status, format!("content-type: {content_type}\r\n"), body.to_vec())
+    }
+
+    fn html() -> Reply {
+        typed(200, "text/html", b"<html>sign in</html>")
+    }
+
+    /// Lists `demo:shout` and answers every management call well, except the one (method, path)
+    /// given, which gets `odd`.
+    async fn host(method: &'static str, path: &'static str, odd: Reply) -> MockHost {
+        mock_router(move |req| {
+            let at = req.path.split('?').next().unwrap_or("").replace("%3A", ":");
+            if req.method == method && at == path {
+                return odd.clone();
+            }
+            match (req.method.as_str(), at.as_str()) {
+                ("GET", DISCOVERY) => json_reply(
+                    200,
+                    &json!({"service": {"features": FEATURES}, "verbs": [{"route": "demo:shout", "verb": {
+                        "name": "shout", "kind": "function", "sourceMediaType": "text/javascript"}}]}),
+                ),
+                ("OPTIONS", _) => problem_reply(404, "no verb deployed"),
+                ("GET", "/act/demo:shout/meta") => {
+                    json_reply(200, &json!({"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}))
+                }
+                ("GET", _) => json_reply(200, &json!({})),
+                ("POST", "/act/modules") => json_reply(201, &json!({})),
+                _ => (204, String::new(), Vec::new()),
+            }
+        })
+        .await
+    }
+
+    fn server(host: &MockHost) -> BridgeServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, true, false)
+        // Read only: `put_blob` uploads this crate's own manifest.
+        .with_file_root(env!("CARGO_MANIFEST_DIR").into())
+    }
+
+    /// The result, and for the tools that can change the catalog whether the catalog is reported as changed.
+    async fn call(host: &MockHost, tool: &str, args: Value) -> (CallToolResult, bool) {
+        let srv = server(host);
+        let args = args.as_object().cloned();
+        if tool == tools::DEPLOY_VERB_TOOL_NAME || tool == tools::DELETE_VERB_TOOL_NAME {
+            bounded(srv.call_builtin_tool_impl(tool, args, None)).await.expect("a tool result")
+        } else if [
+            tools::LIST_OBJECTS_TOOL_NAME,
+            tools::GET_OBJECT_TOOL_NAME,
+            tools::PUT_OBJECT_TOOL_NAME,
+            tools::DELETE_OBJECT_TOOL_NAME,
+        ]
+        .contains(&tool)
+        {
+            (bounded(srv.call_builtin_data_tool_impl(tool, args, None)).await.expect("a tool result"), false)
+        } else {
+            bounded(srv.call_admin_tool_flagged(tool, args, None)).await.expect("a tool result")
+        }
+    }
+
+    fn text(r: &CallToolResult) -> String {
+        r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
+    }
+
+    type Case = (&'static str, Value, &'static str, &'static str);
+
+    fn verb() -> Value {
+        json!({"object": "demo", "verb": "shout"})
+    }
+
+    fn reads() -> Vec<Case> {
+        vec![
+            (tools::LIST_OBJECTS_TOOL_NAME, json!({}), "GET", "/act"),
+            (admin_tools::GET_VERB, verb(), "GET", "/act/demo:shout/meta"),
+            (admin_tools::GET_VERB, verb(), "GET", "/act/demo:shout/policy"),
+            (admin_tools::GET_VERB, verb(), "GET", "/act/demo:shout/props"),
+            (admin_tools::VERB_HISTORY, verb(), "GET", "/act/demo:shout/history"),
+            (admin_tools::GET_POLICY, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
+            (admin_tools::GET_PROVENANCE, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
+            (admin_tools::GET_ACCESS, json!({"path": "ws/a"}), "GET", "/act/ws/a"),
+            (admin_tools::LIST_REGISTRATIONS, json!({}), "GET", "/act/schedules"),
+            (admin_tools::LIST_REGISTRATIONS, json!({}), "GET", "/act/subscriptions"),
+            (admin_tools::GET_OPERATION, json!({"name": "operations/op-1"}), "GET", "/operations/op-1"),
+        ]
+    }
+
+    fn writes() -> Vec<Case> {
+        let deploy = |verb: &str| json!({"object": "demo", "verb": verb, "kind": "function", "source": "return 1;"});
+        vec![
+            (tools::DEPLOY_VERB_TOOL_NAME, deploy("fresh"), "POST", "/act/modules"),
+            (tools::DEPLOY_VERB_TOOL_NAME, deploy("shout"), "PUT", "/act/demo:shout/code"),
+            (tools::DELETE_VERB_TOOL_NAME, verb(), "DELETE", "/act/demo:shout/code"),
+            (
+                admin_tools::ROLLBACK_VERB,
+                json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"}),
+                "POST",
+                "/act/demo:shout/rollback",
+            ),
+            (
+                admin_tools::SET_VERB_POLICY,
+                json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}}),
+                "PUT",
+                "/act/demo:shout/policy",
+            ),
+            (
+                admin_tools::SET_VERB_PROPS,
+                json!({"object": "demo", "verb": "shout", "dataProperties": []}),
+                "PUT",
+                "/act/demo:shout/props",
+            ),
+            (
+                admin_tools::CREATE_SCHEDULE,
+                json!({"target": "demo:shout", "intervalSeconds": 60}),
+                "POST",
+                "/act/schedules",
+            ),
+            (
+                admin_tools::CREATE_SUBSCRIPTION,
+                json!({"target": "demo:shout", "topic": "rooms/lobby"}),
+                "POST",
+                "/act/subscriptions",
+            ),
+            (
+                admin_tools::DELETE_REGISTRATION,
+                json!({"id": "sch-1", "kind": "schedule"}),
+                "DELETE",
+                "/act/schedules/sch-1",
+            ),
+        ]
+    }
+
+    fn data_writes() -> Vec<Case> {
+        vec![
+            (tools::PUT_OBJECT_TOOL_NAME, json!({"path": "ws/a", "value": {"n": 1}}), "PUT", "/act/ws/a"),
+            (tools::DELETE_OBJECT_TOOL_NAME, json!({"path": "ws/a"}), "DELETE", "/act/ws/a"),
+            (
+                admin_tools::PUT_BLOB,
+                json!({"path": "art/logo", "file": "Cargo.toml", "content_type": "text/plain"}),
+                "PUT",
+                "/act/art/logo",
+            ),
+        ]
+    }
+
+    /// Why `result` is not the tool error wanted for a 2xx that is not JSON; `None` when it is.
+    fn wrong(result: &CallToolResult, method: &str, path: &str, content_type: &str) -> Option<String> {
+        let t = text(result);
+        if result.is_error != Some(true) {
+            let all = serde_json::to_string(result).unwrap();
+            return Some(format!("a success: {}", all.chars().take(200).collect::<String>()));
+        }
+        [method, path, content_type].iter().find(|want| !t.contains(*want)).map(|want| format!("no {want:?} in {t:?}"))
+    }
+
+    async fn check(cases: Vec<Case>, reply: fn() -> Reply, content_type: &str, write: bool) {
+        let mut failures = Vec::new();
+        for (tool, args, method, path) in cases {
+            let h = host(method, path, reply()).await;
+            let (r, changed) = call(&h, tool, args).await;
+            assert!(
+                h.requests().iter().any(|q| q.method == method && q.path.replace("%3A", ":").starts_with(path)),
+                "{tool}: the mock never got {method} {path}"
+            );
+            let label = format!("{tool} ({method} {path})");
+            if let Some(why) = wrong(&r, method, path, content_type) {
+                failures.push(format!("{label}: {why}"));
+                continue;
+            }
+            let t = text(&r);
+            if write && !(t.contains("answered 2xx") && t.contains("applied")) {
+                failures.push(format!("{label}: does not say the change may have been applied: {t:?}"));
+            }
+            let changes_tools =
+                [tools::DEPLOY_VERB_TOOL_NAME, tools::DELETE_VERB_TOOL_NAME, admin_tools::ROLLBACK_VERB];
+            if changes_tools.contains(&tool) && !changed {
+                failures.push(format!("{label}: the catalog is not reported as changed"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_non_json_2xx_to_a_management_read_is_a_tool_error() {
+        check(reads(), html, "text/html", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_non_json_2xx_to_a_management_write_says_the_change_may_have_been_applied() {
+        check(writes(), html, "text/html", true).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_2xx_to_a_management_read_is_a_tool_error() {
+        check(reads(), || (200, String::new(), Vec::new()), "no content type", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_binary_2xx_is_refused_without_being_echoed() {
+        for (tool, args, method, path) in reads().into_iter().chain(writes()) {
+            let h = host(method, path, typed(200, "application/octet-stream", BINARY)).await;
+            let (r, _) = call(&h, tool, args).await;
+            let all = serde_json::to_string(&r).unwrap();
+            assert!(!all.contains("BINARY-MARKER"), "{tool} {method} {path}: {all}");
+            assert_eq!(wrong(&r, method, path, "application/octet-stream"), None, "{tool} {method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_content_type_is_printed_on_one_clean_line() {
+        let h = host("GET", "/act", typed(200, "text/html;\tx=FORGED", b"<p>")).await;
+        let (r, _) = call(&h, tools::LIST_OBJECTS_TOOL_NAME, json!({})).await;
+        let t = text(&r);
+        assert_eq!(r.is_error, Some(true), "{t:?}");
+        assert!(t.contains("FORGED") && !t.contains('\t'), "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_over_an_unreadable_descriptor_writes_nothing() {
+        let h = host("GET", "/act/demo:shout/meta", html()).await;
+        let args = json!({"object": "demo", "verb": "shout", "kind": "function", "source": "return 1;",
+                          "description": "Shouts."});
+        let (r, changed) = call(&h, tools::DEPLOY_VERB_TOOL_NAME, args).await;
+        let sent: Vec<String> = h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect();
+        assert!(sent.iter().any(|s| s.contains("/meta")), "the descriptor was read: {sent:?}");
+        assert!(r.is_error == Some(true) && !changed, "{:?}", text(&r));
+        assert!(!sent.iter().any(|s| s.starts_with("POST") || s.starts_with("PUT")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_resource_listing_is_an_error_not_an_empty_list() {
+        for (reply, content_type) in [
+            (html(), "text/html"),
+            ((200, String::new(), Vec::new()), "no content type"),
+            (typed(200, "application/octet-stream", BINARY), "application/octet-stream"),
+        ] {
+            let h = mock_router(move |req| match req.path.split('?').next().unwrap_or("") {
+                DISCOVERY => json_reply(200, &json!({"service": {"features": ["object-listing"]}, "verbs": []})),
+                "/act" => reply.clone(),
+                _ => problem_reply(404, "none"),
+            })
+            .await;
+            let err = bounded(server(&h).list_resources_impl(None, None)).await.expect_err(content_type);
+            for want in ["GET", "/act", content_type] {
+                assert!(err.message.contains(want), "no {want:?} in {}", err.message);
+            }
+            assert!(!err.message.contains("BINARY-MARKER"), "{}", err.message);
+        }
+    }
+
+    // Control: an empty 2xx is how a host answers a write.
+    #[tokio::test]
+    async fn an_empty_2xx_to_a_write_stays_a_success() {
+        for (tool, args, method, path) in writes() {
+            if tool.starts_with("create_") {
+                continue;
+            }
+            for status in [200u16, 201, 204] {
+                let h = host(method, path, (status, String::new(), Vec::new())).await;
+                let (r, _) = call(&h, tool, args.clone()).await;
+                assert_ne!(r.is_error, Some(true), "{tool} {method} {path} {status}: {}", text(&r));
+            }
+        }
+    }
+
+    // A create's answer names the registration, so an empty one is unusable.
+    #[tokio::test]
+    async fn an_empty_2xx_to_a_create_is_an_error() {
+        let creates = writes().into_iter().filter(|(tool, ..)| tool.starts_with("create_")).collect::<Vec<_>>();
+        assert_eq!(creates.len(), 2);
+        check(creates, || (201, String::new(), Vec::new()), "no content type", true).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_rollback_the_host_took_is_reported_as_a_change() {
+        let args = json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"});
+        for (reply, want) in [(problem_reply(409, "no such version"), false), ((204, String::new(), Vec::new()), true)]
+        {
+            let h = host("POST", "/act/demo:shout/rollback", reply).await;
+            let (r, changed) = call(&h, admin_tools::ROLLBACK_VERB, args.clone()).await;
+            assert_eq!(changed, want, "{}", text(&r));
+        }
+    }
+
+    // An object's accessor verb may serve the write, and its answer is returned as it is.
+    #[tokio::test]
+    async fn any_2xx_to_a_data_write_is_a_success() {
+        let replies: [fn() -> Reply; 4] = [
+            || typed(200, "text/plain", b"saved"),
+            html,
+            || (201, String::new(), Vec::new()),
+            || (204, String::new(), Vec::new()),
+        ];
+        let mut failures = Vec::new();
+        for (tool, args, method, path) in data_writes() {
+            for reply in replies {
+                let h = host(method, path, reply()).await;
+                let (r, _) = call(&h, tool, args.clone()).await;
+                assert!(h.requests().iter().any(|q| q.method == method), "{tool}");
+                if r.is_error == Some(true) {
+                    failures.push(format!("{tool} {}: {}", reply().0, text(&r)));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_listing_from_one_of_several_hosts_is_an_error() {
+        let listing = |reply: Reply| {
+            mock_router(move |req| match req.path.split('?').next().unwrap_or("") {
+                DISCOVERY => json_reply(200, &json!({"service": {"features": ["object-listing"]}, "verbs": []})),
+                "/act" => reply.clone(),
+                _ => problem_reply(404, "none"),
+            })
+        };
+        let good = listing(json_reply(200, &json!({"objects": [{"path": "ws/a", "properties": 1}]}))).await;
+        let bad = listing(html()).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&good.url, None).unwrap(), HostClient::new(&bad.url, None).unwrap()],
+            vec!["good".to_string(), "bad".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        let err = bounded(srv.list_resources_impl(None, None)).await.expect_err("an unreadable listing");
+        for want in ["'bad'", "GET", "/act", "text/html"] {
+            assert!(err.message.contains(want), "no {want:?} in {}", err.message);
+        }
+    }
+
+    // A discovery redirect is the server's, so its userinfo and query stay out of every answer.
+    #[tokio::test]
+    async fn a_tool_discovery_error_holds_no_userinfo_or_query_from_the_location() {
+        const LOCATION: &str = "location: http://u:pw-secret@other.example/where?k=q-secret#f-secret\r\n";
+        let h = mock_router(|_| (302, LOCATION.into(), Vec::new())).await;
+        let result =
+            bounded(server(&h).call_admin_tool_impl(admin_tools::HOST_FEATURES, None, Some("t"))).await.unwrap();
+        let all = serde_json::to_string(&result).unwrap();
+        assert_eq!(result.is_error, Some(true), "a refused redirect is a tool error");
+        assert!(all.contains("other.example/where"), "the answer does not name the target");
+        for (part, secret) in ["pw-secret", "q-secret", "f-secret"].into_iter().enumerate() {
+            assert!(!all.contains(secret), "the answer holds part {part} of the Location that must stay out");
+        }
+    }
+
+    // The anonymous fetch follows redirects, so its failures are about a URL the server chose.
+    #[tokio::test]
+    async fn a_followed_discovery_redirect_that_fails_holds_no_userinfo_or_query() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let locations = [
+            format!("http://u:pw-secret@127.0.0.1:{dead}/where?k=q-secret"),
+            "/loop?k=q-secret".to_string(),
+            "ftp://u:pw-secret@other.example/where?k=q-secret".to_string(),
+        ];
+        for (case, location) in locations.into_iter().enumerate() {
+            let header = format!("location: {location}\r\n");
+            let h = mock_router(move |_| (302, header.clone(), Vec::new())).await;
+            let all = match bounded(server(&h).call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await {
+                Ok(result) => serde_json::to_string(&result).unwrap(),
+                Err(err) => format!("{err:?}"),
+            };
+            for (part, secret) in ["pw-secret", "q-secret"].into_iter().enumerate() {
+                assert!(!all.contains(secret), "case {case}: the answer holds part {part} that must stay out");
+            }
+        }
+    }
+
+    // Control: an object's body is whatever the object holds.
+    #[tokio::test]
+    async fn an_object_body_that_is_text_or_binary_stays_a_success() {
+        for (content_type, body) in [("text/html", &b"<p>hi</p>"[..]), ("application/octet-stream", BINARY)] {
+            let h = host("GET", "/act/ws/a", typed(200, content_type, body)).await;
+            let (r, _) = call(&h, tools::GET_OBJECT_TOOL_NAME, json!({"path": "ws/a"})).await;
+            assert_ne!(r.is_error, Some(true), "{content_type}: {}", text(&r));
+        }
+    }
+
+    // Control: so is a verb's.
+    #[tokio::test]
+    async fn a_verb_body_that_is_text_or_binary_stays_a_success() {
+        for (content_type, body) in [("text/plain", &b"hi"[..]), ("application/octet-stream", BINARY)] {
+            let h = host("GET", "/act/demo:shout", typed(200, content_type, body)).await;
+            let r = bounded(server(&h).call_verb_tool_impl(
+                "call_function",
+                json!({"route": "demo:shout"}).as_object().cloned(),
+                None,
+            ))
+            .await
+            .expect("a tool result");
+            assert_ne!(r.is_error, Some(true), "{content_type}: {}", text(&r));
+        }
+    }
+}
+
+/// A `Location` resolves against the URL of the request that returned it (RFC 9110 10.2.2).
+#[cfg(test)]
+mod relative_location_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    const HINT: &str = "read it with get_object, path ";
+
+    /// A host under `/api` whose action `route` answers 303 to `location`.
+    async fn host(route: &'static str, http: bool, location: &'static str) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == "/api/.well-known/restact" {
+                let mut verb = json!({"name": "go", "kind": "action"});
+                if http {
+                    verb["httpVerb"] = json!({"requestHeaders": [], "produces": [], "redirects": "same-origin"});
+                }
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["verb-http-handler"]},
+                            "verbs": [{"route": route, "verb": verb}]}),
+                );
+            }
+            (303, format!("location: {location}\r\n"), Vec::new())
+        })
+        .await
+    }
+
+    /// The hinted path, through the verb's own tool and through `call_action`, which must agree.
+    async fn hint(route: &'static str, http: bool, location: &'static str) -> Option<String> {
+        let h = host(route, http, location).await;
+        let client = HostClient::new(&format!("{}/api", h.url), None).unwrap();
+        let srv = BridgeServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        let own = bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route(route), None, None))
+            .await
+            .expect("a tool result");
+        let generic =
+            bounded(srv.call_verb_tool_impl("call_action", json!({"route": route}).as_object().cloned(), None))
+                .await
+                .expect("a tool result");
+        let of = |r: &CallToolResult| {
+            assert_ne!(r.is_error, Some(true), "{r:?}");
+            assert_eq!(r.structured_content.as_ref().map(|s| s["location"].clone()), Some(Value::from(location)));
+            r.content.iter().filter_map(|b| b.as_text()).find_map(|t| t.text.strip_prefix(HINT).map(str::to_string))
+        };
+        let sent: Vec<String> = h
+            .requests()
+            .iter()
+            .filter(|q| !q.path.ends_with("/restact"))
+            .map(|q| format!("{} {}", q.method, q.path))
+            .collect();
+        let call = format!("POST /api/act/{route}");
+        assert_eq!(sent, [call.clone(), call], "the hint is never followed");
+        assert_eq!(of(&own), of(&generic), "{route} {location}");
+        of(&own)
+    }
+
+    async fn check(cases: &[(&'static str, &'static str, Option<&str>)]) {
+        let mut failures = Vec::new();
+        for http in [false, true] {
+            for &(route, location, want) in cases {
+                let got = hint(route, http, location).await;
+                let want = want.map(|w| format!("\"{w}\""));
+                if got != want {
+                    failures.push(format!("http={http} {route} -> {location}: hint {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_relative_location_is_resolved_against_the_request_url() {
+        check(&[
+            ("demo:go", "z", Some("z")),
+            ("ws/a:go", "z", Some("ws/z")),
+            ("ws/a:go", "./z", Some("ws/z")),
+            ("ws/a:go", "../z", Some("z")),
+            ("demo:go", "api/act/x", Some("api/act/x")),
+        ])
+        .await;
+    }
+
+    // The URL that was sent keeps the empty segment, so `..` climbs out of it, not of `a/b`.
+    #[tokio::test]
+    async fn a_template_path_with_an_empty_segment_resolves_against_what_was_sent() {
+        const ROUTE: &str = "a/{id}/b:go";
+        for http in [false, true] {
+            let h = host(ROUTE, http, "../z").await;
+            let client = HostClient::new(&format!("{}/api", h.url), None).unwrap();
+            let srv = BridgeServer::new(
+                vec![client],
+                vec!["default".to_string()],
+                false,
+                true,
+                true,
+                None,
+                vec![None],
+                vec![true],
+                crate::mcp::foreign::ForeignActions::Allow,
+            );
+            let args = json!({"__path": "a//b"}).as_object().cloned();
+            let r = bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route(ROUTE), args, None))
+                .await
+                .expect("a tool result");
+            assert!(h.requests().iter().any(|q| q.path == "/api/act/a//b:go"), "{:?}", h.requests().len());
+            let hinted = r.content.iter().filter_map(|b| b.as_text()).find_map(|t| t.text.strip_prefix(HINT));
+            assert_eq!(hinted, Some("\"a/z\""), "http={http}: {r:?}");
+        }
+    }
+
+    // Controls: what leaves `/api/act/` or keeps a query gets no hint; an absolute path or URL form
+    // is unaffected.
+    #[tokio::test]
+    async fn a_location_outside_the_data_plane_gets_no_hint() {
+        check(&[
+            ("demo:go", "../z", None),
+            ("demo:go", "?q=1", None),
+            ("demo:go", "/act/x", None),
+            ("demo:go", "//elsewhere.example/api/act/x", None),
+            ("demo:go", "https://elsewhere.example/api/act/x", None),
+            ("demo:go", "/api/act/x", Some("x")),
+        ])
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod resource_uri_tests {
+    use super::*;
+    use serde_json::json;
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    async fn host(names: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| match req.path.split('?').next().unwrap_or("") {
+            "/.well-known/restact" => {
+                json_reply(200, &json!({"service": {"features": ["object-listing", "data-plane"]}, "verbs": []}))
+            }
+            "/act" => {
+                let objects: Vec<_> = names.iter().map(|n| json!({"path": n, "properties": 1})).collect();
+                json_reply(200, &json!({"objects": objects}))
+            }
+            _ => (200, "content-type: application/octet-stream\r\n".into(), b"\xff\x00".to_vec()),
+        })
+        .await
+    }
+
+    fn server(host: &MockHost) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(&host.url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+    }
+
+    /// The listed `uri` of each object, the listing order kept.
+    async fn listed(srv: &BridgeServer, base: &str) -> Vec<(String, String)> {
+        let result = bounded(srv.list_resources_impl(None, None)).await.unwrap();
+        result
+            .resources
+            .iter()
+            .filter(|r| r.uri.starts_with(base))
+            .map(|r| (r.name.to_string(), r.uri.to_string()))
+            .collect()
+    }
+
+    const ODD: &[&str] = &["a b/c", "x%20y", "p%q", "w?x", "h#i", "q\"<r>`{s}", "\u{fc}/z"];
+    const ODD_ENCODED: &[&str] =
+        &["a%20b/c", "x%2520y", "p%25q", "w%3Fx", "h%23i", "q%22%3Cr%3E%60%7Bs%7D", "%C3%BC/z"];
+
+    #[tokio::test]
+    async fn a_listed_uri_is_percent_encoded() {
+        let h = host(ODD).await;
+        let got: Vec<String> = listed(&server(&h), &h.url).await.into_iter().map(|(_, uri)| uri).collect();
+        let want: Vec<String> = ODD_ENCODED.iter().map(|p| format!("{}/act/{p}", h.url)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn a_listed_uri_reads_back_the_object_it_names() {
+        let h = host(ODD).await;
+        let srv = server(&h);
+        let mut failures = Vec::new();
+        for (name, uri) in listed(&srv, &h.url).await {
+            let before = h.requests().len();
+            if let Err(err) = bounded(srv.read_resource_impl(&uri, None)).await {
+                failures.push(format!("{name:?}: {uri} refused: {}", err.message));
+                continue;
+            }
+            let asked = h.requests()[before..]
+                .iter()
+                .find_map(|q| q.path.strip_prefix("/act/").map(str::to_string))
+                .expect("a data-plane read");
+            let read = restact::cmdargs::percent_decode(&asked);
+            if asked.contains('?') || read.as_deref() != Some(name.as_str()) {
+                failures.push(format!("{name:?}: {uri} read {asked}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_get_object_content_uri_is_percent_encoded() {
+        let h = host(&[]).await;
+        let r = bounded(server(&h).call_builtin_data_tool_impl(
+            "get_object",
+            json!({"path": "art/a pic"}).as_object().cloned(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let all = serde_json::to_string(&r).unwrap();
+        assert!(all.contains(&format!("\"{}/act/art/a%20pic\"", h.url)), "{all}");
+    }
+
+    // Controls: `/`, `:` and the other URL-safe characters stay as written.
+    #[tokio::test]
+    async fn a_plain_listed_uri_is_the_path_as_written() {
+        const PLAIN: &[&str] = &["docs/architecture", "a:b/c-d_e.f~g", "a=(b)&'c',d;e@f!$*+"];
+        let h = host(PLAIN).await;
+        for (name, uri) in listed(&server(&h), &h.url).await {
+            assert_eq!(uri, format!("{}/act/{name}", h.url));
+        }
+    }
+
+    // Control: the read's gates judge an encoded path as they judge the plain spelling.
+    #[test]
+    fn the_resource_gates_judge_the_encoded_form_as_the_plain_one() {
+        use crate::mcp::write_scope::resource_read_class;
+        // A name holding a literal `%3A` is listed with its `%` encoded, so it stays a name.
+        assert_eq!(resources::build_uri("http://h", "ws/a%3Ab"), "http://h/act/ws/a%253Ab");
+        for (plain, encoded) in [
+            ("ws/a b", "ws/a%20b"),
+            ("a:b/a prop", "a:b/a%20prop"),
+            ("ws/\u{fc}", "ws/%C3%BC"),
+            ("ws/a%3Ab", "ws/a%253Ab"),
+        ] {
+            assert_eq!(
+                resource_read_class("http://h", plain) == crate::mcp::write_scope::Class::Plain,
+                resource_read_class("http://h", encoded) == crate::mcp::write_scope::Class::Plain,
+                "{plain}"
+            );
+            assert_eq!(
+                resources::check_resource_path(plain).is_ok(),
+                resources::check_resource_path(encoded).is_ok(),
+                "{plain}"
+            );
+        }
     }
 }

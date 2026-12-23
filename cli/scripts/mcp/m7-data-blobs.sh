@@ -212,6 +212,19 @@ run_data_tools_round() {
     bad "list_objects after delete should not include book/1 ($BODY)"
   fi
 
+  # A name with a space and a `%`: the listed uri is encoded, and reads back from the host.
+  curl -gs -o /dev/null -X PUT -H 'content-type: application/json' -d '{"n":1}' "$BASE/act/odd/a%20b%25c"
+  mcp_req resources/list '{}'
+  local odd_uri
+  odd_uri=$(printf '%s' "$BODY" | jq -r '.result.resources[]? | select(.name == "odd/a b%c") | .uri')
+  mcp_req resources/read "$(jq -nc --arg u "$odd_uri" '{uri:$u}')"
+  if [ "$odd_uri" = "$BASE/act/odd/a%20b%25c" ] \
+    && printf '%s' "$BODY" | jq -e '.result.contents[0].text | fromjson | .n == 1' >/dev/null 2>&1; then
+    ok "resources: an object named 'a b%c' is listed with an encoded uri and reads back"
+  else
+    bad "resources: 'odd/a b%c' listed as '$odd_uri', read gave $BODY"
+  fi
+
   mcp_stop
   stop_host
   section_done run_data_tools_round
@@ -943,5 +956,5 @@ run_binary_read_round
 
 force_stop_host
 MCP_SECTIONS="run_data_tools_round run_discovery_http_failure_round run_etag_round run_ancestor_claim_round run_write_gate_round run_instructions_round run_roundtrip_round run_cap_round run_confinement_round m9b_run_gating_round run_overwrite_gate_round run_binary_read_round"
-MCP_EXPECT_ROWS=127
+MCP_EXPECT_ROWS=128
 summary
