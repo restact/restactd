@@ -423,18 +423,16 @@ fn skipped_prepare_error() -> DeployError {
     DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
 }
 
-/// Whether the gate is expected to refuse this write, so nothing is compiled or prepared for it: an anonymous
-/// caller the registered verb's `write` policy does not admit, or any caller it could not be decided for
-/// (ADR-0108 D7). Never an admission: the gate decides again under the lock.
+/// Whether the gate is expected to refuse an anonymous write, so nothing is compiled or prepared for it: the
+/// registered verb's `write` policy does not admit the caller, or could not be decided (ADR-0108 D7). A
+/// signed-in caller is left to the gate, which keeps a `readers:` object to one read. Never an admission.
 fn write_refusal_expected(exec: &dyn crate::executors::Executor, verb: &str, who: &Principal) -> bool {
+    if !who.is_anonymous() {
+        return false;
+    }
     let readers_resolver = crate::executors::ExecutorReaders(exec);
-    exec.verb_registration_at(verb).is_some_and(|reg| {
-        match reg.policy.allows(policy::Action::Write, who, &readers_resolver) {
-            policy::Decision::Admits => false,
-            policy::Decision::Refuses => who.is_anonymous(),
-            policy::Decision::Unknown => true,
-        }
-    })
+    exec.verb_registration_at(verb)
+        .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, who, &readers_resolver).admits())
 }
 
 /// What a request that ran validation is debited: the flat deploy cost, or the fuel the
@@ -1620,7 +1618,7 @@ async fn upload_module_inner(
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
-        // A write the gate below is expected to refuse is answered there with no validation run.
+        // An anonymous write the gate below is expected to refuse is answered there with no validation run.
         let readers_resolver = crate::executors::ExecutorReaders(&*exec);
         // `None` is the typed "skipped" state: the gate below answers every request that skips
         // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).

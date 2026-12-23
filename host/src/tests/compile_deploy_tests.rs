@@ -1084,39 +1084,167 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
 
 // ------------------------------------------------- a `readers:` matcher whose store read failed (ADR-0108 D7)
 
+/// Alice's verb at `verb`, whose `write` list is `write`.
+async fn readers_written_verb(r: &Rig, verb: &str, write: &str) {
+    owned_verb(r, verb).await;
+    let wait = Some(Duration::from_secs(60));
+    let uri = format!("/act/{verb}/policy");
+    let body = format!(r#"{{"write":{write}}}"#).into_bytes();
+    let reply = call(&r.st, "alice", "PUT", &uri, "application/json", body, wait).await;
+    assert!(reply.status.is_success(), "setup: the policy: {}", reply.text);
+}
+
+/// Alice's object at `path`, readable by `read`.
+async fn readers_object(r: &Rig, path: &str, read: &str) {
+    let body = format!(r#"{{"$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#).into_bytes();
+    let wait = Some(Duration::from_secs(60));
+    let reply = call(&r.st, "alice", "PUT", &format!("/act/{path}"), "application/json", body, wait).await;
+    assert!(reply.status.is_success(), "setup: the readers object: {}", reply.text);
+}
+
+/// The two requests that replace a verb's code, as `(route name, method, URI)`.
+fn replacing_writes(verb: &str) -> [(&'static str, &'static str, String); 2] {
+    [
+        ("deploy", "POST", format!("/act/modules?verb={verb}&wall_ms=30000")),
+        ("PUT code", "PUT", format!("/act/{verb}/code")),
+    ]
+}
+
+/// A request with no credential.
+async fn anonymous_call(st: &Arc<AppState>, method: &str, uri: &str, ct: &str, body: Vec<u8>) -> Reply {
+    let mut req = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, ct);
+    req = req.header(header::HOST, "localhost");
+    let mut req = req.body(Body::from(body)).unwrap();
+    req.extensions_mut().insert(RequestDeadline(Instant::now() + Duration::from_secs(60)));
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+fn assert_undecided(what: &str, reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", reply.text);
+    assert!(reply.headers.contains_key("retry-after"), "{what}: {:?}", reply.headers);
+    assert!(reply.text.contains("\"restact_code\":\"unavailable\""), "{what}: {}", reply.text);
+}
+
+fn reads_of_object(store: &crate::tests::fault_store_tests::FaultStore, path: &str) -> usize {
+    store.recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).count()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replacing_deploy_whose_readers_read_failed_is_503_and_compiles_nothing() {
+async fn a_replacing_deploy_whose_readers_read_failed_is_503_and_changes_nothing() {
     let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
-    owned_verb(&r, "t2352d/a:run").await;
     let wait = Some(Duration::from_secs(60));
-    let put = |uri: &'static str, ct: &'static str, body: Vec<u8>| {
-        let st = r.st.clone();
-        async move { call(&st, "alice", "PUT", uri, ct, body, wait).await }
-    };
-    let acl = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec();
-    assert!(put("/act/t2352dacl", "application/json", acl).await.status.is_success(), "setup: the readers object");
-    let policy = br#"{"write":["readers:t2352dacl"]}"#.to_vec();
-    let reply = put("/act/t2352d/a:run/policy", "application/json", policy).await;
-    assert!(reply.status.is_success(), "setup: the policy: {}", reply.text);
+    readers_object(&r, "t2352dacl", r#"["public"]"#).await;
+    readers_written_verb(&r, "t2352d/a:run", r#"["readers:t2352dacl"]"#).await;
 
     let spawned = || read_lines(&r.dir.path().join("COUNT"));
     let before = spawned();
     let healthy = deploy_at(&r.st, "bob", "t2352d/a:run", &wat_unique(91), wait).await;
     assert!(healthy.status.is_success(), "control: bob replaces the code: {}", healthy.text);
     assert_eq!(spawned(), before + 1, "the intercept fired: a replacement compiles in the counted child");
+    let code_tag = || async {
+        let reply = call(&r.st, "alice", "GET", "/act/t2352d/a:run/code", "application/wasm", Vec::new(), wait).await;
+        assert_eq!(reply.status, StatusCode::OK, "the stored code: {}", reply.text);
+        reply.headers.get("etag").expect("an entity tag").clone()
+    };
+    let stored = code_tag().await;
 
     store.fail_get_attrs("t2352dacl");
     let fired = store.injected();
-    let deployed = deploy_at(&r.st, "bob", "t2352d/a:run", &wat_unique(92), wait).await;
-    let replaced = call(&r.st, "bob", "PUT", "/act/t2352d/a:run/code", "application/wasm", wat_unique(93), wait).await;
-    assert!(store.injected() > fired, "the fault was never hit");
-    assert_eq!(spawned(), before + 1, "nothing compiles for a write that could not be decided");
-    for (what, reply) in [("deploy", deployed), ("PUT code", replaced)] {
-        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", reply.text);
-        assert!(reply.headers.contains_key("retry-after"), "{what}: {:?}", reply.headers);
-        assert!(reply.text.contains("\"restact_code\":\"unavailable\""), "{what}: {}", reply.text);
+    for (what, method, uri) in replacing_writes("t2352d/a:run") {
+        let reply = call(&r.st, "bob", method, &uri, "application/wasm", wat_unique(92), wait).await;
+        assert_undecided(what, &reply);
     }
+    assert!(store.injected() > fired, "the fault was never hit");
+    assert_eq!(code_tag().await, stored, "the stored code is unchanged");
+
+    // Under authentication an anonymous write is refused before any policy is read.
+    store.record_reads();
+    let compiled = spawned();
+    for (what, method, uri) in replacing_writes("t2352d/a:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(93)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "anonymous {what}: {}", reply.text);
+    }
+    assert_eq!(reads_of_object(&store, "t2352dacl"), 0, "no read for an anonymous write under authentication");
+    assert_eq!(spawned(), compiled, "nothing compiles for it");
+}
+
+/// Without authentication every caller is anonymous, and a write the gate will refuse compiles nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_failed_compiles_nothing_for_an_anonymous_caller() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let Rig { st, dir, sched } =
+        rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.jwt_secret = None;
+    let r = Rig { st: Arc::new(st), dir, sched };
+
+    for (verb, write) in [("t2352e/a:run", r#"["readers:t2352eacl"]"#), ("t2352e/b:run", r#"["readers:t2352egone"]"#)] {
+        let uri = format!("/act/modules?verb={verb}&wall_ms=30000");
+        let born = anonymous_call(&r.st, "POST", &uri, "application/wasm", wat_unique(94)).await;
+        assert_eq!(born.status, StatusCode::CREATED, "setup: {}", born.text);
+        let body = format!(r#"{{"write":{write}}}"#).into_bytes();
+        let set = anonymous_call(&r.st, "PUT", &format!("/act/{verb}/policy"), "application/json", body).await;
+        assert!(set.status.is_success(), "setup: the policy: {}", set.text);
+    }
+    let acl = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#.to_vec();
+    let put = anonymous_call(&r.st, "PUT", "/act/t2352eacl", "application/json", acl).await;
+    assert!(put.status.is_success(), "setup: the readers object: {}", put.text);
+
+    let spawned = || read_lines(&r.dir.path().join("COUNT"));
+    let before = spawned();
+    for (what, method, uri) in replacing_writes("t2352e/b:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(95)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "refused {what}: {}", reply.text);
+    }
+    assert_eq!(spawned(), before, "nothing compiles for a refused write");
+
+    store.fail_get_attrs("t2352eacl");
+    let fired = store.injected();
+    for (what, method, uri) in replacing_writes("t2352e/a:run") {
+        let reply = anonymous_call(&r.st, method, &uri, "application/wasm", wat_unique(96)).await;
+        assert_undecided(what, &reply);
+    }
+    assert!(store.injected() > fired, "the fault was never hit");
+    assert_eq!(spawned(), before, "nothing compiles for a write that could not be decided");
+}
+
+/// Reads of the named object per request by a signed-in caller: one for the deploy route's gate, and two for
+/// `PUT :verb/code`, which checks before it prepares the code and again at the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacing_deploy_whose_readers_read_is_healthy_adds_no_store_read() {
+    let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let r = rig(RigOpts { exe: counting_exe, cpu_seconds: 30, store: Some(store.clone()), ..RigOpts::default() });
+    let wait = Some(Duration::from_secs(60));
+    readers_object(&r, "t2352fopen", r#"["public"]"#).await;
+    readers_object(&r, "t2352fshut", r#"["owner"]"#).await;
+
+    let cells = [
+        ("admitted by readers", r#"["readers:t2352fopen"]"#, "t2352fopen", true),
+        ("refused by readers", r#"["readers:t2352fshut"]"#, "t2352fshut", false),
+        ("readers admits before a later rule", r#"["readers:t2352fopen","sub:bob"]"#, "t2352fopen", true),
+        ("readers refuses before a later rule", r#"["readers:t2352fshut","sub:bob"]"#, "t2352fshut", true),
+    ];
+    let mut seen = Vec::new();
+    let mut want = Vec::new();
+    for (i, (cell, write, object, admitted)) in cells.into_iter().enumerate() {
+        let verb = format!("t2352f/{i}:run");
+        readers_written_verb(&r, &verb, write).await;
+        for (route, method, uri) in replacing_writes(&verb) {
+            store.record_reads();
+            let reply = call(&r.st, "bob", method, &uri, "application/wasm", wat_unique(100 + i), wait).await;
+            seen.push((cell, route, reads_of_object(&store, object)));
+            assert_eq!(reply.status.is_success(), admitted, "{cell}, {route}: {} {}", reply.status, reply.text);
+            if !admitted {
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{cell}, {route}: {}", reply.text);
+            }
+            want.push((cell, route, if route == "PUT code" { 2 } else { 1 }));
+        }
+    }
+    assert_eq!(seen, want);
 }
 
 // ------------------------------------------------- the size ceiling answers before any compile
