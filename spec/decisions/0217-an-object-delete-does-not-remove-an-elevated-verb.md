@@ -71,7 +71,7 @@ from `422` to `409`, so a verb that passes on the refusal of its own `delete` or
   verbs.
 - A caller on the `delete` list who owns the anchored verbs but does not own the object, or may not write it, can no longer
   remove them by deleting the object.
-- `?meta=access` still answers `delete` from the object's own policy and the anchor authority (ADR-0201). It does not cover
+- `?meta=access` still answers `delete` from the object's effective policy and the anchor authority (ADR-0199, ADR-0201). It does not cover
   the verbs, so it can be `true` where D1 or D7 refuses the DELETE.
 - restact-js is to apply the same rule to `runs_as=owner`. It has no invoker grant.
 
