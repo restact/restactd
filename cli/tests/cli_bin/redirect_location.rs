@@ -87,7 +87,7 @@ fn assert_plain(r: &Run, status: u16, to: Option<&str>) {
 fn assert_envelope(r: &Run, status: u16, to: Option<&str>) {
     assert!(!r.stderr.contains(SECRET) && !r.stdout.contains(SECRET), "part of the Location was printed");
     assert_eq!(r.code, Some(1), "exit code");
-    let got: Value = serde_json::from_str(&r.stdout).expect("stdout is not one JSON document");
+    let Ok(got) = serde_json::from_str::<Value>(&r.stdout) else { panic!("stdout is not one JSON document") };
     let want = json!({"error": {"exit": 1, "status": status, "message": sentence(status, to)}});
     assert!(got == want, "the error envelope is not the expected one");
 }

@@ -6,7 +6,6 @@
 
 use serde_json::{json, Value};
 
-use crate::host::loggable_location;
 use crate::output::{sanitize_line, sanitize_text};
 
 /// What of a `restact_failure` is shown as text. The host keeps 4096 bytes of a message, so its
@@ -20,6 +19,22 @@ const FAILURE_NAME_LIMIT: usize = 1024;
 /// reuse this exact limit for the same reason (a failing fetch or a verb's error
 /// body shouldn't get embedded whole into an error either).
 pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+
+/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
+/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
+/// Public only for the command line, which names a refused redirect the same way.
+#[doc(hidden)]
+pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
+    let mut url = answered.join(location).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
+}
 
 // hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
@@ -37,7 +52,8 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
-    /// `Location` of a 3xx answer (never followed).
+    /// `Location` of a 3xx answer (never followed), as sent: it may carry credentials, so it is not
+    /// for messages or logs.
     pub location: Option<String>,
     /// `Content-Type` of the error or redirect answer, when it had one.
     pub content_type: Option<String>,
@@ -140,7 +156,7 @@ impl Problem {
 
     /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
     /// problems reports it. The detail names the target without its credential-carrying parts,
-    /// resolved against `answered`; `location` rides along as sent for the one caller that renders
+    /// resolved against `answered`; `location` rides along as sent for the two callers that render
     /// 302/303 as success.
     pub fn redirect(
         status: u16,

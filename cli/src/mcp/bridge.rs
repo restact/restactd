@@ -11921,9 +11921,10 @@ mod refused_redirect_target_tests {
         for (tool, route, status) in [("call_function", "demo:shout", 302), ("call_action", "demo:go", 303)] {
             let h = host(status, Some(WITH_SECRETS)).await;
             let srv = server(&h.url);
-            let result = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": route})), None))
-                .await
-                .expect("a tool result");
+            // The error is not printed: it could hold the Location.
+            let Ok(result) = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": route})), None)).await else {
+                panic!("{tool}: no tool result");
+            };
             assert_ne!(result.is_error, Some(true), "{tool}: an admitted redirect is a success");
             let location = result.structured_content.map(|s| s["location"].clone());
             assert!(location == Some(Value::from(WITH_SECRETS)), "{tool}: the Location is not as sent");

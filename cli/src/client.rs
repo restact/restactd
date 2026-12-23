@@ -6,9 +6,8 @@
 //! bearer can never reach a second origin (cli.md 3.3).
 
 use restact::exit;
-use restact::host::loggable_location;
 use restact::output::{sanitize_line, sanitize_text};
-use restact::problem::Problem;
+use restact::problem::{loggable_location, Problem};
 use serde_json::{json, Value};
 use std::time::Duration;
 
