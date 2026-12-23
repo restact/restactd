@@ -1910,7 +1910,11 @@ pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -
 /// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
 /// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
 /// `/act/` target. Any other problem, including the other 3xx, is `None`.
-pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &str) -> Option<CallToolResult> {
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+    route: &str,
+) -> Option<CallToolResult> {
     let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
     let location = problem.location.as_deref()?;
     let mut structured = serde_json::Map::new();
@@ -1918,7 +1922,8 @@ pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &s
     structured.insert("location".into(), Value::from(location));
     structured.insert("contentType".into(), problem.content_type.as_deref().map_or(Value::Null, Value::from));
     let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
-    if let Some(path) = same_origin_object_path(location, base_url) {
+    if let Some(path) = same_origin_object_path(location, base_url, &crate::mcp::resources::build_uri(base_url, route))
+    {
         let path = restact::output::sanitize_line(&path);
         blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
     }
@@ -2020,9 +2025,9 @@ fn http_envelope_result(
     if let Some(location) = a.location {
         envelope.insert("location".into(), Value::from(location));
         lead.push_str(&format!("; Location: {}", restact::output::sanitize_line(location)));
-        if is_cross_origin(location, base_url) {
+        if is_cross_origin(location, uri) {
             lead.push_str(" (cross-origin; not followed)");
-        } else if let Some(path) = same_origin_object_path(location, base_url) {
+        } else if let Some(path) = same_origin_object_path(location, base_url, uri) {
             hint = Some(format!("read it with get_object, path \"{}\"", restact::output::sanitize_line(&path)));
         }
     }
@@ -2076,10 +2081,10 @@ fn http_envelope_result(
     result
 }
 
-/// Whether `location` names another origin than the host's, resolved against the host's URL. An
-/// unparseable one is not claimed to be anything.
-fn is_cross_origin(location: &str, base_url: &str) -> bool {
-    let Some(base) = reqwest::Url::parse(base_url).ok() else { return false };
+/// Whether `location` names another origin than the host's, resolved against the request's URL
+/// (RFC 9110 10.2.2). An unparseable one is not claimed to be anything.
+fn is_cross_origin(location: &str, request_url: &str) -> bool {
+    let Some(base) = reqwest::Url::parse(request_url).ok() else { return false };
     let Some(target) = base.join(location).ok() else { return false };
     target.scheme() != base.scheme()
         || target.host_str() != base.host_str()
@@ -2088,9 +2093,9 @@ fn is_cross_origin(location: &str, base_url: &str) -> bool {
 
 /// The object path a `Location` names, when it is on the host's own origin under `{base path}/act/`
 /// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
-fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
+fn same_origin_object_path(location: &str, base_url: &str, request_url: &str) -> Option<String> {
     let base = reqwest::Url::parse(base_url).ok()?;
-    let target = base.join(location).ok()?;
+    let target = reqwest::Url::parse(request_url).ok()?.join(location).ok()?;
     if target.scheme() != base.scheme()
         || target.host_str() != base.host_str()
         || target.port_or_known_default() != base.port_or_known_default()
@@ -2155,7 +2160,7 @@ pub async fn list_objects_impl(
     let whole = args.prefix.as_deref().unwrap_or("");
     let (head, tail) = split_prefix(whole);
     let sent = (server_prefix && !head.is_empty()).then_some(head);
-    let invocation = match host
+    let reply = host
         .list_objects_query(
             args.page_size,
             args.page_token.as_deref(),
@@ -2163,8 +2168,11 @@ pub async fn list_objects_impl(
             args.read_mask.as_deref(),
             sent,
         )
-        .await
-    {
+        .await;
+    if let Some(result) = not_json_error("GET", "/act", false, &reply) {
+        return Ok(result);
+    }
+    let invocation = match reply {
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
     };
@@ -2194,6 +2202,41 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
+/// Why a management endpoint's 2xx cannot be used: its body is not JSON. `empty_ok` marks a write whose
+/// answer the caller does not need. Verb and object bodies are whatever they are and never come here.
+pub(crate) fn not_json_reason(method: &str, path: &str, empty_ok: bool, invocation: &Invocation) -> Option<String> {
+    let Invocation::Ok { is_json: false, bytes, content_type, .. } = invocation else { return None };
+    if empty_ok && bytes.is_empty() {
+        return None;
+    }
+    let content_type = content_type.as_deref().map_or_else(
+        || "no content type".to_string(),
+        |c| format!("content type {}", restact::output::sanitize_line(c)),
+    );
+    let path = restact::output::sanitize_line(path);
+    let mut why = format!("{method} {path} answered 2xx with a body that is not JSON ({content_type})");
+    if method != "GET" {
+        why.push_str("; the change may have been applied, so check before sending it again");
+    }
+    Some(why)
+}
+
+/// [`not_json_reason`] as the tool error.
+pub(crate) fn not_json_error(
+    method: &str,
+    path: &str,
+    empty_ok: bool,
+    reply: &anyhow::Result<Invocation>,
+) -> Option<CallToolResult> {
+    not_json_reason(method, path, empty_ok, reply.as_ref().ok()?).map(unreadable_answer)
+}
+
+pub(crate) fn unreadable_answer(why: String) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({"title": "unreadable host answer", "detail": why}));
+    result.content = vec![ContentBlock::text(why)];
+    result
+}
+
 /// `get_object`'s host-call logic: one `GET /act/<path>` call, shaped the same way as
 /// `list_objects_impl` — see its doc comment for the error posture.
 pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
@@ -2219,8 +2262,8 @@ pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Resul
 }
 
 /// `put_object`'s host-call logic: one `PUT /act/<path>` call with `value` as the JSON
-/// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
-/// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
+/// body. The host's own answer is an empty 2xx, and an accessor verb serving the write answers as it likes, so any 2xx is a
+/// success that names the path.
 pub async fn put_object_impl(host: &HostCall<'_>, args: PutObjectArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.put_object(&args.path, &args.value).await {
         Ok(invocation) => invocation,
@@ -2649,7 +2692,8 @@ mod tests {
             ("http://h", "http://h/act/", None),
             ("http://h", "http://h/act/x", Some("x")),
         ] {
-            assert_eq!(same_origin_object_path(location, base).as_deref(), want, "{base} {location}");
+            let request = crate::mcp::resources::build_uri(base.trim_end_matches('/'), "demo:go");
+            assert_eq!(same_origin_object_path(location, base, &request).as_deref(), want, "{base} {location}");
         }
     }
 

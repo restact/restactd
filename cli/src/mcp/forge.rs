@@ -467,6 +467,13 @@ pub async fn deploy_impl(
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
+    let (method, path) =
+        if via_post { ("POST", "/act/modules".to_string()) } else { ("PUT", format!("/act/{route}/code")) };
+    // The host took the write, so the catalog is still reported as changed.
+    if let Some(why) = tools::not_json_reason(method, &path, true, &invocation) {
+        return Ok((tools::unreadable_answer(why), true));
+    }
+
     match invocation {
         Invocation::Ok { body, warnings: host_warnings, .. } => {
             let mut warnings = Vec::new();
@@ -856,8 +863,14 @@ fn refusal(message: String) -> CallToolResult {
 /// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
 /// redeploy: a replacement that could not carry the verb's declarations would drop them.
 async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
-    let why = match host.verb_get(route, "meta").await {
-        Ok(Invocation::Ok { body, .. }) => return Ok(body.get("verb").cloned().unwrap_or(body)),
+    let reply = host.verb_get(route, "meta").await;
+    let path = format!("/act/{route}/meta");
+    let unreadable = reply.as_ref().ok().and_then(|i| tools::not_json_reason("GET", &path, false, i));
+    let why = match reply {
+        Ok(Invocation::Ok { body, .. }) => match unreadable {
+            Some(why) => why,
+            None => return Ok(body.get("verb").cloned().unwrap_or(body)),
+        },
         Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
         Err(err) => tools::host_err_text(&err),
     };
@@ -976,6 +989,9 @@ pub async fn delete_impl(
         Ok(invocation) => invocation,
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
+    if let Some(why) = tools::not_json_reason("DELETE", &format!("/act/{route}/code"), true, &invocation) {
+        return Ok((tools::unreadable_answer(why), true));
+    }
 
     match invocation {
         Invocation::Ok { .. } => {
