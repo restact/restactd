@@ -103,7 +103,11 @@ fn assert_refused(n: &str, r: &Resp, want: &[String]) {
     assert_eq!(r.json[BLOCKING], json!(want), "[{n}] {}", r.text);
     let detail = r.json["detail"].as_str().unwrap_or_default();
     assert!(detail.contains(&want[0]), "[{n}] the detail names the first path: {detail}");
-    assert!(detail.replace(&want[0], "").contains(&want.len().to_string()), "[{n}] the detail counts: {detail}");
+    let count = match want.len() {
+        1 => "1 verb that runs".to_string(),
+        many => format!("{many} verbs that run"),
+    };
+    assert!(detail.contains(&count), "[{n}] the detail counts: {detail}");
     assert!(detail.contains("will not succeed"), "[{n}] the detail says a retry fails: {detail}");
     assert!(detail.contains("DELETE") && detail.contains("/code"), "[{n}] the detail says what to do: {detail}");
 }
@@ -254,7 +258,7 @@ impl Fx {
     }
 }
 
-// Which verbs block (design rows 1 to 3).
+// Which verbs block.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runs_as_owner_verb_bound_to_the_object_refuses_the_delete() {
@@ -314,7 +318,7 @@ async fn ordinary_verbs_still_go_with_their_object() {
     }
 }
 
-// What a refusal leaves behind (rows 4 and 5).
+// What a refusal leaves behind.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_delete_changes_nothing_and_publishes_nothing() {
@@ -415,7 +419,7 @@ async fn deleting_each_listed_verb_then_deletes_the_object() {
     }
 }
 
-// Order of the refusals (row 6).
+// Order of the refusals.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn verb_authority_is_decided_before_the_elevated_refusal() {
@@ -472,7 +476,7 @@ async fn the_elevated_refusal_comes_before_the_governing_anchor_one() {
     }
 }
 
-// The bound on the list (row 7).
+// The bound on the list.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_list_holds_at_most_sixteen_paths() {
@@ -489,15 +493,16 @@ async fn the_list_holds_at_most_sixteen_paths() {
             let r = fx.delete(&fx.alice, &o).await;
             assert_status(n, &r, StatusCode::CONFLICT);
             assert_eq!(r.json[BLOCKING], json!(all[..16]), "[{n}] {count}: {}", r.text);
-            let detail = r.json["detail"].as_str().unwrap_or_default().replace(&all[0], "");
-            assert_eq!(detail.contains("more than 16"), count > 16, "[{n}] {count}: {detail}");
-            assert!(detail.contains("16"), "[{n}] {count}: {detail}");
+            let detail = r.json["detail"].as_str().unwrap_or_default();
+            let phrase = if count > 16 { "more than 16 verbs" } else { "16 verbs that run" };
+            assert!(detail.contains(phrase), "[{n}] {count}: {detail}");
+            assert_eq!(detail.contains("more than"), count > 16, "[{n}] {count}: {detail}");
             assert!(all.iter().all(|v| fx.record(v).is_some()), "[{n}] {count}: nothing was removed");
         }
     }
 }
 
-// Verbs the deciding node does not run (row 8).
+// Verbs the deciding node does not run.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_hook_that_runs_as_owner_is_listed() {
@@ -534,7 +539,7 @@ async fn a_verb_another_node_deployed_is_listed() {
     }
 }
 
-// A deploy that adds the option while a DELETE is waiting (row 9).
+// A deploy that adds the option while a DELETE is waiting.
 
 /// Park a redeploy that adds `runs_as=owner` just before it stores the record, send the DELETE, release.
 /// The DELETE runs second and must see the option.
@@ -610,7 +615,7 @@ async fn pg_two_nodes_a_delete_behind_a_redeploy_that_adds_the_option_sees_it() 
     delete_behind_a_redeploy("postgres", a, fault_a, fx, o).await;
 }
 
-// Reduced credentials (row 10).
+// Reduced credentials.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_delegation_is_refused_like_its_subject_and_a_read_only_one_as_before() {
@@ -652,7 +657,7 @@ async fn a_write_scope_that_holds_the_object_meets_the_refusal_and_none_is_forbi
     }
 }
 
-// What does not change (rows 11 and 12).
+// What does not change.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn implicit_binding_deletes_the_object_and_keeps_its_verbs() {
@@ -675,6 +680,7 @@ async fn a_delete_accessor_answers_as_before() {
         let o = fx.object("o").await;
         let v = fx.deploy(&fx.alice, &format!("{o}:delete"), RUNS_AS).await;
         let r = fx.delete(&fx.alice, &o).await;
+        assert_status(n, &r, StatusCode::OK);
         assert!(
             r.json.get(BLOCKING).is_none() && r.json["restact_code"] != json!("object-binding"),
             "[{n}] {}",
@@ -817,13 +823,17 @@ async fn a_store_fault_during_the_authority_check_is_unavailable() {
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone());
-        let o = fx.object("o").await;
+        // The object has no `$policy` of its own, so the check reads the ancestor that governs it.
+        let top = fx.object("top").await;
+        let o = fx.object("top/o").await;
         let v = fx.deploy(&fx.alice, &format!("{o}:count"), "").await;
-        fx.put(&fx.alice, &o, json!({"$policy": {"write": ["role:editor"], "delete": ["owner"]}})).await;
+        let policy = json!({"inherit": true, "read": ["owner"], "write": ["role:editor"], "delete": ["owner"]});
+        fx.put(&fx.alice, &top, json!({"$policy": policy})).await;
+        assert_status(n, &fx.delete(&fx.alice, &o).await, StatusCode::FORBIDDEN);
         let mut fired = 0;
         for nth in 1..=8 {
             let before = fx.fault.injected();
-            fx.fault.fail_get_attrs_nth(&o, nth);
+            fx.fault.fail_get_attrs_nth(&top, nth);
             let r = fx.delete(&fx.alice, &o).await;
             fx.fault.heal();
             if fx.fault.injected() > before {
@@ -834,7 +844,8 @@ async fn a_store_fault_during_the_authority_check_is_unavailable() {
             }
             assert!(fx.exists(&o) && fx.record(&v).is_some(), "[{n}] read {nth}: nothing was removed");
         }
-        assert!(fired > 0, "[{n}] the intercept fired at least once");
+        // One read decides the delete itself; the check makes another.
+        assert!(fired >= 2, "[{n}] the check's own ancestor read was faulted: {fired}");
     }
 }
 

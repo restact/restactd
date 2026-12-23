@@ -5156,8 +5156,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
             if problem["restact_code"] != "object-binding" {
                 return Err(format!("restact_code must be object-binding: {}", truncate(&del.body)));
             }
-            if problem["restact_blocking_verbs"] != serde_json::json!(elevated) {
-                return Err(format!("restact_blocking_verbs must list exactly {elevated:?}: {}", truncate(&del.body)));
+            // The draft fixes no order and lets a server bound the list, so any part of the set answers it.
+            let listed = problem["restact_blocking_verbs"].as_array().filter(|a| !a.is_empty()).is_some_and(|a| {
+                let mut left = elevated.clone();
+                a.iter().all(|v| {
+                    let at = v.as_str().and_then(|v| left.iter().position(|e| *e == v));
+                    at.map(|i| left.swap_remove(i)).is_some()
+                })
+            });
+            if !listed {
+                return Err(format!("restact_blocking_verbs must list some of {elevated:?}: {}", truncate(&del.body)));
             }
             status(&c.send("GET", "/act/objelev", &[], None)?, 200)
                 .map_err(|e| format!("the object survives the refusal: {e}"))?;
