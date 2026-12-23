@@ -286,8 +286,14 @@ Boundaries:
   object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
   cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
   longer be read or deleted over HTTP.
-- **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
-  data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
+- **Per-object caps:** at most 1024 properties, 1 MiB of data and 24 MiB once parsed per object
+  (`413` `object-too-large` beyond), and data-plane writes are metered against the per-tenant quota
+  (`RESTACT_QUOTA_CALLS`). The parsed size is the host's estimate of the memory the object takes; a
+  process can hold up to about 1.5 times the estimate for a large array of numbers. A stored object
+  already over a cap stays readable; a write that leaves it over is refused and one that brings it
+  under is accepted. The `413` is the check at the write: a verb's write that goes over a cap only at
+  commit, because another write grew the object first, follows
+  [the rule for policy discards at commit](#store-failures-at-commit). The limits are fixed.
 - **Per-document caps:** a JSON document holds at most 1,048,576 values and 65,536 non-empty objects, in a request body, a verb's `json` property value or a stored object. A body over either is `400 invalid-input` naming the limit, on the data plane and the management routes. A write whose merged object would hold more than either, across all its properties, is `413` like the other object caps.
 
 A `PUT`, `PATCH` or `DELETE` of an object outside a request's [`Restact-Write-Scope`](#write-scope-invocation-write-scope) is `403 forbidden`, decided from the path before any stored state is read and before an accessor verb would run.

@@ -6193,9 +6193,22 @@ pub(crate) fn check_object_size_stamped(
     if bytes > MAX_OBJECT_BYTES {
         return Err(InvokeError::TooLarge(format!("object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}")));
     }
-    // The bytes cap does not bound the value count, so bound it here too (ADR-0136).
-    let held = base.iter().filter(|(k, _)| !host_owned(k) && !replaced(k)).map(|(_, v)| v).chain(extra.map(|(_, v)| v));
-    crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)
+    // The bytes cap bounds neither the value count nor what the object takes once parsed (ADR-0136).
+    let stamp = owner_stamp.filter(|_| !base.contains_key("$owner")).map(serde_json::Value::from);
+    let held = base
+        .iter()
+        .filter(|(k, _)| !host_owned(k) && !replaced(k))
+        .map(|(k, v)| (k.as_str(), v))
+        .chain(extra)
+        .chain(stamp.as_ref().map(|v| ("$owner", v)));
+    let parsed = crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)?;
+    let cap = crate::strict_json::MAX_OBJECT_PARSED_BYTES;
+    if parsed > cap {
+        return Err(InvokeError::TooLarge(format!(
+            "object would take more than {cap} bytes (24 MiB) once parsed, the limit for one object"
+        )));
+    }
+    Ok(())
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
