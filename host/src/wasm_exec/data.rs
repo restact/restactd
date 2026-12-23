@@ -4512,10 +4512,10 @@ impl ExecCtx {
         current: &crate::store::Attrs,
         pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        // A malformed header is refused here, after the caller's authority was
+        // A malformed header or a refused query is answered here, after the caller's authority was
         // established by the gates that precede this call.
-        if let Some(m) = &pre.invalid {
-            return Err(InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail: m.clone() });
+        if let Some(e) = pre.refusal() {
+            return Err(e);
         }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
@@ -5385,8 +5385,8 @@ fn check_if_version(
 /// the caller's authority is established.
 fn check_mount_preconditions(object_path: &str, pre: &crate::Preconditions) -> std::result::Result<(), InvokeError> {
     let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
-    if let Some(m) = &pre.invalid {
-        return Err(refuse(m.clone()));
+    if let Some(e) = pre.refusal() {
+        return Err(e);
     }
     if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
         return Err(refuse("a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into()));
