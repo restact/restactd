@@ -303,8 +303,8 @@ than beside it.
    marked anchor the reference's own later `$policy` rewrite remains an anchor-owner manage act.
    At an **ungoverned** mount path the reference's own `$policy` is set by its own owner alone, so a
    `write` grant there confers no policy-rewrite authority
-   ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md) D1). The grant flow confers `read` only and leaves
-   `write` at `["owner"]`.
+   ([ADR-0200](0200-nested-anchor-policy-managed-by-anchor-above.md) D1). A grant of `read` alone leaves `write`
+   at `["owner"]`.
 5. The stamp does not depend on the gate: on a gate-off host it still removes the
    default-public birth. The gate and the stamp are independent protections that compose.
 6. **Legacy restamp.** A `seal` of an EXISTING mount object with NO own
