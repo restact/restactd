@@ -29,6 +29,7 @@
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
+#   otel also: host/src/secrets*, openbao_stub.rs and `feature = "openbao"` content (the job runs the openbao tests).
 #   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
 #   postgres also: examples/http-probe-gated/** and examples/http-probe/src/ops.rs (the pg HTTP-frame cells install the gated probe, which includes it).
 #   postgres also: host/src/server/*, custom_routes, demo, edge_auth and sse.rs (they carry no `feature = "postgres"` text, so the content match does not reach them).
@@ -67,6 +68,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     examples/http-probe/src/ops.rs) wasm=true; postgres=true ;;   # the gated probe includes it, and the pg HTTP-frame cells install that
     examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|examples/http-probe/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasm_exec/component_count.rs|host/src/wasi_limits.rs) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
+    host/src/secrets*|host/tests/support/openbao_stub.rs) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
@@ -81,7 +83,7 @@ while IFS= read -r p || [ -n "$p" ]; do
   esac
   if [ -f "$p" ]; then
     # `--` and </dev/null: a path named `-` must not make grep read the loop's stdin.
-    grep -qIF -e 'feature = "otel"' -- "$p" </dev/null 2>/dev/null && otel=true
+    grep -qIF -e 'feature = "otel"' -e 'feature = "openbao"' -- "$p" </dev/null 2>/dev/null && otel=true
     grep -qIF -e 'feature = "postgres"' -- "$p" </dev/null 2>/dev/null && postgres=true
   fi
 done
