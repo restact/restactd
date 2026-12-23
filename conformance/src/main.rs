@@ -507,20 +507,28 @@ fn dp_props(c: &Client, route_q: &str, decls_json: &str) -> Result<(), String> {
     status(&c.send("PUT", &path, h, Some(body.as_bytes()))?, 204)
 }
 
-/// A server with data properties need not expose `props` (the draft: "A server that exposes
-/// `props` ..."): when a GET of it is 404 the checks that declare through it do not apply.
-fn props_exposed(c: &Client, route_q: &str) -> Result<(), String> {
-    props_answer(&c.send("GET", &format!("/act/{route_q}/props"), &[], None)?)
+/// A server with data properties need not expose `props`, and may restrict its methods (draft §Verb properties):
+/// a check that uses it does not apply unless `OPTIONS` names every method it `needs` there.
+fn props_exposed(c: &Client, route_q: &str, needs: &[&str]) -> Result<(), String> {
+    props_answer(&c.send("OPTIONS", &format!("/act/{route_q}/props"), &[], None)?, needs)
 }
 
-/// Judge a `props` read by a caller who may read the verb. Only `404` says the property is not there; any
-/// other refusal comes from a server that has it, so it fails the check.
-fn props_answer(got: &Resp) -> Result<(), String> {
+/// Judge the `OPTIONS` of a deployed verb's `props`. `404`, or an `Allow` without a needed method, says the check
+/// does not apply; any other refusal fails the check, so a server's own error is not taken for an absent property.
+fn props_answer(got: &Resp, needs: &[&str]) -> Result<(), String> {
     match got.status {
-        200 => Ok(()),
-        404 => Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered 404)")),
+        404 => Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (OPTIONS answered 404)")),
+        200..=299 => {
+            let allow = got.allow.clone().unwrap_or_default();
+            match needs.iter().find(|n| !allow.split(',').any(|m| m.trim().eq_ignore_ascii_case(n))) {
+                None => Ok(()),
+                Some(n) => {
+                    Err(format!("{UNAVAILABLE}the server does not accept {n} on a verb's props (Allow: {allow})"))
+                }
+            }
+        }
         s => Err(format!(
-            "a read of a deployed verb's props must answer 200, or 404 where props is not exposed; got {s}; body={}",
+            "OPTIONS on a deployed verb's props must answer 2xx, or 404 where props is not exposed; got {s}; body={}",
             truncate(&got.body)
         )),
     }
@@ -2683,7 +2691,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/OBJQUERY-ORDER-01", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
             dp_deploy(c, "confqord/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
-            props_exposed(c, "confqord/%7Bid%7D:decl")?;
+            props_exposed(c, "confqord/%7Bid%7D:decl", &["PUT"])?;
             dp_props(
                 c,
                 "confqord/%7Bid%7D:decl",
@@ -2736,7 +2744,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/OBJQUERY-ORDER-02", Optional("verb-object-query"), |c| {
             let hj = [("content-type", "application/json")];
             dp_deploy(c, "confqordm/a/%7Bid%7D:decl", br#"function invoke(i){ return "x"; }"#)?;
-            props_exposed(c, "confqordm/a/%7Bid%7D:decl")?;
+            props_exposed(c, "confqordm/a/%7Bid%7D:decl", &["PUT"])?;
             dp_props(
                 c,
                 "confqordm/a/%7Bid%7D:decl",
@@ -3115,10 +3123,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let meta_has_cm = r.features.contains("code-management");
     let meta_has_dp = r.features.contains("data-properties");
     let meta_has_src = r.features.contains("source-languages");
-    r.run_cond("CORE/META-ENTRY", |c| {
+    r.run("CORE/META-ENTRY", Must, |c| {
         let served = c.send("OPTIONS", "/act/conf:wc/meta", &[], None)?;
         if served.status == 404 || !served.allow.clone().unwrap_or_default().contains("GET") {
-            return Ok(Some("the server does not serve GET on a verb's meta".into()));
+            return Err(format!("{UNAVAILABLE}the server does not serve GET on a verb's meta"));
         }
         let wasm = [("content-type", "application/wasm")];
         let entry_of = |route: &str| -> Result<serde_json::Value, String> {
@@ -3183,7 +3191,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         };
         check("conf:wc", true)?;
         if !meta_has_cm {
-            return Ok(Some("one body for every reader needs code-management to open a verb's read".into()));
+            return Err(format!("{UNAVAILABLE}one body for every reader needs code-management to open a verb's read"));
         }
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         let up = |route: &str, query: &str, bytes: &[u8]| -> Result<(), String> {
@@ -3241,10 +3249,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err("grants must not name object for a verb deployed with object=deny".into());
             }
         }
-        let mut not_exercised: Vec<String> = Vec::new();
+        let mut props_leg_not_run = None;
         if meta_has_dp {
             up("confmeta:props", "", &probe)?;
-            match props_exposed(c, "confmeta:props") {
+            match props_exposed(c, "confmeta:props", &["PUT"]) {
                 Ok(()) => {
                     dp_props(
                         c,
@@ -3254,7 +3262,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     check("confmeta:props", true)?;
                 }
                 // Only this leg needs `props`: the legs after it still run.
-                Err(e) => not_exercised.push(e.strip_prefix(UNAVAILABLE).ok_or(&e)?.to_string()),
+                Err(e) => props_leg_not_run = Some(e.strip_prefix(UNAVAILABLE).ok_or(&e)?.to_string()),
             }
         }
         if meta_has_src {
@@ -3275,9 +3283,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             }
         }
         if !distinct_readers {
-            not_exercised.push("no two distinct readers (no credential): one-body equality not exercised".into());
+            let props = props_leg_not_run.map(|p| format!("; {p}")).unwrap_or_default();
+            return Err(format!(
+                "{UNAVAILABLE}no two distinct readers (no credential): one-body equality not exercised{props}"
+            ));
         }
-        Ok((!not_exercised.is_empty()).then(|| not_exercised.join("; ")))
+        Ok(props_leg_not_run.map(Note))
     });
 
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.
@@ -4086,7 +4097,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // may not read is absent from the representation (ADR-0023).
             r.run("OPT/DATAPLANE-04", Optional("data-properties"), |c| {
                 dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
-                props_exposed(c, "dp-read/%7Bid%7D:bump")?;
+                props_exposed(c, "dp-read/%7Bid%7D:bump", &["PUT"])?;
                 dp_props(
                     c,
                     "dp-read/%7Bid%7D:bump",
@@ -4121,7 +4132,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Some(&demo),
         )?;
         status(&dep, 201)?;
-        props_exposed(c, "dp-shape:op")?;
+        props_exposed(c, "dp-shape:op", &["GET", "PUT"])?;
         dp_props(c, "dp-shape:op", r#"[{"name":"a"},{"name":"b","scope":"shared"}]"#)?;
         let got = c.send("GET", "/act/dp-shape:op/props", &[], None)?;
         status(&got, 200)?;
@@ -4157,7 +4168,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Some(&demo),
         )?;
         status(&dep, 201)?;
-        props_exposed(c, "dp-shape2:op")?;
+        props_exposed(c, "dp-shape2:op", &["GET", "PUT"])?;
         dp_props(c, "dp-shape2:op", r#"[{"name":"keep","scope":"shared"}]"#)?;
         let before = c.send("GET", "/act/dp-shape2:op/props", &[], None)?;
         status(&before, 200)?;
@@ -4350,7 +4361,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OBJ/READ-TIER-GET", Optional("object-data-read"), |c| {
             let route = "conf-rtier/%7Bid%7D:read";
             dp_deploy(c, route, br#"function invoke(i){ return "got:" + obj.get("hue"); }"#)?;
-            props_exposed(c, route)?;
+            props_exposed(c, route, &["PUT"])?;
             let decl = r#"{"dataProperties":[{"name":"hue","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = &[("content-type", "application/json")];
             let declared = c.send("PUT", &format!("/act/{route}/props"), h, Some(decl.as_bytes()))?;

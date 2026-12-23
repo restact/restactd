@@ -1639,7 +1639,7 @@ fn wscope_patch_accessor_deploy_matrix() {
 
 // ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
 
-/// Advertises the write scope plus `extra`. Deploys answer `201`, a `/props` read answers `props`, anything else `404`.
+/// Advertises the write scope plus `extra`. Deploys answer `201`, `OPTIONS` on `/props` answers `props`, anything else `404`.
 fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     let mut features = vec!["invocation-write-scope"];
     features.extend_from_slice(extra);
@@ -1648,7 +1648,7 @@ fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
         ("POST", "/act/modules") => Reply::json(201, json!({})),
-        ("GET", p) if p.ends_with("/props") => Reply::json(props, json!({})),
+        ("OPTIONS", p) if p.ends_with("/props") => Reply::empty(props).with_header("allow", "GET, HEAD, PUT, OPTIONS"),
         _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
     })
 }
@@ -1707,15 +1707,15 @@ fn wscope_set_bytes_and_shared_feature_gating_matrix() {
         }
     }
 
-    // The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
-    // Only a `404` says `props` is not exposed; any other refusal of the read is the server failing it.
+    // Only a `404` says `props` is not exposed; any other refusal is the server failing the check.
     for props in [500, 401, 403, 405] {
         let srv = wscope_server(&["data-properties"], props);
         let r = wscope_run(&srv, "OPT/WSCOPE-SHARED");
-        assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "FAIL", "props GET {props}\n{}", r.dump());
-        assert!(r.detail("OPT/WSCOPE-SHARED").contains(&props.to_string()), "props GET {props}\n{}", r.dump());
+        assert_eq!(r.tag("OPT/WSCOPE-SHARED"), "FAIL", "props OPTIONS {props}\n{}", r.dump());
+        assert!(r.detail("OPT/WSCOPE-SHARED").contains(&props.to_string()), "props OPTIONS {props}\n{}", r.dump());
     }
 
+    // The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
     let srv = wscope_server(&["object-binary-write", "object-binary", "data-properties"], 200);
     for (only, ids) in [
         ("OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"][..]),
@@ -1728,7 +1728,7 @@ fn wscope_set_bytes_and_shared_feature_gating_matrix() {
     }
 }
 
-// ---- a `props` read decides whether the server exposes it ----------------------------------------
+// ---- `OPTIONS` on `props` decides whether a check may declare through it ---------------------------
 
 /// Method and path of each request the stub saw, in order.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
@@ -1738,9 +1738,9 @@ fn saw(requests: &Requests, method: &str, path: &str) -> bool {
 }
 
 /// A server good enough for CORE/META-ENTRY to reach its `props` and source-language legs.
-/// `props_get` and `props_put` are the statuses of `/props`; `js_media_type` is the JavaScript verb's
-/// `sourceMediaType`.
-fn meta_server(props_get: u16, props_put: u16, js_media_type: &'static str) -> (stub::Stub, Requests) {
+/// `props` is the status and `Allow` of `OPTIONS` on `/props`, `props_put` the status of its `PUT`;
+/// `js_media_type` is the JavaScript verb's `sourceMediaType`.
+fn meta_server(props: (u16, &'static str), props_put: u16, js_media_type: &'static str) -> (stub::Stub, Requests) {
     let requests = Requests::default();
     let seen = requests.clone();
     let verb = json!({"name": "v", "kind": "action", "capabilities": {"interfaces": []}});
@@ -1765,7 +1765,7 @@ fn meta_server(props_get: u16, props_put: u16, js_media_type: &'static str) -> (
                 Reply::json(200, meta)
             }
             ("PUT", p) if p.ends_with("/policy") => Reply::empty(204),
-            ("GET", p) if p.ends_with("/props") => Reply::json(props_get, json!({})),
+            ("OPTIONS", p) if p.ends_with("/props") => Reply::empty(props.0).with_header("allow", props.1),
             ("PUT", p) if p.ends_with("/props") => Reply::empty(props_put),
             _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
         }
@@ -1779,7 +1779,7 @@ fn meta_entry_props_leg_matrix() {
     const PROPS: &str = "/act/confmeta:props/props";
     struct Cell {
         label: &'static str,
-        props_get: u16,
+        props: (u16, &'static str),
         props_put: u16,
         js_media_type: &'static str,
         credential: bool,
@@ -1790,7 +1790,7 @@ fn meta_entry_props_leg_matrix() {
     }
     let ok = Cell {
         label: "exposed",
-        props_get: 200,
+        props: (204, "GET, HEAD, PUT, OPTIONS"),
         props_put: 204,
         js_media_type: JS,
         credential: true,
@@ -1799,10 +1799,10 @@ fn meta_entry_props_leg_matrix() {
         put_sent: true,
         js_read: true,
     };
-    let absent = Cell { props_get: 404, props_put: 404, want: "SKIP", detail: &["props"], put_sent: false, ..ok };
-    let broken = |label, props_get, detail| Cell {
+    let absent = Cell { props: (404, ""), props_put: 404, detail: &["props"], put_sent: false, ..ok };
+    let broken = |label, status, detail| Cell {
         label,
-        props_get,
+        props: (status, "GET, HEAD, PUT, OPTIONS"),
         want: "FAIL",
         detail,
         put_sent: false,
@@ -1814,6 +1814,7 @@ fn meta_entry_props_leg_matrix() {
         Cell {
             label: "props not exposed, one reader",
             credential: false,
+            want: "SKIP",
             detail: &["props", "two distinct readers"],
             ..absent
         },
@@ -1824,10 +1825,13 @@ fn meta_entry_props_leg_matrix() {
             detail: &["sourceMediaType"],
             ..absent
         },
-        broken("props GET 401", 401, &["401"]),
-        broken("props GET 403", 403, &["403"]),
-        broken("props GET 405", 405, &["405"]),
-        broken("props GET 500", 500, &["500"]),
+        // A server may restrict a property's methods: this leg needs `PUT` and never `GET`.
+        Cell { label: "read-only props", props: (204, "GET, HEAD, OPTIONS"), props_put: 405, ..absent },
+        Cell { label: "write-only props", props: (204, "PUT, OPTIONS"), ..ok },
+        broken("props OPTIONS 401", 401, &["401"]),
+        broken("props OPTIONS 403", 403, &["403"]),
+        broken("props OPTIONS 405", 405, &["405"]),
+        broken("props OPTIONS 500", 500, &["500"]),
         Cell { label: "props exposed", ..ok },
         Cell {
             label: "exposed props refuses the PUT",
@@ -1843,7 +1847,7 @@ fn meta_entry_props_leg_matrix() {
     fixtures.push(("RESTACT_FIX_OBJPROBE", dummy_fixture(dir.path(), "objprobe.wasm")));
     let mut wrong = Vec::new();
     for cell in cells {
-        let (srv, requests) = meta_server(cell.props_get, cell.props_put, cell.js_media_type);
+        let (srv, requests) = meta_server(cell.props, cell.props_put, cell.js_media_type);
         let mut env = as_env(&fixtures);
         env.push(("RESTACT_CONFORMANCE_NO_SETUP", "1"));
         env.push(("RESTACT_CONFORMANCE_ONLY", ID));
@@ -1857,8 +1861,8 @@ fn meta_entry_props_leg_matrix() {
         }
         bad.extend(cell.detail.iter().filter(|n| !r.detail(ID).contains(**n)).map(|n| format!("detail lacks {n:?}")));
         // The `props` answers are only exercised if the runner asked.
-        if cell.props_get != 200 && !saw(&requests, "GET", PROPS) {
-            bad.push("props was never read".to_string());
+        if !saw(&requests, "OPTIONS", PROPS) {
+            bad.push("OPTIONS on props was never sent".to_string());
         }
         if saw(&requests, "PUT", PROPS) != cell.put_sent {
             bad.push(format!("want props PUT sent = {}", cell.put_sent));
@@ -1874,7 +1878,7 @@ fn meta_entry_props_leg_matrix() {
 }
 
 #[test]
-fn props_read_status_decides_skip_or_fail() {
+fn props_options_decide_skip_or_fail() {
     const ID: &str = "OPT/DATAPROP-SHAPE-01";
     let mut doc = discovery_doc(json!([]));
     doc["service"]["features"] = json!(["data-properties"]);
@@ -1884,7 +1888,17 @@ fn props_read_status_decides_skip_or_fail() {
     env.push(("RESTACT_CONFORMANCE_NO_SETUP", "1"));
     env.push(("RESTACT_CONFORMANCE_ONLY", ID));
     let mut wrong = Vec::new();
-    for (props, want) in [(404, "SKIP"), (401, "FAIL"), (403, "FAIL"), (405, "FAIL"), (500, "FAIL")] {
+    const RW: &str = "GET, HEAD, PUT, OPTIONS";
+    let cases = [
+        (404, "", "SKIP", "404"),
+        (204, "GET, HEAD, OPTIONS", "SKIP", "PUT"),
+        (204, "PUT, OPTIONS", "SKIP", "GET"),
+        (401, RW, "FAIL", "401"),
+        (403, RW, "FAIL", "403"),
+        (405, RW, "FAIL", "405"),
+        (500, RW, "FAIL", "500"),
+    ];
+    for (props, allow, want, detail) in cases {
         let requests = Requests::default();
         let (seen, doc) = (requests.clone(), doc.clone());
         let srv = serve(move |req: &Req| {
@@ -1893,14 +1907,14 @@ fn props_read_status_decides_skip_or_fail() {
             match (req.method.as_str(), path.as_str()) {
                 (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
                 ("POST", "/act/modules") => Reply::json(201, json!({})),
-                ("GET", "/act/dp-shape:op/props") => Reply::json(props, json!({})),
+                ("OPTIONS", "/act/dp-shape:op/props") => Reply::empty(props).with_header("allow", allow),
                 _ => Reply::json(404, json!({"title": "not found", "restact_code": "not-found"})),
             }
         });
         let r = run_conformance(&srv.base, &env);
-        assert!(saw(&requests, "GET", "/act/dp-shape:op/props"), "props GET {props}\n{}", r.dump());
-        if r.tag(ID) != want || !r.detail(ID).contains(&props.to_string()) {
-            wrong.push(format!("props GET {props}: want {want}, got {} {}", r.tag(ID), r.detail(ID)));
+        assert!(saw(&requests, "OPTIONS", "/act/dp-shape:op/props"), "props OPTIONS {props}\n{}", r.dump());
+        if r.tag(ID) != want || !r.detail(ID).contains(detail) {
+            wrong.push(format!("props OPTIONS {props} ({allow}): want {want}, got {} {}", r.tag(ID), r.detail(ID)));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
