@@ -298,7 +298,7 @@ pub enum DeployError {
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
     /// A record whose HTTP shape breaks an invariant (ADR-0161 D9, D22) → 400.
-    InvalidInput(String),
+    InvalidInput(InputRefusal),
     /// A `function` declared a call edge to a (currently-deployed) action, which
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
@@ -317,6 +317,56 @@ pub enum DeployError {
     QueueFull(String),
     /// The compile outlived the request's deadline → 504 `timeout`.
     CompileTimeout(String),
+}
+
+/// Which query parameter of an upload a refusal comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamCause {
+    /// This one, carried or not: the request has to state it.
+    Always(&'static str),
+    /// The first of these the request carries, in the order the detail names them. With none carried, the value at
+    /// fault is one kept from the stored verb, so the refusal names no parameter.
+    Sent(&'static [&'static str]),
+}
+
+impl ParamCause {
+    /// No one parameter is at fault.
+    pub(crate) const NONE: ParamCause = ParamCause::Sent(&[]);
+
+    /// The parameter to name, where `sent` says whether the request carries one.
+    pub(crate) fn name(self, sent: impl Fn(&str) -> bool) -> Option<&'static str> {
+        match self {
+            ParamCause::Always(name) => Some(name),
+            ParamCause::Sent(names) => names.iter().copied().find(|n| sent(n)),
+        }
+    }
+}
+
+/// A refused input: the problem `detail` and the parameter at fault. It reads as its detail.
+#[derive(Debug)]
+pub struct InputRefusal {
+    pub detail: String,
+    pub cause: ParamCause,
+}
+
+impl InputRefusal {
+    pub(crate) fn new(cause: ParamCause, detail: impl Into<String>) -> Self {
+        InputRefusal { detail: detail.into(), cause }
+    }
+}
+
+impl std::ops::Deref for InputRefusal {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Display for InputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
 }
 
 /// Why a trusted runner could not be registered: the deploy error, plus the compile limit that ended its compile
@@ -385,6 +435,17 @@ impl DeployError {
     /// The error for a refused store call.
     pub(crate) fn store(e: &std::io::Error) -> Self {
         DeployError::Io(e.to_string(), Retry::of(e))
+    }
+
+    /// The upload parameter this refusal comes from, for a deploy's answer.
+    pub(crate) fn param_cause(&self) -> ParamCause {
+        match self {
+            DeployError::InvalidAccessor(_) => ParamCause::Sent(&["verb"]),
+            DeployError::InvalidCallGraph(_) => ParamCause::Sent(&["calls"]),
+            DeployError::UnsupportedLanguage(_) => ParamCause::Sent(&["lang"]),
+            DeployError::InvalidInput(r) => r.cause,
+            _ => ParamCause::NONE,
+        }
     }
 
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal

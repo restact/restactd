@@ -10,7 +10,7 @@ use super::*;
 use crate::discovery::verb_meta_json;
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
-use crate::wasm_exec::Retry;
+use crate::wasm_exec::{InputRefusal, ParamCause, Retry};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
     check_produces_media, effective_produces, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
@@ -148,7 +148,7 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
     } else {
         format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
     };
-    problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, verb, Some(&esc))
 }
 
 /// The parameter names of a raw query, decoded as the typed extractor decodes them (`%6Bind` is `kind`).
@@ -166,10 +166,31 @@ fn query_keys(raw_query: Option<&str>) -> Vec<String> {
 
 /// A `400 invalid-input` naming the first parameter in `known` whose value is not UTF-8.
 fn invalid_utf8_param(raw_query: Option<&str>, known: &[&str], verb: &str) -> Option<Response> {
-    known
-        .iter()
-        .find(|name| strict_decode_all(raw_query, name).is_err())
-        .map(|name| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} is not valid UTF-8"), verb))
+    known.iter().find(|name| strict_decode_all(raw_query, name).is_err()).map(|name| {
+        let detail = format!("{name} is not valid UTF-8");
+        problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, verb, Some(name))
+    })
+}
+
+/// The parameter the typed extractor refused, found by asking it about each pair in turn: the first value it cannot
+/// read or field it reads twice, else the required `verb`. Its own message is not read.
+fn unreadable_param(raw_query: Option<&str>) -> Option<String> {
+    let reads = |pairs: &str, key: &str| {
+        let verb = if key == "verb" { "" } else { "&verb=x" };
+        let uri = format!("/?{pairs}{verb}").parse::<axum::http::Uri>();
+        uri.is_ok_and(|uri| Query::<UploadParams>::try_from_uri(&uri).is_ok())
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    for pair in raw_query.unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
+        let key = query_keys(Some(pair)).pop()?;
+        // The repeat is asked about by key alone, so a long value is read once.
+        let raw_key = pair.split('=').next().unwrap_or("");
+        if !reads(pair, &key) || (seen.contains(&key) && !reads(&format!("{raw_key}=1&{raw_key}=1"), &key)) {
+            return Some(key);
+        }
+        seen.insert(key);
+    }
+    (!seen.contains("verb")).then(|| "verb".to_string())
 }
 
 /// The answer when the typed extractor refused the query: a parameter that is not UTF-8 is named
@@ -189,7 +210,8 @@ fn unreadable_param_problem(
     if let Some(r) = invalid_utf8_param(raw_query, &known, "") {
         return r;
     }
-    problem(StatusCode::BAD_REQUEST, "invalid-input", rej.body_text(), "")
+    let parameter = unreadable_param(raw_query);
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", rej.body_text(), "", parameter.as_deref())
 }
 
 /// Parse `RESTACT_MAX_ROUTE_BYTES` (#862): unset = 1024; else a plain positive decimal integer.
@@ -308,13 +330,18 @@ struct HttpParams {
 /// has none of them, so the strict check has already refused any; the same holds for `verify` and
 /// `verify_secret` without `webhook-verification`.
 fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<HttpParams, Box<Response>> {
-    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    // Every refusal here is of a value the request carries, or of one it must state.
+    let bad = |r: InputRefusal| {
+        let parameter = r.cause.name(|_| true);
+        Box::new(problem_naming(StatusCode::BAD_REQUEST, "invalid-input", r.detail, verb, parameter))
+    };
+    let at = |name: &'static str, detail: String| bad(InputRefusal::new(ParamCause::Always(name), detail));
     let none = HttpParams { decl: None, verify: crate::http_verb::VerifyParam::Absent };
     let Some(cfg) = &state.http_verbs else { return Ok(none) };
-    let first = |name: &str| -> Result<Option<String>, Box<Response>> {
-        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
-        Ok(all.into_iter().next())
+    let decode = |name: &'static str| {
+        strict_decode_all(raw_query, name).map_err(|()| at(name, format!("{name} is not valid UTF-8")))
     };
+    let first = |name: &'static str| -> Result<Option<String>, Box<Response>> { Ok(decode(name)?.into_iter().next()) };
     let p = crate::http_verb::DeclParams {
         http: first("http")?,
         request_headers: first("request_headers")?,
@@ -324,10 +351,10 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         produces: first("produces")?,
     };
     let decl = crate::http_verb::declaration(&p, cfg, verb).map_err(bad)?;
-    let once = |name: &str| -> Result<Option<String>, Box<Response>> {
-        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
+    let once = |name: &'static str| -> Result<Option<String>, Box<Response>> {
+        let all = decode(name)?;
         if all.len() > 1 {
-            return Err(bad(format!("{name} is given more than once")));
+            return Err(at(name, format!("{name} is given more than once")));
         }
         Ok(all.into_iter().next())
     };
@@ -337,7 +364,7 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         crate::http_verb::VerifyParam::Absent
     };
     if matches!(verify, crate::http_verb::VerifyParam::Set { .. }) && decl.is_none() {
-        return Err(bad("verify is present without http=true".to_string()));
+        return Err(at("verify", "verify is present without http=true".to_string()));
     }
     Ok(HttpParams { decl, verify })
 }
@@ -356,7 +383,9 @@ const MAX_REQUIRED_FEATURES: usize = 256;
 /// malformed or oversized list is `400 invalid-input` and the first token the server does not
 /// advertise is `501 unsupported-feature`.
 fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
-    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let refuse =
+        |status, code: &str, detail: String| Box::new(problem_naming(status, code, detail, verb, Some("requires")));
+    let bad = |detail: String| refuse(StatusCode::BAD_REQUEST, "invalid-input", detail);
     let Ok(values) = strict_decode_all(raw_query, "requires") else {
         return Err(bad("requires is not valid UTF-8".to_string()));
     };
@@ -378,12 +407,11 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
     }
     let have = crate::discovery::advertised_features(state);
     if let Some(missing) = toks.iter().find(|t| !have.contains(t.as_str())) {
-        return Err(Box::new(problem(
+        return Err(refuse(
             StatusCode::NOT_IMPLEMENTED,
             "unsupported-feature",
             format!("this server does not advertise the required feature '{missing}'"),
-            verb,
-        )));
+        ));
     }
     Ok(toks.into_iter().collect())
 }
@@ -837,6 +865,12 @@ enum GateOrDeploy {
         code: &'static str,
         detail: String,
     },
+    /// A gate's refusal that a parameter of the upload can cause.
+    Param {
+        status: StatusCode,
+        code: &'static str,
+        refusal: InputRefusal,
+    },
     Deploy(DeployError),
     /// The host is busy compiling: 503 with `Retry-After`.
     Busy(String),
@@ -1212,20 +1246,17 @@ async fn upload_module_inner(
         // Name the parameter, so a deployer sees which one (every key here is already a known one).
         let which =
             q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("upload parameter '{which}' may not contain U+0000"),
-            "",
-        );
+        let parameter = query_keys(Some(which)).pop();
+        let detail = format!("upload parameter '{which}' may not contain U+0000");
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, "", parameter.as_deref());
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if let Err(r) = check_canonical_route(&p.verb) {
-        return r.into_response();
+        return r.into_upload_response();
     }
     let rules = WriteRules::from_state(&state);
     if let Err(r) = rules.check_route_len(&p.verb) {
-        return r.into_response();
+        return r.into_upload_response();
     }
     // ADR-0052 sub-decision 2: after the route is parsed and before every other parameter and the body. A
     // root-scope route the caller may not deploy is answered by the root-scope gate instead.
@@ -1235,13 +1266,14 @@ async fn upload_module_inner(
         }
     }
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
+        let detail = "calls is not valid UTF-8".to_string();
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("calls"));
     };
     if let Err(r) = rules.check_calls(&call_entries, &p.verb) {
-        return r.into_response();
+        return r.into_upload_response();
     }
     if let Err(r) = check_produces_len(p.produces.as_deref(), &p.verb) {
-        return r.into_response();
+        return r.into_upload_response();
     }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
@@ -1256,7 +1288,7 @@ async fn upload_module_inner(
 
     let limits = match rules.limits(p.fuel, p.mem_mb, p.wall_ms, &p.verb) {
         Ok(l) => l,
-        Err(r) => return r.into_response(),
+        Err(r) => return r.into_upload_response(),
     };
     let effective_fuel = limits.fuel;
     let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
@@ -1264,7 +1296,7 @@ async fn upload_module_inner(
     // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec` sets `execute` only.
     let exec_override = match parse_exec(p.exec.as_deref(), &p.verb) {
         Ok(e) => e,
-        Err(r) => return r.into_response(),
+        Err(r) => return r.into_upload_response(),
     };
     let mut policy = Policy::owner_only(principal.label());
     if let Some(s) = &exec_override {
@@ -1279,16 +1311,12 @@ async fn upload_module_inner(
         &p.verb,
     ) {
         Ok(g) => g,
-        Err(r) => return r.into_response(),
+        Err(r) => return r.into_upload_response(),
     };
     let llm_offered = rules.llm_offered();
     if stated_grants.llm == Some(true) && !llm_offered {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            crate::write_rules::unimplemented_grant_detail("llm"),
-            &p.verb,
-        );
+        let detail = crate::write_rules::unimplemented_grant_detail("llm");
+        return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("llm"));
     }
     // What a first deploy records; a replacement resolves each omitted flag against the stored record, in the
     // verb's critical section.
@@ -1297,7 +1325,7 @@ async fn upload_module_inner(
     // Validate `produces` at the management plane so a bad value fails visibly here.
     if let Some(pr) = &p.produces {
         if let Err(r) = check_produces_media(pr, &p.verb) {
-            return r.into_response();
+            return r.into_upload_response();
         }
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
@@ -1307,12 +1335,8 @@ async fn upload_module_inner(
         None | Some("caller") => false,
         Some("owner") => true,
         Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("runs_as must be 'caller' or 'owner' (got '{other}')"),
-                &p.verb,
-            )
+            let detail = format!("runs_as must be 'caller' or 'owner' (got '{other}')");
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("runs_as"));
         }
     };
     // The invoker grant (ADR-0084): mirrors `runs_as=owner`'s deploy-time idiom
@@ -1322,12 +1346,8 @@ async fn upload_module_inner(
         None => false,
         Some("1") => true,
         Some(other) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                format!("invoker must be '1' (got '{other}')"),
-                &p.verb,
-            )
+            let detail = format!("invoker must be '1' (got '{other}')");
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("invoker"));
         }
     };
     // Verb description (ADR-0102 D1, S1 fix-forward): decoded strictly from
@@ -1341,17 +1361,13 @@ async fn upload_module_inner(
     // and percent decoding steps.
     let description = match strict_decode_param(raw_query.as_deref(), "description") {
         Err(()) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "description is not valid UTF-8".to_string(),
-                &p.verb,
-            )
+            let detail = "description is not valid UTF-8".to_string();
+            return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some("description"));
         }
         Ok(None) => None,
         Ok(Some(d)) => {
             if let Err(r) = check_description_len(&d, &p.verb) {
-                return r.into_response();
+                return r.into_upload_response();
             }
             Some(d)
         }
@@ -1371,7 +1387,7 @@ async fn upload_module_inner(
         };
     let http_produces = http.as_ref().map(|h| h.produces.as_slice()).unwrap_or_default();
     if let Err(r) = check_presentation_kind(kind, p.produces.as_deref(), http_produces, &p.verb) {
-        return r.into_response();
+        return r.into_upload_response();
     }
     let runs_as_stated = p.runs_as.is_some();
     let secrets_mount = rules.secrets_mount.clone();
@@ -1382,7 +1398,9 @@ async fn upload_module_inner(
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
         match decode_schema_param(raw_query.as_deref(), name) {
             Ok(v) => *slot = v.map(std::sync::Arc::new),
-            Err(detail) => return problem(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb),
+            Err(detail) => {
+                return problem_naming(StatusCode::BAD_REQUEST, "invalid-input", detail, &p.verb, Some(name))
+            }
         }
     }
 
@@ -1605,13 +1623,15 @@ async fn upload_module_inner(
                     });
                 }
                 if exec_param_present {
-                    return Err(GateOrDeploy::Gate {
+                    return Err(GateOrDeploy::Param {
                         status: StatusCode::BAD_REQUEST,
                         code: "invalid-input",
-                        detail: "exec is a policy shorthand; a non-owner redeploy may not \
-                                 change policy this way (use PUT :verb/policy, which \
-                                 requires manage authority)"
-                            .to_string(),
+                        refusal: InputRefusal::new(
+                            ParamCause::Sent(&["exec"]),
+                            "exec is a policy shorthand; a non-owner redeploy may not \
+                             change policy this way (use PUT :verb/policy, which \
+                             requires manage authority)",
+                        ),
                     });
                 }
                 if opts.runs_as_owner {
@@ -1751,6 +1771,12 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "deploy", j).to_string(), Retry::Invited))));
+    // Which parameter a refusal from the executor names, if the request carries it.
+    let sent = |name: &str| keys.contains(&name);
+    let parameter = match &result {
+        Err(GateOrDeploy::Deploy(e)) => e.param_cause().name(sent),
+        _ => None,
+    };
     match result {
         Ok((info, advisory, extras)) => {
             // `imports` lists what the verb holds: its declared imports less each gated interface this
@@ -1814,6 +1840,10 @@ async fn upload_module_inner(
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => refusal(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Param { status, code, refusal }) => {
+            let parameter = refusal.cause.name(sent);
+            problem_naming(status, code, refusal.detail, &p.verb, parameter)
+        }
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
         Err(GateOrDeploy::Busy(m)) => unavailable_problem(m, Retry::Invited, &p.verb),
@@ -1836,11 +1866,12 @@ async fn upload_module_inner(
             store_error_problem("persist the module", &e, retry, &p.verb)
         }
         Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
-        Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem(
+        Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem_naming(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported-language",
             format!("no runtime for source language '{l}'"),
             &p.verb,
+            parameter,
         ),
         Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
             crate::http_util::validation_timeout_problem(&p.verb)
@@ -1855,11 +1886,11 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-            problem(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb)
-        }
+        Err(GateOrDeploy::Deploy(
+            DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
+        )) => problem_naming(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb, parameter),
         Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
-            problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb)
+            problem_naming(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb, parameter)
         }
         Err(GateOrDeploy::Deploy(DeployError::FunctionEffectfulImport(m))) => {
             // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
@@ -1920,7 +1951,7 @@ fn resolve_verify(
 ) -> Result<Vec<String>, GateOrDeploy> {
     use crate::http_verb::{VerifyDecl, VerifyParam};
     let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
-    let invalid = |detail: String| refused(StatusCode::BAD_REQUEST, "invalid-input", detail);
+    let invalid = |refusal| GateOrDeploy::Param { status: StatusCode::BAD_REQUEST, code: "invalid-input", refusal };
     let prior_http = prior.and_then(|r| r.http.clone());
     let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
     let anonymous_runs = opts.policy.execute.iter().any(|s| matches!(s, Subject::Public));
@@ -1936,7 +1967,8 @@ fn resolve_verify(
         }
         VerifyParam::Clear => {
             if prior_verify.is_some() && prior.is_some_and(|r| r.runs_as_owner) && !runs_as_stated {
-                return Err(invalid(crate::http_verb::CLEAR_OWNER_RUN_DETAIL.to_string()));
+                let cause = ParamCause::Sent(&["verify"]);
+                return Err(invalid(InputRefusal::new(cause, crate::http_verb::CLEAR_OWNER_RUN_DETAIL)));
             }
             if prior_verify.is_some() && opts.runs_as_owner && anonymous_runs {
                 warnings.push("verify=none leaves no signature check on a verb that runs as its owner and admits anonymous callers: anyone can run it as the owner".to_string());
@@ -1991,7 +2023,11 @@ fn resolve_verify(
                 e => GateOrDeploy::Invoke(e),
             });
         }
-        warnings.extend(checked.map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?);
+        warnings.extend(checked.map_err(|r| GateOrDeploy::Param {
+            status: StatusCode::FORBIDDEN,
+            code: r.code,
+            refusal: InputRefusal::new(r.cause, r.detail),
+        })?);
     }
     Ok(warnings)
 }
@@ -2794,9 +2830,9 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
-                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
-                }
+                Some(Err(
+                    DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
+                )) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 Some(Err(DeployError::InvalidCallGraph(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
                 }
@@ -2903,7 +2939,9 @@ fn property_op_locked(
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
-                Some(Err(DeployError::InvalidInput(m))) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                Some(Err(DeployError::InvalidInput(r))) => {
+                    problem(StatusCode::BAD_REQUEST, "invalid-input", r.detail, route)
+                }
                 Some(Err(DeployError::ValidationTimeout)) => crate::http_util::validation_timeout_problem(route),
                 Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
                 Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => {
@@ -3084,9 +3122,9 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
-                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
-                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
-                }
+                Some(Err(
+                    DeployError::InvalidAccessor(m) | DeployError::InvalidInput(InputRefusal { detail: m, .. }),
+                )) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 Some(Err(DeployError::InvalidCallGraph(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
                 }
