@@ -18,6 +18,9 @@ a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capabilit
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
 
+Amended 2026-12-22 (restactd#2327, approved by Chris Byrd, 2026-12-22): the names of the removals a call
+holds for one object are bounded (D1 step 7; D5, Size).
+
 This ADR asks for standard changes, each needing the maintainer's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
@@ -104,7 +107,8 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
 7. The removal is recorded: buffered for a bound `remove` (and for any removal at
    `atomic-invocation`), committed at once for a foreign `remove-at`. Whether it removes anything is
    decided against the state it commits to (D5); a property that is not set there is left alone, and
-   the call still succeeds.
+   the call still succeeds. A buffered removal past the bound on held names (D5, Size) gets
+   `object-too-large` here, after every check above, and records nothing.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
 on what is stored for a caller who lacks authority. The credential's bounds are decided before
@@ -284,7 +288,9 @@ A removal joins the invocation's write set like a `set` of the same name.
   some buffered write leaves a property or a binary value set there. A `set` then `remove` of the
   same name leaves nothing, so the path behaves as if neither call had been made. One predicate
   (`leaves_set`: a written name still in the overlay) decides this for the bound and foreign buffers.
-- **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
+- **Size.** A removal only shrinks an object, so the result never fails the size caps. The names of the
+  removals a call holds for one object are themselves bounded by those caps, 1,024 names and 1 MiB of text;
+  the next one is refused (D1 step 7). A name longer than 1 MiB fits no object, so it is not held. A `PUT` that mixes
   sets and removals is checked on its result.
 
 Every store already replaces an object's whole attribute map on write (`put_attrs` in
