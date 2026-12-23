@@ -496,9 +496,9 @@ pub struct WireResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
     /// The worker refused the request because it could not start on the store, or could not read stored code or
-    /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never from a verb's reply or an error text;
-    /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
-    /// ran, so nothing was committed.
+    /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never
+    /// from a verb's reply or an error text; the parent answers with its own detail and `Retry-After`, as it does
+    /// for `superseded`. The verb never ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
     /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
