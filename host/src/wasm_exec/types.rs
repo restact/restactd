@@ -745,6 +745,31 @@ pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError
     }
 }
 
+/// The limit a script frame stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptLimit {
+    Cpu,
+    Memory,
+}
+
+impl ScriptLimit {
+    /// Ask only of a script frame's code: a compiled or native frame's codes are the verb's own.
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
+        match code {
+            "cpu-budget" => Some(Self::Cpu),
+            "memory-limit" => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu-budget",
+            Self::Memory => "memory-limit",
+        }
+    }
+}
+
 /// Why an invocation ended without a normal value.
 #[derive(Debug)]
 pub enum InvokeError {
@@ -773,6 +798,9 @@ pub enum InvokeError {
     BadParameter { parameter: String, detail: String },
     /// The guest returned a structured error.
     Guest { code: String, message: String },
+    /// A script frame's `cpu-budget` or `memory-limit`, answered as the guest code it came as. Its runner refuses
+    /// a script's forgery of either, and one it passes on means the call tree hit a limit too (ADR-0161 D9).
+    ScriptLimit { limit: ScriptLimit, detail: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
     MethodMismatch(VerbKind),
     /// The (anonymous) caller lacks credentials for a protected verb → 401.
@@ -847,6 +875,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::NotFound => write!(f, "not found"),
             InvokeError::VerbNotDeployed => write!(f, "no verb deployed"),
             InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
+            InvokeError::ScriptLimit { limit, detail } => write!(f, "{}: {detail}", limit.code()),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
             InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),

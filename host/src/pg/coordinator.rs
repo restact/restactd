@@ -203,7 +203,7 @@ impl PgCoordinator {
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
     ) -> Result<(), InvokeError> {
         // Sorted + deduped: the deadlock-free acquisition order. Exclusive (`false`) sorts first, so
-        // a key in both lists is taken once, exclusively, and no lock is ever upgraded.
+        // a key in both lists is taken once, exclusively, and never upgraded.
         let mut sorted: Vec<(String, bool)> = exclusive
             .iter()
             .map(|k| ((*k).to_string(), false))
@@ -637,6 +637,38 @@ mod tests {
         holder.release();
         assert!(other.entered());
         other.release();
+    }
+
+    /// Two paths of one operation whose hashes collide are one advisory key asked for twice by one
+    /// session. The test does not search for such paths; it asks for one key twice.
+    #[test]
+    fn one_session_takes_a_key_it_holds_again_at_once() {
+        const EXCLUSIVE: &str = "SELECT pg_advisory_lock(hashtextextended($1, 0))";
+        const SHARED: &str = "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))";
+        let Some([a, _b]) = nodes("one_session_takes_a_key_it_holds_again_at_once") else { return };
+        let pg = node_of(&a);
+        let pool = pg.pool();
+        for (first, second) in [(EXCLUSIVE, SHARED), (SHARED, SHARED), (SHARED, EXCLUSIVE), (EXCLUSIVE, EXCLUSIVE)] {
+            let (k, pool) = (key("held-twice"), pool.clone());
+            let again = pg.block(async move {
+                let mut conn = pool.acquire().await.map_err(std::io::Error::other)?;
+                sqlx::query(first).bind(&k).execute(&mut *conn).await.map_err(std::io::Error::other)?;
+                let again = tokio::time::timeout(WAITS, sqlx::query(second).bind(&k).execute(&mut *conn)).await;
+                let again = again.map(|r| r.map(|_| ()).map_err(std::io::Error::other));
+                if again.is_ok() {
+                    sqlx::query("SELECT pg_advisory_unlock_all()")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                } else {
+                    // A session with a lock request in flight cannot be reused.
+                    drop(conn.detach());
+                }
+                Ok(again)
+            });
+            let again = again.expect("the session's queries");
+            assert!(matches!(again, Ok(Ok(()))), "{first} then {second} on one session waited or failed: {again:?}");
+        }
     }
 
     #[test]
