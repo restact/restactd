@@ -689,7 +689,7 @@ async fn t1b_u16_the_debit_lands_before_the_response() {
 }
 
 async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
-    let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
+    let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     for i in 0..2 {
         let st = r.st.clone();
         let f = tokio::spawn(async move {

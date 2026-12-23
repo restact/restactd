@@ -1521,8 +1521,9 @@ mod bound {
         e.raw_os_error()
     }
 
-    /// Far past a component load on a loaded machine, so only a writer that is stuck spends it.
-    const WRITER_WAIT: Duration = Duration::from_secs(60);
+    /// Far past a component load on a loaded machine, so only a writer that is stuck spends it, and half the time
+    /// the gate holds the first writer, so none leaves it while the others arrive.
+    const WRITER_WAIT: Duration = Duration::from_secs(StageGate::MAX_HOLD.as_secs() / 2);
 
     /// Wait until `gate` has seen `n` of `writers`. A held writer cannot finish, so one that did never
     /// reached the pause point; one still running when the wait ends is only slow, or blocked before it.
@@ -1538,7 +1539,7 @@ mod bound {
                 assert!(
                     !finished,
                     "{entered} of {n} writers reached the pause point between the reserve and the bulk write, and a \
-                     writer thread finished: the seam's call site is missing or the write does not park there"
+                     writer thread finished or panicked: the seam's call site is missing or the write does not park there"
                 );
                 panic!(
                     "the wait ran out after {WRITER_WAIT:?} with {entered} of {n} writers at the pause point and the \

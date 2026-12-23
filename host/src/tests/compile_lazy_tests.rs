@@ -162,8 +162,8 @@ fn restart(seed: Seed, cache: bool) -> Host {
     restart_with(seed, cache, CPU_SECONDS, 128)
 }
 
-/// A restart for a cell that cuts a compile at its request deadline: the child's own wall backstop (twice its
-/// CPU limit, plus one second) is past `CHILD_WAIT`, so only the deadline can end it in time.
+/// A restart for a cell whose held compile only the cell or a request deadline may end: the child's own wall
+/// backstop (twice its CPU limit, plus one second) is past `CHILD_WAIT`.
 fn restart_deadline(seed: Seed, cache: bool) -> Host {
     restart_with(seed, cache, SLOW_CPU, 128)
 }
@@ -830,7 +830,7 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     let lazy = route("lazy");
     let (lazy_bytes, deploy_bytes, blocker_bytes) = (wat_unique(31), wat_unique(33), wat_unique(32));
     let seed = Seed::new(false, &[(&lazy, lazy_bytes.clone(), None)]);
-    let h = restart(seed, false);
+    let h = restart_deadline(seed, false);
     // A deploy holds the one slot; a second deploy queues behind it; then a lazy first use queues.
     h.flag("gate.1", "");
     let st = h.st.clone();

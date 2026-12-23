@@ -643,7 +643,7 @@ fn verb_set_subject_at_probe_deadline_cases() {
 // than the tree deadline, and a request deadline is shorter than the frame's epoch deadline, so only
 // the write scope, or only the trap, can end the cell.
 
-/// A composed child whose wall is 4.7 s shorter than its root's: the tree deadline is the root's, so only
+/// A composed child whose wall is 10 s shorter than its root's: the tree deadline is the root's, so only
 /// the child's own write scope stops its probe after `c0`. Without it the walk blocks on `c1`, which
 /// is never answered, and the cell's hang guard fails it.
 fn run_composed_child(what: &'static str, op: &'static str) -> Option<Walled> {
@@ -671,7 +671,7 @@ fn run_composed_child_once(what: &'static str, op: &'static str, wall: Duration)
             let mut exec = WasmtimeExecutor::new(store.clone()).unwrap();
             exec.set_ancestry_guard(AncestryGuard::Objects);
             exec.deploy("wl:mk", &wasm, walled_opts(None, wall)).expect("deploy the child");
-            let mut root = walled_opts(None, wall + Duration::from_millis(4_700));
+            let mut root = walled_opts(None, wall + Duration::from_secs(10));
             root.grant_compose = true;
             root.allowed_calls = ["wl:mk".to_string()].into_iter().collect();
             exec.deploy("wo:root", &wasm, root).expect("deploy the root");
@@ -696,13 +696,15 @@ fn child_timed_out(r: &Result<Vec<u8>, InvokeError>) -> bool {
 }
 
 fn assert_child_ends_at_its_wall(what: &str, (wall, out): Walled) {
-    let (r, took, wrote, p_exists) = out;
-    assert!(wrote.is_some(), "{what}: the read of c0 was never held, so the rig proved nothing");
+    let (r, took, after_write, p_exists) = out;
+    let after_write =
+        after_write.unwrap_or_else(|| panic!("{what}: the read of c0 was never held, so the rig proved nothing"));
     assert!(took >= held_past(wall), "{what}: ended after {took:?}, before c0's FIFO was written");
     assert!(child_timed_out(&r), "{what}: the child's write timed out and the root rethrows it; got {r:?}");
+    // The root's wall is 9.7 s past c0's release.
     assert!(
-        took < wall + Duration::from_millis(2_700),
-        "{what}: ended after {took:?}, near the root's wall, not the child's {wall:?}"
+        after_write < MARGIN,
+        "{what}: ended {after_write:?} after c0 was released, near the root's wall, not the child's {wall:?}"
     );
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }

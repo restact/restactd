@@ -811,30 +811,27 @@ mod tests {
                         .contains(&w)
                 });
             let mut depth = 0;
-            while j < code.len() {
+            let mut ended = false;
+            while j < code.len() && !ended {
                 match code[j] {
                     '{' | '(' | '[' => depth += 1,
                     // The enclosing item's closer: a last field or arm with no comma.
-                    '}' | ')' | ']' if depth == 0 => break,
+                    '}' | ')' | ']' if depth == 0 => {
+                        ended = true;
+                        break;
+                    }
                     c @ ('}' | ')' | ']') => {
                         depth -= 1;
-                        if depth == 0 && c == '}' {
-                            j += 1;
-                            break;
-                        }
+                        ended = depth == 0 && c == '}';
                     }
-                    ';' if depth == 0 => {
-                        j += 1;
-                        break;
-                    }
-                    ',' if depth == 0 && !declaration => {
-                        j += 1;
-                        break;
-                    }
+                    ';' => ended = depth == 0,
+                    ',' => ended = depth == 0 && !declaration,
                     _ => {}
                 }
                 j += 1;
             }
+            // Misread brackets would hide all that follows from the scan.
+            assert!(ended, "a test item has no end: {:?}", rest.lines().next());
             for c in &mut kept[i..j] {
                 if *c != '\n' {
                     *c = ' ';
@@ -859,6 +856,8 @@ mod inline {
     // an unmatched } in a comment
     /* and { one /* nested */ here */
     fn t<'a>(x: &'a str) { let _ = ("}", r#"}"#, '}', '\'', ie("hidden-mod")); }
+    const Q: [char; 2] = ['\'','}'];
+    const B: &[u8] = br#"a " } b"#;
 }
 fn b() { ie("kept-below-inline-module") }
 struct S {
@@ -930,7 +929,7 @@ fn f() { ie("kept-f") }
                 }
             }
         }
-        assert!(checked > 50, "the scan found only {checked} literals");
+        assert!(checked > 300, "the scan found only {checked} literals");
     }
 
     #[test]

@@ -1,5 +1,14 @@
 // Rust source as text, for the scans of production code. Included by `#[path]` or `include!`.
 
+/// Whether an `r` after `before` can open a raw string: it starts a word, alone or as `br` or `cr`.
+fn raw_prefix(before: &[char]) -> bool {
+    let word = |ch: Option<&char>| ch.is_some_and(|ch| ch.is_alphanumeric() || *ch == '_');
+    match before {
+        [rest @ .., 'b' | 'c'] => !word(rest.last()),
+        _ => !word(before.last()),
+    }
+}
+
 /// `text` with comments blanked and, when `keep_literals`, string and char literals left as written; every
 /// character keeps its position, so line numbers still line up with `text`.
 pub fn blank_source(text: &str, keep_literals: bool) -> String {
@@ -37,7 +46,7 @@ pub fn blank_source(text: &str, keep_literals: bool) -> String {
                     i += 1;
                 }
             }
-        } else if c[i] == 'r' && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) && {
+        } else if c[i] == 'r' && raw_prefix(&c[..i]) && {
             let mut j = i + 1;
             while j < c.len() && c[j] == '#' {
                 j += 1;
@@ -73,7 +82,8 @@ pub fn blank_source(text: &str, keep_literals: bool) -> String {
         } else if c[i] == '\'' {
             // A char literal ('x', '\n', '\u{..}') is blanked; a lifetime ('a) is left alone.
             let end = if i + 1 < c.len() && c[i + 1] == '\\' {
-                let mut j = i + 2;
+                // Past the escaped character, which may itself be a quote.
+                let mut j = i + 3;
                 while j < c.len() && c[j] != '\'' {
                     j += 1;
                 }
