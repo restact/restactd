@@ -193,13 +193,21 @@ The three conditions of A1 and the rules A2 and A3 are unchanged.
 - The values admitted, with the declared defaults the read uses, may take at most 32 MiB once parsed
   (the host's estimate, a fixed limit with no setting). Past that the read is refused `507`
   `memory-limit`: a `GET` or `HEAD`, a write whose `If-Match`, or `If-None-Match` other than
-  `*`, needs the object's entity tag, and a verb bound to the object, which does not run.
+  `*`, needs the object's entity tag.
 - Only a value the caller may read counts toward a refusal. A holder with no `$policy` of its own
   is decided by the anchor above it, so until the pass reaches that anchor it counts what the two
   verdicts would return separately, and only the one that comes true can refuse. A refused caller
   gets the answer a small object gives.
 - `?meta=access` and `If-None-Match: *` read no values and never answer it. Listings and queries
   are not held to the bound.
+- A verb bound to the object is not refused for what the object inherits. When the inherited values
+  it declares are over the bound together, none is loaded before it runs and each `get` resolves its
+  own value when asked, also one that alone is over the bound. A running verb keeps at most the bound
+  of them for repeated gets: a value that does not fit is returned and resolved again by the next
+  `get`, so repeated gets may then see a concurrent write.
+- The bound is per read, not per call tree. With the largest stored objects, one call tree 8 frames
+  deep can hold about 696 MiB (calculated, not measured), against 472 MiB with one allowance shared by
+  the tree. It is not shared, because a child's answer would then depend on what its caller inherited.
 
 **Consequences.** A read that returned more than the bound now fails. Smaller values on the
 ancestors, or a value set on the object itself, bring the object back; a write without a tag

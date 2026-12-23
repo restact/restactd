@@ -199,10 +199,12 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
   still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
-  value, which replaces an earlier `set` or `remove` of that name by this call. The host loads what
-  the bound object inherits before the verb runs, and when the values and defaults the caller may read
-  take more than 32 MiB once parsed the call answers `507` `memory-limit` without running the verb; a
-  verb that composed it sees that code. See [Inherited values](guides/object-data.md#inherited-values).
+  value, which replaces an earlier `set` or `remove` of that name by this call. The host loads the
+  inherited values the verb declares before it runs. When those the caller may read take more than
+  32 MiB once parsed together, it loads none and each `get` resolves its own value; the verb is not
+  refused. A running verb keeps at most 32 MiB of inherited values for repeated gets: one that does not
+  fit is returned and resolved again by the next `get`, so repeated gets may then see a concurrent
+  write. See [Inherited values](guides/object-data.md#inherited-values).
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).

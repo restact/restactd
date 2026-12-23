@@ -3711,11 +3711,13 @@ impl ExecCtx {
         })
     }
 
-    /// The holder-gated inherited value for a bound `get` of `name` when the
-    /// snapshot did not seed it (a member only ANOTHER verb declares `inherit`,
-    /// restact#451): `None` when the member is not an inheritable, locally absent,
-    /// instance-scoped declaration; `Some(None)` when it is but no holder admits
-    /// it; `Some(Some((holder, value)))` otherwise. An ancestor the frame holds a write for is read as `held` leaves it.
+    /// The holder-gated inherited value for a bound `get` of `name` when the frame
+    /// keeps none: the snapshot did not seed it (a member only ANOTHER verb declares
+    /// `inherit`, restact#451, or declared values past the bound) or it did not fit.
+    /// `None` when the member is not an inheritable, locally absent, instance-scoped
+    /// declaration; `Some(None)` when it is but no holder admits it;
+    /// `Some(Some((holder, value)))` otherwise, whatever its size. An ancestor the frame
+    /// holds a write for is read as `held` leaves it.
     pub(super) fn inherit_candidate(
         &self,
         object_path: &str,
@@ -3730,7 +3732,8 @@ impl ExecCtx {
         let Some((p, _, _)) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
         (p.scope != PropScope::Shared && p.inherit)
             .then(|| {
-                let found = self.held_values(object_path, std::slice::from_ref(&p), principal, held)?;
+                let one = std::slice::from_ref(&p);
+                let found = self.held_values(object_path, one, principal, held, Keep::Unbounded)?;
                 Ok(found.into_values().next())
             })
             .transpose()

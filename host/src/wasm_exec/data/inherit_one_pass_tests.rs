@@ -1267,6 +1267,19 @@ fn kept_values_stop_at_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
     get_twice_within(&mut st, bound, "beside seeded values");
 }
 
+/// What a write to another object forgets no longer counts against what a frame keeps.
+#[test]
+fn forgotten_values_free_their_room() {
+    let size = crate::strict_json::parsed_size(&Value::from(named("p")));
+    let _bound = LimitOverride::set(2 * size);
+    let (r, leaf) = named_holders(mem());
+    let mut st = bound_frame(&r, &leaf, &[]);
+    get_twice_within(&mut st, 2 * size, "before");
+    st.forget_inherited();
+    get_twice_within(&mut st, 2 * size, "after");
+    assert_eq!(kept(&st).0.len(), 2, "kept again");
+}
+
 /// After the verb's own write, removal or delete, `get` answers as it does under the bound.
 fn writes_and_delete_read_alike_over_the_bound(store: &dyn Fn() -> Arc<dyn Store>) {
     let run = |bound: Option<usize>| -> Answer {

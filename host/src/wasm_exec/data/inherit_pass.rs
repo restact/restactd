@@ -24,8 +24,26 @@ fn value_bound() -> usize {
     MAX_INHERITED_PARSED_BYTES
 }
 
-fn too_large() -> InvokeError {
-    InvokeError::Refused { code: "memory-limit".into(), detail: TOO_LARGE_DETAIL.into() }
+/// Why a pass answered nothing.
+pub(super) enum PassError {
+    /// What the pass would return is past the bound.
+    TooLarge,
+    Failed(InvokeError),
+}
+
+impl From<InvokeError> for PassError {
+    fn from(e: InvokeError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<PassError> for InvokeError {
+    fn from(e: PassError) -> Self {
+        match e {
+            PassError::TooLarge => Self::Refused { code: "memory-limit".into(), detail: TOO_LARGE_DETAIL.into() },
+            PassError::Failed(e) => e,
+        }
+    }
 }
 
 /// What a pass does with the values it finds.
@@ -33,11 +51,14 @@ fn too_large() -> InvokeError {
 pub(super) enum Keep {
     /// Returns them, refusing past [`MAX_INHERITED_PARSED_BYTES`].
     Bounded,
-    /// Returns them all: a listing or query row.
+    /// Returns them all: a listing or query row, or the one value a bound verb asks for.
     Unbounded,
     /// Reports which names have one: every value is `null`, and nothing is counted or refused.
     Names,
 }
+
+/// Inherited values by name, each with the path of its holder.
+type ByName = BTreeMap<String, (String, Value)>;
 
 /// One read's question to the pass.
 pub(super) struct Ask<'a> {
@@ -169,12 +190,13 @@ impl ExecCtx {
     /// ancestor value `principal` could read on that ancestor (ADR-0112 A1), else its default when asked for.
     ///
     /// A store fault is `Unavailable`: the walk never continues past it to a farther holder, whose value would
-    /// be the wrong answer. Past the bound the read is refused `memory-limit`, counting only what it returns.
+    /// be the wrong answer. Past the bound it is [`PassError::TooLarge`], which as a read's error is
+    /// `memory-limit`; only what it returns counts.
     pub(super) fn inherit_pass(
         &self,
         ask: Ask<'_>,
         wanted: &[Arc<PropertyDef>],
-    ) -> std::result::Result<Pass, InvokeError> {
+    ) -> std::result::Result<Pass, PassError> {
         let Ask { path, principal, held, keep, mut gate, defaults } = ask;
         // An object's own `$policy`, or inheritance off, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| !self.policy_inheritance || a.contains_key("$policy")) {
@@ -281,7 +303,7 @@ impl ExecCtx {
             // Both outcomes are past the bound, so no verdict can change the answer. While the object's own gate
             // is open the walk goes on: a refused caller is answered as for an absent object.
             if gate.is_none() && totals.admitted.over && totals.refused.over {
-                return Err(too_large());
+                return Err(PassError::TooLarge);
             }
         }
         // No anchor up to the root: the default policy decides what is still waiting.
@@ -307,7 +329,7 @@ impl ExecCtx {
             }
         }
         if total.over {
-            return Err(too_large());
+            return Err(PassError::TooLarge);
         }
         Ok(Pass::Admitted(members))
     }
@@ -371,21 +393,61 @@ impl ExecCtx {
         Ok(matches!(self.inherit_pass(ask, std::slice::from_ref(decl))?, Pass::Admitted(m) if !m.is_empty()))
     }
 
-    /// The holder values of `wanted` with no object gate and no default, by name: what a bound verb's snapshot
-    /// and its lazy `get` hold.
-    pub(in crate::wasm_exec) fn held_values(
+    /// The holder values of `wanted` with no object gate and no default, by name.
+    pub(super) fn held_values(
         &self,
         path: &str,
         wanted: &[Arc<PropertyDef>],
         principal: &Principal,
         held: Held<'_>,
-    ) -> std::result::Result<BTreeMap<String, (String, Value)>, InvokeError> {
-        let ask = Ask { path, principal, held, keep: Keep::Bounded, gate: None, defaults: None };
+        keep: Keep,
+    ) -> std::result::Result<ByName, PassError> {
+        let ask = Ask { path, principal, held, keep, gate: None, defaults: None };
         Ok(match self.inherit_pass(ask, wanted)? {
             Pass::Admitted(members) => {
                 members.into_iter().filter_map(|m| m.holder.map(|h| (m.name, (h, m.value)))).collect()
             }
             Pass::Denied { .. } => BTreeMap::new(),
         })
+    }
+
+    /// What a bound verb's snapshot holds: the holder values of `wanted`, or `None` when together they are
+    /// past the bound. A verb is not refused for them (ADR-0112).
+    pub(in crate::wasm_exec) fn seed_values(
+        &self,
+        path: &str,
+        wanted: &[Arc<PropertyDef>],
+        principal: &Principal,
+    ) -> std::result::Result<Option<ByName>, InvokeError> {
+        match self.held_values(path, wanted, principal, Held::NOTHING, Keep::Bounded) {
+            Ok(values) => Ok(Some(values)),
+            Err(PassError::TooLarge) => Ok(None),
+            Err(PassError::Failed(e)) => Err(e),
+        }
+    }
+}
+
+impl ObjData {
+    /// Keeps `found` for later gets while the frame's kept values stay within one read's bound, else hands it
+    /// back.
+    pub(in crate::wasm_exec) fn keep_inherited(
+        &mut self,
+        name: String,
+        found: (String, Value),
+    ) -> std::result::Result<(), (String, Value)> {
+        let bytes = self.inherited_bytes.saturating_add(crate::strict_json::parsed_size(&found.1));
+        if bytes > value_bound() {
+            return Err(found);
+        }
+        self.inherited_bytes = bytes;
+        self.inherited.insert(name, found);
+        Ok(())
+    }
+
+    /// Drops everything resolved for inherited members.
+    pub(in crate::wasm_exec) fn forget_inherited(&mut self) {
+        self.inherited.clear();
+        self.inherit_checked.clear();
+        self.inherited_bytes = 0;
     }
 }

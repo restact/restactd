@@ -1936,7 +1936,10 @@ struct ObjData {
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
     /// A write this frame makes to another object forgets them all (`forget_inherited`).
+    /// Together at most one read's bound, parsed (`keep_inherited`).
     inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// The parsed size of `inherited`.
+    inherited_bytes: usize,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
     /// This frame deleted the bound object: its view is absent, and the commit runs the shared delete body in
@@ -3712,17 +3715,22 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
+        // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    match found.and_then(|hv| d.keep_inherited(name.clone(), hv).err()) {
+                        Some(hv) => {
+                            unkept.insert(name.clone(), hv);
+                        }
+                        None => {
+                            d.inherit_checked.insert(name.clone());
+                        }
                     }
                 }
             }
@@ -3732,7 +3740,7 @@ impl HostState {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            if unkept.is_empty() { &d.inherited } else { &unkept },
             &d.def_path,
             &self.principal,
             &name,
@@ -3885,8 +3893,7 @@ impl HostState {
     /// changed which holder supplies a value, or who may read it (a `prop:` matcher names another member).
     fn forget_inherited(&mut self) {
         if let Some(d) = self.data.as_mut() {
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
     }
 
@@ -4699,8 +4706,7 @@ impl HostState {
             d.closed_paths.insert(path);
             d.instance_attrs.clear();
             d.wrote_instance.clear();
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
         Ok(())
     }
@@ -7466,8 +7472,9 @@ fn try_load_object_snapshot(
     // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
     // declares that this concrete object lacks locally, and whose declaration in
     // effect at the object is `inherit`, keep the nearest ancestor value the caller
-    // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
-    // DIFFERENT keys; no lock is held across the guest run.
+    // could read on that ancestor; past the bound, none, and each `get` resolves its
+    // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
+    // held across the guest run.
     let mut wanted = Vec::new();
     let mut inherit_checked = HashSet::new();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
@@ -7482,9 +7489,12 @@ fn try_load_object_snapshot(
             }
         }
     }
-    let inherited = ctx.held_values(&instance_key, &wanted, principal, Held::NOTHING)?;
+    let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
-    Ok(ObjData {
+    if seeded.is_none() {
+        inherit_checked.clear();
+    }
+    let mut data = ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -7496,11 +7506,17 @@ fn try_load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         ancestry_checked: None,
-        inherited,
+        inherited: BTreeMap::new(),
+        inherited_bytes: 0,
         inherit_checked,
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
-    })
+    };
+    for (name, found) in seeded.into_iter().flatten() {
+        // Together within the bound, so each is kept.
+        let _ = data.keep_inherited(name, found);
+    }
+    Ok(data)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -9495,6 +9511,7 @@ mod script_blob_read_tests {
                 pending_create: false,
                 ancestry_checked: None,
                 inherited: BTreeMap::new(),
+                inherited_bytes: 0,
                 stored_instance: BTreeMap::new(),
                 inherit_checked: HashSet::new(),
                 deleted: false,
