@@ -8,6 +8,7 @@
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 #[derive(Clone, Debug)]
 pub struct CapturedRequest {
@@ -48,9 +49,10 @@ pub async fn mock_sequence(
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         let mut captured = Vec::with_capacity(responses.len());
+        let mut pending = JoinSet::new();
         for (status, extra_headers, body) in responses {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            captured.push(read_request(&mut socket).await);
+            let (mut socket, request) = next_request(&listener, &mut pending).await.unwrap();
+            captured.push(request);
 
             let response = format!(
                 "HTTP/1.1 {status} status\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",
@@ -115,11 +117,11 @@ pub async fn mock_router(mut handler: impl FnMut(&CapturedRequest) -> Reply + Se
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = captured.clone();
     let task = tokio::spawn(async move {
+        let mut pending = JoinSet::new();
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Ok((mut socket, request)) = next_request(&listener, &mut pending).await else {
                 return;
             };
-            let request = read_request(&mut socket).await;
             let (status, extra_headers, body) = handler(&request);
             if let Ok(mut guard) = sink.lock() {
                 guard.push(request);
@@ -147,13 +149,39 @@ pub async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> T {
         .expect("test future did not finish within 15 s (a hang is a failure)")
 }
 
+/// The next connection that sends a request, with that request. Each connection is read on its own task, so one that
+/// closes or stays silent neither ends the mock nor holds up the next. If the mock ended there, its listener would
+/// close under a client waiting in the accept queue, which then sees a reset.
+async fn next_request(
+    listener: &TcpListener,
+    pending: &mut JoinSet<Option<(TcpStream, CapturedRequest)>>,
+) -> std::io::Result<(TcpStream, CapturedRequest)> {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut socket, _) = accepted?;
+                pending.spawn(async move { read_request(&mut socket).await.map(|request| (socket, request)) });
+            }
+            Some(read) = pending.join_next() => {
+                if let Some(served) = read.unwrap() {
+                    return Ok(served);
+                }
+            }
+        }
+    }
+}
+
 /// Read a request head (method/path/headers) off `socket`, then the declared
-/// `Content-Length` bytes of body, if any.
-async fn read_request(socket: &mut TcpStream) -> CapturedRequest {
+/// `Content-Length` bytes of body, if any. `None` when the connection ends before its first byte.
+async fn read_request(socket: &mut TcpStream) -> Option<CapturedRequest> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 512];
     let head_end = loop {
-        let n = socket.read(&mut chunk).await.unwrap();
+        let read = socket.read(&mut chunk).await;
+        if buf.is_empty() && !matches!(read, Ok(n) if n > 0) {
+            return None;
+        }
+        let n = read.unwrap();
         assert!(n > 0, "connection closed before request head completed");
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = find_double_crlf(&buf) {
@@ -183,9 +211,51 @@ async fn read_request(socket: &mut TcpStream) -> CapturedRequest {
     }
     body.truncate(content_length);
 
-    CapturedRequest { method, path, headers, body }
+    Some(CapturedRequest { method, path, headers, body })
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends one request over its own connection and returns the whole answer.
+    async fn ask(addr: &str) -> std::io::Result<String> {
+        let mut s = TcpStream::connect(addr).await?;
+        s.write_all(b"GET /x HTTP/1.1\r\nhost: mock\r\n\r\n").await?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Two answers from the mock at `addr` while connections that send nothing come and go. The mock may meet a
+    /// connection of another test, or one a client opened and never used.
+    async fn two_answers_past_idle_connections(addr: &str) {
+        drop(TcpStream::connect(addr).await.unwrap());
+        let got = bounded(ask(addr)).await.expect("served after a connection that closed");
+        assert!(got.ends_with("one"), "{got}");
+        let silent = TcpStream::connect(addr).await.unwrap();
+        let got = bounded(ask(addr)).await.expect("served beside a connection that stays silent");
+        assert!(got.ends_with("two"), "{got}");
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn a_sequence_spends_no_reply_on_a_connection_without_a_request() {
+        let (url, handle) = mock_sequence(vec![(200, String::new(), b"one"), (200, String::new(), b"two")]).await;
+        two_answers_past_idle_connections(url.strip_prefix("http://").unwrap()).await;
+        let seen = bounded(handle).await.unwrap();
+        assert_eq!(seen.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/x", "/x"]);
+    }
+
+    #[tokio::test]
+    async fn a_router_survives_a_connection_without_a_request() {
+        let mut bodies = ["one", "two"].into_iter();
+        let host = mock_router(move |_| (200, String::new(), bodies.next().unwrap().into())).await;
+        two_answers_past_idle_connections(host.url.strip_prefix("http://").unwrap()).await;
+        assert_eq!(host.requests().len(), 2);
+    }
 }
