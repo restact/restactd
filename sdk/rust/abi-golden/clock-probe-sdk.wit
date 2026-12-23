@@ -3,8 +3,6 @@ package root:component;
 world root {
   import rest-act:plugin/types@0.1.0;
   import wasi:io/poll@0.2.12;
-  import wasi:clocks/monotonic-clock@0.2.12;
-  import wasi:clocks/wall-clock@0.2.12;
   import wasi:io/error@0.2.12;
   import wasi:io/streams@0.2.12;
   import wasi:cli/stdout@0.2.12;
@@ -65,31 +63,6 @@ package wasi:io@0.2.12 {
 }
 
 
-package wasi:clocks@0.2.12 {
-  interface monotonic-clock {
-    use wasi:io/poll@0.2.12.{pollable};
-
-    type instant = u64;
-
-    type duration = u64;
-
-    now: func() -> instant;
-
-    subscribe-instant: func(when: instant) -> pollable;
-
-    subscribe-duration: func(when: duration) -> pollable;
-  }
-  interface wall-clock {
-    record datetime {
-      seconds: u64,
-      nanoseconds: u32,
-    }
-
-    now: func() -> datetime;
-  }
-}
-
-
 package wasi:cli@0.2.12 {
   interface stdout {
     use wasi:io/streams@0.2.12.{output-stream};
@@ -111,6 +84,8 @@ package wasi:cli@0.2.12 {
   }
   interface exit {
     exit: func(status: result);
+
+    exit-with-code: func(status-code: u8);
   }
   interface terminal-input {
     resource terminal-input;
