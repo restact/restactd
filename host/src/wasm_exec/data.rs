@@ -6253,6 +6253,9 @@ mod hook_gate_carried_tests;
 mod inherit_get_reads_tests;
 
 #[cfg(test)]
+mod page_end_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::page_token::{QueryIdentity, TokenPlane};
