@@ -869,3 +869,134 @@ async fn a_sub_token_keeps_its_listing_refusal() {
         assert_eq!((with.status, with.body), (plain.status, plain.body), "[{}]", be.name);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// `_cascade` on an object's DELETE (ADR-0219).
+// ---------------------------------------------------------------------------------------------
+
+/// Decided from the request alone, so the answer is the same whatever is at the path.
+#[tokio::test]
+async fn a_bad_cascade_value_is_refused_whatever_is_at_the_path() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        let readable = fx.readable("pub1").await;
+        let hidden = fx.hidden("hid1").await;
+        let absent = fx.p("abs1");
+        let before = (fx.snapshot(&readable).await, fx.snapshot(&hidden).await);
+        for q in [
+            "_cascade",
+            "_cascade=",
+            "_cascade=true",
+            "_cascade=REFUSE",
+            "_cascade=refuse%20",
+            "_cascade=refuse&_cascade=x",
+            "_cascade=x&_cascade=refuse",
+        ] {
+            for who in [&fx.alice, &fx.bob] {
+                let mut shapes = Vec::new();
+                for path in [&readable, &hidden, &absent] {
+                    let r = fx.req("DELETE", &format!("{path}?{q}"), Some(who)).await;
+                    assert_names(&r, "_cascade", &format!("[{}] DELETE ?{q}", be.name));
+                    shapes.push(r.shape(path));
+                }
+                assert!(shapes.windows(2).all(|w| w[0] == w[1]), "[{}] ?{q}: {shapes:?}", be.name);
+            }
+        }
+        assert_eq!((fx.snapshot(&readable).await, fx.snapshot(&hidden).await), before, "[{}]", be.name);
+    }
+}
+
+#[tokio::test]
+async fn a_delete_takes_cascade_refuse_in_any_encoding_and_repeated() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        for (i, q) in ["_cascade=refuse", "%5Fcascade=refuse", "_cascade=%72efuse", "_cascade=refuse&_cascade=refuse"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = fx.p(&format!("obj{i}"));
+            fx.make(&path, r#"{"v":"old"}"#).await;
+            let r = fx.req("DELETE", &format!("{path}?{q}"), Some(&fx.alice)).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] ?{q}: {}", be.name, r.body);
+            fx.assert_absent(&path, be.name).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cascade_is_refused_on_every_other_method_and_path() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        let path = fx.p("obj");
+        fx.make(&path, r#"{"v":"old"}"#).await;
+        let route = format!("{path}:go");
+        let upload = Request::builder()
+            .method("POST")
+            .uri(format!("/act/modules?verb={route}&kind=action"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.alice))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
+            .expect("request");
+        let r = crate::build_router(fx.st.clone(), Vec::new()).oneshot(upload).await.expect("response");
+        assert_eq!(r.status(), StatusCode::CREATED, "setup deploy");
+        let before = fx.snapshot(&path).await;
+        for (method, rest) in [
+            ("GET", path.clone()),
+            ("PUT", path.clone()),
+            ("PATCH", path.clone()),
+            ("POST", path.clone()),
+            ("POST", route.clone()),
+        ] {
+            let body = if method == "GET" { "" } else { r#"{"v":"new"}"# };
+            let ct = (method != "GET").then_some("application/json");
+            let uri = format!("/act/{rest}?_cascade=refuse");
+            let r = fx.send(method, &uri, Some(&fx.alice), ct, body, &[]).await;
+            assert_names(&r, "_cascade", &format!("[{}] {method} {rest}", be.name));
+        }
+        let r = fx.send("GET", "/act?_cascade=refuse", Some(&fx.alice), None, "", &[]).await;
+        assert_names(&r, "_cascade", &format!("[{}] GET /act", be.name));
+        assert_eq!(fx.snapshot(&path).await, before, "[{}]", be.name);
+    }
+}
+
+/// The other unknown name is still refused, and `_cascade=refuse` is not the one reported.
+#[tokio::test]
+async fn an_unknown_name_beside_cascade_refuse_is_the_one_named() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        let path = fx.p("obj");
+        fx.make(&path, r#"{"v":"old"}"#).await;
+        let before = fx.snapshot(&path).await;
+        for q in ["_cascade=refuse&zz=1", "zz=1&_cascade=refuse"] {
+            let r = fx.req("DELETE", &format!("{path}?{q}"), Some(&fx.alice)).await;
+            assert_names(&r, "zz", &format!("[{}] DELETE ?{q}", be.name));
+            assert_eq!(fx.snapshot(&path).await, before, "[{}] ?{q} changed the object", be.name);
+        }
+        // A bad value is the request-alone refusal, ahead of the name that depends on the path.
+        let r = fx.req("DELETE", &format!("{path}?zz=1&_cascade=true"), Some(&fx.alice)).await;
+        assert_names(&r, "_cascade", &format!("[{}] bad value beside zz", be.name));
+    }
+}
+
+#[tokio::test]
+async fn cascade_refuse_changes_no_answer_of_a_caller_without_authority() {
+    for be in backends() {
+        let fx = Fx::new(be.store.clone(), Cfg::default());
+        let _s = be.scratch(&fx.root);
+        let readable = fx.readable("pub1").await;
+        let hidden = fx.hidden("hid1").await;
+        let absent = fx.p("abs1");
+        for path in [&readable, &hidden, &absent] {
+            for who in [Some(fx.bob.as_str()), None] {
+                let plain = fx.req("DELETE", path, who).await;
+                assert!(plain.status.is_client_error(), "[{}] control: {}", be.name, plain.body);
+                let with = fx.req("DELETE", &format!("{path}?_cascade=refuse"), who).await;
+                assert_eq!(with.shape(path), plain.shape(path), "[{}] DELETE {path}", be.name);
+            }
+        }
+    }
+}
