@@ -16,12 +16,13 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::policy::ObjectBinding;
 use crate::store::{DeploymentRecord, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, create, token, uniq, Resp, SECRET};
-use crate::wasm_exec::WasmtimeExecutor;
+use crate::wasm_exec::{StoreRole, WasmtimeExecutor};
 
 const MOUNT: &str = "ws/{ws}/secrets/{name}";
 const BLOCKING: &str = "restact_blocking_verbs";
@@ -67,10 +68,16 @@ struct Fx {
     bob: String,
 }
 
-fn state(exec: &Arc<WasmtimeExecutor>, store: &Arc<dyn Store>, binding: ObjectBinding) -> Arc<AppState> {
+fn state(
+    exec: &Arc<WasmtimeExecutor>,
+    store: &Arc<dyn Store>,
+    coord: &Arc<dyn Coordinator>,
+    binding: ObjectBinding,
+) -> Arc<AppState> {
     let st = crate::tests::http_tests::mk_state_bound(exec.clone(), Some(SECRET.to_vec()), Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
+    st.coordinator = coord.clone();
     st.policy_inheritance = true;
     st.events_enabled = true;
     st.secrets_mount = Some(MOUNT.to_string());
@@ -105,7 +112,11 @@ impl Fx {
     fn new(store: Arc<dyn Store>) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
-        let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
+        // The executor and the states share one coordinator, so a deploy and a delete contend for the same lock.
+        let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(dynstore.clone()).expect("coordinator"));
+        let quotas = Arc::new(crate::quota::Quotas::from_env());
+        let mut exec = WasmtimeExecutor::with_backends(dynstore.clone(), coord.clone(), quotas, StoreRole::Server)
+            .expect("executor");
         exec.set_events_enabled(true);
         exec.set_policy_inheritance(true);
         exec.set_object_binding(ObjectBinding::Strict);
@@ -113,8 +124,8 @@ impl Fx {
         exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
         exec.set_secrets_backend(Arc::new(CountingSecrets(purges.clone())));
         let exec = Arc::new(exec);
-        let st = state(&exec, &dynstore, ObjectBinding::Strict);
-        let imp = state(&exec, &dynstore, ObjectBinding::Implicit);
+        let st = state(&exec, &dynstore, &coord, ObjectBinding::Strict);
+        let imp = state(&exec, &dynstore, &coord, ObjectBinding::Implicit);
         let tag: String = uniq("el").chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
         let (alice_sub, bob_sub) = (uniq("alice"), uniq("bob"));
         let (alice, bob) = (token(&alice_sub), token(&bob_sub));
@@ -832,14 +843,22 @@ async fn a_store_fault_during_the_authority_check_is_unavailable() {
 /// Alice's object carrying bob's verbs `hidden` (his alone to see) and `shown`.
 async fn foreign_verbs(fx: &Fx, name: &str, hidden: &[&str], shown: &[&str]) -> String {
     let o = fx.object(name).await;
-    for h in hidden {
-        let v = fx.plant(&fx.bob, &format!("{o}:{h}"), "").await;
-        fx.verb_policy(&fx.bob, &v, json!({"read": ["owner"], "execute": ["owner"]})).await;
-        let m = fx.get(&fx.alice, &format!("{v}/meta")).await;
-        assert!(!m.status.is_success(), "premise: alice does not discover {v}: {}", m.text);
+    for (verbs, execute) in [(hidden, "owner"), (shown, "public")] {
+        for verb in verbs {
+            let v = fx.plant(&fx.bob, &format!("{o}:{verb}"), "").await;
+            fx.verb_policy(&fx.bob, &v, json!({"read": ["owner"], "execute": [execute]})).await;
+        }
     }
-    for s in shown {
-        fx.plant(&fx.bob, &format!("{o}:{s}"), "").await;
+    // Discovery is what decides which verbs a refusal may name, so it states both premises.
+    let d = Fx::send(&fx.st, "GET", "/.well-known/restact", &fx.alice, &[], None).await;
+    assert_status(name, &d, StatusCode::OK);
+    let listed: Vec<&str> =
+        d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).collect();
+    for verb in shown {
+        assert!(listed.contains(&format!("{o}:{verb}").as_str()), "premise: alice discovers {o}:{verb}: {listed:?}");
+    }
+    for verb in hidden {
+        assert!(!listed.contains(&format!("{o}:{verb}").as_str()), "premise: alice does not discover {o}:{verb}");
     }
     o
 }

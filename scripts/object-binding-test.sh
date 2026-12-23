@@ -287,8 +287,10 @@ elevated_delete_gate() {
   dep "[$L] bob binds ed/shared:ahidden" "$BH" 'ed/shared:ahidden&runs_as=owner'
   code "[$L] ... and hides it" 204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"],"execute":["owner"]}' "$B/act/ed/shared:ahidden/policy"
   dep "[$L] bob binds ed/shared:zshown" "$BH" 'ed/shared:zshown'
+  code "[$L] ... and lets others run it" 204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"],"execute":["public"]}' "$B/act/ed/shared:zshown/policy"
   KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  code_not2xx "[$L] premise: alice does not discover the hidden verb" -H "$AH" -X GET "$B/act/ed/shared:ahidden/meta"
+  body "[$L] premise: alice's discovery lists the shown verb" '"ed/shared:zshown"' -H "$AH" -X GET "$B/.well-known/restact"
+  nbody "[$L] premise: alice's discovery omits the hidden verb" 'ed/shared:ahidden' -H "$AH" -X GET "$B/.well-known/restact"
   r="$(curl -gs -w '\n%{http_code}' -H "$AH" -X DELETE "$B/act/ed/shared")"; st="${r##*$'\n'}"
   [ "$st" = 403 ] && ok "[$L] another's verbs refuse 403, before the elevated rule" || bad "[$L] wanted 403, got $st"
   case "$r" in *ahidden*) bad "[$L] the hidden verb is named: $r";; *) ok "[$L] the hidden verb is not named";; esac
