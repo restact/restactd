@@ -18,8 +18,7 @@ use crate::sync::LockExt;
 pub(crate) const QUEUE_DEPTH: usize = 8;
 /// Most deploy compiles waiting host-wide.
 pub(crate) const HOST_WAITING: usize = 64;
-/// First uses that may wait for a slot at once.
-#[cfg_attr(not(test), allow(dead_code))]
+/// First uses that may wait for a slot at once; the next is answered busy (ADR-0164 D4).
 pub(crate) const MAX_WAITING_FIRST_USES: usize = 64;
 /// How long a memory refusal is remembered.
 const MEMORY_TTL: Duration = Duration::from_secs(600);
@@ -114,6 +113,8 @@ struct State {
     ring: VecDeque<String>,
     /// The priority class: served before every deploy queue, in arrival order. Not counted in `waiting`.
     priority: VecDeque<Waiter>,
+    /// Places held by first uses waiting in `priority`.
+    first_uses: usize,
 }
 
 impl State {
@@ -410,23 +411,45 @@ impl Scheduler {
     /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,
     /// waiting at most one backstop and past the queue bounds. `None`: no slot in time, nothing was taken.
     pub async fn acquire_priority(self: &Arc<Self>) -> Option<Lease> {
-        self.acquire_priority_within(self.backstop()).await
+        self.acquire_priority_within(self.backstop(), false).await
     }
 
-    /// A lazy compile's slot: the priority class, waiting at most what is left of the invocation's deadline
-    /// after the compile's own CPU limit, never past one backstop, and with no deadline for the CPU limit, as
-    /// a deploy does. A free slot starts at once.
+    /// A first use's slot: the priority class, waiting by [`Self::lazy_wait`]. A free slot starts at once; past
+    /// [`MAX_WAITING_FIRST_USES`] waiting, the answer is `None` at once.
     pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
-        self.acquire_priority_within(self.lazy_wait(deadline)).await
+        self.acquire_priority_within(self.lazy_wait(deadline), true).await
     }
 
-    /// How long a first use or a reload waits for a slot, given the time left to its deadline.
+    /// A first use's slot if it needs no wait; `None` takes nothing.
+    pub(crate) fn try_lazy(self: &Arc<Self>) -> Option<Lease> {
+        #[cfg(debug_assertions)]
+        assert!(
+            !reseed_lease_held(),
+            "a compile site asked the scheduler for its own turn while the reseed held the lease"
+        );
+        {
+            let mut st = self.state.lock_safe();
+            if st.running >= self.slots || !st.priority.is_empty() {
+                return None;
+            }
+            st.running += 1;
+        }
+        let mut lease = Lease { sched: self.clone(), _file: None, deferred: false };
+        if let Some(files) = &self.files {
+            lease._file = Some(files.try_acquire()?);
+        }
+        Some(lease)
+    }
+
+    /// How long a first use or a reload waits for a slot with `left` to its deadline (ADR-0164 D4): what the
+    /// compile's CPU limit leaves over, but at least half, so a short deadline still waits and still ends early
+    /// enough to answer busy. At most one backstop; the CPU limit with no deadline.
     fn lazy_wait(&self, left: Option<Duration>) -> Duration {
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
-        left.map_or(cpu, |d| d.saturating_sub(cpu).min(self.backstop()))
+        left.map_or(cpu, |d| d.saturating_sub(cpu).max(d / 2).min(self.backstop()))
     }
 
-    async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
+    async fn acquire_priority_within(self: &Arc<Self>, wait: Duration, first_use: bool) -> Option<Lease> {
         #[cfg(debug_assertions)]
         assert!(
             !reseed_lease_held(),
@@ -439,6 +462,10 @@ impl Scheduler {
                 st.running += 1;
                 None
             } else {
+                if first_use && st.first_uses >= MAX_WAITING_FIRST_USES {
+                    return None;
+                }
+                st.first_uses += usize::from(first_use);
                 let (tx, rx) = oneshot::channel();
                 let id = st.next_id;
                 st.next_id += 1;
@@ -449,6 +476,7 @@ impl Scheduler {
         let Some((rx, id)) = queued else {
             return self.with_file(started, wait).await;
         };
+        let _place = first_use.then(|| FirstUsePlace(self.clone()));
         let mut guard = WaitGuard { sched: self.clone(), key: String::new(), id, rx, armed: true, priority: true };
         let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
@@ -459,6 +487,16 @@ impl Scheduler {
             return self.with_file(started, wait).await;
         }
         None
+    }
+}
+
+/// One of the [`MAX_WAITING_FIRST_USES`] places, freed on every way out of the wait.
+struct FirstUsePlace(Arc<Scheduler>);
+
+impl Drop for FirstUsePlace {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock_safe();
+        st.first_uses = st.first_uses.saturating_sub(1);
     }
 }
 

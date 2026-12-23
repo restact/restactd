@@ -330,7 +330,8 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
-/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180). The closure
+/// adds the time left ([`lazy_time_left_ms`]), so it must run on the invoking thread.
 pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError>
     + Send
     + Sync;
@@ -653,7 +654,7 @@ impl ExecCtx {
     fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
         match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Ok(None) => Err(blob_missing(sha256)),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
     }
@@ -1139,9 +1140,14 @@ impl ExecCtx {
                 }
             };
         }
-        let (component, census, pending, opened, lease) = match lazy.compile(&bytes, deadline) {
+        let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
+        let (component, census, pending, opened, lease) = match lazy.compile_first(bytes, deadline, reread) {
             Ok(x) => x,
-            Err(f) => {
+            Err(crate::compile_cache::lazy::Unbuilt::Gone(e)) => {
+                lead.finish(None);
+                return Err(e.unwrap_or_else(|| blob_missing(sha)).into());
+            }
+            Err(crate::compile_cache::lazy::Unbuilt::Failed(f)) => {
                 if f.charge {
                     if let Some(t) = charged {
                         self.compile_negative.lock_safe().record_with(
@@ -1327,6 +1333,17 @@ fn lazy_deadline() -> Option<std::time::Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// The answer for a verb whose stored code is not there.
+fn blob_missing(sha256: &str) -> InvokeError {
+    InvokeError::Trap(format!("blob {sha256} missing from store"))
+}
+
+/// What an isolation worker tells its parent it has left for a component; `u64::MAX` when nothing bounds it.
+pub(crate) fn lazy_time_left_ms() -> u64 {
+    let left = lazy_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    left.map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// What a failed first-use compile answers (ADR-0164 D6).

@@ -82,6 +82,13 @@ fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
+/// Why a first use has no component.
+pub(crate) enum Unbuilt<E> {
+    Failed(LazyFailure),
+    /// After a wait for the slot the component could not be read again, or other bytes came back (`None`).
+    Gone(Option<E>),
+}
+
 /// A compiled component, its census, the disk entry a child produced (unwritten), whether a disk entry was
 /// opened and nothing compiled, and the compile slot. The caller holds the slot until the entry is stored: freed
 /// earlier, a caller waiting on it misses the entry and compiles the sha again.
@@ -209,20 +216,48 @@ impl LazyCompiler {
         Ok(Prepared::Compile(Probe { digest, hex, entry_path, seen }))
     }
 
-    /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
-    /// child produced comes back unwritten so the caller stores it after dropping its own locks, then drops the
-    /// returned lease. The flag is true when a disk entry was opened and nothing compiled.
-    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
-        let probe = match self.prepare(bytes, deadline)? {
+    /// A first use of `bytes`: a verified cache entry, else a slot in the priority class and a child. A caller that
+    /// has to wait for the slot drops the bytes and takes them from `reread` after the grant (ADR-0164 D4). The
+    /// entry a child produced comes back unwritten so the caller stores it after dropping its own locks, then
+    /// drops the returned lease. The flag is true when a disk entry was opened and nothing compiled.
+    pub(crate) fn compile_first<E>(
+        &self,
+        mut bytes: Vec<u8>,
+        deadline: Option<Instant>,
+        reread: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Built, Unbuilt<E>> {
+        let probe = match self.prepare(&bytes, deadline).map_err(Unbuilt::Failed)? {
             Prepared::Opened(b) => return Ok(b),
             Prepared::Compile(p) => p,
         };
         let started = Instant::now();
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
-            return Err(self.no_slot(&probe, bytes.len(), started, deadline));
+        let lease = match self.sched.try_lazy() {
+            Some(lease) => lease,
+            None => {
+                let len = bytes.len();
+                drop(bytes);
+                let left = |d: Instant| d.saturating_duration_since(Instant::now());
+                let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
+                    return Err(Unbuilt::Failed(self.no_slot(&probe, len, started, deadline)));
+                };
+                bytes = reread().map_err(|e| Unbuilt::Gone(Some(e)))?;
+                // The compile is for the digest probed above: other bytes must not be stored under it.
+                if Sha256::digest(&bytes).as_slice() != probe.digest {
+                    return Err(Unbuilt::Gone(None));
+                }
+                lease
+            }
         };
-        self.compile_under(probe, bytes, deadline, lease, started)
+        self.compile_under(probe, &bytes, deadline, lease, started).map_err(Unbuilt::Failed)
+    }
+
+    /// [`Self::compile_first`] for a caller that holds the bytes throughout.
+    #[cfg(test)]
+    pub(crate) fn compile(&self, bytes: &[u8], deadline: Option<Instant>) -> Result<Built, LazyFailure> {
+        self.compile_first(bytes.to_vec(), deadline, || Ok::<_, LazyFailure>(bytes.to_vec())).map_err(|e| match e {
+            Unbuilt::Failed(f) | Unbuilt::Gone(Some(f)) => f,
+            Unbuilt::Gone(None) => LazyFailure::busy(),
+        })
     }
 
     /// A reload's disk open alone (the caller holds the sha's flight): `None` when the entry must be compiled.

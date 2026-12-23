@@ -14,7 +14,7 @@ use std::time::Instant;
 use restact_cwasm::CacheKey;
 use sha2::{Digest, Sha256};
 
-use super::lazy::{Flights, LazyCompiler, LazyFailure, Lead, Reloaded, Role, Shared};
+use super::lazy::{Flights, LazyCompiler, LazyFailure, Lead, Reloaded, Role, Shared, Unbuilt};
 use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -164,7 +164,8 @@ impl ArtifactServer {
     }
 
     /// Serve `sha`. Blocking: run it on a blocking thread. `ring_key` is the parent's own principal's ring key
-    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss.
+    /// (never derived from the ask); `load_blob` reads the component through the store and runs only on a miss,
+    /// again after a wait for the compile slot.
     pub(crate) fn answer(
         &self,
         sha: &str,
@@ -307,9 +308,10 @@ impl ArtifactServer {
         };
         bump(&self.counters.compiles);
         let (built, run) = match class {
-            AskClass::First => match self.lazy.compile(&bytes, deadline) {
+            AskClass::First => match self.lazy.compile_first(bytes, deadline, || load_blob(sha).ok_or(())) {
                 Ok(b) => (Reloaded::Built(Box::new(b)), None),
-                Err(f) => (Reloaded::Failed(f), None),
+                Err(Unbuilt::Failed(f)) => (Reloaded::Failed(f), None),
+                Err(Unbuilt::Gone(_)) => return Led::Done(Answer::Missing, None),
             },
             AskClass::Reload => {
                 if let Some(l) = lead.take() {
