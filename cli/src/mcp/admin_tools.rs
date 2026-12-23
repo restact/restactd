@@ -191,8 +191,12 @@ pub(crate) fn check_get_blob_args(arguments: Option<&JsonObject>, gates: &Gates)
 /// Which gated tools the catalog lists. `any_host` answers "does at least one host
 /// advertise this feature token" (the registration tools need the host's own feature as
 /// well as the flag).
-pub(crate) fn tools_for(gates: &Gates, docs: &[&DiscoveryDoc], multi_host: bool, host_names: &[&str]) -> Vec<Tool> {
-    let any_host = |token: &str| docs.iter().any(|d| d.service.has_feature(token));
+pub(crate) fn tools_for(
+    gates: &Gates,
+    any_host: &dyn Fn(&str) -> bool,
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
     let mut out = vec![
         read_tool(
             GET_VERB,
