@@ -2106,20 +2106,8 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
     Ok(())
 }
 
-/// Persist an object-data verb's buffered writes (called only on a successful
-/// invocation). Each storage key is locked *briefly* — reload, apply just the
-/// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
-/// object is not clobbered), write back. Locks are never held across guest
-/// execution or a nested invocation, so this cannot deadlock. Consistency is
-/// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
-///
-/// Returns `Err` when the ancestor-creation guard or the owner's object-count cap refused
-/// the commit's creation of an object (the race backstop for the call-time checks), when a
-/// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
-/// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
-/// A refusal discards the invocation's writes and the caller receives it. The policy drops at
-/// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
-/// governing policy cannot be resolved fails the commit with `Unavailable`.
+/// [`persist_object_data_tracked`] for the tests that do not look at what the commit removed.
+#[cfg(test)]
 fn persist_object_data_checked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -2138,9 +2126,24 @@ fn persist_object_data_checked(
     )
 }
 
-/// [`persist_object_data_checked`] that also sets `delete_committed` once the bound delete has committed, so a
-/// caller can account for it when a later step of the same commit fails, and lists in `blob_removed` the paths where
-/// the commit itself took a stored binary value away (a commit can drop its write and still answer Ok).
+/// Persist an object-data verb's buffered writes (called only on a successful
+/// invocation). Each storage key is locked *briefly* — reload, apply just the
+/// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
+/// object is not clobbered), write back. Locks are never held across guest
+/// execution or a nested invocation, so this cannot deadlock. Consistency is
+/// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
+///
+/// Returns `Err` when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks), when a
+/// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
+/// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
+/// A refusal discards the invocation's writes and the caller receives it. The policy drops at
+/// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
+/// governing policy cannot be resolved fails the commit with `Unavailable`.
+///
+/// Sets `delete_committed` once the bound delete has committed, so a caller can account for it when a later step of
+/// the same commit fails, and lists in `blob_removed` the paths where the commit itself took a stored binary value
+/// away (a commit can drop its write and still answer Ok).
 fn persist_object_data_tracked(
     ctx: &ExecCtx,
     d: &ObjData,
@@ -6288,15 +6291,13 @@ fn trap_on_own_wall_refusal(
 }
 
 /// The verdict on a frame's result once its wall is known. Host calls can carry a frame past its wall
-/// without reaching a guest epoch check, so a success returned past the armed deadline is a timeout; an
-/// error keeps its own code, except a guest error after the frame was refused a call for starting past the
-/// wall, which is the guest reporting that refusal.
+/// without reaching a guest epoch check, so a success or a guest error returned past the armed deadline is a
+/// timeout; a host limit or a trap keeps its own code (ADR-0052).
 fn settle_at_wall(
     r: std::result::Result<Vec<u8>, InvokeError>,
     wall: &WallGuard,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let ended_by_wall = r.is_ok() || (wall.refused() && matches!(r, Err(InvokeError::Guest { .. })));
-    if wall.expired() && ended_by_wall {
+    if wall.expired() && matches!(r, Ok(_) | Err(InvokeError::Guest { .. })) {
         Err(InvokeError::Timeout)
     } else {
         r
@@ -6353,10 +6354,11 @@ fn instantiate_and_call(
         }
     })();
     let ran = started.elapsed().saturating_sub(clock.excluded());
-    let r = settle_at_wall(r, &store.data().wall);
-    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9). A script frame's
-    // limit is still a code here: `frame_outcome` types it afterwards.
+    // A script frame's limit is still a code here (`frame_outcome` types it afterwards), and it keeps that code
+    // past the wall unless a call was already refused for the wall.
     let limited = script_limit(store.data().script_heap.is_some(), &r).is_some();
+    let r = if limited && !store.data().wall.refused() { r } else { settle_at_wall(r, &store.data().wall) };
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
             if let Ok(body) = &r {
@@ -6376,8 +6378,8 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
-/// past the deadline is a timeout.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success or a guest
+/// error returned past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
@@ -7223,19 +7225,8 @@ fn invoke_core_resolved(
                     }
                 }
                 if let Some(d) = store.data().data.as_ref() {
-                    // A failed frame landed nothing, so there is nothing to read back.
-                    let landed =
-                        if r.is_ok() && !discarded { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
-                    // A delete that committed removed a blob the tree may have landed, even when a later merge failed.
-                    if delete_committed.get() {
-                        call_stack.committed_blob_removed(&d.object_path);
-                    }
-                    if ctx.store.storage_cap().is_some() {
-                        for path in blob_removed.take() {
-                            call_stack.committed_blob_removed(&path);
-                        }
-                    }
-                    call_stack.end_frame(&d.blob_holds, &landed);
+                    let committed = r.is_ok() && !discarded;
+                    settle_blobs(ctx, call_stack, d, committed, delete_committed.get(), blob_removed.take());
                 }
                 // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
                 if r.is_ok() && !discarded {
@@ -7644,6 +7635,8 @@ fn invoke_native(
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
     let mut store_fault: Option<InvokeError> = None;
+    let delete_committed = std::cell::Cell::new(false);
+    let blob_removed = std::cell::RefCell::new(Vec::new());
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
         // A keyless identity read fails the frame even if the handler swallowed the error, and its
@@ -7653,7 +7646,7 @@ fn invoke_native(
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
         // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
-        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
+        // holds, and commits nothing (ADR-0052).
         if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
@@ -7666,14 +7659,20 @@ fn invoke_native(
             }
         }
         // Persist buffered object-data writes only on success (same as the wasm path); the
-        // lifecycle reaction fires under registrant authority inside `persist_object_data`.
+        // lifecycle reaction fires under registrant authority inside `persist_object_data_tracked`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
-                if let Err(e) =
-                    persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref())
-                {
+                if let Err(e) = persist_object_data_tracked(
+                    ctx,
+                    d,
+                    principal,
+                    ctx.atomic_invocation,
+                    write_scope.as_deref(),
+                    &delete_committed,
+                    &blob_removed,
+                ) {
                     result = Err(match e {
                         InvokeError::Refused { code, detail } if detail == MOVED_DETAIL => {
                             let g = ie(&code, detail.clone());
@@ -7701,6 +7700,10 @@ fn invoke_native(
         }
         result
     });
+    // Every way the handler ended settles here; only an `Ok` frame committed.
+    if let Some(d) = nctx.committed_data() {
+        settle_blobs(ctx, call_stack, d, result.is_ok(), delete_committed.get(), blob_removed.take());
+    }
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
@@ -8654,6 +8657,29 @@ fn landed_blobs(ctx: &ExecCtx, holds: &HashMap<String, (String, u64, String)>) -
         .filter(|(path, (_, _, sha))| ctx.store.get_attrs(path).is_ok_and(|a| a.str_of("$blob") == Some(sha.as_str())))
         .map(|(path, _)| path.clone())
         .collect()
+}
+
+/// Settle a frame in its tree's in-flight blob ledger (ADR-0152 D3), after its commit was attempted or skipped.
+/// A frame that did not commit landed nothing, but what a failed commit had already removed still counts.
+fn settle_blobs(
+    ctx: &ExecCtx,
+    call_stack: &CallStack,
+    d: &ObjData,
+    committed: bool,
+    delete_committed: bool,
+    blob_removed: Vec<String>,
+) {
+    let landed = if committed { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
+    // A delete that committed removed a blob the tree may have landed, even when a later merge failed.
+    if delete_committed {
+        call_stack.committed_blob_removed(&d.object_path);
+    }
+    if ctx.store.storage_cap().is_some() {
+        for path in blob_removed {
+            call_stack.committed_blob_removed(&path);
+        }
+    }
+    call_stack.end_frame(&d.blob_holds, &landed);
 }
 
 impl CallStack {
@@ -9880,6 +9906,9 @@ mod js_stack_overflow_tests;
 
 #[cfg(test)]
 mod runner_limit_tests;
+
+#[cfg(test)]
+mod late_guest_script_tests;
 
 #[cfg(test)]
 mod pre_cache_tests;
