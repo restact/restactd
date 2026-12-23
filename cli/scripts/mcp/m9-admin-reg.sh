@@ -1384,12 +1384,48 @@ m9r_run_gating_round() {
   section_done m9r_run_gating_round
 }
 
+run_elevated_delete_round() {
+  say "A refused delete_object lists the verbs to remove first; delete_verb then delete_object succeed (ADR-0217)"
+  start_host "$HOSTENV" RESTACT_OBJECT_BINDING=strict || { bad "start_host failed to start"; return 0; }
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"k":"v"}' "$BASE/act/elev")
+  [ "$RC" = "201" ] || bad "seed of elev failed (RC=$RC)"
+  local spec
+  for spec in 'elev:purge&runs_as=owner' 'elev:who&invoker=1'; do
+    RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+      --data-binary 'function invoke(i){return 1}' "$BASE/act/modules?kind=action&lang=text/javascript&verb=$spec")
+    [ "$RC" = "201" ] || bad "seed of $spec failed (RC=$RC)"
+  done
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+
+  call delete_object '{"path":"elev"}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true
+      and .result.structuredContent.restact_blocking_verbs == ["elev:purge","elev:who"]' >/dev/null 2>&1; then
+    ok "delete_object's refusal carries restact_blocking_verbs in the structured result"
+  else
+    bad "delete_object should be refused with the two verbs listed: $BODY"
+  fi
+  req GET "$BASE/act/elev"
+  [ "$RC" = "200" ] && ok "the object survives the refusal" || bad "elev is gone or unreadable (RC=$RC)"
+  local v
+  for v in purge who; do
+    call delete_verb '{"object":"elev","verb":"'"$v"'"}'
+    tool_ok && ok "delete_verb removes the listed elev:$v" || bad "delete_verb elev:$v failed: $BODY"
+  done
+  call delete_object '{"path":"elev"}'
+  tool_ok && ok "delete_object then succeeds" || bad "delete_object after teardown failed: $BODY"
+
+  mcp_stop
+  stop_host
+  section_done run_elevated_delete_round
+}
+
 run_schedule_round
 run_subscription_round
 run_operation_round
 m9r_run_gating_round
+run_elevated_delete_round
 
 force_stop_host
-MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=167
+MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round"
+MCP_EXPECT_ROWS=172
 summary

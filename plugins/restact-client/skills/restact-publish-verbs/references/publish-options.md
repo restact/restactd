@@ -71,7 +71,8 @@ not accept deployment this way, and do not retry.
 - `implicit` (default only when the host has no authentication configured): verbs and object data are independent planes. An authenticated host defaults to `strict`.
 - `strict`: deploy requires the object to exist (`409` otherwise) AND be owned by the deployer, who must also be allowed to write it (`403` when its `$policy.write` leaves the owner out). `DELETE /act/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
-  unless you may manage (own) every one.
+  unless you could remove every one directly (`manage` on the verb, plus owning and writing the object). While one runs as
+  its owner or has the invoker grant, the delete is `409` `object-binding` (`restact_blocking_verbs`): delete that verb first.
 
 ## Requesting limits sensibly
 

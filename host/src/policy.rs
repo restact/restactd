@@ -79,6 +79,16 @@ impl ObjectBinding {
     }
 }
 
+/// Who may define, change or remove a verb on an existing object under a coupled binding (ADR-0030): its owner,
+/// while the owner may write it. `may_write` is asked of the owner only.
+pub(crate) fn owner_may_bind<E>(
+    owner: &str,
+    principal: &Principal,
+    may_write: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    Ok(owner == principal.label() && may_write()?)
+}
+
 /// Why [`resolve_object_binding`] chose the mode it did (restact#282, ADR-0113). The
 /// boot lines and tests key on this, never on re-parsing the raw string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

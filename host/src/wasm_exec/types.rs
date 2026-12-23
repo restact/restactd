@@ -741,6 +741,31 @@ pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError
     }
 }
 
+/// The limit a script frame stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptLimit {
+    Cpu,
+    Memory,
+}
+
+impl ScriptLimit {
+    /// Ask only of a script frame's code: a compiled or native frame's codes are the verb's own.
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
+        match code {
+            "cpu-budget" => Some(Self::Cpu),
+            "memory-limit" => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu-budget",
+            Self::Memory => "memory-limit",
+        }
+    }
+}
+
 /// Why an invocation ended without a normal value.
 #[derive(Debug)]
 pub enum InvokeError {
@@ -769,6 +794,9 @@ pub enum InvokeError {
     BadParameter { parameter: String, detail: String },
     /// The guest returned a structured error.
     Guest { code: String, message: String },
+    /// A script frame's `cpu-budget` or `memory-limit`, answered as the guest code it came as. Its runner refuses
+    /// a script's forgery of either, and one it passes on means the call tree hit a limit too (ADR-0161 D9).
+    ScriptLimit { limit: ScriptLimit, detail: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
     MethodMismatch(VerbKind),
     /// The (anonymous) caller lacks credentials for a protected verb → 401.
@@ -814,6 +842,10 @@ pub enum InvokeError {
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
     Internal(String),
+    /// An object delete would remove a verb that runs as its owner or has the invoker grant (ADR-0217) → `409
+    /// object-binding`. `verbs` is the sorted, bounded list the problem body carries as `restact_blocking_verbs`;
+    /// only the data plane's delete mints it, so it never crosses the worker wire.
+    BlockedByVerbs { detail: String, verbs: Vec<String> },
     /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
     /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
@@ -839,6 +871,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::NotFound => write!(f, "not found"),
             InvokeError::VerbNotDeployed => write!(f, "no verb deployed"),
             InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
+            InvokeError::ScriptLimit { limit, detail } => write!(f, "{}: {detail}", limit.code()),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
             InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
@@ -854,6 +887,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
+            InvokeError::BlockedByVerbs { detail, .. } => write!(f, "object-binding: {detail}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
             InvokeError::VerbFailed(failure) => failure.fmt(f),
         }
