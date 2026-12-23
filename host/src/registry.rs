@@ -1824,6 +1824,30 @@ mod tests {
         }
     }
 
+    /// Reads and discovery share the stored declarations instead of copying them, unused defaults included
+    /// (restactd#2360).
+    #[test]
+    fn declaration_cap_lookups_and_discovery_share_the_stored_declarations() {
+        let r = Registry::new();
+        let defs = (0..64).map(|i| PropertyDef { default: Some("d".repeat(1024).into()), ..pdef(&format!("p{i}")) });
+        r.insert("docs/{id}", "view", dv_with_props(VerbKind::Function, defs.collect()));
+
+        let (a, b) = (r.effective_properties("docs/1"), r.effective_properties("docs/1"));
+        assert_eq!(a.len(), 64);
+        for ((x, ..), (y, ..)) in a.iter().zip(&b) {
+            assert!(std::sync::Arc::ptr_eq(x, y), "'{}' was copied for a read", x.name);
+        }
+        let (one, ..) = r.resolve_property("docs/1", "p0").expect("declared");
+        assert!(a.iter().any(|(x, ..)| std::sync::Arc::ptr_eq(x, &one)), "one lookup copied the declaration");
+
+        let (info, again) = (r.descriptors(), r.descriptors());
+        assert_eq!(info[0].data_properties.len(), 64);
+        for (x, y) in info[0].data_properties.iter().zip(&again[0].data_properties) {
+            assert!(std::sync::Arc::ptr_eq(x, y), "discovery copied '{}'", x.name);
+        }
+        assert!(std::sync::Arc::ptr_eq(&info[0].data_properties[0], &one), "discovery holds a second copy");
+    }
+
     /// `resolve_property_is_none_for_declared_dollar_names`: ADR-0111 F5: `$`-prefixed names are host-reserved, so
     /// `resolve_property` returns None for them even when a verb in the registry
     /// declares one (a legacy record re-inserted by a redeploy). A non-reserved
