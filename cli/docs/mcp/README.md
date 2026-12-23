@@ -373,6 +373,10 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
 - **A tool or `resources/list` says the answer is not JSON.** Something answered `2xx` in the
   server's place, such as a proxy's sign-in page. After a write, check what changed before sending
   it again.
+- **A write succeeds with a note that the answer is not JSON.** `put_object`, `delete_object` and
+  `put_blob` report any `2xx` as success, and add the note, with the content type, when its body is
+  not JSON. An accessor verb of the object may have served the write and answered in text of its own,
+  or something in between, such as a proxy, may have answered. Read the object to see which.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.

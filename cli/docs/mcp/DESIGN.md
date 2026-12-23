@@ -1235,6 +1235,12 @@ delete of each verb needs, and refuses while one of them runs as its owner or ha
 close the rest itself: discovery hides verbs from a caller, and one can be deployed between a check and the delete, so
 only the host can decide it (restactd#2336).
 
+A data write (`put_object`, `delete_object`, `put_blob`) treats any 2xx as success, because an object's accessor verb may
+serve it and answer in plain text or HTML. When that body is not empty and not JSON, the result carries one more text
+block naming the content type and saying that an accessor verb, or something in between such as a proxy, may have
+answered. The bridge cannot tell the two apart, so the note reports no error and advises no retry. It repeats nothing
+else from the answer.
+
 ### D16 — `list_objects`'s `prefix`: head server-side, tail bridge-side (SPEC-GAPS j)
 
 `GET /act` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument

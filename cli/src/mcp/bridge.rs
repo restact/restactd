@@ -11134,6 +11134,184 @@ mod non_json_reply_tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    const BODY_MARK: &str = "BODY-MARKER";
+    const HEADER_MARK: &str = "HEADER-MARKER";
+
+    /// `typed` with a further header that no result may repeat.
+    fn marked(status: u16, content_type: Option<&str>, body: &[u8]) -> Reply {
+        let content_type = content_type.map(|c| format!("content-type: {c}\r\n")).unwrap_or_default();
+        (status, format!("{content_type}x-upstream: {HEADER_MARK}\r\n"), body.to_vec())
+    }
+
+    /// What each data write answers when the host's reply says nothing worth a note.
+    fn plain_success(tool: &str, status: u16) -> Value {
+        let (text, structured) = if tool == tools::PUT_OBJECT_TOOL_NAME {
+            let text = "Wrote object data to 'ws/a' (merged into any existing stored properties).".to_string();
+            (text, json!({"path": "ws/a"}))
+        } else if tool == tools::DELETE_OBJECT_TOOL_NAME {
+            ("Deleted object data at 'ws/a'.".to_string(), json!({"path": "ws/a"}))
+        } else {
+            let size = std::fs::metadata(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap().len();
+            let text = format!("Uploaded {size} bytes to 'art/logo' as text/plain.");
+            (text, json!({"path": "art/logo", "bytes": size, "contentType": "text/plain", "status": status}))
+        };
+        let content = json!([{"type": "text", "text": text}]);
+        json!({"content": content, "structuredContent": structured, "isError": false, "resultType": "complete"})
+    }
+
+    async fn data_write(case: &Case, reply: Reply) -> Value {
+        let (tool, args, method, path) = case;
+        let h = host(method, path, reply).await;
+        let (r, _) = call(&h, tool, args.clone()).await;
+        assert!(
+            h.requests().iter().any(|q| q.method == *method && q.path.starts_with(path)),
+            "{tool}: the mock never got {method} {path}"
+        );
+        serde_json::to_value(&r).unwrap()
+    }
+
+    /// The note: the second text block of a success that is otherwise the plain one.
+    fn note_of(tool: &str, status: u16, mut got: Value) -> Result<String, &'static str> {
+        let blocks = got["content"].as_array_mut().ok_or("no content")?;
+        if blocks.len() != 2 {
+            return Err("wanted the usual block and one note");
+        }
+        let note = blocks.pop().unwrap_or_default();
+        if got != plain_success(tool, status) {
+            return Err("the rest of the result changed");
+        }
+        match (note["type"].as_str(), note["text"].as_str()) {
+            (Some("text"), Some(text)) => Ok(text.to_string()),
+            _ => Err("the note is not a text block"),
+        }
+    }
+
+    // An accessor verb or a proxy may have answered, so the success says what it got.
+    #[tokio::test]
+    async fn a_non_json_2xx_to_a_data_write_is_a_success_with_a_note() {
+        let replies: [(&str, u16, &str, &[u8]); 6] = [
+            ("accessor text", 200, "text/plain", b"saved BODY-MARKER"),
+            ("html page", 200, "text/html", b"<html>BODY-MARKER sign in</html>"),
+            ("created, as text", 201, "text/plain", b"BODY-MARKER"),
+            ("accepted, as text", 202, "text/plain", b"BODY-MARKER"),
+            ("labelled JSON, is not", 200, "application/json", b"{BODY-MARKER"),
+            ("binary", 200, "application/octet-stream", b"\xff\xfeBODY-MARKER"),
+        ];
+        let mut failures = Vec::new();
+        for case in data_writes() {
+            for (name, status, content_type, body) in replies {
+                let tool = case.0;
+                let got = data_write(&case, marked(status, Some(content_type), body)).await;
+                match note_of(tool, status, got) {
+                    Err(why) => failures.push(format!("{tool}, {name}: {why}")),
+                    Ok(note) => {
+                        for (want, needle) in [
+                            ("the content type", content_type),
+                            ("that the answer is not JSON", "not JSON"),
+                            ("that an accessor verb may have served it", "accessor"),
+                            ("that something in between may have answered", "proxy"),
+                        ] {
+                            if !note.contains(needle) {
+                                failures.push(format!("{tool}, {name}: the note does not say {want}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn the_data_write_note_repeats_nothing_from_the_answer_and_advises_no_retry() {
+        let mut failures = Vec::new();
+        for case in data_writes() {
+            let tool = case.0;
+            let body = b"<html>BODY-MARKER</html>";
+            let got = data_write(&case, marked(200, Some("text/html"), body)).await;
+            let all = got.to_string();
+            if all.contains(BODY_MARK) || all.contains(HEADER_MARK) {
+                failures.push(format!("{tool}: the result repeats part of the answer"));
+            }
+            match note_of(tool, 200, got) {
+                Err(why) => failures.push(format!("{tool}: {why}")),
+                Ok(note) => {
+                    let note = note.to_lowercase();
+                    let words = ["retry", "again", "resend", "re-send", "repeat", "fail", "error", "not applied"];
+                    for word in words.into_iter().filter(|w| note.contains(w)) {
+                        failures.push(format!("{tool}: the note says {word:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn the_data_write_note_says_a_missing_content_type_is_missing() {
+        let mut failures = Vec::new();
+        for case in data_writes() {
+            let tool = case.0;
+            let got = data_write(&case, marked(200, None, b"saved BODY-MARKER")).await;
+            match note_of(tool, 200, got) {
+                Err(why) => failures.push(format!("{tool}: {why}")),
+                Ok(note) if !note.contains("no content type") => {
+                    failures.push(format!("{tool}: the note does not say there is no content type"))
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn the_data_write_note_prints_the_content_type_on_one_clean_line() {
+        let mut failures = Vec::new();
+        for case in data_writes() {
+            let tool = case.0;
+            let got = data_write(&case, marked(200, Some("text/html;\tx=FORGED"), b"<p>")).await;
+            match note_of(tool, 200, got) {
+                Err(why) => failures.push(format!("{tool}: {why}")),
+                Ok(note) if !note.contains("FORGED") || note.contains('\t') => {
+                    failures.push(format!("{tool}: the content type is not cleaned"))
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // Control: JSON is judged by the body, whatever the label.
+    #[tokio::test]
+    async fn a_json_2xx_to_a_data_write_is_unchanged() {
+        let replies: [(&str, u16, Option<&str>, &[u8]); 5] = [
+            ("object", 200, Some("application/json"), br#"{"saved":"BODY-MARKER"}"#),
+            ("+json", 201, Some("application/vnd.demo+json"), br#"{"saved":"BODY-MARKER"}"#),
+            ("null", 200, Some("application/json"), b"null"),
+            ("JSON labelled text", 200, Some("text/plain"), br#""BODY-MARKER""#),
+            ("JSON with no label", 200, None, b"42"),
+        ];
+        for case in data_writes() {
+            for (name, status, content_type, body) in replies {
+                let got = data_write(&case, marked(status, content_type, body)).await;
+                assert_eq!(got, plain_success(case.0, status), "{}, {name}", case.0);
+            }
+        }
+    }
+
+    // Control: an empty 2xx is how the host itself answers.
+    #[tokio::test]
+    async fn an_empty_2xx_to_a_data_write_is_unchanged() {
+        for case in data_writes() {
+            for status in [200u16, 201, 204] {
+                for content_type in [None, Some("text/html")] {
+                    let got = data_write(&case, marked(status, content_type, b"")).await;
+                    assert_eq!(got, plain_success(case.0, status), "{} {status} {content_type:?}", case.0);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unreadable_listing_from_one_of_several_hosts_is_an_error() {
         let listing = |reply: Reply| {

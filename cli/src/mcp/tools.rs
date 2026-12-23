@@ -2202,17 +2202,23 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
-/// Why a management endpoint's 2xx cannot be used: its body is not JSON. `empty_ok` marks a write whose
-/// answer the caller does not need. Verb and object bodies are whatever they are and never come here.
-pub(crate) fn not_json_reason(method: &str, path: &str, empty_ok: bool, invocation: &Invocation) -> Option<String> {
+/// What a 2xx whose body is not JSON was labelled, fit to print; `None` for a JSON body, and for an empty
+/// one under `empty_ok`.
+fn non_json_label(empty_ok: bool, invocation: &Invocation) -> Option<String> {
     let Invocation::Ok { is_json: false, bytes, content_type, .. } = invocation else { return None };
     if empty_ok && bytes.is_empty() {
         return None;
     }
-    let content_type = content_type.as_deref().map_or_else(
+    Some(content_type.as_deref().map_or_else(
         || "no content type".to_string(),
         |c| format!("content type {}", restact::output::sanitize_line(c)),
-    );
+    ))
+}
+
+/// Why a management endpoint's 2xx cannot be used: its body is not JSON. `empty_ok` marks a write whose
+/// answer the caller does not need. Verb and object bodies are whatever they are and never come here.
+pub(crate) fn not_json_reason(method: &str, path: &str, empty_ok: bool, invocation: &Invocation) -> Option<String> {
+    let content_type = non_json_label(empty_ok, invocation)?;
     let path = restact::output::sanitize_line(path);
     let mut why = format!("{method} {path} answered 2xx with a body that is not JSON ({content_type})");
     if method != "GET" {
@@ -2261,16 +2267,31 @@ pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Resul
     }
 }
 
+/// A further text block for a successful data write whose answer is not JSON. No retry advice: an accessor
+/// verb answers as it likes, so the write may well have been made.
+pub(crate) fn non_json_write_note(invocation: &Invocation) -> Option<ContentBlock> {
+    let content_type = non_json_label(true, invocation)?;
+    Some(ContentBlock::text(format!(
+        "Note: the answer to this write is not JSON ({content_type}). An accessor verb of the object may have \
+         served the write, or something in between, such as a proxy, may have answered it."
+    )))
+}
+
 /// `put_object`'s host-call logic: one `PUT /act/<path>` call with `value` as the JSON
 /// body. The host's own answer is an empty 2xx, and an accessor verb serving the write answers as it likes, so any 2xx is a
-/// success that names the path.
+/// success that names the path, with [`non_json_write_note`] when the answer is not JSON.
 pub async fn put_object_impl(host: &HostCall<'_>, args: PutObjectArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.put_object(&args.path, &args.value).await {
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
     };
+    let note = non_json_write_note(&invocation);
     match invocation {
-        Invocation::Ok { .. } => Ok(put_object_success_result(&args.path)),
+        Invocation::Ok { .. } => {
+            let mut result = put_object_success_result(&args.path);
+            result.content.extend(note);
+            Ok(result)
+        }
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
     }
 }
@@ -2289,8 +2310,13 @@ pub async fn delete_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Re
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
     };
+    let note = non_json_write_note(&invocation);
     match invocation {
-        Invocation::Ok { .. } => Ok(delete_object_success_result(&args.path)),
+        Invocation::Ok { .. } => {
+            let mut result = delete_object_success_result(&args.path);
+            result.content.extend(note);
+            Ok(result)
+        }
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
     }
 }
