@@ -1566,7 +1566,7 @@ impl ExecCtx {
         token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
-        _limits: &ReadLimits,
+        limits: &ReadLimits,
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
@@ -1648,23 +1648,31 @@ impl ExecCtx {
             subject: principal.subject.as_deref(),
             placed: None,
         };
-        let cursor = match token {
-            Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
+        let mut cur = match token {
+            Some(t) => self.resume_point(plane, plane_label, &identity, t, deadline)?,
             None => None,
         };
-        let want = if limit == 0 { usize::MAX } else { limit + 1 };
-        let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        // Rows examined between two fresh starts of the counted ancestor reads; 0 never starts afresh.
+        let batch = if limit == 0 { 0 } else { limit.saturating_add(1).saturating_mul(2).max(64) };
         // A store whose ordered scan reads the whole prefix per call spends the same reads on any batch, so
-        // one call asks for every row the scan cap can still use (+1 to see the cap row) instead of
-        // repeating that scan per ACL batch (ADR-0077).
+        // one call asks for every key the scan cap can still use (+1 to see the cap row) instead of
+        // repeating that scan per batch (ADR-0077).
         let one_ordered_batch = limit > 0 && order_by.is_some() && self.store.ordered_query_scans_prefix();
+        let load_bytes = if order_by.is_some() { limits.ordered_batch } else { limits.path_batch };
+        // One load asks for up to a batch of rows, and about twice what was used after it stopped early.
+        let most = if batch == 0 { usize::MAX } else { batch };
+        let mut ask = most;
+        ancestor_memo_clear();
+        ancestor_memo_bound(limits.memo);
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
-        let mut cur = cursor;
+        let mut page_bytes = HeldBytes::default();
         let mut scanned = 0usize;
-        // (rank, order_value, path) of the last candidate examined — the resume point if capped.
-        let mut last_seen: Option<(u8, String, String)> = None;
+        // The last key examined: the resume point of a capped page.
+        let mut last_seen: Option<crate::store::PageKey> = None;
         let pred = predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
         let mut capped = false;
+        // A further readable row exists and the page takes no more.
+        let mut more = false;
         // Fixed text only, never a prefix: which bound ended the page.
         let mut reason = "scan";
         'fetch: loop {
@@ -1675,120 +1683,114 @@ impl ExecCtx {
                 descending,
                 predicate: None, // applied below on READABLE attrs (ACL-safe)
                 limit: if one_ordered_batch { max_scan.saturating_sub(scanned).saturating_add(1) } else { batch },
-                cursor: cur.clone(),
+                cursor: cur.take(),
                 deadline,
             };
-            // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
-            // raw store batch fetch — scoped tightly so it exits BEFORE the
-            // per-row ACL filtering below (`read_object_from_attrs` mints its
-            // own `restact.policy` span per row), keeping `restact.policy` a
-            // direct child of `restact.auth`, not nested under
-            // `restact.store.op`.
-            let (rows, next) = {
-                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
-                let _entered = span.enter();
-                let op_start = std::time::Instant::now();
-                let query_result = self.store.query(&q);
-                crate::telemetry::facade::record_store_op_duration(
-                    self.store.backend_tag(),
-                    "list",
-                    query_result.is_ok(),
-                    op_start.elapsed().as_secs_f64(),
-                );
-                match query_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        // A scan the deadline cut short is a timeout, not a store fault.
-                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                        // A store error is an error, not a short page: a first page with no rows
-                        // and no token cannot be told apart from an empty listing. It is logged
-                        // with its cause. Stdout is sacred on the worker path, so this is a
-                        // `tracing` event on stderr (conditional on `RESTACT_LOG`), never stdout.
-                        tracing::error!(
-                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "{} store_error plane={} err={e}",
-                            crate::telemetry::facade::LOG_QUERY,
-                            plane_label
-                        );
+            let (keys, next) = self.listing_call(plane_label, deadline, || self.store.page_keys(&q))?;
+            let mut rest = keys.as_slice();
+            while !rest.is_empty() {
+                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                let asked = &rest[..rest.len().min(ask)];
+                let paths: Vec<String> = asked.iter().map(|k| k.path.clone()).collect();
+                let rows =
+                    self.listing_call(plane_label, deadline, || self.store.load_rows(&paths, load_bytes, deadline))?;
+                // A held record or note never judges a row loaded after it.
+                ancestor_memo_drop_held();
+                let loaded = HeldBytes::of(rows.iter().map(|r| crate::store::row_parsed_size(&r.attrs)).sum());
+                // A load past its bytes stopped at its last row; the keys after that one are loaded next.
+                let used = match rows.last() {
+                    Some(last) if loaded.bytes() > load_bytes => {
+                        asked.iter().position(|k| k.path == last.path).map_or(asked.len(), |at| at + 1)
+                    }
+                    _ => asked.len(),
+                };
+                ask = if used < asked.len() { used.saturating_mul(2) } else { ask.saturating_mul(2).min(most) };
+                let (examined, after) = rest.split_at(used);
+                rest = after;
+                let mut rows = rows.into_iter().peekable();
+                for key in examined {
+                    wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                    if batch > 0 && scanned > 0 && scanned % batch == 0 {
+                        ancestor_memo_new_window();
+                    }
+                    ancestor_memo_trim();
+                    // restact#458: every key the store hands back spends the scan cap and
+                    // advances the resume point, addressable or not (a prefix scan over
+                    // host-reserved rows must not walk them for free).
+                    if scanned >= max_scan {
+                        capped = true;
+                        reason = "scan";
+                        break 'fetch;
+                    }
+                    if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
+                        capped = true;
+                        reason = "ancestor_reads";
+                        break 'fetch;
+                    }
+                    scanned += 1;
+                    last_seen = Some(key.clone());
+                    let Some(row) = rows.next_if(|r| r.path == key.path) else { continue };
+                    // A record that moved in the order since its key was read is a later page's, or none's.
+                    if order_by.is_some() && crate::store::PageKey::of(order_by, &row.path, &row.attrs) != *key {
+                        continue;
+                    }
+                    if !is_addressable_object_path(&row.path) {
+                        continue;
+                    }
+                    // A row whose walk faulted is omitted (the fault is logged); the page is a
+                    // best-effort listing, unlike a single-object read.
+                    let Ok(Members::Readable(readable, holders)) =
+                        self.read_members(&row.path, &row.attrs, principal, Keep::Unbounded)
+                    else {
+                        continue;
+                    };
+                    // Owner-empty rule: an object with no readable property is listed only
+                    // to its owner (matches `list_objects_op`'s invariant).
+                    if readable.is_empty() && row.attrs.str_of("$owner") != Some(principal.label()) {
+                        continue;
+                    }
+                    if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                        continue;
+                    }
+                    // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
+                    // object this call actually read (covers the `verb-object-query`
+                    // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
+                    // which never runs inside a request context — see `observe_read`).
+                    observe_read(&row.path);
+                    // restact#449: an inherited value in the row depends on its holder.
+                    holders.iter().for_each(|h| observe_read(h));
+                    // Fail closed if a column the gate kept is hidden on this row (only a redeploy
+                    // racing the scan can do that): its raw value would rank and label the row.
+                    if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
                         return Err(PageTokenError::StoreUnavailable);
                     }
-                }
-            };
-            // The memo must not outlive the batch: every ancestor read below follows this row fetch.
-            ancestor_memo_clear();
-            if rows.is_empty() {
-                break 'fetch;
-            }
-            for (row_index, row) in rows.iter().enumerate() {
-                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
-                // The ancestor memo ends where the batched path's batches end, so the read cap stops a page at
-                // the same row on every backend.
-                if one_ordered_batch && row_index > 0 && row_index % batch == 0 {
-                    ancestor_memo_clear();
-                }
-                // restact#458: every row the store hands back spends the scan cap and
-                // advances the resume point, addressable or not (a prefix scan over
-                // host-reserved rows must not walk them for free).
-                if scanned >= max_scan {
-                    capped = true;
-                    reason = "scan";
-                    break 'fetch;
-                }
-                if scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads {
-                    capped = true;
-                    reason = "ancestor_reads";
-                    break 'fetch;
-                }
-                scanned += 1;
-                // Order value from RAW attrs, by design: the gate above has already
-                // dropped `order_by` unless the caller may see that column on every
-                // row, so a raw value here is never one the caller cannot read.
-                let (order_rank, order_value) = match order_by {
-                    Some(col) => crate::store::order_key(row.attrs.get(col)),
-                    None => (1, row.path.clone()),
-                };
-                last_seen = Some((order_rank, order_value.clone(), row.path.clone()));
-                if !is_addressable_object_path(&row.path) {
-                    continue;
-                }
-                // A row whose walk faulted is omitted (the fault is logged); the page is a
-                // best-effort listing, unlike a single-object read.
-                let Ok(Members::Readable(readable, holders)) =
-                    self.read_members(&row.path, &row.attrs, principal, Keep::Unbounded)
-                else {
-                    continue;
-                };
-                // Owner-empty rule: an object with no readable property is listed only
-                // to its owner (matches `list_objects_op`'s invariant).
-                if readable.is_empty() {
-                    let owned = row.attrs.str_of("$owner") == Some(principal.label());
-                    if !owned {
-                        continue;
+                    if limit > 0 && out.len() == limit {
+                        more = true;
+                        break 'fetch;
                     }
-                }
-                if let Some(p) = &pred {
-                    if !p.matches(&readable) {
-                        continue;
+                    // Order value from RAW attrs, by design: the gate above has already
+                    // dropped `order_by` unless the caller may see that column on every
+                    // row, so a raw value here is never one the caller cannot read.
+                    let (order_rank, order_value) = match order_by {
+                        Some(col) => crate::store::order_key(row.attrs.get(col)),
+                        None => (1, row.path.clone()),
+                    };
+                    // Under path order the cursor carries no order value, so the reported one is free to be absent.
+                    let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) {
+                        String::new()
+                    } else {
+                        order_value
+                    };
+                    let row = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
+                    let weight = page_weight(&row);
+                    // The first row always fits.
+                    if !out.is_empty() && page_bytes.bytes().saturating_add(weight) > limits.page {
+                        more = true;
+                        reason = "bytes";
+                        break 'fetch;
                     }
-                }
-                // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
-                // object this call actually read (covers the `verb-object-query`
-                // fast path, ADR-0071; a no-op for the shared `GET /act` listing use,
-                // which never runs inside a request context — see `observe_read`).
-                observe_read(&row.path);
-                // restact#449: an inherited value in the row depends on its holder.
-                holders.iter().for_each(|h| observe_read(h));
-                // Fail closed if a column the gate kept is hidden on this row (only a redeploy
-                // racing the scan can do that): its raw value would rank and label the row.
-                if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
-                    return Err(PageTokenError::StoreUnavailable);
-                }
-                // Under path order the cursor carries no order value, so the reported one is free to be absent.
-                let order_value =
-                    if hidden_col.is_some_and(|col| !readable.contains_key(col)) { String::new() } else { order_value };
-                out.push(crate::store::QueryObject { path: row.path.clone(), readable, order_value, order_rank });
-                if out.len() >= want {
-                    break 'fetch;
+                    page_bytes.add(weight);
+                    out.push(row);
                 }
             }
             if next.is_none() {
@@ -1796,26 +1798,9 @@ impl ExecCtx {
             }
             cur = next;
         }
-        // We fetched one beyond `limit` → there is a next page; trim and emit a cursor.
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
-            // After `truncate(limit)` with `limit > 0`, `out` is non-empty, so `.last()`
-            // is `Some` — `.map` yields exactly the `Option<Cursor>` we want (no panic).
-            let next_cur = out
-                .last()
-                .map(|last| {
-                    let pos =
-                        crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
-                    self.page_token_key.seal(plane, &identity, &pos)
-                })
-                .transpose()?;
-            Ok((out, next_cur))
-        } else if capped {
-            // Short page because the scan cap was hit, not because the data is exhausted:
-            // emit a cursor at the last examined row so the caller continues the scan.
-            // A `tracing` event on stderr (conditional on `RESTACT_LOG`; worker
-            // stdout is sacred, so never stdout) so a low-yield query that keeps
-            // hitting the cap is observable rather than a silent latency floor.
+        // Why a page ended short of the data is logged, so a low-yield query that keeps hitting a bound is
+        // observable rather than a silent latency floor. Worker stdout is sacred, so a `tracing` event.
+        if capped || reason == "bytes" {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "{} scan_cap_hit plane={} reason={reason} scanned={scanned} returned={}",
@@ -1823,21 +1808,88 @@ impl ExecCtx {
                 plane_label,
                 out.len()
             );
-            // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable
-            // or not, so a long unreadable run keeps advancing, but the token hides it.
-            let next_cur = last_seen
-                .map(|(rank, order_value, path)| {
-                    self.page_token_key.seal(
-                        plane,
-                        &identity,
-                        &crate::store::Cursor::with_rank(order_value, path, rank),
-                    )
-                })
-                .transpose()?;
-            Ok((out, next_cur))
-        } else {
-            Ok((out, None))
         }
+        // Sealed (ADR-0071 A1/A6). A capped page resumes past the last row EXAMINED, readable or not, so a
+        // long unreadable run keeps advancing; its token hides that row and its size.
+        let next_cur = if more {
+            out.last()
+                .map(|last| {
+                    let pos =
+                        crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
+                    self.page_token_key.seal(plane, &identity, &pos)
+                })
+                .transpose()?
+        } else if capped {
+            last_seen.map(|key| self.page_token_key.seal_capped(plane, &identity, &key)).transpose()?
+        } else {
+            None
+        };
+        Ok((out, next_cur))
+    }
+
+    /// One store call of a listing, under the `op="list"` span and metric. A failure is logged with its cause
+    /// and is no page: an empty one cannot be told apart from an empty listing.
+    fn listing_call<T>(
+        &self,
+        plane: &str,
+        deadline: Option<std::time::Instant>,
+        call: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, PageTokenError> {
+        // ADR-0100 D4: the span covers only the store call, so the per-row `restact.policy` spans stay
+        // direct children of `restact.auth`.
+        let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+        let _entered = span.enter();
+        let op_start = std::time::Instant::now();
+        let result = call();
+        crate::telemetry::facade::record_store_op_duration(
+            self.store.backend_tag(),
+            "list",
+            result.is_ok(),
+            op_start.elapsed().as_secs_f64(),
+        );
+        result.map_err(|e| {
+            // A scan the deadline cut short is a timeout, not a store fault.
+            if wall_check(deadline).is_err() {
+                return PageTokenError::DeadlinePassed;
+            }
+            // Stderr only (conditional on `RESTACT_LOG`): worker stdout is sacred.
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "{} store_error plane={plane} err={e}",
+                crate::telemetry::facade::LOG_QUERY,
+            );
+            PageTokenError::StoreUnavailable
+        })
+    }
+
+    /// Where `token` resumes; `None` is the start. A capped token holds a long sort value cut, so its row is
+    /// read for the whole of it. A row that changed since resumes before every value sharing the cut, which
+    /// may repeat rows and skips none.
+    fn resume_point(
+        &self,
+        plane: TokenPlane,
+        plane_label: &str,
+        identity: &QueryIdentity<'_>,
+        token: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<crate::store::Cursor>, PageTokenError> {
+        use crate::store::{Cursor, PageKey};
+        let key = match self.page_token_key.open_position(plane, identity, token)? {
+            Position::After(cursor) => return Ok(Some(cursor)),
+            Position::Capped(key) => key,
+        };
+        let Some(col) = identity.order_by else { return Ok(Some(Cursor::new(key.path.clone(), key.path))) };
+        if key.digest.is_none() {
+            return Ok(Some(Cursor::with_rank(key.value, key.path, key.rank)));
+        }
+        let attrs = self.listing_call(plane_label, deadline, || self.store.get_attrs(&key.path))?;
+        if PageKey::of(Some(col), &key.path, &attrs) == key {
+            let (rank, value) = crate::store::order_key(attrs.get(col));
+            return Ok(Some(Cursor::with_rank(value, key.path, rank)));
+        }
+        // Only a string is cut. Descending, the place before all of them is the least string past them.
+        let bound = if identity.descending { prefix_successor(&key.value) } else { Some(key.value) };
+        Ok(bound.map(|value| Cursor::with_rank(value, "", 1)))
     }
 
     /// A query ordered by `col` where this caller's read of `col` depends on the row (an owner or `prop:`
@@ -2050,32 +2102,24 @@ impl ExecCtx {
     /// A strict ancestor: a memo hit only when stamped after `floor`, the record judged so far, and holding
     /// what `need` asks for, else a fresh store read (see [`AncestorMemo`]). A plain read with no
     /// [`AncestorMemoScope`] open; faults are never memoised, so they fail closed on every call.
-    fn ancestor(&self, path: &str, floor: &mut u64, need: Need) -> std::io::Result<Ancestor> {
+    fn ancestor(&self, path: &str, floor: &mut Floor, need: Need<'_>) -> std::io::Result<Ancestor> {
         let hit = ANCESTOR_MEMO.with(|m| {
-            let m = m.borrow();
-            let (stamp, entry) = m.as_ref()?.entries.get(path)?;
-            let answers = entry.record.is_some() || matches!(need, Need::Governance);
-            (*stamp > *floor && answers).then(|| (*stamp, entry.clone()))
+            let mut m = m.borrow_mut();
+            let m = m.as_mut()?;
+            let (stamp, found) = m.answer(path, floor.held, need)?;
+            floor.held = stamp;
+            m.count(path, floor, need, &found.governance);
+            Some(found)
         });
-        if let Some((stamp, entry)) = hit {
-            *floor = stamp;
-            return Ok(entry);
+        if let Some(found) = hit {
+            return Ok(found);
         }
         let record = std::rc::Rc::new(self.store.get_attrs(path)?);
         let (governance, policy) = Governance::of(&record, self.policy_inheritance);
-        let found = Ancestor { governance, record: Some(record), policy };
-        ANCESTOR_MEMO.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut() {
-                let mut entry = found.clone();
-                entry.policy = None;
-                if m.governance_only && !matches!(entry.governance, Governance::Anchor(_)) {
-                    entry.record = None;
-                }
-                m.misses += 1;
-                m.next += 1;
-                m.entries.insert(path.to_string(), (m.next, entry));
-                *floor = m.next;
-            }
+        let found = Ancestor { governance, record: Some(record), policy, bytes: 0 };
+        with_memo(|m| {
+            m.count(path, floor, need, &found.governance);
+            floor.held = m.keep(path, found.clone());
         });
         Ok(found)
     }
@@ -2091,7 +2135,7 @@ impl ExecCtx {
         held: Held<'_>,
     ) -> std::result::Result<Option<(String, serde_json::Value)>, InvokeError> {
         let _memo = AncestorMemoScope::open();
-        let mut floor = ancestor_memo_stamp(object_path);
+        let mut floor = ancestor_memo_floor(object_path);
         for ancestor in &ancestor_paths(object_path) {
             // Read before the mount skip, so a fault on the slot fails closed.
             if held.deleted_bound == Some(ancestor.as_str()) {
@@ -4588,7 +4632,7 @@ impl ExecCtx {
         if !self.policy_inheritance {
             return Ok(None);
         }
-        let mut floor = ancestor_memo_stamp(object_path);
+        let mut floor = ancestor_memo_floor(object_path);
         let need = if visit.is_some() { Need::Record } else { Need::Governance };
         for anc in ancestor_paths(object_path) {
             let found = self.ancestor(&anc, &mut floor, need).map_err(|e| AnchorWalkError::Store(e.to_string()))?;
@@ -5653,6 +5697,25 @@ impl Default for ReadLimits {
     }
 }
 
+/// What a returned row weighs in its page: what the caller is given, and nothing a hidden record can move. A
+/// number's text is left out, since the stores may spell it differently.
+fn page_weight(row: &crate::store::QueryObject) -> usize {
+    let order = if row.order_rank == 1 { row.order_value.len() } else { 0 };
+    crate::store::row_parsed_size(&row.readable).saturating_add(row.path.len()).saturating_add(order)
+}
+
+/// The least string past every string that starts with `prefix`; `None` when every character is the last one.
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        if let Some(next) = (u32::from(c) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
 /// What the read core answers for one object.
 enum Members {
     /// The readable members, and the holders that supplied inherited ones.
@@ -5670,15 +5733,67 @@ impl Members {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Parsed bytes the loads, page, window and memo of this thread hold now, and the most they held.
+    static HELD_BYTES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The most parsed bytes the loads, page, window and memo held at once on this thread since the last reset.
-/// Nothing is counted yet.
 #[cfg(test)]
 fn held_bytes_peak() -> usize {
-    0
+    HELD_BYTES.get().1
 }
 
 #[cfg(test)]
-fn reset_held_bytes_peak() {}
+fn reset_held_bytes_peak() {
+    let now = HELD_BYTES.get().0;
+    HELD_BYTES.set((now, now));
+}
+
+/// Parsed bytes one part of a read holds, given back on drop.
+#[derive(Default)]
+struct HeldBytes(usize);
+
+impl HeldBytes {
+    fn of(bytes: usize) -> Self {
+        let mut held = HeldBytes::default();
+        held.add(bytes);
+        held
+    }
+
+    fn bytes(&self) -> usize {
+        self.0
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_add(bytes);
+        #[cfg(test)]
+        HELD_BYTES.with(|c| {
+            let (now, peak) = c.get();
+            c.set((now.saturating_add(bytes), peak.max(now.saturating_add(bytes))));
+        });
+    }
+
+    fn give_back(&mut self, bytes: usize) {
+        self.0 = self.0.saturating_sub(bytes);
+        #[cfg(test)]
+        HELD_BYTES.with(|c| {
+            let (now, peak) = c.get();
+            c.set((now.saturating_sub(bytes), peak));
+        });
+    }
+
+    fn clear(&mut self) {
+        self.give_back(self.0);
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 /// Children `object.shape` loads before walking their ancestors under one memo.
 const SHAPE_CHUNK: usize = 256;
@@ -5737,13 +5852,33 @@ struct Ancestor {
     record: Option<std::rc::Rc<crate::store::Attrs>>,
     /// The record's `$policy` as the read parsed it; a memo entry keeps none.
     policy: Option<std::rc::Rc<crate::policy::ObjectPolicy>>,
+    /// The record's parsed size, where a memo bounds what it holds.
+    bytes: usize,
 }
 
 /// What a caller of the memo reads out of an ancestor.
 #[derive(Clone, Copy)]
-enum Need {
+enum Need<'a> {
     Governance,
+    /// The governance, and the values the ancestor holds of these names.
+    Holder(&'a [&'a str]),
     Record,
+}
+
+/// The stamps of the record a walk has judged so far: of its real read, and of the read the ancestor-read bound
+/// counts.
+#[derive(Clone, Copy, Default)]
+struct Floor {
+    held: u64,
+    counted: u64,
+}
+
+/// What is left of a record dropped to stay within the bound: enough to judge governance, and to skip an
+/// ancestor that holds none of the names wanted. A marked anchor is cut to what its verdict reads.
+struct Note {
+    stamp: u64,
+    governance: Governance,
+    names: std::collections::BTreeSet<String>,
 }
 
 /// The memo's soundness rule: a memoised record may judge only records read before it, as an unmemoised
@@ -5754,10 +5889,128 @@ enum Need {
 #[derive(Default)]
 struct AncestorMemo {
     entries: std::collections::HashMap<String, (u64, Ancestor)>,
+    notes: std::collections::HashMap<String, Note>,
+    /// What [`MAX_QUERY_ANCESTOR_READS`] counts: the stamps the entries would have if nothing were ever dropped
+    /// for its size, so that no record's size moves the count. Each says whether it would answer for a record.
+    counted: std::collections::HashMap<String, (u64, bool)>,
     /// Entries keep no record but a marked anchor's: the reader asks only who governs.
     governance_only: bool,
     next: u64,
+    next_counted: u64,
     misses: usize,
+    /// Most parsed bytes of records, and of notes, kept from one row to the next; unset keeps all and sizes none.
+    bound: Option<usize>,
+    record_bytes: HeldBytes,
+    note_bytes: HeldBytes,
+}
+
+impl AncestorMemo {
+    fn answer(&self, path: &str, floor: u64, need: Need<'_>) -> Option<(u64, Ancestor)> {
+        if let Some((stamp, entry)) = self.entries.get(path) {
+            let answers = entry.record.is_some() || matches!(need, Need::Governance);
+            return (*stamp > floor && answers).then(|| (*stamp, entry.clone()));
+        }
+        let note = self.notes.get(path)?;
+        let answers = match need {
+            Need::Governance => true,
+            Need::Holder(names) => names.iter().all(|name| !note.names.contains(*name)),
+            Need::Record => false,
+        };
+        let found = Ancestor { governance: note.governance.clone(), record: None, policy: None, bytes: 0 };
+        (note.stamp > floor && answers).then_some((note.stamp, found))
+    }
+
+    /// Counts one lookup, unless a memo that had dropped nothing would have answered it.
+    fn count(&mut self, path: &str, floor: &mut Floor, need: Need<'_>, governance: &Governance) {
+        let full = !self.governance_only || matches!(governance, Governance::Anchor(_));
+        match self.counted.get(path) {
+            Some(&(stamp, full)) if stamp > floor.counted && (full || matches!(need, Need::Governance)) => {
+                floor.counted = stamp;
+            }
+            _ => {
+                self.misses += 1;
+                self.next_counted += 1;
+                self.counted.insert(path.to_string(), (self.next_counted, full));
+                floor.counted = self.next_counted;
+            }
+        }
+    }
+
+    fn keep(&mut self, path: &str, mut entry: Ancestor) -> u64 {
+        entry.policy = None;
+        if self.governance_only && !matches!(entry.governance, Governance::Anchor(_)) {
+            entry.record = None;
+        }
+        if self.bound.is_some() {
+            entry.bytes = entry.record.as_deref().map_or(0, crate::store::row_parsed_size);
+        }
+        if let Some(note) = self.notes.remove(path) {
+            self.note_bytes.give_back(note_size(&note));
+        }
+        self.next += 1;
+        self.record_bytes.add(entry.bytes);
+        if let Some((_, old)) = self.entries.insert(path.to_string(), (self.next, entry)) {
+            self.record_bytes.give_back(old.bytes);
+        }
+        self.next
+    }
+
+    /// Past the bound, every record becomes a note, and notes past it are dropped too.
+    fn trim(&mut self) {
+        let Some(bound) = self.bound else { return };
+        if self.record_bytes.bytes() <= bound {
+            return;
+        }
+        for (path, (stamp, entry)) in self.entries.drain() {
+            let Some(record) = entry.record else { continue };
+            let governance = match entry.governance {
+                Governance::Anchor(anchor) => Governance::Anchor(std::rc::Rc::new(cut_to_verdict(&anchor))),
+                other => other,
+            };
+            let note = Note { stamp, governance, names: record.keys().cloned().collect() };
+            self.note_bytes.add(note_size(&note));
+            if let Some(old) = self.notes.insert(path, note) {
+                self.note_bytes.give_back(note_size(&old));
+            }
+        }
+        self.record_bytes.clear();
+        if self.note_bytes.bytes() > bound {
+            self.drop_notes();
+        }
+    }
+
+    fn drop_notes(&mut self) {
+        self.notes.clear();
+        self.note_bytes.clear();
+    }
+
+    fn drop_held(&mut self) {
+        self.entries.clear();
+        self.record_bytes.clear();
+        self.drop_notes();
+    }
+}
+
+fn note_size(note: &Note) -> usize {
+    let names: usize = note.names.iter().map(|n| n.len() + std::mem::size_of::<String>()).sum();
+    match &note.governance {
+        Governance::Anchor(cut) => names + crate::store::row_parsed_size(cut),
+        _ => names,
+    }
+}
+
+/// The members of a marked anchor a verdict reads: its policy, its owner and what its policy names.
+fn cut_to_verdict(anchor: &crate::store::Attrs) -> crate::store::Attrs {
+    let policy = crate::store::object_policy_from_attrs(anchor);
+    let named = [&policy.read, &policy.write, &policy.delete].into_iter().flatten().filter_map(|s| match s {
+        crate::policy::Subject::Prop(name) => Some(name.as_str()),
+        _ => None,
+    });
+    ["$policy", "$owner"]
+        .into_iter()
+        .chain(named)
+        .filter_map(|name| anchor.get_key_value(name).map(|(k, v)| (k.clone(), v.clone())))
+        .collect()
 }
 
 thread_local! {
@@ -5801,19 +6054,50 @@ impl Drop for AncestorMemoScope {
     }
 }
 
-/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
-fn ancestor_memo_clear() {
+fn with_memo(f: impl FnOnce(&mut AncestorMemo)) {
     ANCESTOR_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.entries.clear();
+            f(m);
         }
     });
 }
 
-/// The memo's stamp for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
+/// Forget the memoised records, keeping the miss count so a page's read bound still spans batches.
+fn ancestor_memo_clear() {
+    with_memo(|m| {
+        m.drop_held();
+        m.counted.clear();
+    });
+}
+
+/// Start the counted reads afresh, as at the start of a batch of rows.
+fn ancestor_memo_new_window() {
+    with_memo(|m| m.counted.clear());
+}
+
+/// Forget the held records and notes: none may judge a row loaded after it was read.
+fn ancestor_memo_drop_held() {
+    with_memo(AncestorMemo::drop_held);
+}
+
+/// Bound what is kept from one row to the next, applied by [`ancestor_memo_trim`].
+fn ancestor_memo_bound(bytes: usize) {
+    with_memo(|m| m.bound = Some(bytes));
+}
+
+fn ancestor_memo_trim() {
+    with_memo(AncestorMemo::trim);
+}
+
+/// The memo's stamps for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
 /// before every memo entry, so any cached ancestor is fresh for it.
-fn ancestor_memo_stamp(path: &str) -> u64 {
-    ANCESTOR_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.entries.get(path).map(|(stamp, _)| *stamp)).unwrap_or(0))
+fn ancestor_memo_floor(path: &str) -> Floor {
+    ANCESTOR_MEMO.with(|m| {
+        let m = m.borrow();
+        let Some(m) = m.as_ref() else { return Floor::default() };
+        let held = m.entries.get(path).map(|(stamp, _)| *stamp).or_else(|| m.notes.get(path).map(|n| n.stamp));
+        Floor { held: held.unwrap_or(0), counted: m.counted.get(path).map_or(0, |(stamp, _)| *stamp) }
+    })
 }
 
 fn ancestor_memo_misses() -> usize {
@@ -9125,8 +9409,13 @@ mod tests {
             seed_chain(&exec, &path);
             let dv = snapshot_dv(3);
             let probe = |label: &str| {
-                let read =
-                    || exec.ctx.ancestor("t", &mut 0, super::Need::Record).expect("read").record.expect("a record");
+                let read = || {
+                    exec.ctx
+                        .ancestor("t", &mut super::Floor::default(), super::Need::Record)
+                        .expect("read")
+                        .record
+                        .expect("a record")
+                };
                 let a = read();
                 let mut changed = (*a).clone();
                 changed.insert("probe".into(), serde_json::Value::from(label.to_string()));

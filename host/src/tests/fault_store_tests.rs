@@ -72,6 +72,7 @@ pub(crate) struct FaultStore {
     before_query: Mutex<Option<QueryHook>>,
     after_page_keys: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_load: Mutex<Option<QueryHook>>,
+    load_log: Mutex<Vec<usize>>,
     fail_page_keys: std::sync::atomic::AtomicBool,
     fail_load: std::sync::atomic::AtomicBool,
     fail_put_deployment: std::sync::atomic::AtomicBool,
@@ -135,6 +136,7 @@ impl FaultStore {
             before_query: Mutex::new(None),
             after_page_keys: Mutex::new(None),
             before_load: Mutex::new(None),
+            load_log: Mutex::new(Vec::new()),
             fail_page_keys: std::sync::atomic::AtomicBool::new(false),
             fail_load: std::sync::atomic::AtomicBool::new(false),
             fail_put_deployment: std::sync::atomic::AtomicBool::new(false),
@@ -261,6 +263,10 @@ impl FaultStore {
     /// Run `f` once, as `before_query_after` does, on a later `load_rows`.
     pub(crate) fn before_load(&self, skip: usize, f: Box<dyn FnOnce() + Send>) {
         *self.before_load.lock().unwrap() = Some((skip, f));
+    }
+    /// How many paths each `load_rows` was asked for, in call order.
+    pub(crate) fn load_log(&self) -> Vec<usize> {
+        self.load_log.lock().unwrap().clone()
     }
     /// Arm: `page_keys` returns `Err`.
     pub(crate) fn fail_page_keys(&self) {
@@ -788,6 +794,7 @@ impl Store for FaultStore {
         if let Some(f) = hook {
             f();
         }
+        self.load_log.lock().unwrap().push(paths.len());
         if self.fail_load.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();

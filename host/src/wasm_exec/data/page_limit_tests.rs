@@ -417,6 +417,144 @@ fn an_ancestor_changed_between_loads_judges_the_later_rows() {
     assert_eq!(got, ["/p", "/p/r0"], "rows loaded after the change are judged by it");
 }
 
+/// A small seeded generator, so a failing tree can be run again.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+const NAMES: [&str; 3] = ["a", "b", "c"];
+
+/// Paths up to five segments deep, most with a record: plain members, a marked anchor or a broken policy.
+fn random_tree(rng: &mut Rng, exec: &WasmtimeExecutor) -> Vec<String> {
+    let mut paths = vec!["t".to_string()];
+    for _ in 0..30 {
+        let parent = &paths[rng.below(paths.len())];
+        if parent.matches('/').count() < 4 {
+            let child = format!("{parent}/{}", rng.below(3));
+            if !paths.contains(&child) {
+                paths.push(child);
+            }
+        }
+    }
+    for path in &paths {
+        let mut members: Vec<(&str, String)> = Vec::new();
+        for name in NAMES {
+            if rng.below(3) == 0 {
+                members.push((name, "v".repeat(rng.below(600))));
+            }
+        }
+        match rng.below(5) {
+            0 => members.push(("$policy", ANCHOR.to_string())),
+            1 => members.push(("$policy", "{".to_string())),
+            2 => continue,
+            _ => {}
+        }
+        let members: Vec<(&str, &str)> = members.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        put(exec, path, "alice", &members);
+    }
+    paths
+}
+
+/// The counted reads of a memo that never drops a record for its size.
+#[derive(Default)]
+struct KeepsAll {
+    entries: std::collections::HashMap<String, (u64, bool)>,
+    next: u64,
+    misses: usize,
+}
+
+impl KeepsAll {
+    fn read(&mut self, path: &str, floor: &mut u64, governance_need: bool, full: bool) {
+        match self.entries.get(path) {
+            Some(&(stamp, full)) if stamp > *floor && (full || governance_need) => *floor = stamp,
+            _ => {
+                self.misses += 1;
+                self.next += 1;
+                self.entries.insert(path.to_string(), (self.next, full));
+                *floor = self.next;
+            }
+        }
+    }
+}
+
+/// What the ancestor-read bound counts does not depend on what the memo dropped for its size, and a note
+/// answers only for names its record does not hold. Random trees and walks, against the memo that drops nothing.
+#[test]
+fn the_counted_reads_are_those_of_a_memo_that_drops_nothing() {
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed);
+        let exec = executor(Arc::new(MemStore::default()));
+        let paths = random_tree(&mut rng, &exec);
+        for (governance_only, memo) in [false, true].into_iter().flat_map(|g| [0, 700, 8 << 20].map(|m| (g, m))) {
+            let at = format!("seed={seed} governance_only={governance_only} memo={memo}");
+            let _memo = if governance_only { AncestorMemoScope::open_governance() } else { AncestorMemoScope::open() };
+            ancestor_memo_bound(memo);
+            let mut model = KeepsAll::default();
+            for _ in 0..200 {
+                if rng.below(11) == 0 {
+                    ancestor_memo_new_window();
+                    model.entries.clear();
+                }
+                if rng.below(7) == 0 {
+                    ancestor_memo_drop_held();
+                }
+                ancestor_memo_trim();
+                let row = &paths[rng.below(paths.len())];
+                let mut floor = ancestor_memo_floor(row);
+                let mut kept_floor = model.entries.get(row).map_or(0, |e| e.0);
+                for (end, _) in row.rmatch_indices('/') {
+                    let path = &row[..end];
+                    let wanted: Vec<&str> = NAMES.iter().copied().filter(|_| rng.below(2) == 0).collect();
+                    let need = match rng.below(3) {
+                        0 => Need::Governance,
+                        1 => Need::Holder(&wanted),
+                        _ => Need::Record,
+                    };
+                    let found = exec.ctx.ancestor(path, &mut floor, need).expect("read");
+                    let stored = std::rc::Rc::new(exec.ctx.store.get_attrs(path).expect("stored"));
+                    let (governs, _) = Governance::of(&stored, true);
+                    assert_eq!(std::mem::discriminant(&found.governance), std::mem::discriminant(&governs), "{at}");
+                    match (&found.record, need) {
+                        (Some(record), _) if !matches!(governs, Governance::Anchor(_)) => {
+                            assert_eq!(*record, stored, "{at}");
+                        }
+                        (None, Need::Holder(names)) if !governance_only => {
+                            assert!(names.iter().all(|n| !stored.contains_key(*n)), "{at}: {path} holds a name");
+                        }
+                        (None, Need::Record) => panic!("{at}: {path} came with no record"),
+                        _ => {}
+                    }
+                    let full = !governance_only || matches!(governs, Governance::Anchor(_));
+                    model.read(path, &mut kept_floor, matches!(need, Need::Governance), full);
+                    assert_eq!(ancestor_memo_misses(), model.misses, "{at}: {path} for {row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_load_that_stopped_early_is_followed_by_a_shorter_one_that_grows_again() {
+    let (fault, exec) = faulted();
+    let r = root('g');
+    let big = "b".repeat(40 * KIB);
+    for i in 0..200 {
+        let v = if i < 5 { big.as_str() } else { "x" };
+        put(&exec, &format!("{r}/r{i:03}"), "bob", &[("v", v)]);
+    }
+    let ask = Ask { limit: 200, ..ASK };
+    let (rows, next) = page(&exec, &r, ask, &limits(1 << 30, 100 * KIB, 1 << 30), None);
+    assert_eq!((rows.len(), next), (200, None));
+    assert_eq!(fault.load_log(), [200, 6, 12, 24, 48, 96, 11], "three rows fill the first load");
+}
+
 #[test]
 fn a_failed_key_read_or_load_is_no_page() {
     for load in [false, true] {

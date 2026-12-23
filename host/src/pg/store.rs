@@ -148,11 +148,6 @@ pub(super) struct BuiltQuery {
 /// The first statement of a load asks for this many records, and each later one for twice the one before.
 const FIRST_STATEMENT: usize = 64;
 
-thread_local! {
-    /// The size of this thread's next load statement, set by a load that stopped early.
-    static NEXT_STATEMENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
 #[cfg(test)]
 thread_local! {
     static STATEMENT_SIZES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1539,7 +1534,7 @@ impl Store for PgStore {
         let paths: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
         let mut rows: Vec<QueryRow> = Vec::new();
         let mut held = 0usize;
-        let mut size = NEXT_STATEMENT.take().unwrap_or(FIRST_STATEMENT);
+        let mut size = FIRST_STATEMENT;
         let mut rest = paths.as_slice();
         while !rest.is_empty() && held <= max_bytes {
             deadline_check(deadline)?;
@@ -1575,9 +1570,6 @@ impl Store for PgStore {
             rows.extend(got);
             held = total;
             size = size.saturating_mul(2);
-        }
-        if held > max_bytes {
-            NEXT_STATEMENT.set(Some(rows.len().saturating_mul(2)));
         }
         Ok(rows)
     }

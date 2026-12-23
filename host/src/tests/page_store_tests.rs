@@ -189,8 +189,7 @@ fn the_pool_is_usable_after_a_load_that_stopped_early() {
     }
 }
 
-/// A load is several statements: 64 paths, then twice as many. After a load that stopped early, the next one
-/// starts at twice what that load used.
+/// A load is several statements, 64 paths and then twice as many, and keeps nothing for the next load.
 #[cfg(feature = "postgres")]
 #[test]
 fn a_load_statement_is_sized_by_what_the_last_load_used() {
@@ -210,12 +209,10 @@ fn a_load_statement_is_sized_by_what_the_last_load_used() {
         let n = store.load_rows(&paths, max, None).expect("load").len();
         (n, take_statement_sizes())
     };
-    load(usize::MAX);
     assert_eq!(load(usize::MAX), (300, vec![64, 128, 108]));
     let (used, sizes) = load(40_000);
     assert!(used > 1 && used < 32, "stopped in the first statement: {used}");
     assert_eq!(sizes, vec![64]);
-    assert_eq!(load(40_000).1, vec![2 * used], "about twice what the last load used");
-    assert_eq!(load(usize::MAX).1[0], 2 * used);
-    assert_eq!(load(usize::MAX).1[0], 64, "no early stop, the usual start");
+    assert_eq!(load(40_000).1, vec![64], "an early stop shortens no later load");
+    assert_eq!(load(usize::MAX).1, vec![64, 128, 108]);
 }

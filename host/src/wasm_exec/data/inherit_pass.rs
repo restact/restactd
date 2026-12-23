@@ -211,7 +211,7 @@ impl ExecCtx {
         let kept = |v: &Value| if keep == Keep::Names { Value::Null } else { v.clone() };
         let mut slots: Vec<Slot> = wanted.iter().map(|_| Slot::default()).collect();
         let mut totals = Totals::default();
-        let mut floor = ancestor_memo_stamp(path);
+        let mut floor = ancestor_memo_floor(path);
         for ancestor in ancestor_paths(path) {
             let waiting = gate.is_some() || slots.iter().any(|s| s.undecided.is_some());
             if !waiting && !slots.iter().any(Slot::wants_holder) {
@@ -219,7 +219,9 @@ impl ExecCtx {
             }
             // The stored record is read even where the frame holds a buffer or a deletion: it still governs
             // (ADR-0208 D6), and a fault on it fails the read.
-            let found = self.ancestor(&ancestor, &mut floor, Need::Record).map_err(|e| {
+            let names: Vec<&str> =
+                wanted.iter().zip(&slots).filter(|(_, s)| s.wants_holder()).map(|(d, _)| d.name.as_str()).collect();
+            let found = self.ancestor(&ancestor, &mut floor, Need::Holder(&names)).map_err(|e| {
                 if !waiting {
                     return store_fault(&ancestor, "read", &e);
                 }
