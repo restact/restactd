@@ -1215,6 +1215,58 @@ fn a_declaring_verb_over_the_bound_reads_each_value(store: &dyn Fn() -> Arc<dyn 
     assert_eq!(answer(&r, &route, "bob"), Ok(format!("{once} {once}")));
 }
 
+/// One inherited value past the bound on its own is still what a bound verb's `get` returns.
+fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let big = part(SMALL_BOUND + 1);
+    for (runs_as_owner, read) in [(false, Subject::Public), (true, Subject::Owner)] {
+        let r = rig(store(), read);
+        r.put(&r.at(1), &[("p", &big)]);
+        let leaf = r.at(3);
+        r.put(&leaf, &[("note", "n")]);
+        let route = format!("{leaf}:probe");
+        register(&r, &route, VerbKind::Function, runs_as_owner, |c| match c.get_value("p") {
+            Ok(v) => summary(v),
+            Err(e) => e.code,
+        });
+        let want = summary(Some(Value::from(big.as_str())));
+        assert_eq!(answer(&r, &route, "bob"), Ok(want), "runs_as_owner: {runs_as_owner}");
+    }
+}
+
+/// A name no ancestor supplies is remembered, so asking again does not walk for it again.
+fn a_missing_name_is_walked_for_once(store: &dyn Fn() -> Arc<dyn Store>) {
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("p", "held")]);
+    let leaf = r.at(4);
+    r.put(&leaf, &[("note", "n")]);
+    let mut st = bound_frame(&r, &leaf, &[]);
+    let [first, second] = [1, 2].map(|round| {
+        let from = r.fs.get_attrs_log().len();
+        let got = st.get_value("q".into()).expect("get");
+        assert_eq!(got, None, "nothing holds q, round {round}");
+        r.fs.get_attrs_log().len() - from
+    });
+    assert!(second < first, "the second get read {second} records, the first {first}");
+}
+
+/// A value too large to keep takes none of the room later values are kept in.
+fn a_value_not_kept_takes_no_room(store: &dyn Fn() -> Arc<dyn Store>) {
+    let _bound = LimitOverride::set(SMALL_BOUND);
+    let (big, small) = (part(SMALL_BOUND + 1), part(PART));
+    let r = rig(store(), Subject::Public);
+    r.put(&r.at(1), &[("p", &big)]);
+    r.put(&r.at(2), &[("q", &small)]);
+    let leaf = r.at(3);
+    r.put(&leaf, &[("note", "n")]);
+    let mut st = bound_frame(&r, &leaf, &[]);
+    for (name, value) in [("p", &big), ("q", &small)] {
+        let got = st.get_value(name.into()).expect("get");
+        assert!(got == Some(Value::from(value.as_str())), "get {name}: {}", summary(got));
+    }
+    assert_eq!(kept(&st).0, ["q"], "the small value is kept");
+}
+
 /// A frame of bob's bound to `leaf`, loaded for a verb declaring `declared`.
 fn bound_frame(r: &Rig, leaf: &str, declared: &[PropertyDef]) -> super::super::HostState {
     let mut st = super::super::store_read_fault_tests::frame(&r.exec, "bob");
@@ -1308,6 +1360,9 @@ fn bound_verb_cells(store: &dyn Fn() -> Arc<dyn Store>) {
     a_declaring_verb_over_the_bound_reads_each_value(store);
     kept_values_stop_at_the_bound(store);
     writes_and_delete_read_alike_over_the_bound(store);
+    a_value_past_the_bound_alone_is_returned_to_a_bound_verb(store);
+    a_missing_name_is_walked_for_once(store);
+    a_value_not_kept_takes_no_room(store);
 }
 
 #[test]
@@ -1333,6 +1388,21 @@ fn kept_values_stop_at_the_bound_mem() {
 #[test]
 fn writes_and_delete_read_alike_over_the_bound_mem() {
     writes_and_delete_read_alike_over_the_bound(&mem);
+}
+
+#[test]
+fn a_value_past_the_bound_alone_is_returned_to_a_bound_verb_mem() {
+    a_value_past_the_bound_alone_is_returned_to_a_bound_verb(&mem);
+}
+
+#[test]
+fn a_missing_name_is_walked_for_once_mem() {
+    a_missing_name_is_walked_for_once(&mem);
+}
+
+#[test]
+fn a_value_not_kept_takes_no_room_mem() {
+    a_value_not_kept_takes_no_room(&mem);
 }
 
 #[test]
