@@ -387,6 +387,10 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A deploy refusal caused by one query parameter names it in `errors[]`.
+#[cfg(test)]
+pub(crate) mod deploy_refusal_parameter_tests;
+
 // A declared call's kind is recorded at the caller's write; the `calls` parse.
 #[cfg(test)]
 pub(crate) mod call_edge_kind_tests;
