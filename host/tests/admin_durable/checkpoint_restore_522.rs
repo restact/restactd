@@ -16,6 +16,7 @@
 //! `cargo test -p restactd --test admin_durable -- checkpoint_restore_522::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -23,7 +24,7 @@ use crate::shared_compile_cache;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -128,7 +129,7 @@ fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)], stdin: Option<&s
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.spawn().expect("spawn restactd");
+    let mut child = c.spawn_owned().expect("spawn restactd");
     if let Some(s) = stdin {
         child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     }
@@ -170,7 +171,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     port: u16,
     base: String,
     stderr: Log,
@@ -278,7 +279,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
         }
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -2143,7 +2144,7 @@ fn partial_a_snapshot_is_named_only_when_it_is_whole() {
 /// is returned (the hang the test is about).
 fn bounded(mut c: Command, secs: u64) -> Option<(i32, String, String)> {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().expect("spawn");
+    let mut child = c.spawn_owned().expect("spawn");
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -2268,7 +2269,7 @@ fn m6_the_timeout_clock_starts_when_the_request_is_sent() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_owned().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     std::thread::sleep(Duration::from_secs(3));
     stdin.write_all(b"slow-token\n").unwrap();

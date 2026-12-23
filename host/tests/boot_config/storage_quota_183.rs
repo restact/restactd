@@ -7,10 +7,11 @@
 //! Run with `cargo test -p restactd --test boot_config -- storage_quota_183::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ type Log = Arc<Mutex<Vec<u8>>>;
 
 const VAR: &str = "RESTACT_QUOTA_STORAGE_BYTES";
 
-fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
+fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in [
         "RESTACT_QUOTA_OBJECTS",
@@ -38,7 +39,7 @@ fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn text(log: &Log) -> String {
@@ -133,7 +134,7 @@ fn worker(cap: Option<&str>) -> std::process::Output {
         c.env(VAR, v);
     }
     let mut child =
-        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn worker");
     // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
     // exit status and stderr below decide the cell.
     if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {

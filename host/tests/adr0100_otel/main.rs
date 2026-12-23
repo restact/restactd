@@ -17,6 +17,8 @@ pub(crate) mod c9_host;
 pub(crate) mod drained;
 #[path = "../common/fresh_process.rs"]
 pub(crate) mod fresh_process;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../support/openbao_stub.rs"]
 pub(crate) mod openbao_stub;
 #[path = "../support/otlp_stub.rs"]

@@ -20,9 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[path = "../support/rust_source.rs"]
-mod rust_source;
-use rust_source::blank_source;
+use crate::rust_source::blank_source;
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {

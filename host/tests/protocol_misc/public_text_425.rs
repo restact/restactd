@@ -9,12 +9,13 @@
 //! Run with `cargo test -p restactd --test protocol_misc -- public_text_425::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "public-text-425-secret-0123456789abcdef-xyz";
@@ -63,7 +64,7 @@ fn text(l: &Log) -> String {
 }
 
 struct Proc {
-    child: Child,
+    child: KillOnDrop,
     stdout: Log,
     stderr: Log,
     stdout_reader: Option<std::thread::JoinHandle<()>>,
@@ -83,7 +84,7 @@ impl Proc {
         for (k, v) in env {
             c.env(k, v);
         }
-        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd");
         let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
         let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
         Proc { child, stdout, stderr, stdout_reader, stderr_reader }

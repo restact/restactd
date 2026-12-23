@@ -5,6 +5,8 @@
 pub(crate) mod batch;
 #[path = "../support/bound_port.rs"]
 pub(crate) mod bound_port;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 

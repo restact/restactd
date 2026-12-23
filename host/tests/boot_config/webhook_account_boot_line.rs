@@ -4,6 +4,7 @@
 //! `127.0.0.1:0` over a filesystem store (the webhook feature needs a durable one) and a secrets mount.
 
 use crate::drained;
+use crate::kill_on_drop::SpawnOwned;
 use crate::private_tempdir;
 
 use std::path::Path;
@@ -73,7 +74,7 @@ fn boot(switch: &str, extra: &[(&str, &str)]) -> String {
         c.env(k, v);
     }
     let mut child =
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd");
     let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));

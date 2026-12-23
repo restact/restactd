@@ -4,9 +4,10 @@
 //! Run with `cargo test -p restactd --test boot_config -- component_function_cap_boot_1354::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::bound_port;
@@ -17,7 +18,7 @@ use drained::Log;
 const VAR: &str = "RESTACT_MAX_COMPONENT_FUNCTIONS";
 const VARS: [&str; 1] = [VAR];
 
-fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
+fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in VARS.iter().chain(["RESTACT_JWT_SECRET", "RESTACT_DATABASE_URL"].iter()) {
         c.env_remove(v);
@@ -26,7 +27,7 @@ fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn text(log: &Log) -> String {

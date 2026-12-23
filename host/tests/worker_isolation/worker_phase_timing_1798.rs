@@ -3,10 +3,11 @@
 //! event on `restact.phase`, to stderr and never to stdout, in the text and the JSON log formats, and the answer
 //! is the same bytes.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use crate::drained;
 const VAR: &str = "RESTACT_WORKER_PHASE_TIMING";
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     port: u16,
     dir: tempfile::TempDir,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -91,7 +92,7 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     // The port is the one the OS bound, read off the boot line; the drain also keeps stdout for the tests that assert on it.
     let (stdout, reader) = bound_port::spawn_reader(child.stdout.take().unwrap());
     let port = bound_port::wait_for_bound_port_logged(

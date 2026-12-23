@@ -4,22 +4,23 @@
 //! Run with `cargo test -p restactd --test boot_config -- loaded_components_boot_1393::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const VAR: &str = "RESTACT_LOADED_COMPONENTS_MAX_BYTES";
 /// The floor: twice the artifact cap.
 const FLOOR: u64 = 134_217_728;
 
-fn spawn(data: &std::path::Path, value: &std::ffi::OsStr) -> Child {
+fn spawn(data: &std::path::Path, value: &std::ffi::OsStr) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in [VAR, "RESTACT_JWT_SECRET", "RESTACT_DATABASE_URL"] {
         c.env_remove(v);
     }
     c.env("RESTACT_BIND", "127.0.0.1:0").env("RESTACT_DATA_DIR", data).env(VAR, value);
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 /// Boot with the variable set to `value`; it must exit 1 by itself with a `fatal:` line naming the variable.
@@ -94,7 +95,7 @@ fn boot_output(value: Option<&str>, isolation: bool) -> String {
         c.env("RESTACT_ISOLATION", "process");
     }
     let mut child =
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd");
     let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let text = || {
