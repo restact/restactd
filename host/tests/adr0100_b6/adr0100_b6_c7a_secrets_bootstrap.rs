@@ -1532,6 +1532,40 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
     }
 }
 
+/// A precondition that refuses the caller's write or delete is audited `refused`, not as a host fault.
+fn b6c7a_secrets_audit_labels_a_refused_seal_and_conditional_delete_refused() {
+    let dir = private_tempdir::private_tempdir();
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+    ]);
+    let slot = "ws/w1/secrets/c7a-refused";
+    let (first, second) = ("sekrit-first-1", "sekrit-second-2");
+
+    let (status, _) = host.seal(slot, first);
+    assert!((200..300).contains(&status), "create: {status}");
+    let resp = http()
+        .post(&format!("{}/act/{slot}:seal", host.base))
+        .header("Content-Type", "application/json")
+        .send(&serde_json::json!({ "value": second, "ifVersion": "99" }).to_string())
+        .expect("seal status");
+    assert_eq!(resp.status().as_u16(), 412, "seal with a stale ifVersion");
+    let resp =
+        http().delete(&format!("{}/act/{slot}", host.base)).header("If-None-Match", "*").call().expect("delete status");
+    assert_eq!(resp.status().as_u16(), 412, "create-only delete of an existing slot");
+    host.settle();
+
+    let stderr = host.stderr_text();
+    assert!(!stderr.contains(first) && !stderr.contains(second), "a value reached the log");
+    for op in ["rotate", "delete"] {
+        let prefix = format!("secrets-audit: op={op} path={slot} principal=anonymous outcome=");
+        let outcomes: Vec<String> =
+            stderr.lines().map(mask_audit_ts).filter_map(|l| l.strip_prefix(&prefix).map(str::to_string)).collect();
+        assert_eq!(outcomes, ["refused ts=<TS>"], "op={op}");
+    }
+}
+
 fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets() {
     let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
@@ -2453,6 +2487,7 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_04() {
         sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo,
         b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok,
         b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets,
+        b6c7a_secrets_audit_labels_a_refused_seal_and_conditional_delete_refused,
     );
 }
 

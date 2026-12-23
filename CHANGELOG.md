@@ -137,6 +137,9 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. It used to say `error`, which now marks host faults only.
+- A damaged `objects.json` is reported in the log by the line and column of the error. A wrongly typed value in it used to be quoted there.
+- When the OpenBao backend cannot be reached at start, the error names the address that was tried, without its credentials.
 - `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
 - After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
 - `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.
