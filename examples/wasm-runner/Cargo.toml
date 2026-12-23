@@ -13,7 +13,7 @@ wasmtime = { version = "=51.0.2", default-features = false, features = ["runtime
 # The names validator needs `Validator` and `WasmFeatures`, which must not arrive only through unification with wasmtime's copy.
 wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "component-model", "validate", "features"] }
 sha2 = { version = "0.11", default-features = false }
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
 # Wasmtime's own translation and instance layout, so the pool-parity check cannot drift from it.
 wasmtime-environ = { version = "=51.0.2", default-features = false, features = ["std", "component-model", "compile"], optional = true }
 
