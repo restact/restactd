@@ -1,5 +1,5 @@
 //! The guest contracts of the script languages (registries "REST:ACT guest contract for text/javascript" and
-//! "... text/x-python"): entry points, input, return mapping, coroutines and errors.
+//! "... text/x-python"): entry points, input, return mapping, coroutines, queued JavaScript jobs and errors.
 //!
 //! A language's checks run only where `service.acceptedSourceLanguages` lists it. The `handle` cells also need
 //! `verb-http-handler`, and the cells that obtain a refusal from `compose` need `composition`. Bindings are
@@ -611,7 +611,8 @@ function invoke(i){ return v[i](); }"#;
                 r#"function late(){{ Promise.resolve().then(function(){{ throw new Error("{TAG}conflict\u0001AFTER-READ"); }}); return 1; }}
 var v = {{
   json: function(){{ return {{toJSON: late}}; }},
-  getter: function(){{ return {{get n(){{ return late(); }}}}; }}
+  getter: function(){{ return {{get n(){{ return late(); }}}}; }},
+  "read-throws": function(){{ return {{toJSON: function(){{ late(); throw new Error("boom"); }}}}; }}
 }};
 function invoke(i){{ return v[i](); }}"#
             );
@@ -619,7 +620,8 @@ function invoke(i){{ return v[i](); }}"#
             for case in ["json", "getter"] {
                 fails_with(c, "gcjs-afterread:go", case, "AFTER-READ")?;
             }
-            Ok(())
+            // A read that throws ends the call with its own error, before any job it queued.
+            script_error(&invoke(c, "gcjs-afterread:go", "read-throws")?, "read-throws")
         });
     }
     if ready(r, "OPT/JSG-JOBS-ENTRY-THROWS", has_js, None) {
@@ -661,25 +663,38 @@ function invoke(i){{ return v[i](); }}"#
             Ok(())
         });
     }
+    if ready(r, "OPT/JSG-JOBS-HANDLE", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-JOBS-HANDLE", opt, |c| {
+            let src = format!(
+                r#"function tagged(m){{ return new Error("{TAG}conflict\u0001" + m); }}
+var v = {{
+  run: function(){{ var o = {{body: "not run"}}; Promise.resolve().then(function(){{ o.body = "run"; }}); return o; }},
+  unhandled: function(){{ Promise.reject(tagged("UNHANDLED")); return {{body: "returned"}}; }},
+  "after-read": function(){{ return {{get body(){{ Promise.reject(tagged("AFTER-READ")); return "returned"; }}}}; }}
+}};
+function handle(i){{ return v[i](); }}"#
+            );
+            deploy_http(c, JS, "gcjs-jobhandle:go", &src)?;
+            answers(&invoke(c, "gcjs-jobhandle:go", "run")?, b"run", "a job handle queued")?;
+            fails_with(c, "gcjs-jobhandle:go", "unhandled", "UNHANDLED")?;
+            fails_with(c, "gcjs-jobhandle:go", "after-read", "AFTER-READ")
+        });
+    }
     if ready(r, "OPT/JSG-JOBS-JOB-THROWS", has_js, None) {
         r.run("OPT/JSG-JOBS-JOB-THROWS", opt, |c| {
-            // Only a job queued as a plain function can throw, and the contract declares nothing that queues one.
+            // A callback that throws only rejects a promise. What throws here is the job: it settles the promise of a
+            // species constructor whose own resolve and reject functions both throw.
             let src = format!(
                 r#"function boom(){{ throw new Error("{TAG}conflict\u0001JOB"); }}
+function throwingJob(){{ var p = Promise.resolve(); p.constructor = {{[Symbol.species]: function(run){{ run(boom, boom); }}}}; p.then(); }}
 var v = {{
-  found: function(){{ return typeof queueMicrotask; }},
-  returned: function(){{ queueMicrotask(boom); return "returned"; }},
-  rejected: function(){{ queueMicrotask(boom); return Promise.reject(new Error("{TAG}conflict\u0001ENTRY")); }},
-  later: function(){{ queueMicrotask(boom); queueMicrotask(function(){{ for (;;) {{}} }}); return "returned"; }}
+  returned: function(){{ throwingJob(); return "returned"; }},
+  rejected: async function(){{ throwingJob(); throw new Error("{TAG}conflict\u0001ENTRY"); }},
+  later: function(){{ throwingJob(); Promise.resolve().then(function(){{ for (;;) {{}} }}); return "returned"; }}
 }};
 function invoke(i){{ return v[i](); }}"#
             );
             deploy(c, JS, "gcjs-jobthrow:go", &src, "")?;
-            let found = invoke(c, "gcjs-jobthrow:go", "found")?;
-            status(&found, 200)?;
-            if found.body != "function" {
-                return Err(format!("{UNAVAILABLE}the runtime has no queueMicrotask, which the contract leaves out"));
-            }
             for case in ["returned", "rejected", "later"] {
                 fails_with(c, "gcjs-jobthrow:go", case, "JOB")?;
             }

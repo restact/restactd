@@ -354,6 +354,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/JSG-INVOKE",
     "OPT/JSG-JOBS-AFTER-READ",
     "OPT/JSG-JOBS-ENTRY-THROWS",
+    "OPT/JSG-JOBS-HANDLE",
     "OPT/JSG-JOBS-HANDLED",
     "OPT/JSG-JOBS-JOB-THROWS",
     "OPT/JSG-JOBS-ORDER",
@@ -1147,7 +1148,7 @@ const HTTP_VERB_ROWS: [(&str, &str); 30] = [
 ];
 
 /// The script guest contracts' `handle` checks, in `guest_contract.rs`.
-const SCRIPT_HANDLE_ROWS: [&str; 15] = [
+const SCRIPT_HANDLE_ROWS: [&str; 16] = [
     "OPT/JSG-ASYNC-HANDLE",
     "OPT/JSG-HANDLE-ABSENT",
     "OPT/JSG-HANDLE-APPLY",
@@ -1156,6 +1157,7 @@ const SCRIPT_HANDLE_ROWS: [&str; 15] = [
     "OPT/JSG-HANDLE-SYMBOL-KEY",
     "OPT/JSG-HTTP-HANDLE",
     "OPT/JSG-HTTP-INVOKE",
+    "OPT/JSG-JOBS-HANDLE",
     "OPT/JSG-PLAIN-HANDLE",
     "OPT/PYG-HANDLE-ABSENT",
     "OPT/PYG-HANDLE-APPLY",

@@ -433,6 +433,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JSG-INVOKE" Core "Verb code: source and executable";
     "OPT/JSG-JOBS-AFTER-READ" Core "Errors";
     "OPT/JSG-JOBS-ENTRY-THROWS" Core "Errors";
+    "OPT/JSG-JOBS-HANDLE" HttpVerbs "The guest contract";
     "OPT/JSG-JOBS-HANDLED" Core "Verb code: source and executable";
     "OPT/JSG-JOBS-JOB-THROWS" Core "Errors";
     "OPT/JSG-JOBS-ORDER" Core "Errors";
