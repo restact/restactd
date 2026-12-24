@@ -209,18 +209,18 @@ fn small() -> Attrs {
 
 /// The whole answer but its date and request ids, the path written `{p}`.
 #[derive(PartialEq)]
-struct Answer {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
 }
 
 impl Answer {
-    fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
-    fn brief(&self) -> String {
+    pub(crate) fn brief(&self) -> String {
         let v: Value = serde_json::from_str(&self.body).unwrap_or(Value::Null);
         match v["restact_code"].as_str() {
             Some(code) => format!("{} {code} {}", self.status, clip(v["detail"].as_str().unwrap_or_default())),
@@ -264,7 +264,7 @@ async fn answer(r: &Rig, who: &str, path: &str, request: (&str, &str, &str, Stri
     Answer { status, headers, body: String::from_utf8_lossy(&bytes).replace(path, "{p}") }
 }
 
-fn differ(cell: &str, what: &str, absent: &Answer, got: &Answer, failures: &mut Vec<String>) {
+pub(crate) fn differ(cell: &str, what: &str, absent: &Answer, got: &Answer, failures: &mut Vec<String>) {
     if absent == got {
         return;
     }
@@ -281,7 +281,7 @@ fn published(r: &Rig, path: &str) -> usize {
 }
 
 /// The stored row is as seeded and nothing was published for it.
-fn untouched(r: &Rig, cell: &str, path: &str, row: &Attrs, failures: &mut Vec<String>) {
+pub(crate) fn untouched(r: &Rig, cell: &str, path: &str, row: &Attrs, failures: &mut Vec<String>) {
     let (same, events) = (r.stored(path) == *row, published(r, path));
     if !same || events != 0 {
         failures.push(format!("{cell}: at {path}: unchanged {same}, {events} events"));
@@ -300,7 +300,7 @@ fn modes(channel: Channel) -> &'static [bool] {
 static CELL: AtomicUsize = AtomicUsize::new(0);
 
 /// Paths of one width, so `content-length` cannot differ by the path's.
-fn leaves(root: &str) -> [String; 3] {
+pub(crate) fn leaves(root: &str) -> [String; 3] {
     let n = 1000 + CELL.fetch_add(1, Ordering::Relaxed);
     ["a", "o", "n"].map(|s| format!("{root}/c{n}{s}"))
 }
@@ -491,9 +491,9 @@ enum Also {
     MountBirthPolicy,
 }
 
-struct Capped {
-    b: Backend,
-    store: Arc<dyn Store>,
+pub(crate) struct Capped {
+    pub(crate) b: Backend,
+    pub(crate) store: Arc<dyn Store>,
     _dir: Option<tempfile::TempDir>,
     #[cfg(feature = "postgres")]
     _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
@@ -501,6 +501,11 @@ struct Capped {
 
 /// One store per backend with these per-owner caps; `b` is its plain backend, for cleanup.
 fn capped(objects: Option<u64>) -> Vec<Capped> {
+    capped_with(objects, None)
+}
+
+/// [`capped`] with a storage cap too.
+pub(crate) fn capped_with(objects: Option<u64>, storage: Option<u64>) -> Vec<Capped> {
     let mut out = Vec::new();
     // The capped PostgreSQL node's units are reserved with the plain backend's, never while holding them.
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables, unused_mut))]
@@ -510,10 +515,10 @@ fn capped(objects: Option<u64>) -> Vec<Capped> {
         #[cfg(feature = "postgres")]
         let mut pg = None;
         let store: Arc<dyn Store> = match b.name {
-            "mem" => Arc::new(MemStore::with_caps(objects, None)),
+            "mem" => Arc::new(MemStore::with_caps(objects, storage)),
             "fs" => {
                 let path = dir.as_ref().expect("fs dir").path();
-                Arc::new(FsStore::open_with_caps(path, objects, None).expect("open FsStore"))
+                Arc::new(FsStore::open_with_caps(path, objects, storage).expect("open FsStore"))
             }
             #[cfg(feature = "postgres")]
             _ => {
@@ -521,7 +526,7 @@ fn capped(objects: Option<u64>) -> Vec<Capped> {
                 pg = Some(crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner()));
                 let budget = spare.take().expect("the reserved units");
                 let backend = crate::pg::test_support::backend_in(budget, &url).expect("connect");
-                Arc::new(crate::pg::PgStore::from_backend_with_caps(backend, objects, None))
+                Arc::new(crate::pg::PgStore::from_backend_with_caps(backend, objects, storage))
             }
             #[cfg(not(feature = "postgres"))]
             other => panic!("unknown backend {other}"),
@@ -617,7 +622,7 @@ const BOUND_WRITES: [Channel; 6] = [
 ];
 
 /// A caller who consents to `set-subject`.
-fn consenting(who: &str) -> String {
+pub(crate) fn consenting(who: &str) -> String {
     token_with(who, json!({ "scope": "identity:disclose" }))
 }
 
