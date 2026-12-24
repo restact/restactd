@@ -593,6 +593,51 @@ async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry
     }
 }
 
+/// A `verifiers` value the reference does not store lists no route, whether a default or an ancestor supplies it.
+async fn a_listing_the_reference_does_not_store_lists_no_route() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("own");
+        let listed = format!("[{}]", entry(&r, "alice"));
+        // Fresh names: the PostgreSQL cells share one database.
+        let folder = format!("ws/{}/secrets", uniq("w"));
+        let mark = format!("{folder}/{{id}}:mark");
+        let up = deploy(&st, "alice", &format!("verb={folder}/%7Bid%7D:mark&kind=action")).await;
+        assert_eq!(up.status, StatusCode::CREATED, "[{}] setup: {}", be.name, up.text);
+        let props = json!({"dataProperties": [{"name": "verifiers", "inherit": true, "default": listed,
+            "acl": {"read": ["public"], "write": ["owner"]}}]});
+        let uri = format!("/act/{}/props", mark.replace('{', "%7B").replace('}', "%7D"));
+        let tok = token("alice");
+        let body = props.to_string().into_bytes();
+        let set = send(&st, "PUT", &uri, Some(&tok), "application/json", body).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "[{}] setup: {}", be.name, set.text);
+
+        let reference = format!("{folder}/{}", uniq("k"));
+        let (status, text) = seal(&st, Some(&tok), &reference, GOOD_VALUE).await;
+        assert!(status.is_success(), "[{}] setup: {status} {text}", be.name);
+        for from in ["default", "ancestor"] {
+            if from == "ancestor" {
+                let body = json!({ "verifiers": listed }).to_string().into_bytes();
+                let put = send(&st, "PUT", &format!("/act/{folder}"), Some(&tok), "application/json", body).await;
+                assert!(put.status.is_success(), "[{}] setup: {}", be.name, put.text);
+            }
+            let shown =
+                send(&st, "GET", &format!("/act/{reference}"), Some(&tok), "application/json", Vec::new()).await;
+            assert_eq!(shown.status, StatusCode::OK, "[{} {from}] {}", be.name, shown.text);
+            assert!(shown.json.get("verifiers").is_none(), "[{} {from}] GET shows no list: {}", be.name, shown.text);
+            let resp = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+            assert_secret_refusal(&resp, "secret-not-bound", &format!("[{} {from}]", be.name));
+            assert!(record_json(&st, &r).is_none(), "[{} {from}] nothing was stored", be.name);
+        }
+        // Control: the same list stored on the reference.
+        let body = json!({ "verifiers": listed }).to_string().into_bytes();
+        let put = send(&st, "PUT", &format!("/act/{reference}"), Some(&tok), "application/json", body).await;
+        assert!(put.status.is_success(), "[{}] {}", be.name, put.text);
+        let ok = deploy(&st, "alice", &gated_q(&r, &reference, "")).await;
+        assert_eq!(ok.status, StatusCode::CREATED, "[{}] control: {}", be.name, ok.text);
+    }
+}
+
 async fn a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -632,6 +677,7 @@ async fn an_absent_unreadable_route_secret_checks_cases() {
         an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
         a_store_fault_reading_the_reference_is_unavailable_and_stores_nothing,
         an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
+        a_listing_the_reference_does_not_store_lists_no_route,
         a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
         the_secret_checks_answer_the_first_that_applies,
     );

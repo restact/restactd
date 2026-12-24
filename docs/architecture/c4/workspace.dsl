@@ -43,6 +43,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Execution engine" {
                     identity = component "identity" "Pairwise caller identity: the keyed derivation a verb sees in place of a real subject, the key id that…" "Rust module" "Component"
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
+                    site_checks = component "site_checks" "Rules an embedding application registers on HostBuilder for what leaves an address." "Rust module" "Component"
                     wasm_exec = component "wasm_exec" "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits." "Rust module" "Component"
                 }
                 group "Capability confinement" {
@@ -455,6 +456,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_failure = restactd.host.shared_state -> restactd.host.failure "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
+        r_site_checks_auth = restactd.host.site_checks -> restactd.host.auth "uses" "" "Minor"
+        r_site_checks_registry = restactd.host.site_checks -> restactd.host.registry "uses" "" "Minor"
+        r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
@@ -480,6 +484,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
         r_wasm_exec_failure = restactd.host.wasm_exec -> restactd.host.failure "uses" "" "Minor"
         r_wasm_exec_frames = restactd.host.wasm_exec -> restactd.host.frames "uses" "" "Minor"
+        r_wasm_exec_http_util = restactd.host.wasm_exec -> restactd.host.http_util "uses" "" "Minor"
         r_wasm_exec_http_verb = restactd.host.wasm_exec -> restactd.host.http_verb "uses"
         r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses"
@@ -492,6 +497,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses"
+        r_wasm_exec_secrets = restactd.host.wasm_exec -> restactd.host.secrets "uses"
+        r_wasm_exec_site_checks = restactd.host.wasm_exec -> restactd.host.site_checks "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_strict_json = restactd.host.wasm_exec -> restactd.host.strict_json "uses" "" "Minor"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
@@ -656,6 +663,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets
             include restactd.host.server
             include restactd.host.shared_state
+            include restactd.host.site_checks
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
@@ -691,6 +699,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_invoke
             exclude r_server_edge_auth
             exclude r_wasm_exec_app_state
+            exclude r_wasm_exec_http_util
             exclude r_wasm_exec_registrations
             autoLayout tb
         }
@@ -745,6 +754,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.registrations
             include restactd.host.registry
             include restactd.host.request
+            include restactd.host.secrets
+            include restactd.host.site_checks
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
@@ -757,6 +768,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_compile_cache_telemetry
             exclude r_compile_cache_wasm_exec
             exclude r_egress_auth
+            exclude r_egress_secrets
             exclude r_egress_store
             exclude r_egress_wasm_exec
             exclude r_executors_auth
@@ -787,6 +799,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registry_policy
             exclude r_request_auth
             exclude r_request_policy
+            exclude r_secrets_policy
+            exclude r_secrets_store
+            exclude r_site_checks_auth
             exclude r_store_wasm_exec
             exclude r_telemetry_auth
             exclude r_telemetry_egress

@@ -242,6 +242,11 @@ impl HttpEntry {
         &self.method
     }
 
+    /// An accessor answering a `GET` of a bare object path.
+    pub(crate) fn is_bare_read(&self) -> bool {
+        self.kind == EntryKind::Accessor && self.method == "GET"
+    }
+
     /// The entry's account, if the edge set one.
     pub(crate) fn account(&self) -> Option<&CostAccount> {
         self.cost_account.as_ref()
