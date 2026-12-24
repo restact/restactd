@@ -87,7 +87,7 @@ fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
         .map(|(k, v)| (k.clone(), v.as_bool().unwrap_or_else(|| panic!("{k} is not a boolean"))))
         .collect();
     let want = restactd_proposals();
-    assert!(want.len() >= 7, "restactd's proposal pins were not found in lifecycle.rs: {want:?}");
+    assert!(want.len() >= 8, "restactd's proposal pins were not found in lifecycle.rs: {want:?}");
     assert_eq!(got, want);
     for off in ["wasm_gc", "wasm_function_references", "wasm_exceptions", "wasm_wide_arithmetic", "wasm_component_model_async", "wasm_component_model_map", "wasm_threads"] {
         assert_eq!(got.get(off), Some(&false), "{off} must be pinned off");

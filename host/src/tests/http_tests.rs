@@ -9099,13 +9099,10 @@ async fn put_code_preconditions_cases() {
         let st = fresh_state();
         // (proposal, the engine's own reason for refusing it, the fixture)
         let probes: [(&str, &str, &str); 18] = [
-            // With GC support off, the check on GC types refuses `anyref` before the gc proposal's own check.
-            (
-                "gc",
-                "gc types are disallowed but found type which requires gc",
-                "(core module (func (result anyref) unreachable))",
-            ),
-            // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+            // A struct type and not `anyref`: with GC support off, the check on GC types would refuse
+            // `anyref` whether or not the gc proposal is pinned off.
+            ("gc", "struct indexed types not supported without the gc feature", "(core module (type (struct)))"),
+            // The struct type above needs the gc proposal; `externref` needs only GC types, which wasmtime
             // leaves on unless the pin turns them off, and it brings a GC heap into reach.
             (
                 "gc-types-externref",
