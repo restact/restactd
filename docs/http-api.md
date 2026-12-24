@@ -50,9 +50,9 @@ with no leading `/`. Given one that begins with `/`, the host reads it as the sa
 it decides authorization, compares or stores it. It removes one only (`//ws/1` is refused) and never
 writes it back: a policy sent with `readers:/reports/q3` reads back as `readers:reports/q3`, and a
 `Restact-Write-Scope` echo carries no leading `/`. This holds for a path a verb passes to the `object`
-interface or composes, a native verb's paths included, the `route`, `path` and `prefix` arguments of the `/mcp` tools, an event topic in
-`publish` and in a subscription, the path of a `readers:<path>` matcher, a member of `Restact-Write-Scope` and
-the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty listing prefix, and is
+interface or composes, a native verb's paths included, the `route`, `path` and `prefix` arguments of the `/mcp`
+tools, an event topic in `publish` and in a subscription, the path of a `readers:<path>` matcher, a member of
+`Restact-Write-Scope` and the `prefix` of the object listing and of a verb's `query`. A lone `/` is the empty listing prefix, and is
 refused as a `readers:` path and as a write-scope member. A path in a request URL is not such a name:
 `/act//ws/1` is still refused.
 
