@@ -125,6 +125,30 @@ Error: refusing to boot: could not read the deployments from the store: <error>
 
 The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
 
+### A stored verb record has an unknown `kind`
+
+```text
+fatal: cannot open RESTACT_DATA_DIR=/data: deployments manifest at /data/store/deployments.json is corrupt (Data error at line 1 column 214: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record); refusing to load — set that record's kind to 'function' or 'action', or restore deployments from a backup
+```
+
+On PostgreSQL the identity key check is the first to read the records, so it reports the refusal:
+
+```text
+fatal: identity key: invalid deployments record: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record
+```
+
+The server never writes such a record, so the store was changed outside it. The record is refused whole: it is not run, rewritten or removed. The error holds no stored text. A `WARN` line on the log target `restact.guest.wasm` gives the route, the field and the value, escaped and cut short if long:
+
+```text
+refused a deployment record: route 'notes/{id}:summarize', field kind, value 'actoin'
+```
+
+The default log filter shows it. If `RESTACT_LOG` hides that target, add `restact.guest.wasm=warn` and start again. `restactd checkpoint`, `restore`, `reown`, `audit` and `identity-key` print the line on stderr.
+
+Find the record by its route and set the field to `function` or `action`: in `<data-dir>/store/deployments.json` with the server stopped, or in the `record` column of the PostgreSQL `deployments` table. A field such as `history[0].kind` is an earlier version kept in the same record. Or restore from a backup.
+
+A server already running on PostgreSQL does not stop: each reconcile logs that it could not read the store, and keeps the verbs it holds until the row is fixed.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:

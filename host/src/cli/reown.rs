@@ -177,10 +177,19 @@ fn open_pg() -> Result<Opened, Failure> {
 /// Warnings the store and coordinator raise reach the operator on stderr, in the server's text
 /// form; no exporter starts, whatever the OpenTelemetry environment says (D6).
 pub(super) fn install_stderr_log() {
+    install_filtered_log("warn");
+}
+
+/// For the commands that otherwise log nothing: only the guest target, where a refused record is named.
+pub(in crate::cli) fn install_record_log() {
+    install_filtered_log(&format!("off,{}=warn", crate::telemetry::facade::TARGET_GUEST_WASM));
+}
+
+fn install_filtered_log(filter: &str) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let _ = tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("warn"))
+        .with(tracing_subscriber::EnvFilter::new(filter))
         .with(crate::telemetry::stderr_layer(false))
         .try_init();
 }

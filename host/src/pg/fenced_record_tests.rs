@@ -10,6 +10,8 @@
 use std::io;
 use std::sync::Arc;
 
+use tracing_subscriber::layer::SubscriberExt as _;
+
 use super::webhook_replay_tests::with_scratch;
 use super::{test_support, PgBackend, PgQuotaStore};
 use crate::auth::Principal;
@@ -17,6 +19,7 @@ use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::webhook::account_tests::lookup;
 use crate::quota::Quotas;
 use crate::store::{AclRecord, PropertyDefRecord, Store};
+use crate::telemetry::test_capture::CaptureLayer;
 use crate::wasm_exec::invoke_http_tests::{guest, PLAIN};
 use crate::wasm_exec::webhook_account_tests::{served, Be, Rig};
 use crate::wasm_exec::{InvokeError, VerbKind};
@@ -134,17 +137,30 @@ fn raw_row(b: &Arc<PgBackend>, route: &str) -> String {
 }
 
 /// Every read that parses the record column refuses, names the log target and no stored text, and leaves the row.
+/// Only the guest log target gets the route and the bad value.
 fn every_record_read_refuses(what: &'static str, damage: &'static str) {
     on_scratch(what, move |scratch| {
         let (rig, backend, store) = rig(Be::InProc, &scratch);
         sql(&backend, damage, Some(rig.route.clone()));
         let before = raw_row(&backend, &rig.route);
         let object = rig.route.split(':').next().expect("object part");
-        for (read, result) in [
-            ("deployments", store.deployments().map(drop)),
-            ("deployment", store.deployment(&rig.route).map(drop)),
-            ("deployments_anchored_under", store.deployments_anchored_under(object).map(drop)),
-        ] {
+        let reads: [(&str, &dyn Fn() -> io::Result<()>); 3] = [
+            ("deployments", &|| store.deployments().map(drop)),
+            ("deployment", &|| store.deployment(&rig.route).map(drop)),
+            ("deployments_anchored_under", &|| store.deployments_anchored_under(object).map(drop)),
+        ];
+        for (read, call) in reads {
+            let layer = CaptureLayer::new();
+            let result = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), call);
+            if damage != SET_FUEL {
+                let naming: Vec<String> = layer
+                    .events()
+                    .into_iter()
+                    .filter(|e| e.fields.values().any(|v| v.contains(&rig.route) || v.contains("actoin")))
+                    .map(|e| e.target)
+                    .collect();
+                assert_eq!(naming, [crate::telemetry::facade::TARGET_GUEST_WASM], "failed: {read} log lines");
+            }
             let text = result.err().unwrap_or_else(|| panic!("failed: {read} read the damaged record")).to_string();
             assert!(!text.contains(&rig.route) && !text.contains("actoin"), "failed: {read} echoes the row: {text}");
             if damage != SET_FUEL {
@@ -246,7 +262,7 @@ fn pg_fr_boot_refuses_an_unknown_kind_and_names_the_record_on_the_guest_log_only
         let stderr = std::fs::read_to_string(&log).expect("stderr");
         let status = status.unwrap_or_else(|| panic!("failed: the host did not refuse to boot; stderr:\n{stderr}"));
         assert!(!status.success(), "failed: exit {status}; stderr:\n{stderr}");
-        assert!(stderr.contains("could not read the deployments"), "failed: refused for another reason:\n{stderr}");
+        assert!(stderr.contains("fatal: identity key: invalid deployments record"), "failed: refused for another reason:\n{stderr}");
         let naming: Vec<&str> = stderr.lines().filter(|l| l.contains(&rig.route) || l.contains("actoin")).collect();
         assert_eq!(naming.len(), 1, "failed: want one line naming the record; stderr:\n{stderr}");
         let line: serde_json::Value = serde_json::from_str(naming[0]).expect("a JSON log line");

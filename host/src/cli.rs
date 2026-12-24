@@ -391,17 +391,23 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
         }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
+            reown::install_record_log();
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
-        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => {
+            reown::install_record_log();
+            Ok(run_restore(restore::Args { from }, json))
+        }
         Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
         Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => {
+            reown::install_record_log();
             Ok(run_identity_key_create(replace))
         }
         Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => {
+            reown::install_record_log();
             Ok(run_identity_key_mode(mode))
         }
         Ok(Cli {

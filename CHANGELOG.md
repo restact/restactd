@@ -149,6 +149,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- A stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - When a store read that a `readers:` matcher needs fails and no other matcher admits the caller, the request is answered `503` `unavailable` with `Retry-After`. It used to be answered `401` or `403`, as if the caller had no right. Listings still leave the verb out.
 - Under `RESTACT_ISOLATION=process`, a verb could run without the header fields and query parameters it declares when the host could not check a `readers:` rule for the call. It now answers `503` `unavailable` with `Retry-After`, as without isolation.

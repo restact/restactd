@@ -128,13 +128,10 @@ fn verb_limit_ceiling() -> Limits {
 /// Parse the `kind` upload param: `function` or `action`, `action` when omitted, anything else refused, so a
 /// misspelt `function` never deploys a verb that may write.
 pub(crate) fn parse_kind(kind: Option<&str>, verb: &str) -> Result<VerbKind, Refusal> {
-    match kind {
-        None | Some("action") => Ok(VerbKind::Action),
-        Some("function") => Ok(VerbKind::Function),
-        Some(other) => {
-            Err(Refusal::invalid(format!("kind must be 'function' or 'action' (got '{other}')"), verb).about("kind"))
-        }
-    }
+    let Some(token) = kind else { return Ok(VerbKind::Action) };
+    VerbKind::parse(token).ok_or_else(|| {
+        Refusal::invalid(format!("kind must be 'function' or 'action' (got '{token}')"), verb).about("kind")
+    })
 }
 
 /// A route's object path must be canonical. The registry ignores empty segments, so
