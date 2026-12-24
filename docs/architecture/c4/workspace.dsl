@@ -458,6 +458,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
         r_store_sync = restactd.host.store -> restactd.host.sync "uses" "" "Minor"
+        r_store_telemetry = restactd.host.store -> restactd.host.telemetry "uses"
+        r_store_wasm_exec = restactd.host.store -> restactd.host.wasm_exec "uses" "" "Minor"
         r_strict_json_canonical_json = restactd.host.strict_json -> restactd.host.canonical_json "uses" "" "Minor"
         r_sub_tokens_app_state = restactd.host.sub_tokens -> restactd.host.app_state "uses" "" "Minor"
         r_sub_tokens_auth = restactd.host.sub_tokens -> restactd.host.auth "uses" "" "Minor"
@@ -715,6 +717,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_management_policy
             exclude r_principal_inflight_app_state
             exclude r_replay_floor_store
+            exclude r_store_wasm_exec
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
             exclude r_wasm_exec_registrations
@@ -778,6 +781,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registry_policy
             exclude r_request_auth
             exclude r_request_policy
+            exclude r_store_wasm_exec
             exclude r_telemetry_auth
             exclude r_telemetry_egress
             exclude r_wasm_exec_management
@@ -794,12 +798,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.policy
             include restactd.host.registrations
             include restactd.host.store
+            include restactd.host.telemetry
             include restactd.host.wasm_exec
             exclude r_cli_pg
             exclude r_cli_wasm_exec
             exclude r_grants_auth
             exclude r_pg_auth
             exclude r_registrations_auth
+            exclude r_registrations_telemetry
+            exclude r_store_wasm_exec
+            exclude r_telemetry_auth
             exclude r_wasm_exec_registrations
             autoLayout lr
         }
@@ -828,6 +836,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_identity_boot
             exclude r_object_log_store
             exclude r_store_object_log
+            exclude r_store_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_frames
@@ -881,6 +890,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
             exclude r_compile_cache_wasm_exec
+            exclude r_store_wasm_exec
             exclude r_wasm_exec_compile_child
             autoLayout tb
         }
@@ -911,6 +921,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
+            exclude r_store_wasm_exec
             exclude r_wasm_exec_failure
             autoLayout tb
         }
@@ -943,6 +954,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets_openbao
             include restactd.host.seed
             include restactd.host.server
+            include restactd.host.store
             include restactd.host.strict_json
             include restactd.host.sub_tokens
             include restactd.host.sync
@@ -951,7 +963,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             include restactd.host.write_rules
             exclude r_pg_sync
+            exclude r_seed_store
             exclude r_seed_wasm_exec
+            exclude r_store_sync
+            exclude r_store_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits

@@ -380,7 +380,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
-/// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
+/// a server or starting its telemetry; the ones that open a store log to stderr only. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -391,17 +391,23 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
         }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
+            reown::install_record_log();
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
-        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => {
+            reown::install_record_log();
+            Ok(run_restore(restore::Args { from }, json))
+        }
         Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
             Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
         }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
         Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Create { replace } }), .. }) => {
+            reown::install_record_log();
             Ok(run_identity_key_create(replace))
         }
         Ok(Cli { command: Some(Cmd::IdentityKey { command: IdentityKeyCmd::Mode { mode } }), .. }) => {
+            reown::install_record_log();
             Ok(run_identity_key_mode(mode))
         }
         Ok(Cli {

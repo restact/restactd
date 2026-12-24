@@ -105,6 +105,8 @@ pub(crate) mod store_checkpoint_tests;
 pub(crate) mod store_probe_tests;
 #[cfg(test)]
 pub(crate) mod store_subdir_tests;
+#[cfg(test)]
+mod stored_kind_tests;
 /// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
 #[cfg(test)]
 pub(crate) mod tree_deadline_hook_tests;
