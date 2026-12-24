@@ -431,7 +431,13 @@ fn a_native_verbs_paths_drop_one_leading_slash() {
         for slashed in ["/n/doc", "/n/blob", "//n/doc", "//n/blob"] {
             assert!(store.get_attrs(slashed).expect("read").is_empty(), "{op} {path}: nothing is stored at {slashed}");
         }
-        let held = ["n/doc", "n/blob"].map(|p| store.get_attrs(p).expect("read"));
+        // Without the stamps every write renews, which hold the time.
+        let held = ["n/doc", "n/blob"].map(|p| {
+            let mut a = store.get_attrs(p).expect("read");
+            a.remove("$update_time");
+            a.remove("$provenance");
+            a
+        });
         (String::from_utf8(out).expect("text"), held)
     };
     let cells: [(&'static str, [&'static str; 3]); 10] = [
