@@ -2556,7 +2556,7 @@ mod mcpd;
 #[path = "lent_authority_tests.rs"]
 mod lent;
 
-// restactd#2340: saving code over an inherited verb (child module).
+// Saving code over an inherited verb (child module).
 #[path = "code_override_tests.rs"]
 mod code_override;
 

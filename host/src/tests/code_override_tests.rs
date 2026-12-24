@@ -1,4 +1,4 @@
-//! restactd#2340 (ADR-0215): `PUT :verb/code` edits the definition at the exact route (`204`), creates one the
+//! ADR-0215: `PUT :verb/code` edits the definition at the exact route (`204`), creates one the
 //! caller owns when the verb is only inherited (`201`), or answers `404`. An override takes no authority from the
 //! inherited verb. Child of [`super`] (`delegation_stamp_tests`), reusing its world:
 //! `cargo test -p restactd --lib code_override`.
@@ -408,7 +408,7 @@ async fn a_capability_the_inherited_verb_is_denied_stays_denied() {
 // ---- who is refused, and what they learn -------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_caller_who_may_not_read_the_inherited_code_gets_the_get_answer_and_costs_no_compile() {
+async fn a_caller_who_may_not_read_the_inherited_code_gets_the_get_answer_whatever_the_bytes() {
     each_world!(w, exec, {
         let (_a, at) = person("alice");
         let (_b, bt) = person("bob");
@@ -417,7 +417,7 @@ async fn a_caller_who_may_not_read_the_inherited_code_gets_the_get_answer_and_co
         let route = format!("{o}/42:view");
         let get = get_code(&w, &bt, &route).await;
         status(&get, StatusCode::FORBIDDEN, "control: bob may not read the inherited code");
-        // Bytes that are no component: a compile would answer 400, so the refusal precedes it.
+        // Bytes that are no component: the refusal is about the caller, never the upload.
         let put = save_wasm(&w, &bt, &route, b"not a component".to_vec()).await;
         assert_eq!(
             (put.status, &put.json["restact_code"], &put.json["detail"]),
@@ -1063,7 +1063,7 @@ async fn a_policy_write_at_an_inherited_path_is_404_and_stores_nothing() {
     });
 }
 
-/// A policy write used to carry the owner's authority to another path; every such definition is refused alike.
+/// Whatever authority the inherited verb has, a policy write carries none of it to another path.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_write_copies_no_special_authority_to_another_path() {
     for b in bk() {

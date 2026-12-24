@@ -2313,8 +2313,8 @@ pub(crate) fn property_op(
 /// ADR-0108 D11: every verb-MUTATING property write runs inside the verb's
 /// critical section; reads take no lock. The key is the request's OWN route,
 /// never the defining route: every write lands on the request's exact key (at a path
-/// where the verb is only inherited, a policy write copies the definition there and
-/// a code write creates the saver's own), which is the key a `POST /act/modules` to
+/// where the verb is only inherited, a code write creates the saver's own definition
+/// there and no other write stores anything), which is the key a `POST /act/modules` to
 /// that path locks, so only the exact key serializes the two. A write there only
 /// READS the inherited definition, so it needs no lock on it.
 #[allow(clippy::too_many_arguments)]
