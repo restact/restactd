@@ -77,8 +77,8 @@ value and rebind its `owner` rule.
 
 ## Channel reach (consumer ADR-0052)
 
-HTTP API: the `201`, `404` and `409` answers. `restact deploy --update`: says when it created a definition. `restact mcp` and the `/mcp`
-facet: none, since neither sends `PUT …/code`. `plugins/`: the management cheat-sheets.
+HTTP API: the `201`, `404` and `409` answers. `restact deploy --update`: says when it created a definition. `restact mcp`: a code
+update can create a definition too. The `/mcp` facet: none, since it deploys nothing. `plugins/`: the management cheat-sheets.
 
 ## Residual risk
 

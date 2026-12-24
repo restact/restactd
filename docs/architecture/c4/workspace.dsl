@@ -476,6 +476,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
+        r_wasm_exec_secrets = restactd.host.wasm_exec -> restactd.host.secrets "uses"
         r_wasm_exec_site_checks = restactd.host.wasm_exec -> restactd.host.site_checks "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
@@ -631,6 +632,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.process_exec
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.secrets
             include restactd.host.server
             include restactd.host.shared_state
             include restactd.host.site_checks
@@ -701,6 +703,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.process_exec
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.secrets
             include restactd.host.site_checks
             include restactd.host.store
             include restactd.host.telemetry
@@ -713,12 +716,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_compile_cache_telemetry
             exclude r_compile_cache_wasm_exec
             exclude r_egress_auth
+            exclude r_egress_secrets
             exclude r_egress_store
             exclude r_egress_wasm_exec
             exclude r_executors_auth
             exclude r_executors_policy
             exclude r_executors_registry
             exclude r_executors_store
+            exclude r_http_verb_secrets
             exclude r_management_executors
             exclude r_management_http_verb
             exclude r_management_policy
@@ -734,6 +739,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_store
             exclude r_registrations_telemetry
             exclude r_registry_policy
+            exclude r_secrets_policy
+            exclude r_secrets_store
             exclude r_site_checks_auth
             exclude r_store_wasm_exec
             exclude r_telemetry_auth
@@ -875,6 +882,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.request
             include restactd.host.runner_pin
             include restactd.host.secrets
+            include restactd.host.wasm_exec
+            exclude r_preconditions_wasm_exec
+            exclude r_quota_wasm_exec
+            exclude r_reown_wasm_exec
+            exclude r_wasm_exec_page_token
+            exclude r_wasm_exec_quota
+            exclude r_wasm_exec_reown
             autoLayout tb
         }
         component restactd.host "HostSupport4" {
