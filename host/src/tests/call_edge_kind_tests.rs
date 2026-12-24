@@ -1005,6 +1005,42 @@ async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() 
     }
 }
 
+/// The routes that take an id in the path refuse one that is not valid UTF-8 the same way, for every method.
+async fn a_non_utf8_item_id_is_a_400_invalid_input_problem() {
+    let st = open(backends()[0].store.clone(), None);
+    let tok = token("alice");
+    for (path, methods) in [
+        ("/operations", &["GET", "DELETE"][..]),
+        ("/act/schedules", &["GET", "DELETE"]),
+        ("/act/subscriptions", &["GET", "DELETE"]),
+        ("/act/tokens/grants", &["GET", "PATCH", "DELETE"]),
+    ] {
+        for method in methods {
+            for (id, status, code) in
+                [("x%FF", StatusCode::BAD_REQUEST, "invalid-input"), ("none-such", StatusCode::NOT_FOUND, "not-found")]
+            {
+                let what = format!("{method} {path}/{id}");
+                let body = if *method == "PATCH" { b"{}".to_vec() } else { Vec::new() };
+                let req = Request::builder()
+                    .method(*method)
+                    .uri(format!("{path}/{id}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::from(body))
+                    .expect("request");
+                let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
+                assert_eq!(resp.status(), status, "{what}");
+                let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
+                assert_eq!(ct.as_ref().and_then(|v| v.to_str().ok()), Some("application/problem+json"), "{what}");
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                let json: Value = serde_json::from_slice(&bytes).expect("a problem body");
+                assert_eq!(json["restact_code"], code, "{what}: {json}");
+            }
+        }
+    }
+}
+
 /// The `verb=` route is decoded strictly like `calls`: an invalid byte is refused, not turned into U+FFFD.
 async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing() {
     for be in backends_own_db().await {
@@ -1068,6 +1104,7 @@ async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
 async fn a_non_utf8_route_qualified_cases() {
     crate::tests::test_support::run_async_cases!(
         a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put,
+        a_non_utf8_item_id_is_a_400_invalid_input_problem,
         a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing,
         a_scheme_qualified_compose_target_is_refused_and_runs_nothing,
     );
