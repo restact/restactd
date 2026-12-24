@@ -114,7 +114,7 @@ async fn a_listing_stops_at_the_request_deadline() {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}", b.name);
         let body: Value = serde_json::from_str(&body).expect("a problem");
         assert_eq!(
-            (body["code"].as_str(), body["detail"].as_str()),
+            (body["restact_code"].as_str(), body["detail"].as_str()),
             (Some("timeout"), Some("request exceeded the deadline")),
             "{}",
             b.name

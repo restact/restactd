@@ -9902,16 +9902,20 @@ mod tests {
                             placed: None,
                         };
                         let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
-                        let at = exec
+                        let position = exec
                             .ctx
                             .page_token_key()
-                            .open(plane, &id, &tok)
+                            .open_position(plane, &id, &tok)
                             .expect("the issued token opens under its own binding");
-                        let want = match order {
-                            Some(_) => crate::store::Cursor::new(DENIED_ORDER, DENIED_PATH),
-                            None => crate::store::Cursor::new(DENIED_PATH, DENIED_PATH),
+                        let crate::page_token::Position::Capped(at) = position else {
+                            panic!("{what}: a capped page seals a capped position");
                         };
-                        assert_eq!(at, want, "{what}: the sealed position is the denied row");
+                        let value = if order.is_some() { DENIED_ORDER } else { "" };
+                        assert_eq!(
+                            (at.path.as_str(), at.value.as_str()),
+                            (DENIED_PATH, value),
+                            "{what}: the sealed position is the denied row"
+                        );
 
                         let (rows, _) = run(Some(&tok)).expect("the issued token is accepted");
                         let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
