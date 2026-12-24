@@ -3968,8 +3968,7 @@ impl ExecCtx {
     ///
     /// A refusal for authority on an EXISTING object the caller may not read is answered as
     /// the same `set` is at that path with nothing stored (the free path): the creation
-    /// rules' refusal, then `object-too-large` where the frame's own writes are over a
-    /// per-object cap, else `not-found`.
+    /// rules' refusal, else `not-found`. A `set` is asked the caps too ([`Self::buffered_set_check`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
         &self,
@@ -3993,10 +3992,10 @@ impl ExecCtx {
         )
     }
 
-    /// [`Self::buffered_prop_write_check`] for a `set`: `set` is its value, the names this frame
-    /// wrote and the overlay holding them. The free path sizes those writes, never stored content.
+    /// [`Self::buffered_prop_write_check`] for a `set`: `set` is its value and the frame's object data. The
+    /// free path sizes this frame's own writes, never stored content, and then asks the object count.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn buffered_set_check(
+    pub(super) fn buffered_set_check(
         &self,
         object_path: &str,
         instance_attrs: &crate::store::Attrs,
@@ -4005,7 +4004,7 @@ impl ExecCtx {
         principal: &Principal,
         name: &str,
         pending_create: bool,
-        set: Option<(&serde_json::Value, &HashSet<String>, &crate::store::Attrs)>,
+        set: Option<(&serde_json::Value, &ObjData)>,
     ) -> Result<bool, Deny> {
         let decided = self.buffered_prop_write_decide(
             object_path,
@@ -4036,12 +4035,14 @@ impl ExecCtx {
         // A shared property refused above is refused here too, so what follows is an object write.
         let empty = BTreeMap::new();
         self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true)?;
-        if let Some((value, wrote, overlay)) = set {
-            let staged = own_writes(overlay, wrote);
-            let sized = check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()));
-            if let Err(InvokeError::TooLarge(detail)) = sized {
-                return Err(Deny::Refused { code: "object-too-large".to_string(), detail });
-            }
+        if let Some((value, d)) = set {
+            let staged = own_writes(&d.instance_attrs, &d.wrote_instance);
+            check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()))
+                .and_then(|()| self.check_object_count(object_path, principal, d.staged_creations()))
+                .map_err(|e| {
+                    let e = invoke_error_to_ie(e);
+                    Deny::Refused { code: e.code, detail: e.message }
+                })?;
         }
         Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
     }

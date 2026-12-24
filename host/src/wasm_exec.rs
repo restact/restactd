@@ -2038,6 +2038,11 @@ impl ObjData {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
     }
 
+    /// The foreign creations staged and not yet stored, which count against the owner's object cap.
+    fn staged_creations(&self) -> u64 {
+        self.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64
+    }
+
     /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
     fn pending_created(&self) -> std::collections::BTreeSet<String> {
         let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
@@ -3239,8 +3244,7 @@ fn bound_creation_admission(
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged =
-                d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+            let staged = d.staged_creations();
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
@@ -3827,7 +3831,7 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
-                Some((&value, &d.wrote_instance, &d.instance_attrs)),
+                Some((&value, d)),
             )
         };
         let d = match self.data.as_mut() {
@@ -4197,7 +4201,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+        let staged = d.staged_creations();
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
         let own = || {
