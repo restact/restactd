@@ -8,8 +8,6 @@ summary: >-
 
 Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a definition created by saving code over an inherited verb keeps that verb's `read` and `execute` rules, so it is not born owner-only (D1), and a policy write at an instance path with no stored record creates nothing (D11).
 
-Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): the `props` lock is one per number of path segments (D11).
-
 D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 
 ## Context
@@ -311,6 +309,7 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
     the lock. The PostgreSQL check reads uploaded siblings from the store but native siblings from the
     local registry, so it assumes every node registers the same native verbs. A peer's declaration or its removal is therefore seen, and two nodes declaring one name
     on one object at once yield one `204` and one `409`.
+    The `props` lock is one per number of path segments ([ADR-0220](0220-property-rules-of-two-owners-add-up.md)).
   - **Reown** takes the coupled anchor's lock; see ADR-0111 D3 and consequence 7.
 
 *Amended by ADR-0215:* at an instance path with no stored record, only a code write creates one. A policy write there answers `404`.
