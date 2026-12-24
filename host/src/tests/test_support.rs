@@ -43,6 +43,28 @@ pub(crate) fn declare_members(
     members: &[&str],
     read: Vec<crate::policy::Subject>,
 ) {
+    declare(exec, route, members, read, false, None);
+}
+
+/// [`declare_members`] for members an object takes from its ancestors, else from `default`.
+pub(crate) fn declare_inherited(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: crate::policy::Subject,
+    default: Option<&str>,
+) {
+    declare(exec, route, members, vec![read], true, default);
+}
+
+fn declare(
+    exec: &crate::wasm_exec::WasmtimeExecutor,
+    route: &str,
+    members: &[&str],
+    read: Vec<crate::policy::Subject>,
+    inherit: bool,
+    default: Option<&str>,
+) {
     let mut spec = crate::wasm_exec::NativeVerbSpec::new(
         crate::wasm_exec::VerbKind::Action,
         crate::policy::Policy::default_for("alice"),
@@ -54,8 +76,8 @@ pub(crate) fn declare_members(
             scope: crate::policy::PropScope::Instance,
             final_: false,
             ty: None,
-            default: None,
-            inherit: false,
+            default: default.map(serde_json::Value::from),
+            inherit,
             acl: crate::policy::PropAcl { read: read.clone(), write: vec![crate::policy::Subject::Owner] },
         })
         .collect();

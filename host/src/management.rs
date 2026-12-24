@@ -1354,7 +1354,10 @@ async fn upload_module_inner(
     };
     let effective_fuel = limits.fuel;
     let allowed_calls: HashSet<String> = call_entries.iter().map(|e| canonical_call_entry(e)).collect();
-    let kind = parse_kind(p.kind.as_deref());
+    let kind = match parse_kind(p.kind.as_deref(), &p.verb) {
+        Ok(k) => k,
+        Err(r) => return r.into_upload_response(),
+    };
     // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec` sets `execute` only.
     let exec_override = match parse_exec(p.exec.as_deref(), &p.verb) {
         Ok(e) => e,

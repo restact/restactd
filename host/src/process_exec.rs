@@ -2456,7 +2456,7 @@ impl Executor for ProcessExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError> {
         self.inner.object_get_withheld(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {

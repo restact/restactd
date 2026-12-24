@@ -1205,6 +1205,12 @@ mod tests {
         assert_eq!(empty_obj.code, ErrorCode::INVALID_PARAMS);
         assert!(empty_obj.message.contains("object"));
         assert_eq!(parse_deploy_args(None).unwrap_err().code, ErrorCode::INVALID_PARAMS);
+        let misspelt = parse_deploy_args(args_map(
+            json!({"object": "demo", "verb": "shout", "kind": "functoin", "source": "return 1;"}),
+        ))
+        .unwrap_err();
+        assert_eq!(misspelt.code, ErrorCode::INVALID_PARAMS);
+        assert!(misspelt.message.contains("functoin"), "{}", misspelt.message);
 
         let empty_verb = parse_delete_args(args_map(json!({"object": "demo", "verb": "  "}))).unwrap_err();
         assert_eq!(empty_verb.code, ErrorCode::INVALID_PARAMS);

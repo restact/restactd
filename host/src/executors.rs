@@ -512,13 +512,13 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
 
-    /// [`Self::object_get_checked`] that also names the stored members it left out because `principal` may not read
-    /// them, so a host-side reader never takes a withheld member as an absent one.
+    /// [`Self::object_get_checked`] that also names the members with a value `principal` may not read, so a host-side
+    /// reader never takes a withheld member as an absent one.
     fn object_get_withheld(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError>;
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>, InvokeError>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was

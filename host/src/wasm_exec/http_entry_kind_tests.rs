@@ -286,7 +286,10 @@ impl Executor for RecordExec {
         &self,
         p: &str,
         who: &crate::auth::Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, crate::wasm_exec::InvokeError> {
+    ) -> std::result::Result<
+        Option<(crate::store::Attrs, Vec<crate::wasm_exec::Withheld>)>,
+        crate::wasm_exec::InvokeError,
+    > {
         self.inner.object_get_withheld(p, who)
     }
     fn object_put(

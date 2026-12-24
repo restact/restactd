@@ -339,7 +339,7 @@ impl Executor for WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
         self.refuse_unknown_registry()?;
         self.ctx.read_object_withheld(object_path, principal)
     }
