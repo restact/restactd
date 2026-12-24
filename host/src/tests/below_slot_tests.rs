@@ -50,6 +50,7 @@ fn bodies() -> Vec<(&'static str, Option<&'static str>, Vec<u8>)> {
         ("binary", Some("application/octet-stream"), CANARY.as_bytes().to_vec()),
         ("invalid JSON", j, format!("{{\"token\":\"{CANARY}").into_bytes()),
         ("not an object", j, json!([CANARY]).to_string().into_bytes()),
+        ("repeated member", j, format!(r#"{{"token":"{CANARY}","token":"b"}}"#).into_bytes()),
         ("no content type", None, CANARY.as_bytes().to_vec()),
         ("empty body", j, Vec::new()),
     ]

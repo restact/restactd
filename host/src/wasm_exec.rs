@@ -2951,7 +2951,8 @@ fn persist_atomic(
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
                 let (mut anchor, mut missing) = (None, Vec::new());
-                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
+                if let Err(e) = ctx
+                    .write_path_refusal(op, &authz)
                     .and_then(|()| {
                         ctx.creation_gate_anchor(op, &merged, principal, incoming.contains_key("$policy"))
                             .map(|g| (anchor, missing) = g)
@@ -3417,6 +3418,18 @@ impl HostState {
         self.scope_refusal(&self.bound_write_target(name))
     }
 
+    /// Nothing is written below a secrets mount path; a `shared` member writes no object, so it stays (restactd#2531).
+    fn bound_below_mount_refusal(&self, name: &str) -> std::result::Result<(), InvocationError> {
+        let Some(d) = self.data.as_ref() else { return Ok(()) };
+        let refused = self.ctx.below_mount_refusal(&d.object_path);
+        if refused.is_err()
+            && matches!(self.ctx.registry.resolve_property(&d.object_path, name), Some((p, ..)) if p.scope == PropScope::Shared)
+        {
+            return Ok(());
+        }
+        refused.map_err(invoke_error_to_ie)
+    }
+
     /// The object a write of `name` on the bound object lands on: the definition object for a `shared`-scoped member
     /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
     fn bound_write_target(&self, name: &str) -> String {
@@ -3801,6 +3814,7 @@ impl HostState {
         self.write_refusal()?;
         refuse_unstorable(None, &name, &[&value])?;
         self.bound_scope_refusal(&name)?;
+        self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(write_after_delete_refusal());
         }
@@ -4145,8 +4159,7 @@ impl HostState {
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
         // The delegation paths are reserved on every server, as for `set-at`.
-        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
-            .map_err(invoke_error_to_ie)?;
+        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
@@ -4353,7 +4366,7 @@ impl HostState {
         {
             let mut probe = BTreeMap::new();
             probe.insert(name.clone(), value.clone());
-            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &probe) {
+            if let Err(e) = ctx.write_path_refusal(&path, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
         }
@@ -4507,7 +4520,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), serde_json::Value::from(String::new()));
-        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &incoming) {
+        if let Err(e) = ctx.write_path_refusal(&path, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
         let d = match self.data.as_mut() {
@@ -4847,8 +4860,7 @@ impl HostState {
         // paths), so an absent and a held path answer alike and a removal never probes them.
         let ctx = self.ctx.clone();
         ctx.check_blob_input(&target, "", 0).map_err(invoke_error_to_ie)?;
-        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
-            .map_err(invoke_error_to_ie)?;
+        ctx.write_path_refusal(&target, &crate::store::Attrs::new()).map_err(invoke_error_to_ie)?;
         if bound {
             return self.remove_bound_bytes();
         }
@@ -5069,6 +5081,7 @@ impl rest_act::plugin::object::Host for HostState {
         }
         // Before the stateful step 4 below, so a target outside the scope answers alike whether or not it exists.
         self.bound_scope_refusal(&name)?;
+        self.bound_below_mount_refusal(&name)?;
         if self.bound_member_closed(&name) {
             return Err(removal_after_delete_refusal());
         }
