@@ -1975,7 +1975,10 @@ struct ObjData {
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
     /// A write this frame makes to another object forgets them all (`forget_inherited`).
+    /// Together at most one read's bound, parsed (`keep_inherited`).
     inherited: BTreeMap<String, (String, serde_json::Value)>,
+    /// The parsed size of `inherited`.
+    inherited_bytes: usize,
     /// Inherited members already resolved lazily this invocation (a miss included).
     inherit_checked: HashSet<String>,
     /// This frame deleted the bound object: its view is absent, and the commit runs the shared delete body in
@@ -3777,17 +3780,28 @@ impl HostState {
         if !self.effective.data {
             return Ok(None);
         }
-        // restact#451: resolve (and remember, a miss included) an inherited member the
-        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
+        // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        // A frame on lent authority remembers none (ADR-0112).
+        let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    d.inherit_checked.insert(name.clone());
-                    if let Some(hv) = found {
-                        d.inherited.insert(name.clone(), (hv.0, hv.1));
+                    let unfit = match found {
+                        found if self.lent => found,
+                        found => {
+                            let unfit = found.and_then(|hv| d.keep_inherited(name.clone(), hv).err());
+                            if unfit.is_none() {
+                                d.inherit_checked.insert(name.clone());
+                            }
+                            unfit
+                        }
+                    };
+                    if let Some(hv) = unfit {
+                        unkept.insert(name.clone(), hv);
                     }
                 }
             }
@@ -3797,7 +3811,7 @@ impl HostState {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            if unkept.is_empty() { &d.inherited } else { &unkept },
             &d.def_path,
             &self.principal,
             &name,
@@ -3951,8 +3965,7 @@ impl HostState {
     /// changed which holder supplies a value, or who may read it (a `prop:` matcher names another member).
     fn forget_inherited(&mut self) {
         if let Some(d) = self.data.as_mut() {
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
     }
 
@@ -4772,8 +4785,7 @@ impl HostState {
             d.closed_paths.insert(path);
             d.instance_attrs.clear();
             d.wrote_instance.clear();
-            d.inherited.clear();
-            d.inherit_checked.clear();
+            d.forget_inherited();
         }
         Ok(())
     }
@@ -5727,7 +5739,7 @@ fn frame_rules(
     route_pattern: &str,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
-    record_frame_rules(dv.kind, route_pattern, dv.produces.as_ref(), h)
+    record_frame_rules(dv.kind, route_pattern, dv.effective_produces(), h)
 }
 
 /// The same rules from the fields a stored record carries, so the process parent judges a worker's
@@ -5735,7 +5747,7 @@ fn frame_rules(
 pub(crate) fn record_frame_rules(
     kind: VerbKind,
     route_pattern: &str,
-    produces: Option<&String>,
+    produces: Option<String>,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
@@ -5750,7 +5762,7 @@ pub(crate) fn record_frame_rules(
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
-        declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
+        declared_types: produces.into_iter().chain(h.produces.iter().cloned()).collect(),
         request_headers: h.request_headers.clone(),
         request_query: h.request_query.clone(),
     }
@@ -7202,7 +7214,7 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                match try_load_frame_snapshot(ctx, object_path, &def_path, &dv, principal, lent) {
                     Ok(d) => Some(d),
                     Err(e) => {
                         call_stack.lock_safe().pop();
@@ -7509,13 +7521,15 @@ mod worker_deadline_tests {
 ///
 /// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
 /// 503): the invocation fails before the verb runs rather than seeing an empty object
-/// (restact#1011). A never-created object is `Ok` with empty attrs.
-fn try_load_object_snapshot(
+/// (restact#1011). A never-created object is `Ok` with empty attrs. A `lent` frame is seeded with no
+/// inherited value (ADR-0112).
+fn try_load_frame_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
+    lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
@@ -7543,30 +7557,29 @@ fn try_load_object_snapshot(
     // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
     // declares that this concrete object lacks locally, and whose declaration in
     // effect at the object is `inherit`, keep the nearest ancestor value the caller
-    // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
-    // DIFFERENT keys; no lock is held across the guest run.
-    let mut inherited = BTreeMap::new();
+    // could read on that ancestor; past the bound, none, and each `get` resolves its
+    // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
+    // held across the guest run.
+    let mut wanted = Vec::new();
     let mut inherit_checked = HashSet::new();
-    // One memo for the loop, opened after the object's own read, so every memoised ancestor was read
-    // after it; within the loop a memo hit must be newer than the record it judges. Closes before return.
-    let _memo = data::AncestorMemoScope::open();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
-        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+        if lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
-            if resolved.inherit && resolved.scope != PropScope::Shared {
-                inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
-                    inherited.insert(p.name.clone(), (hv.0, hv.1));
-                }
+            if resolved.inherit && resolved.scope != PropScope::Shared && inherit_checked.insert(p.name.clone()) {
+                wanted.push(resolved);
             }
         }
     }
+    let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
-    Ok(ObjData {
+    if seeded.is_none() {
+        inherit_checked.clear();
+    }
+    let mut data = ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -7578,11 +7591,29 @@ fn try_load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         ancestry_checked: None,
-        inherited,
+        inherited: BTreeMap::new(),
+        inherited_bytes: 0,
         inherit_checked,
         deleted: false,
         closed_paths: std::collections::BTreeSet::new(),
-    })
+    };
+    for (name, found) in seeded.into_iter().flatten() {
+        // Together within the bound, so each is kept.
+        let _ = data.keep_inherited(name, found);
+    }
+    Ok(data)
+}
+
+/// [`try_load_frame_snapshot`] of a frame that runs as its caller.
+#[cfg(test)]
+fn try_load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> std::result::Result<ObjData, InvokeError> {
+    try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, false)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -7648,7 +7679,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+        match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
             Err(e) => {
                 call_stack.lock_safe().pop();
@@ -8469,7 +8500,7 @@ impl WasmtimeExecutor {
         crate::tests::hook_definition_tests::after_kind_check();
         // The response's media type is the RAN definition's, never a later lookup's.
         if let Some(r) = crate::request::current() {
-            r.record_ran_produces(dv.produces.clone());
+            r.record_ran_produces(dv.effective_produces());
         }
         let (result, consumed) = run_tree(
             &self.ctx,
@@ -8504,8 +8535,8 @@ impl WasmtimeExecutor {
     /// tree and report consumption back to the parent, which owns the quota
     /// ledger (the worker's own quota state is fresh and meaningless). Resolution
     /// and the method/kind check still apply; on an early error consumption is 0.
-    /// `produces` is the declared `produces` of the definition that ran, or `None`
-    /// when it declares none or nothing ran; the worker sends it back to the parent.
+    /// `produces` is the effective `produces` of the definition that ran, or `None`
+    /// when it has none or nothing ran; the worker sends it back to the parent.
     pub fn invoke_metered(
         &self,
         route: &str,
@@ -8594,7 +8625,7 @@ impl WasmtimeExecutor {
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
         self.ctx.guest_log_limiter.flush_drops();
-        (result.0, result.1, dv.produces.clone())
+        (result.0, result.1, dv.effective_produces())
     }
 }
 
@@ -9577,6 +9608,7 @@ mod script_blob_read_tests {
                 pending_create: false,
                 ancestry_checked: None,
                 inherited: BTreeMap::new(),
+                inherited_bytes: 0,
                 stored_instance: BTreeMap::new(),
                 inherit_checked: HashSet::new(),
                 deleted: false,
