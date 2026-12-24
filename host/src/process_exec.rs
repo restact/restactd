@@ -1299,13 +1299,11 @@ impl ProcessExecutor {
             if self.inner.replace_pending_replay_floor(&path) {
                 continue;
             }
-            let left = names.len();
-            if left > 0 {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_EVENTS,
-                    "warning: left {left} more objects a lost worker named without replacing their replay-floor marks"
-                );
-            }
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: a store fault ended the replacement of a lost worker's replay-floor marks; objects left: {}",
+                names.len() + 1
+            );
             return;
         }
     }
@@ -8314,9 +8312,22 @@ mod tests {
         }
     }
 
-    /// A failing store costs a lost worker's clean-up one fault, not one for each name.
+    /// A failing store costs a lost worker's clean-up one fault, not one for each name, and a warning counts the
+    /// objects left, the one that failed included.
     #[test]
     fn a_store_fault_ends_the_replacement_of_named_marks() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let left = || -> Vec<(String, String)> {
+            let line = |e: &crate::telemetry::test_capture::CapturedEvent| e.fields.get("message").cloned();
+            let events = logs.events().into_iter();
+            events
+                .filter_map(|e| Some((e.level.clone(), line(&e)?)))
+                .filter(|(_, m)| m.contains("objects left"))
+                .collect()
+        };
         let fault = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
         let inner = WasmtimeExecutor::new(fault.clone()).unwrap();
         let pe = ProcessExecutor::new(inner, None).unwrap();
@@ -8333,10 +8344,15 @@ mod tests {
         let start = fault.get_attrs_log().len();
         pe.replace_named_marks(&named());
         assert_eq!(read(start), ["wk/a", "wk/b", "wk/c"], "control: every name is tried on a healthy store");
+        assert_eq!(left(), [], "control: a full replacement leaves none");
         fault.fail_get_attrs("wk/b");
         let start = fault.get_attrs_log().len();
         pe.replace_named_marks(&named());
         assert_eq!(read(start), ["wk/a", "wk/b"]);
+        let left = left();
+        assert_eq!(left.len(), 1, "one line gives the count: {left:?}");
+        assert_eq!(left[0].0, "WARN");
+        assert!(left[0].1.ends_with("objects left: 2"), "wk/b and wk/c: {}", left[0].1);
     }
 
     /// The names are untrusted: one that is no object path replaces nothing and does not stop the others.
