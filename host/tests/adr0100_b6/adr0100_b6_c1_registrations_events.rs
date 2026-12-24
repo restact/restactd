@@ -212,15 +212,21 @@ struct HostProc {
     log: Arc<Mutex<Vec<u8>>>,
     stderr_reader: Option<std::thread::JoinHandle<()>>,
     data: tempfile::TempDir,
+    /// The host's own compile cache, kept until the host is gone.
+    _cache: tempfile::TempDir,
 }
 
 impl HostProc {
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
-        let data = private_tempdir::private_tempdir();
+        // Boot syncs its key files, the compile cache's among them, and a busy disk can hold that past the boot
+        // deadline (restactd#1671), so both directories are on tmpfs. The cache is private to this host.
+        let data = private_tempdir::private_tempdir_fast();
+        let cache = private_tempdir::private_tempdir_fast();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
+            .env("RESTACT_COMPILE_CACHE_DIR", cache.path())
             .env("RESTACT_JS_RUNNER_WASM", runner)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -266,7 +272,7 @@ impl HostProc {
             std::thread::sleep(Duration::from_millis(50));
         }
         warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
-        Self { child, base, log, stderr_reader, data }
+        Self { child, base, log, stderr_reader, data, _cache: cache }
     }
 
     /// Stop the host and read its stderr to EOF. EOF follows every line the host wrote, which is

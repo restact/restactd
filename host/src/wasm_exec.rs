@@ -3821,7 +3821,7 @@ impl HostState {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_prop_write_check(
+            self.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
@@ -3829,6 +3829,7 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
+                Some((&value, &d.wrote_instance, &d.instance_attrs)),
             )
         };
         let d = match self.data.as_mut() {
@@ -4201,6 +4202,11 @@ impl HostState {
         let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
+        let own = || {
+            let mut own = data::own_writes(&d.instance_attrs, &d.wrote_instance);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
         ctx.blob_write_gate(
             path,
             &self.principal,
@@ -4210,6 +4216,7 @@ impl HostState {
             staged,
             data.len() as u64,
             &inflight,
+            &own,
         )
         .map_err(object_write_error_to_ie)?;
         if d.pending_create {
@@ -4288,6 +4295,11 @@ impl HostState {
         };
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
+        let own = || {
+            let mut own = data::own_writes(&buf.attrs, &buf.wrote);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
         let checked = ctx
             .blob_write_gate(
                 path,
@@ -4298,6 +4310,7 @@ impl HostState {
                 pending_creates,
                 data.len() as u64,
                 &inflight,
+                &own,
             )
             // The ancestor-creation guard, at the call, after the authorization gates; a create
             // the guard admitted once is not asked again for this buffer.
@@ -4457,6 +4470,7 @@ impl HostState {
                             &self.principal,
                             &buf.attrs,
                             &incoming,
+                            &data::own_writes(&buf.attrs, &buf.wrote),
                             pending_creates,
                             e,
                         )

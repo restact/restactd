@@ -887,11 +887,50 @@ async fn http(
 
 /// A creating write is refused, not committed unprobed, when its commit re-probe runs after the
 /// tree deadline. The bound `set` passes its call-time probe over ordinary rows. Then it reads
-/// `gate`, a FIFO whose writer first swaps the bound object's children for held FIFOs (`c0` answers at
-/// 1.5 s, `c1..` never) and then releases the read. The frame returns inside its 1 s wall, so the
-/// at-return verdict is not what answers: the commit's re-probe is held past the wall.
-async fn commit_cell(atomic: bool, what: &'static str) {
+/// `gate`, a FIFO whose writer first swaps the bound object's children for held FIFOs (`c0` answers
+/// past the wall, `c1..` never) and then releases the read. Only the commit's re-probe reads the held `c0`, so
+/// a read of it shows that the frame returned inside its wall and the at-return verdict is not what answered.
+fn commit_cell(atomic: bool, what: &'static str) {
     let Some(runner) = crate::tests::anchored_definitions_tests::have_runner() else { return };
+    // The wall starts with the frame, so a busy machine can spend all of it before the commit.
+    let (wall, out) = until_held(
+        |wall| (wall, commit_past_the_wall(atomic, what, &runner, wall)),
+        |(_, out)| out.wrote,
+        |(wall, out)| assert_commit_refused(what, *wall, out),
+    );
+    assert!(
+        out.wrote,
+        "{what}: the commit's re-probe never read c0 under a {wall:?} wall (answered after {:?}), so nothing was held",
+        out.took
+    );
+    assert!(out.took >= held_past(wall), "{what}: answered after {:?}, before c0's FIFO was written", out.took);
+    assert_commit_refused(what, wall, &out);
+}
+
+fn assert_commit_refused(what: &str, wall: Duration, out: &CommitOut) {
+    let r = &out.reply;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{what}: {wall:?} wall: want 504, got {}: {}", r.status, r.text);
+    assert_eq!(
+        r.json["restact_code"],
+        serde_json::json!("timeout"),
+        "{what}: the refusal is the timeout, not the claim code: {}",
+        r.text
+    );
+    assert!(!r.text.contains("ancestor-claim"), "{what}: {}", r.text);
+    assert!(!out.stored, "{what}: a creation past its {wall:?} wall was committed");
+}
+
+struct CommitOut {
+    reply: Http,
+    took: Duration,
+    /// Whether the commit's re-probe read `c0` and was held.
+    wrote: bool,
+    /// Whether the bound object exists afterwards.
+    stored: bool,
+}
+
+fn commit_past_the_wall(atomic: bool, what: &'static str, runner: &str, wall: Duration) -> CommitOut {
+    let runner = runner.to_string();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
     let t = crate::tests::ancestry_guard_tests::tag();
@@ -901,12 +940,11 @@ async fn commit_cell(atomic: bool, what: &'static str) {
     let gate = state_file(&d, "gate");
     guard.gate = Some(gate.clone());
     let stop = guard.stop.clone();
-    let c0_delay = Duration::from_millis(1500);
-    let released = Arc::new(AtomicBool::new(false));
+    let wall_ms = wall.as_millis();
     let c0_written = Arc::new(Written::new());
-    let (out, took) = {
+    let (reply, took) = {
         let store: Arc<dyn Store> = Arc::new(FsStore::open(&d).unwrap());
-        let (released2, c0_written2) = (released.clone(), c0_written.clone());
+        let c0_written2 = c0_written.clone();
         let (d2, rows2) = (d.clone(), rows.clone());
         let bound2 = bound.clone();
         bounded(what, move |rt| {
@@ -917,7 +955,7 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                     let put = http(&st, "PUT", &format!("/act/{t}"), "application/json", r#"{"k":"v"}"#, None).await;
                     assert_eq!(put.status, StatusCode::CREATED, "seed {t}: {}", put.text);
                     let src = r#"function invoke(i){ obj.set("k","v"); try { obj.getAt("gate","k"); } catch (e) {} return "ok"; }"#;
-                    let uri = format!("/act/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms=1000");
+                    let uri = format!("/act/modules?verb={t}/{{id}}:mk&kind=action&exec=public&lang=text/javascript&wall_ms={wall_ms}");
                     let dep = http(&st, "POST", &uri, "text/javascript", src, None).await;
                     assert_eq!(dep.status, StatusCode::CREATED, "deploy: {}", dep.text);
                     st
@@ -941,8 +979,7 @@ async fn commit_cell(atomic: bool, what: &'static str) {
                         if !swapped {
                             swapped = true;
                             let saved = to_fifos(&d3, &rows2);
-                            write_later(&d3, &rows2[0], saved, c0_delay, c0_written2.clone());
-                            released2.store(true, Ordering::SeqCst);
+                            write_later(&d3, &rows2[0], saved, held_past(wall), c0_written2.clone());
                         }
                         let _ = w.write_all(&gate_bytes);
                         drop(w);
@@ -957,35 +994,15 @@ async fn commit_cell(atomic: bool, what: &'static str) {
             })
         })
     };
-    assert!(
-        released.load(Ordering::SeqCst),
-        "{what}: the verb never reached the gate, so the commit re-probe was never held"
-    );
-    assert!(
-        took >= Duration::from_millis(1400),
-        "{what}: answered after {took:?}, before c0's FIFO was written: the commit's re-probe never waited"
-    );
-    assert_eq!(out.status, StatusCode::GATEWAY_TIMEOUT, "{what}: want 504, got {}: {}", out.status, out.text);
-    assert_eq!(
-        out.json["restact_code"],
-        serde_json::json!("timeout"),
-        "{what}: the refusal is the timeout, not the claim code: {}",
-        out.text
-    );
-    assert!(!out.text.contains("ancestor-claim"), "{what}: {}", out.text);
     let store = FsStore::open(&d).unwrap();
-    assert!(
-        store.get_attrs(&bound).unwrap().is_empty(),
-        "{what}: a creation whose commit probe timed out was committed unprobed"
-    );
-    assert!(c0_written.get().is_some(), "{what}: c0 was never written");
-    drop(guard);
+    let stored = !store.get_attrs(&bound).unwrap().is_empty();
+    CommitOut { reply, took, wrote: c0_written.get().is_some(), stored }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
-    commit_cell(false, "commit, per-write").await;
-    commit_cell(true, "commit, atomic-invocation").await;
+#[test]
+fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
+    commit_cell(false, "commit, per-write");
+    commit_cell(true, "commit, atomic-invocation");
 }
 
 /// The data plane passes the request's deadline (the timeout layer's `RequestDeadline`) to its one

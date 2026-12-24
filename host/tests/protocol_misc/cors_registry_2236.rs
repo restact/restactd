@@ -235,6 +235,18 @@ fn the_lists_drop_the_event_rows_when_events_are_off() {
 }
 
 #[test]
+fn mcp_protocol_version_is_allowed_only_while_the_facet_is_on() {
+    for facet in [true, false] {
+        let mut env = vec![("RESTACT_CORS_ALLOW_ORIGIN", ORIGIN)];
+        env.extend(facet.then_some(("RESTACT_MCP", "1")));
+        let h = HostProc::start(&env);
+        let allowed = preflight(&h, ORIGIN, "/mcp").list("access-control-allow-headers");
+        assert!(allowed.contains("authorization"), "control, facet {facet}: {allowed:?}");
+        assert_eq!(allowed.contains("mcp-protocol-version"), facet, "facet {facet}: {allowed:?}");
+    }
+}
+
+#[test]
 fn the_outer_deadline_504_and_the_cut_body_408_are_readable() {
     let demo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/demo/target/wasm32-wasip1/release/demo.wasm");
