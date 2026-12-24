@@ -159,6 +159,8 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - A function holds no `event` interface, whatever its `event=` flag says: discovery, `meta` and the deploy's `imports` leave it out, and `event.publish` from a function answers `403` `forbidden-side-effect` with or without the flag.
 - A binary `PUT`, and a verb's `set-bytes-at` at the default consistency level, answer `413` `object-too-large` when the object would pass a per-object cap with its new binary reference, and store no bytes. The caps were checked on the other writes only.
 - A write the creation rules would admit, to an object the caller may neither read nor write, answers `413` `object-too-large` where the caller's own writes are over a per-object cap, as at a path with nothing stored. This covers a JSON `PUT`, a `PATCH`, a verb's property write, a binary `PUT`, `set-bytes` and `set-bytes-at`.
+- A refused write could answer differently for a hidden object. A held write that breaks the size limit and another creation limit is now refused for its size.
+- A write that a verb repeats after a refusal in the same call is again checked against the caller's object limit at the call.
 - `PUT …:verb/code` with an upload over the 10 MiB module limit answers the `413` `payload-too-large` a deploy gives. A component used to get `500` and a script `422`.
 - After a component replaces a script with `PUT …:verb/code`, `meta` and discovery describe a component. They used to keep the script's `sourceMediaType`.
 - `If-Match` on `PUT …:verb/code` is compared with the tag `GET …:verb/code` serves, whatever language is uploaded. A write that changed the language used to get `412` with the current tag.

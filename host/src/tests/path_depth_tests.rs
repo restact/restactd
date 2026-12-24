@@ -75,6 +75,17 @@ fn rig(b: &Backend, atomic: bool, mount: Option<&str>) -> Rig {
 
 /// [`rig`] over any store, with an optional connector prefix.
 pub(crate) fn rig_on(backing: Arc<dyn Store>, atomic: bool, mount: Option<&str>, connector: Option<&str>) -> Rig {
+    rig_with(backing, atomic, mount, connector, |_| {})
+}
+
+/// [`rig_on`] with more executor setup before it is shared.
+pub(crate) fn rig_with(
+    backing: Arc<dyn Store>,
+    atomic: bool,
+    mount: Option<&str>,
+    connector: Option<&str>,
+    setup: impl FnOnce(&mut WasmtimeExecutor),
+) -> Rig {
     let fault = FaultStore::new(backing);
     let store: Arc<dyn Store> = fault.clone();
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
@@ -86,6 +97,7 @@ pub(crate) fn rig_on(backing: Arc<dyn Store>, atomic: bool, mount: Option<&str>,
         exec.set_secrets_mount_pattern(Some(m.to_string()));
         exec.set_secrets_backend(seals.clone());
     }
+    setup(&mut exec);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
