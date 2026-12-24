@@ -152,8 +152,9 @@ or replacing its code requires **both ownership of the object and permission to 
 For a route such as `books/{id}:review`, the host checks the object at `books`.
 Implicit binding skips these object checks.
 
-Replacing code with `POST /act/modules` at an existing route or `PUT …/code` also requires
-the verb's `write` permission. Only the verb owner can replace a `runs_as=owner` verb.
+Replacing code with `POST /act/modules` at an existing route, or `PUT …/code` on a
+definition stored there, also requires the verb's `write` permission. Where the verb is only
+inherited, `PUT …/code` [creates your own definition](../http-api.md#overriding-an-inherited-verb). Only the verb owner can replace a `runs_as=owner` verb.
 Rolling back to a version in that route's own history skips the object ownership and
 write checks. The verb's access rules still apply, and strict binding still requires the
 object to exist.
