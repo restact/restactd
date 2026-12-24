@@ -2,7 +2,7 @@
 # Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers or drops); lower a line only on purpose.
 accessor-test.sh 492 9
 auth-test.sh 359 5
-binary-test.sh 483 13
+binary-test.sh 509 14
 body-budget-test.sh 170 3
 body-deadline-test.sh 45 1
 cas-test.sh 961 11
