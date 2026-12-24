@@ -12,7 +12,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::store::{object_index_error, write_atomic};
+use crate::store::{object_index_error, sync_dir, write_atomic};
 
 pub(crate) const OBJECT_LOG_FILE: &str = "objects.log";
 
@@ -449,6 +449,15 @@ pub(crate) fn append(path: &Path, tail: LogTail, change: &Change<'_>) -> io::Res
             return Err(io::Error::other("injected index write failure"));
         }
         write_atomic(path, &bytes)?;
+        // Later appends sync only the file, so a lost name here would lose them all; the record is in
+        // place, so warn and do not refuse.
+        if let Some(Err(e)) = path.parent().map(sync_dir) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the new {} may not survive a power loss: {e}",
+                path.display()
+            );
+        }
         return Ok(bytes.len() as u64);
     }
     let line = encode_line(change)?;

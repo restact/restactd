@@ -92,6 +92,9 @@ release has not happened.
   at 1,000,000.
 - A damaged or unfinished last line is dropped with a warning. A zeroed tail over several lines has no newline left in
   it, so it goes as one line. A change that was acknowledged is lost only if the disk damaged it afterwards.
+- A `DELETE` removes the object's stored properties at once, and a binary value's bytes once nothing else holds them
+  (ADR-0151). Its path stays readable in `objects.log` until the next rewrite, and in any snapshot copied before that;
+  a log that stays under the fold threshold (on a small store, about 1 MiB of appended lines) is not rewritten.
 
 ## Measurements
 

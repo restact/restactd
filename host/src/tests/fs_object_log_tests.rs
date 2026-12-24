@@ -1315,6 +1315,28 @@ fn a_wipe_clears_the_threshold_last_read() {
     assert!(first_line(dir.path()) != header, "the threshold outlived the wipe");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_first_index_write_whose_directory_sync_fails_stands_and_warns_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    assert!(!dir.path().join(OBJECT_LOG_FILE).exists(), "control: no log yet");
+    let (layer, _guard) = capture();
+    let unsynced = || logged(&layer, "WARN").iter().filter(|m| m.contains("may not survive a power loss")).count();
+
+    // Write and search, no read: the temp file and rename work, opening the directory does not.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+    // Restores on unwind too.
+    let _restore = ReadOnlyDir(dir.path().to_path_buf());
+    assert!(fs::File::open(dir.path()).is_err(), "the directory is still readable (running as root?)");
+    s.put_attrs("first", &row("1")).expect("the write stands");
+    s.put_attrs("second", &row("1")).unwrap();
+
+    assert_lists(&s, &["first", "second"], "both writes");
+    assert_eq!(unsynced(), 1);
+}
+
 #[test]
 fn a_fold_check_does_not_wait_for_a_held_index_lock() {
     let (dir, s) = kept();
