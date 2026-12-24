@@ -265,6 +265,35 @@ suite() {
   code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/act/cfg/5:probe"
   body "[$m] foreign object got set-at value"   'hi' -X GET "$B/act/cfgtgt"
 
+  # restactd#2360: the values one read inherits are bounded together; each holder alone is under the
+  # per-object caps.
+  say "[$m] Inherited values too large to return together (507 memory-limit)"
+  local big="$RUN_DIR/big" n
+  for n in x y z; do
+    awk -v k="$n" -v len="$([[ $n == y ]] && echo 200000 || echo 400000)" 'BEGIN{printf "{\"%s\":[0",k; for(i=1;i<len;i++)printf ",0"; print "]}"}' >"$big.$n"
+  done
+  local props='{"dataProperties":[{"name":"x","inherit":true},{"name":"y","inherit":true},{"name":"z","inherit":true}]}'
+  code "[$m] deploy big:init (action)"          201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big:init&kind=action&$WALL"
+  code "[$m] declare three inherit props on big" 204 -X PUT -H "$JA" -d "$props" "$B/act/big:init/props"
+  code "[$m] deploy the leaf's bound verb"      201 -X POST --data-binary @"$OP" "$B/act/modules?verb=big/{id}/{id}/{id}/{id}:probe&kind=action&$WALL"
+  code "[$m] declare the props on it"           204 -X PUT -H "$JA" -d "$props" "$B/act/big/{id}/{id}/{id}/{id}:probe/props"
+  code "[$m] first holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.x" "$B/act/big/a"
+  code "[$m] second holder -> 201"              201 -X PUT -H "$JA" --data-binary @"$big.y" "$B/act/big/a/b"
+  code "[$m] the leaf -> 201"                   201 -X PUT -H "$JA" -d '{"own":"o"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] two inherited values fit"          200 -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] third holder -> 201"               201 -X PUT -H "$JA" --data-binary @"$big.z" "$B/act/big/a/b/c"
+  code "[$m] GET past the bound -> 507"         507 -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] with code memory-limit"            '"restact_code":"memory-limit"' -X GET "$B/act/big/a/b/c/leaf"
+  body "[$m] and the fixed detail"              'the values this object inherits are too large to return together' -X GET "$B/act/big/a/b/c/leaf"
+  nbody "[$m] and no Retry-After"               'etry-' -D - -o /dev/null -X GET "$B/act/big/a/b/c/leaf"
+  code "[$m] HEAD past the bound -> 507"        507 -I "$B/act/big/a/b/c/leaf"
+  code "[$m] a conditional PUT -> 507"          507 -X PUT -H "$JA" -H 'If-Match: *' -d '{"own":"changed"}' "$B/act/big/a/b/c/leaf"
+  code "[$m] the bound verb still runs"         200 -X POST --data-binary 'setat bigmark ran yes' "$B/act/big/a/b/c/leaf:probe"
+  body "[$m] and its write landed"              '"ran":"yes"' -X GET "$B/act/bigmark"
+  body "[$m] and reads an inherited value"      '[0,0,0' -X POST --data-binary 'get z' "$B/act/big/a/b/c/leaf:probe"
+  code "[$m] the owner sets the property"       204 -X PUT -H "$JA" -d '{"z":"own"}' "$B/act/big/a/b/c/leaf"
+  body "[$m] and reads the object again"        '"own":"o"' -X GET "$B/act/big/a/b/c/leaf"
+
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/act/acc/1"
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/act/acc/1"
@@ -483,6 +512,35 @@ suite_inherit_auth() {
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/9:probe"
 }
 
+# suite_lent_reads <label>: a frame on lent authority reads an inherited value afresh, here after a
+# composed child's write; a verb that runs as its caller keeps what its first get returned.
+suite_lent_reads() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local PROPS='{"dataProperties":[{"name":"q","inherit":true}]}'
+  local TWICE=$'multi\nget q\ncall ln/1:child setat ln q new\nget q'
+  local DEP="kind=action&exec=public&$WALL"
+
+  say "[$m] Inherited values on lent authority are read afresh"
+  code "[$m] alice PUT ln (the holder)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
+  code "[$m] alice declares q inherit"            204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln:decl/props"
+  code "[$m] alice PUT the leaf ln/1"             201 "${A[@]}" -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ln/1"
+  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
+  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
+  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
+  body "[$m] runs_as=owner: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+  body "[$m] and the write is stored"             '"q":"new"' "${A[@]}" "$B/act/ln"
+  code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  body "[$m] runs as caller: the second get answers as the first" $'old\nok\nold' "${A[@]}" -X POST --data "$TWICE" "$B/act/ln/1:plain"
+  body "[$m] though its child's write is stored"  '"q":"new"' "${A[@]}" "$B/act/ln"
+  # The same when the verb itself declares the property, which a verb that runs as its caller loads up front.
+  code "[$m] alice restores q again"              204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice declares q on ln/1:lent"       204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln/1:lent/props"
+  body "[$m] runs_as=owner, declaring q: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+}
+
 # suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
 # `$policy` set: the anchor's owner reads a child's policy, with or without a `$policy` of the
 # child's own, and the child's owner (bob, who created it) never does.
@@ -573,11 +631,11 @@ suite_manage() {
 
 if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth" && suite_lent_reads "in-process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth" && suite_lent_reads "process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
