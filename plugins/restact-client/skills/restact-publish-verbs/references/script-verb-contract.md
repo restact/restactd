@@ -98,7 +98,7 @@ declared in `request_headers`. An accessor's `request_query` also decides which 
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it, and so does `script-error`, the code of an
-  uncaught exception. Only an error the host raised in this request
+  uncaught exception. A tag whose code has no `U+0001` after it is no tag, and answers `script-error`. Only an error the host raised in this request
   (rethrown as caught) keeps its code and status.
 
 ## Capability globals
