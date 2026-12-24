@@ -289,7 +289,7 @@ Boundaries:
     gives (a `503` when the store or the governing policy cannot be read). A client ignores members it does not know.
     `write`, `delete` and `manage` are also `false` for an anonymous caller once authentication is configured, for a
     read-only delegated grant, and for a request whose `Restact-Write-Scope` does not hold the object's path (the
-    response carries the field back as on any `/act` request). A path-scoped sub-token is refused `403`, as for every
+    response carries the field back as on any `/act` request). `write` and `manage` are `false` below a secrets-mount slot. A path-scoped sub-token is refused `403`, as for every
     `?meta=` facet. The answer is advisory: it covers the object-level policy only, so a request can still be refused
     by a declared property's `acl` or `final`, a precondition, a quota, the `strict`-mode delete cascade, the
     ancestor-creation guard, a secrets-mount or connector-prefix rule, or an accessor verb serving that method, and it
@@ -438,6 +438,9 @@ curl localhost:8080/act/users/alice/avatar            # -> the PNG bytes (image/
 A host with a secrets mount (`RESTACT_SECRETS_MOUNT`, feature `secrets-management`) keeps one value per reference in a
 separate backend. That value is written only by `seal`, a verb the server provides at the mount's own depth. No
 request reads it back.
+
+Nothing can be written below a slot: a write to a path such as `ws/1/secrets/key/deep` is refused `400`
+`invalid-input`, what is there can be read and deleted, and a slot's own other members are written with `PUT` as before.
 
 **Take the route from discovery before you send a secret.** `seal` is the server's only at the mount's own depth. At any
 other path it is an ordinary verb name that anyone allowed to deploy there may own, so a mistyped path can hand the
