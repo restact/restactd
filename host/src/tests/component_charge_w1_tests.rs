@@ -101,13 +101,7 @@ fn globals(n: usize, export: bool) -> String {
 /// indices with the fewest exports.
 fn entities(n: usize, kind: &str, ty: &str, all: bool) -> String {
     (0..n)
-        .map(|i| {
-            if all || i + 1 == n {
-                format!(r#"({kind} (export "e{i}") {ty})"#)
-            } else {
-                format!("({kind} {ty})")
-            }
-        })
+        .map(|i| if all || i + 1 == n { format!(r#"({kind} (export "e{i}") {ty})"#) } else { format!("({kind} {ty})") })
         .collect()
 }
 
