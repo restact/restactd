@@ -1,5 +1,5 @@
-//! Every process a host test starts is owned by `common/kill_on_drop.rs` from the moment of spawn, so a panic
-//! leaves no orphan host. `.output()` and `.status()` wait at once and are not spawns here.
+//! Every process a host or cli test starts is owned by `common/kill_on_drop.rs` from the moment of spawn, so a
+//! panic leaves no orphan. `.output()` and `.status()` wait at once and are not spawns here.
 //!
 //! Comments and literals are blanked first, so a spawn inside a fixture string is not a site.
 
@@ -11,8 +11,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::kill_on_drop::SpawnOwned;
 use crate::rust_source::blank_source;
 
-/// (file relative to `host/tests`, why its spawn needs no other owner).
-const ALLOWED: &[(&str, &str)] = &[("common/kill_on_drop.rs", "the owner's own spawn")];
+/// The trees scanned, relative to the repository root. `host/src` holds unit tests beside production code.
+const TREES: &[&str] = &["host/tests", "host/src", "cli/tests"];
+
+/// (file relative to the repository root, why its one spawn needs no other owner).
+const ALLOWED: &[(&str, &str)] = &[
+    ("host/tests/common/kill_on_drop.rs", "the owner's own spawn"),
+    ("host/src/compile_child.rs", "production: the compile child"),
+    ("host/src/confine.rs", "production: the boot probe"),
+    ("host/src/process_exec.rs", "production: the isolation worker"),
+];
 
 fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -51,19 +59,23 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn every_process_spawn_in_host_tests_goes_through_the_shared_owner() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+fn every_process_spawn_in_a_test_goes_through_the_shared_owner() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    rs_files(&tests, &mut files);
+    for tree in TREES {
+        let before = files.len();
+        rs_files(&root.join(tree), &mut files);
+        assert!(files.len() > before, "{tree} holds no .rs file");
+    }
     files.sort();
     let mut sites = Vec::new();
     let mut allowed_hits = vec![0usize; ALLOWED.len()];
     for f in &files {
-        let rel = f.strip_prefix(&tests).unwrap().to_string_lossy().replace('\\', "/");
+        let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let found = spawn_sites(&std::fs::read_to_string(f).unwrap());
         match ALLOWED.iter().position(|(a, _)| *a == rel) {
             Some(i) => allowed_hits[i] += found.len(),
-            None => sites.extend(found.into_iter().map(|n| format!("host/tests/{rel}:{n}"))),
+            None => sites.extend(found.into_iter().map(|n| format!("{rel}:{n}"))),
         }
     }
     assert!(
@@ -138,7 +150,7 @@ fn a_consumed_child_still_yields_its_output() {
 #[test]
 fn spawn_owner_2078_batch_01() {
     batch!(
-        every_process_spawn_in_host_tests_goes_through_the_shared_owner,
+        every_process_spawn_in_a_test_goes_through_the_shared_owner,
         the_scan_flags_every_shape_of_a_bare_spawn,
         the_scan_passes_owned_spawns_threads_and_text,
         a_panic_after_spawn_leaves_no_process,
