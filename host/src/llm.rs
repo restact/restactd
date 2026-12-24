@@ -500,8 +500,8 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx
-        .read_object_checked(&req.connector, principal)
+    let (record, withheld) = ctx
+        .read_object_withheld(&req.connector, principal)
         .map_err(|_| {
             EgressError::new(
                 "unavailable",
@@ -544,6 +544,7 @@ fn dispatch(
         }
         None => None,
     };
+    egress::refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
     out.provider = Some(parsed.provider);
@@ -889,6 +890,21 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// The connector members [`validate_llm_record`] reads; `limits` is not one.
+const HOST_READ_MEMBERS: &[&str] = &[
+    "kind",
+    "destination",
+    "provider",
+    "budget",
+    "splice",
+    "secretRefs",
+    "models",
+    "pathPrefixes",
+    "meterTier",
+    "estimateUsdMicrosPerCall",
+    "pricing",
+];
 
 /// D2: validate a connector record for the `llm` interface — `kind` must be
 /// `"llm"`, `provider` must be a registered/implemented row, `destination`
@@ -3841,6 +3857,102 @@ mod tests {
             a_forging_invoker_cannot_add_a_field_or_a_record,
             i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it,
             m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure,
+        );
+    }
+
+    // ---- a stored connector member the caller may not read -----------------
+
+    const READ_BY_BOB: &str = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+
+    /// Every member an `llm` call reads, each at a value that lets bob's call through.
+    const FULL: &[(&str, &str)] = &[
+        ("$policy", READ_BY_BOB),
+        ("pathPrefixes", r#"["/base"]"#),
+        ("meterTier", "2"),
+        ("estimateUsdMicrosPerCall", "500"),
+        ("pricing", r#"{"inputPerMTok":"1","outputPerMTok":"1","cacheReadPerMTok":"1"}"#),
+        ("limits", r#"{"timeoutMs":"5"}"#),
+    ];
+
+    #[allow(clippy::type_complexity)]
+    fn call_with_owner_only(
+        extra: &[(&str, &str)],
+        members: &[&str],
+        who: &Principal,
+    ) -> (Result<(), LlmError>, usize, bool, Vec<(String, String)>) {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        let exec = executor_on(store.clone(), llm_connector(listener.port(), extra), &[]);
+        let mut secret = secret_obj();
+        secret.insert("$policy".to_string(), serde_json::Value::from(READ_BY_BOB));
+        store.put_attrs(SECRET, &secret).expect("bob may use the secret");
+        let route = "ws/{ws}/connectors/{c}:edit";
+        crate::tests::test_support::declare_members(&exec, route, members, vec![crate::policy::Subject::Owner]);
+        let state = || store.get_attrs(&format!("{BUDGET}/state")).expect("budget state");
+        let before = state();
+        let (r, events) = crate::tests::test_support::logged(|| {
+            complete(exec.ctx(), who, who, TEST_VERB, req(one_message())).map(|_| ())
+        });
+        (r, listener.requests().len(), state() == before, events)
+    }
+
+    #[test]
+    fn a_stored_connector_member_the_caller_may_not_read_cases() {
+        fn each_host_read_member_refuses_the_call_before_a_reservation() {
+            let mut details = std::collections::BTreeSet::new();
+            for members in [
+                &["kind"][..],
+                &["provider"],
+                &["destination"],
+                &["secretRefs"],
+                &["splice"],
+                &["splice", "secretRefs"],
+                &["budget"],
+                &["models"],
+                &["pathPrefixes"],
+                &["meterTier"],
+                &["estimateUsdMicrosPerCall"],
+                &["pricing"],
+            ] {
+                let mut extra = FULL.to_vec();
+                if members.contains(&"splice") {
+                    extra.push(("splice", r#"{"headers":{}}"#));
+                }
+                let (r, sent, budget_untouched, events) = call_with_owner_only(&extra, members, &bob());
+                let e = r.expect_err("a member the host needs is not readable");
+                assert_eq!(e.code, egress::EGRESS_CONNECTOR_INVALID, "{members:?}: {e}");
+                assert_eq!((sent, budget_untouched), (0, true), "{members:?}: nothing is sent or reserved");
+                for m in members {
+                    assert!(!e.detail.contains(&format!("`{m}`")), "{members:?}: the answer names it: {e}");
+                }
+                details.insert(e.detail);
+                let named = format!("members={}", members.join(","));
+                assert!(events.iter().any(|(_, m)| m.contains(CONN) && m.contains(&named)), "{members:?}: {events:?}");
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        fn a_readable_record_and_an_unread_member_are_as_before() {
+            // The `llm` interface does not read `limits`; the owner reads everything.
+            for (members, who) in
+                [(&["limits", "note"][..], bob()), (&["models", "meterTier", "pathPrefixes"], alice())]
+            {
+                let (r, sent, _, _) = call_with_owner_only(FULL, members, &who);
+                assert_eq!(sent, 1, "{members:?}: the call is sent: {r:?}");
+            }
+        }
+        fn a_member_the_record_does_not_store_keeps_its_default() {
+            let all = ["models", "pathPrefixes", "meterTier", "estimateUsdMicrosPerCall", "pricing", "splice"];
+            let (r, sent, _, _) =
+                call_with_owner_only(&[("$policy", READ_BY_BOB)], &["pathPrefixes", "meterTier"], &bob());
+            assert_eq!(sent, 1, "{r:?}");
+            // Without `models` the request names no model, which is refused on its own terms.
+            let (r, _, _, _) = call_with_owner_only(&[("$policy", READ_BY_BOB), ("models", "")], &all, &bob());
+            assert_eq!(r.expect_err("no model").code, LLM_MODEL_NOT_ALLOWED);
+        }
+        crate::tests::test_support::run_cases!(
+            each_host_read_member_refuses_the_call_before_a_reservation,
+            a_readable_record_and_an_unread_member_are_as_before,
+            a_member_the_record_does_not_store_keeps_its_default,
         );
     }
 }

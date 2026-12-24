@@ -208,6 +208,27 @@ fn log_budget_refusal(path: &str, what: &str, who: &[(&str, &str)]) {
     );
 }
 
+/// The members of `<b>/state` a reserve reads.
+const STATE_MEMBERS: [&str; 5] = ["totals", "periodSeconds", "ceilingCalls", "ceilingUsdMicros", "subCeilings"];
+/// The pre-envelope accrual members, refused at the top level.
+const FLAT_MEMBERS: [&str; 4] = ["periodStart", "spentUsdMicros", "calls", "bySubject"];
+
+/// Refuses a budget that stores a member the host needs and its owner may not read: only a member the record does not
+/// store takes its default. The answer names no member (it reaches a guest); the log does.
+fn refuse_withheld(state_path: &str, withheld: &[String]) -> Result<(), InvokeError> {
+    let members: Vec<&str> =
+        STATE_MEMBERS.into_iter().chain(FLAT_MEMBERS).filter(|n| withheld.iter().any(|w| w == n)).collect();
+    if members.is_empty() {
+        return Ok(());
+    }
+    log_budget_refusal(
+        state_path,
+        "the budget's owner may not read members the host needs",
+        &[("members", &members.join(","))],
+    );
+    Err(unconfigured(format!("the budget at {state_path:?} stores a member the host needs and its owner may not read")))
+}
+
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
 /// `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}`. `Ok(None)` when the map, the
 /// caller's entry, or its `ceilingUsdMicros` is absent (bounded by the root ceiling
@@ -372,14 +393,15 @@ pub(crate) fn resolve_budget(
     // Read `state` AS its own owner (the setuid idiom) to see `totals` and the
     // rest of the top-level configuration.
     let owner_principal = registrant_principal(&owner);
-    let attrs = exec
-        .read_object_checked(&state_path, &owner_principal)
+    let (attrs, withheld) = exec
+        .read_object_withheld(&state_path, &owner_principal)
         .map_err(read_fault)?
         .ok_or_else(|| unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner")))?;
+    refuse_withheld(&state_path, &withheld)?;
 
     // Amendment §8: a pre-migration flat spelling is refused, never silently
     // read as though it were the envelope.
-    for legacy in ["periodStart", "spentUsdMicros", "calls", "bySubject"] {
+    for legacy in FLAT_MEMBERS {
         if attrs.contains_key(legacy) {
             return Err(unconfigured(format!(
                 "the budget at {state_path:?} carries a top-level `{legacy}` — the pre-§8 flat \
@@ -492,10 +514,11 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let (attrs, etag) = exec
-            .read_object_tagged_checked(&budget.state_path, &owner_principal)
+        let (attrs, etag, withheld) = exec
+            .read_object_tagged_withheld(&budget.state_path, &owner_principal)
             .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path)))?;
+        refuse_withheld(&budget.state_path, &withheld)?;
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         // Validate every owner-written ceiling at every tier, before any write (#882).
         let period_seconds = attr_dec(&attrs, &budget.state_path, "periodSeconds")?;
@@ -4166,6 +4189,107 @@ mod tests {
         crate::tests::test_support::run_cases!(
             fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1,
             budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences,
+        );
+    }
+
+    // ---- a stored member the budget's owner may not read ----------------------
+
+    /// Every member of `<b>/state` the host reads, the pre-envelope ones it refuses included.
+    fn full_state() -> crate::store::Attrs {
+        BTreeMap::from([
+            ("totals".to_string(), json!(totals_str(&base_totals(0)))),
+            ("periodSeconds".to_string(), json!("3600")),
+            ("ceilingCalls".to_string(), json!("100")),
+            ("ceilingUsdMicros".to_string(), json!("100000")),
+            ("subCeilings".to_string(), json!(json!({"bob": {"ceilingUsdMicros": "100000"}}).to_string())),
+            ("note".to_string(), json!("n")),
+        ])
+    }
+
+    fn hide_from_owner(e: &WasmtimeExecutor, member: &str) {
+        let read = vec![crate::policy::Subject::Sub("carol".into())];
+        crate::tests::test_support::declare_members(e, "ws/{b}/state:edit", &[member], read);
+    }
+
+    /// The one refusal, whatever the member: `budget-unconfigured`, the member only in the log.
+    fn assert_withheld(member: &str, r: Result<(), InvokeError>, events: &[(String, String)]) -> String {
+        let e = r.expect_err(member);
+        assert_eq!(refused_code(&e), BUDGET_UNCONFIGURED, "{member}");
+        let detail = refused_detail(&e).to_string();
+        assert!(!detail.contains(member), "the answer names {member}: {detail}");
+        let line = events
+            .iter()
+            .find(|(t, _)| t == crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM)
+            .unwrap_or_else(|| panic!("{member}: no log line: {events:?}"));
+        assert!(line.1.contains(&format!("members='{member}'")) && line.1.contains("ws/b/state"), "{}", line.1);
+        detail
+    }
+
+    #[test]
+    fn a_stored_budget_member_the_owner_may_not_read_cases() {
+        const MEMBERS: [&str; 5] = ["totals", "periodSeconds", "ceilingCalls", "ceilingUsdMicros", "subCeilings"];
+        fn resolve_refuses_each_member_without_naming_it() {
+            let mut details = std::collections::BTreeSet::new();
+            for member in MEMBERS.into_iter().chain(["periodStart", "spentUsdMicros", "calls", "bySubject"]) {
+                let e = exec();
+                let mut state = full_state();
+                state.entry(member.to_string()).or_insert(json!("0"));
+                seed_state(&e, "ws/b", "alice", state);
+                hide_from_owner(&e, member);
+                let (r, events) =
+                    crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+                details.insert(assert_withheld(member, r, &events));
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        /// The declaration lands between the resolve and the reserve: the reserve reads the record again.
+        fn reserve_refuses_each_member_and_writes_nothing() {
+            for tier in [0, 1] {
+                for member in MEMBERS {
+                    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+                    let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+                    let stored = || store.get_attrs("ws/b/state").expect("state");
+                    seed_state(&e, "ws/b", "alice", full_state());
+                    let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+                    hide_from_owner(&e, member);
+                    let before = stored();
+                    let (r, events) = crate::tests::test_support::logged(|| {
+                        reserve(e.ctx(), &b, req("bob", tier, 10), WALL, 1_000, FOLD_AFTER).map(|_| ())
+                    });
+                    assert_withheld(member, r, &events);
+                    assert_eq!(stored(), before, "{member}: a refused reserve writes nothing");
+                }
+            }
+        }
+        fn a_readable_record_and_an_unstored_member_are_as_before() {
+            // `note` is stored and not the host's; the ceilings are declared but not stored.
+            for (state, hidden) in [
+                (full_state(), "note"),
+                (BTreeMap::from([("totals".to_string(), json!(totals_str(&base_totals(0))))]), "ceilingCalls"),
+                (BTreeMap::from([("totals".to_string(), json!(totals_str(&base_totals(0))))]), "periodSeconds"),
+            ] {
+                let e = exec();
+                seed_state(&e, "ws/b", "alice", state);
+                hide_from_owner(&e, hidden);
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect(hidden);
+                reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect(hidden);
+            }
+        }
+        /// A reservation made while the record was readable still settles.
+        fn an_open_reservation_reconciles_after_a_ceiling_became_unreadable() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+            let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).expect("admitted");
+            hide_from_owner(&e, "ceilingUsdMicros");
+            reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER).expect("settles");
+            assert_eq!(json_dec0(&read_totals(&e, "ws/b", "alice"), "spentUsdMicros"), 10);
+        }
+        crate::tests::test_support::run_cases!(
+            resolve_refuses_each_member_without_naming_it,
+            reserve_refuses_each_member_and_writes_nothing,
+            a_readable_record_and_an_unstored_member_are_as_before,
+            an_open_reservation_reconciles_after_a_ceiling_became_unreadable,
         );
     }
 }

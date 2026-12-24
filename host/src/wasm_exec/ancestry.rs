@@ -35,27 +35,26 @@ impl ExecCtx {
         origin: CreateOrigin,
         site: &str,
     ) -> std::result::Result<(), InvokeError> {
-        self.admit_creation_pending(path, principal, creates, origin, site, 0)
+        if !creates {
+            return Ok(());
+        }
+        // The count comes first: it is a cheap read, and a creation over the cap is refused
+        // whatever lies below the path.
+        self.check_object_count(path, principal, 0)?;
+        self.guard_creation(path, principal, origin, site, false)
     }
 
-    /// [`Self::admit_creation`] for a site that buffers its writes: `pending` is how many other
-    /// objects this invocation has already staged for creation under the same principal, which the
-    /// owner's count has not seen yet.
-    pub(crate) fn admit_creation_pending(
+    /// The guard alone, for a creation of `path`. `hidden`: the answer is for an object the caller may
+    /// not read, so an operator exemption admits nothing and is not logged.
+    pub(super) fn guard_creation(
         &self,
         path: &str,
         principal: &Principal,
-        creates: bool,
         origin: CreateOrigin,
         site: &str,
-        pending: u64,
+        hidden: bool,
     ) -> std::result::Result<(), InvokeError> {
-        if creates {
-            // The count comes first: it is a cheap read, and a creation over the cap is refused
-            // whatever lies below the path.
-            self.check_object_count(path, principal, pending)?;
-        }
-        if !creates || !self.ancestry_guard.is_on() {
+        if !self.ancestry_guard.is_on() {
             return Ok(());
         }
         let exempt = matches!(origin, CreateOrigin::Request { operator_exempt: true, .. });
@@ -67,10 +66,12 @@ impl ExecCtx {
         match finding {
             Finding::Clear => Ok(()),
             Finding::Exempted => {
-                tracing::info!(
-                    target: TARGET_ANCESTRY,
-                    "ancestor-claim: exempt create of '{x}' by sub:{who_e}"
-                );
+                if !hidden {
+                    tracing::info!(
+                        target: TARGET_ANCESTRY,
+                        "ancestor-claim: exempt create of '{x}' by sub:{who_e}"
+                    );
+                }
                 Ok(())
             }
             Finding::Foreign { kind, path: p, owner } => {

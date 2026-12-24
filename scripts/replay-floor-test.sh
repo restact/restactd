@@ -82,7 +82,30 @@ CH="Authorization: Bearer $(mint carol)"
 OH="Authorization: Bearer $(mint op)"
 
 # on_disk <text>: some file of the data directory holds text (a key of the filesystem store's index).
-on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
+# The index log keeps a deleted path's lines until it folds (ADR-0218), so there only a live path counts.
+on_disk() { grep -rlF --exclude=objects.log -- "$1" "$DATA" >/dev/null 2>&1 || listed "$1"; }
+# listed <text>: a path the index log still lists holds the text.
+# A missing log lists nothing, as the host reads it; a log that cannot be read fails the cell.
+listed() {
+  local answer
+  answer=$(python3 -I - "$DATA/store/objects.log" "$1" <<'PY'
+import json, sys
+try:
+    lines = open(sys.argv[1], "rb").read().split(b"\n")
+except FileNotFoundError:
+    sys.exit(print("no"))
+json.loads(lines[0][9:])["format"]
+live = set()
+for line in lines[1:-1]:
+    record = json.loads(line[9:])
+    live |= set(record.get("add", []))
+    live -= set(record.get("del", []))
+print("yes" if any(sys.argv[2] in p for p in live) else "no")
+PY
+  )
+  [ "$answer" = no ] && return 1
+  [ "$answer" = yes ] || bad "cannot read the index log under $DATA"
+}
 # wait_gone <text>: the text leaves the data directory within 10 s (a boot sweep runs after the listener is up).
 wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
