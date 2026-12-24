@@ -24,8 +24,8 @@
 // It is not declared here, so your own definition does not collide with it.
 //
 // A verb deployed with http=true may define function handle(input: string) instead. The host then
-// calls handle, falling back to invoke when there is none, and handle returns an object with any of
-// these members:
+// calls handle, falling back to invoke when there is none or it is not a function, and handle
+// returns an object with any of these members:
 //   status:  an integer HTTP status; an absent status keeps what response.setStatus set, and a
 //            returned one replaces it.
 //   headers: an object of header names to string values. Names match without regard to case, a

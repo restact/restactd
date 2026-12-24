@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_act` dispatcher and `GET /act` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
@@ -113,7 +113,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
   `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The values an object inherits
   come from one pass over its ancestors, `wasm_exec/data/inherit_pass.rs`. The locks a write takes in two passes, on its governing anchor and, for a creation, on its missing parents (folded past 4 segments), are
-  `wasm_exec/governor_hold.rs` (ADR-0209). The compiled-unit count and
+  `wasm_exec/governor_hold.rs` (ADR-0209). The rules of a write that creates an object, in their one order, are `wasm_exec/creation.rs`. The compiled-unit count and
   instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
   dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted

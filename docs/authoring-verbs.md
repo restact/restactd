@@ -210,8 +210,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it. A creation the host refuses fails here, at the call.
-  For an object the caller may neither read nor write, a write over a per-object cap is `object-too-large`, and one that
-  would pass the caller's object limit if it created the object is `quota`, as for an absent object. Writes
+  For an object the caller may neither read nor write, it answers as on an absent object: a creation refusal
+  (`object-too-large`, then `quota` at the object limit, then `ancestor-claim`), else `not-found`. A held write that
+  breaks the size limit and another creation limit is refused for its size. Writes
   to the bound object are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
@@ -341,7 +342,8 @@ To record the real subject for a `prop:` matcher, use `object::set_subject(name)
 the subject of the principal the verb runs as. It returns no subject, but anyone with read
 access to the property can then read the real value.
 
-- An anonymous principal has no subject to store.
+- An anonymous principal has no subject to store: the call is refused, and for an object the caller may not read it
+  answers as for an absent one.
 - On a pairwise host, the caller needs the `identity:disclose` scope on a non-delegated
   credential unless the verb is running on its owner's own call chain.
 - That chain starts when an owner invokes their own verb directly, when a hook runs as its
@@ -517,8 +519,8 @@ original exception, or an `Error` built from its `message`, keeps the code and t
 with it, and a message that carries a tag you wrote yourself is reported under that code, provided
 the code is a lower-kebab-case token of at most 64 bytes. Any other code, such as `Not_Found` or
 one longer than 64 bytes, is reported as `invalid-input` with its message kept. The code ends at the
-first `\u0001` after it, and anything past that is part of the message. An exception without a tag
-is reported as `script-error`.
+first `\u0001` after it, and anything past that is part of the message. An exception without a tag,
+or with one whose code has no `\u0001` after it, is reported as `script-error`.
 
 Every host-reserved code other than the four a verb may raise is asserted by the host, and a
 script that builds its tag by hand is answered `invalid-input`:
@@ -790,7 +792,9 @@ Whole-response rules:
 
 ### Scripts: `handle`
 
-A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` and returns the response:
+A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` and returns the response. In
+JavaScript a global `handle` that is not a function counts as not defined, so the host calls `invoke`. In Python
+any top-level `handle` is called, and one that cannot be called fails the call with `script-error`.
 
 | Member | Meaning |
 |---|---|

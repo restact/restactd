@@ -1,6 +1,6 @@
 //! The ancestor-creation guard's shared vocabulary (restact#292): the switch, the origin of a
 //! creating write, the operator-exemption signal and the one refusal text. The decision
-//! itself is `ExecCtx::admit_creation` (`wasm_exec/ancestry.rs`).
+//! itself is `ExecCtx::guard_creation` (`wasm_exec/ancestry.rs`).
 
 use crate::store::AttrsExt;
 use axum::http::HeaderMap;
