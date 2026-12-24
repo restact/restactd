@@ -459,11 +459,10 @@ committed write that changes such a property is an authorization change under D1
    is a maintainer action the host does not mark.
 4. A mark that withholds everything silences live delivery as well as replay. A worker's `pending` mark withholds
    every event judged on its object, and on the subtree it governs, until the parent replaces it after the run. The
-   parent learns which objects to replace only from the worker's reply, so every exit without a usable reply
-   leaves the current-epoch mark in place: the parent's kill at `RESTACT_WORKER_TIMEOUT_MS`; a worker killed by a
-   signal; a reply that does not decode or exceeds the size bound; a failure to wait on the worker or read its
-   output; and the parent stopping before it replaces the marks. A run that stamps more than `MAX_PENDING_MARKS`
-   objects leaves the rest unreported, whatever the exit. The mark withholds for every reader, the owner
+   parent learns which objects to replace from the worker's reply or, when there is no usable reply, from the
+   `mark` frames the worker sent before it stored each mark. The current-epoch mark stays in place when the parent
+   stops before it replaces it, when the replacement fails, and on the objects past `MAX_PENDING_MARKS` in one
+   run. The mark withholds for every reader, the owner
    included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
    holds until the object's next authorization change. An unparseable mark, which only store corruption produces,
    does the same.

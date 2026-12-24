@@ -1290,6 +1290,14 @@ impl ProcessExecutor {
         }
     }
 
+    /// Replaces the `pending` marks a worker named before it stored them, for a run with no usable reply to list them
+    /// (ADR-0158 D11). Called once the worker is gone, so it can store no further mark.
+    fn replace_named_marks(&self, exchange: &crate::frames::ExchangeDeadline) {
+        for path in exchange.take_marks() {
+            self.inner.replace_pending_replay_floor(&path);
+        }
+    }
+
     /// The answer to a worker's `artifact` query (ADR-0180 D2, D3). A malformed query is a protocol fault
     /// (`ok:false`), decided before anything is compiled. The class and ring key are the parent's own: a worker
     /// cannot ask for a first load's priority twice, nor queue under another principal. Blocks on a compile, so
@@ -1615,6 +1623,8 @@ impl ProcessExecutor {
                         Err(e) => {
                             let _ = child.kill();
                             let _ = child.wait();
+                            reap.fire();
+                            self.replace_named_marks(&kill_at);
                             crate::request::mark_unknown_outcome();
                             return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                         }
@@ -1656,6 +1666,7 @@ impl ProcessExecutor {
                 // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
                 // could observe depends on it.
                 reap.fire();
+                self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 if matches!(e, ExchangeError::Deadline) {
                     log_commit_overrun(&kill_at);
@@ -1700,6 +1711,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            self.replace_named_marks(&kill_at);
             crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None);
         }
@@ -1711,6 +1723,7 @@ impl ProcessExecutor {
                     exit_status.map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some()).unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
                 return (Err(no_reply(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);

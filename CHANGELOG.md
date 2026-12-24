@@ -144,6 +144,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
+- Under `RESTACT_ISOLATION=process`, a worker that died after it changed who may read an object left that object, and every object under its policy, sending no events until the next policy or owner change or, without a shared or durable event log, a restart. The host now cleans up after the worker and later events arrive.
 - When a store read that a `readers:` matcher needs fails and no other matcher admits the caller, the request is answered `503` `unavailable` with `Retry-After`. It used to be answered `401` or `403`, as if the caller had no right. Listings still leave the verb out.
 - Under `RESTACT_ISOLATION=process`, a verb could run without the header fields and query parameters it declares when the host could not check a `readers:` rule for the call. It now answers `503` `unavailable` with `Retry-After`, as without isolation.
 - The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. A store that refused while a delete removed the verbs below the secret gives `backend-error`. Both used to say `error`.
