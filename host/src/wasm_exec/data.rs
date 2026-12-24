@@ -1815,7 +1815,7 @@ impl ExecCtx {
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                     // A row whose walk faulted is omitted (the fault is logged); the page is a
                     // best-effort listing, unlike a single-object read.
-                    let Ok(Members::Readable(mut readable, holders, members)) =
+                    let Ok(Members::Readable(mut readable, holders, members, _)) =
                         self.read_members(&row.path, Cow::Owned(row.attrs), principal, Keep::Unbounded, project)
                     else {
                         continue;
@@ -2022,7 +2022,7 @@ impl ExecCtx {
         deadline: Option<std::time::Instant>,
         reads_at_start: usize,
     ) -> Result<(Vec<PageRow>, Option<String>), PageTokenError> {
-        let after: Option<Place> = match token {
+        let after: Option<RowPlace> = match token {
             Some(t) => {
                 let c = self.page_token_key.open(plane, identity, t)?;
                 Some((c.rank, c.order_value, c.path))
@@ -2048,7 +2048,7 @@ impl ExecCtx {
         let mut window: Vec<PageRow> = Vec::new();
         let mut window_bytes = HeldBytes::default();
         // The first place dropped for want of room: a row at it or past it is not on this page.
-        let mut dropped: Option<Place> = None;
+        let mut dropped: Option<RowPlace> = None;
         let mut cur: Option<crate::store::Cursor> = None;
         let mut scanned = 0usize;
         let mut ask = PLACED_BATCH;
@@ -2094,7 +2094,7 @@ impl ExecCtx {
                     }
                     let has_col = row.attrs.contains_key(col);
                     let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
-                    let Ok(Members::Readable(readable, holders, members)) = self.read_members(
+                    let Ok(Members::Readable(readable, holders, members, _)) = self.read_members(
                         &row.path,
                         Cow::Owned(row.attrs),
                         principal,
@@ -2116,7 +2116,7 @@ impl ExecCtx {
                     let (order_rank, order_value) = crate::store::order_key(readable.get(col).filter(|_| has_col));
                     let object = crate::store::QueryObject { path: row.path, readable, order_value, order_rank };
                     let row = PageRow { object, members };
-                    let side = |of: &Place| cmp(row.place(), (of.0, &of.1, &of.2));
+                    let side = |of: &RowPlace| cmp(row.place(), (of.0, &of.1, &of.2));
                     if after.as_ref().is_some_and(|a| side(a) != std::cmp::Ordering::Greater)
                         || dropped.as_ref().is_some_and(|d| side(d) != std::cmp::Ordering::Less)
                     {
@@ -2188,22 +2188,34 @@ impl ExecCtx {
         self.read_object_from_attrs(object_path, &attrs, principal)
     }
 
-    /// [`read_object_checked`](Self::read_object_checked) that also names the stored members it left out because
-    /// `principal` may not read them, from the same store read, for a caller to which
-    /// "not stored" and "not readable" differ. The names are for the host's own checks and log, never an answer.
+    /// [`read_object_checked`](Self::read_object_checked) that also names the members with a value `principal` may
+    /// not read, stored, inherited or default, from the same store reads, for a caller to which "no value" and
+    /// "not readable" differ. The names are for the host's own checks and log, never an answer.
     pub(crate) fn read_object_withheld(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Ok(None);
         }
         let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        let Some(readable) = self.read_object_from_attrs(object_path, &attrs, principal)? else {
+        self.read_withheld_from(object_path, &attrs, principal)
+    }
+
+    fn read_withheld_from(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<Withheld>)>, InvokeError> {
+        let Members::Readable(readable, _, _, hidden) =
+            self.read_members(object_path, Cow::Borrowed(attrs), principal, Keep::Bounded, Projection::All)?
+        else {
             return Ok(None);
         };
-        let withheld = self.withheld_members(object_path, &attrs, &readable);
+        let mut withheld = self.withheld_members(object_path, attrs, &readable);
+        withheld.extend(hidden);
         Ok(Some((readable, withheld)))
     }
 
@@ -2214,7 +2226,7 @@ impl ExecCtx {
         object_path: &str,
         attrs: &crate::store::Attrs,
         readable: &crate::store::Attrs,
-    ) -> Vec<String> {
+    ) -> Vec<Withheld> {
         attrs
             .keys()
             .filter(|name| {
@@ -2222,7 +2234,7 @@ impl ExecCtx {
                     && !is_reserved_property(name)
                     && !crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
             })
-            .cloned()
+            .map(|name| Withheld { name: name.clone(), place: Place::Record })
             .collect()
     }
 
@@ -2417,9 +2429,9 @@ impl ExecCtx {
             gate: Some(&attrs),
             defaults: Some((&attrs, &acl_owner)),
         };
-        let inherited = match self.inherit_pass(ask, &wanted)? {
+        let (inherited, hidden) = match self.inherit_pass(ask, &wanted)? {
             Pass::Denied { unresolvable } => return Ok(Members::Denied { unresolvable }),
-            Pass::Admitted(members) => members,
+            Pass::Admitted { members, hidden } => (members, hidden),
         };
         // Per-property read filter. We resolve each name's declaration individually
         // because a concrete object's stored keys may be declared by DIFFERENT
@@ -2487,7 +2499,7 @@ impl ExecCtx {
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /act`
         // (which requires a non-empty readable map).
-        Ok(Members::Readable(readable, holders, count))
+        Ok(Members::Readable(readable, holders, count, hidden))
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -3659,7 +3671,7 @@ impl ExecCtx {
             // a re-resolved read tags the value it serves. A mount slot answers as one with no blob.
             let members = self.read_members(path, Cow::Borrowed(&attrs), principal, Keep::Bounded, Projection::All);
             let (readable, etag) = match members {
-                Ok(Members::Readable(readable, _, _)) => self.tagged(path, &attrs, readable),
+                Ok(Members::Readable(readable, ..)) => self.tagged(path, &attrs, readable),
                 // restact#205: a denial caused by an unresolvable governing policy (store
                 // fault on an ancestor, malformed record) is a server fault, not "absent".
                 Ok(Members::Denied { unresolvable: true }) => return ObjectRepr::Fault,
@@ -3838,7 +3850,7 @@ impl ExecCtx {
                 wall_check(deadline)?;
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                 let attrs = Cow::Owned(row.attrs);
-                if let Members::Readable(_, _, members) =
+                if let Members::Readable(_, _, members, _) =
                     self.read_members(&row.path, attrs, principal, Keep::Unbounded, Projection::Names)?
                 {
                     if members > 0 || owner_is_caller {
@@ -3970,7 +3982,7 @@ impl ExecCtx {
                         gate: Some(attrs),
                         defaults: Some((attrs, &owner)),
                     };
-                    let Pass::Admitted(members) = self.inherit_pass(ask, std::slice::from_ref(&p))? else {
+                    let Pass::Admitted { members, .. } = self.inherit_pass(ask, std::slice::from_ref(&p))? else {
                         return Ok(None);
                     };
                     return Ok(members.into_iter().next().map(|m| {
@@ -4735,15 +4747,15 @@ impl ExecCtx {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> std::result::Result<Option<(crate::store::Attrs, String, Vec<String>)>, InvokeError> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, String, Vec<Withheld>)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Ok(None);
         }
         let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
-        let Some((readable, tag)) = self.read_object_tagged_from(object_path, &attrs, principal)? else {
+        let Some((readable, withheld)) = self.read_withheld_from(object_path, &attrs, principal)? else {
             return Ok(None);
         };
-        let withheld = self.withheld_members(object_path, &attrs, &readable);
+        let (readable, tag) = self.tagged(object_path, &attrs, readable);
         Ok(Some((readable, tag, withheld)))
     }
 
@@ -5880,7 +5892,7 @@ impl PageRow {
 }
 
 /// An owned place in a page's order: the rank of the order value, the value and the path.
-type Place = (u8, String, String);
+type RowPlace = (u8, String, String);
 
 /// Why a page ended short of the data is logged, so a low-yield query that keeps hitting a bound is observable
 /// rather than a silent latency floor. Worker stdout is sacred, so a `tracing` event.
@@ -5892,10 +5904,46 @@ fn log_short_page(plane: &str, reason: &str, scanned: usize, returned: usize) {
     );
 }
 
+/// A member with a value that a read left out because the reader may not read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Withheld {
+    pub(crate) name: String,
+    pub(crate) place: Place,
+}
+
+/// Where a withheld value is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Stored by the object that was read.
+    Record,
+    /// Stored by this ancestor.
+    Ancestor(String),
+    /// The declared default.
+    Default,
+}
+
+/// The withheld members among `needed`, for the host's log only; `None` when there is none.
+pub(crate) fn withheld_for_log<'a>(
+    withheld: &[Withheld],
+    needed: impl IntoIterator<Item = &'a &'a str>,
+) -> Option<String> {
+    let named: Vec<String> = needed
+        .into_iter()
+        .filter_map(|n| withheld.iter().find(|w| w.name == **n))
+        .map(|w| match &w.place {
+            Place::Record => w.name.clone(),
+            Place::Ancestor(path) => format!("{}(inherited:{path})", w.name),
+            Place::Default => format!("{}(default)", w.name),
+        })
+        .collect();
+    (!named.is_empty()).then(|| named.join(","))
+}
+
 /// What the read core answers for one object.
 enum Members {
-    /// The readable members as kept, the holders that supplied inherited ones, and how many members are readable.
-    Readable(crate::store::Attrs, Vec<String>, usize),
+    /// The readable members as kept, the holders that supplied inherited ones, how many members are readable, and
+    /// the inherited values and defaults passed over because the reader may not read them.
+    Readable(crate::store::Attrs, Vec<String>, usize, Vec<Withheld>),
     /// Absent, or refused by the gate; `unresolvable` when no governing policy could be established.
     Denied { unresolvable: bool },
 }
@@ -5903,7 +5951,7 @@ enum Members {
 impl Members {
     fn readable(self) -> Option<(crate::store::Attrs, Vec<String>)> {
         match self {
-            Members::Readable(map, holders, _) => Some((map, holders)),
+            Members::Readable(map, holders, ..) => Some((map, holders)),
             Members::Denied { .. } => None,
         }
     }

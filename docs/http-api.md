@@ -658,6 +658,9 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
+`kind` is `function` or `action`, in lower case. Any other value, an empty one included, is refused
+`400 invalid-input` naming `kind`, and nothing is deployed. Without the parameter the verb is an action.
+
 A route that a native verb (one the embedding program registered in Rust) provides is not writable.
 `POST /act/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
 `forbidden` with the detail `the verb at this route is provided by the server and cannot be written`, before the media

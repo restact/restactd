@@ -117,8 +117,9 @@ pub(super) struct Ask<'a> {
 pub(super) enum Pass {
     /// The object's gate refused; `unresolvable` when no governing policy could be established.
     Denied { unresolvable: bool },
-    /// In the order the properties were asked for; one nothing supplies is absent.
-    Admitted(Vec<Member>),
+    /// In the order the properties were asked for; one nothing supplies is absent. `hidden` names each property
+    /// whose nearest value `principal` may not read, or with no holder whose default they may not.
+    Admitted { members: Vec<Member>, hidden: Vec<Withheld> },
 }
 
 pub(super) struct Member {
@@ -141,9 +142,19 @@ struct Slot {
     undecided: Option<Found>,
     /// The nearest holder farther than `undecided` admitted by its own `$policy`, for when that one is refused.
     fallback: Option<Found>,
+    /// The nearest holder refused to the reader, unless a nearer one supplies the value.
+    hidden: Option<String>,
 }
 
 impl Slot {
+    /// Notes a refused holder. One beyond an undecided holder does not matter: that one is nearer, whichever way
+    /// its verdict goes.
+    fn hide(&mut self, holder: &str) {
+        if self.undecided.is_none() && self.hidden.is_none() {
+            self.hidden = Some(holder.to_string());
+        }
+    }
+
     fn wants_holder(&self) -> bool {
         self.settled.is_none() && self.fallback.is_none()
     }
@@ -214,7 +225,12 @@ fn shared_verdict(
     }
     for slot in slots {
         if let Some(found) = slot.undecided.take() {
-            slot.settled = if allowed { Some(found) } else { slot.fallback.take() };
+            if allowed {
+                slot.settled = Some(found);
+            } else {
+                slot.hide(&found.holder);
+                slot.settled = slot.fallback.take();
+            }
             slot.fallback = None;
         }
     }
@@ -320,7 +336,8 @@ impl ExecCtx {
                     continue;
                 }
                 let Some(value) = attrs.get(&decl.name) else { continue };
-                if !self.holder_admits(&ancestor, attrs, creator, decl, principal) {
+                if own == Some(Some(false)) || !self.holder_admits(&ancestor, attrs, creator, decl, principal) {
+                    slot.hide(&ancestor);
                     continue;
                 }
                 // Condition 1, once per record.
@@ -329,7 +346,10 @@ impl ExecCtx {
                     self.holder_verdict(attrs, parsed, principal)
                 });
                 let (fits, place) = match verdict {
-                    Some(false) => break,
+                    Some(false) => {
+                        slot.hide(&ancestor);
+                        continue;
+                    }
                     Some(true) if slot.undecided.is_some() => {
                         (totals.refused.add(size_of(value), bound), &mut slot.fallback)
                     }
@@ -358,16 +378,24 @@ impl ExecCtx {
             }
         }
         let mut total = totals.admitted;
-        let mut members = Vec::new();
+        let (mut members, mut hidden) = (Vec::new(), Vec::new());
         for (decl, slot) in wanted.iter().zip(slots) {
             let name = decl.name.clone();
+            let near = slot.hidden.is_some();
+            if let Some(holder) = slot.hidden {
+                hidden.push(Withheld { name: name.clone(), place: Place::Ancestor(holder) });
+            }
             if let Some(Found { holder, value }) = slot.settled {
                 // A value not kept has put the total past the bound.
                 if let Some(value) = value {
                     members.push(Member { name, value, holder: Some(holder) });
                 }
             } else if let (Some((attrs, owner)), Some(default)) = (defaults, &decl.default) {
-                if decl.acl.allows_read_ctx(principal, owner, Some(attrs)) && total.add(size_of(default), bound) {
+                if !decl.acl.allows_read_ctx(principal, owner, Some(attrs)) {
+                    if !near {
+                        hidden.push(Withheld { name, place: Place::Default });
+                    }
+                } else if total.add(size_of(default), bound) {
                     let value = kept(&name, default);
                     members.push(Member { name, value, holder: None });
                 }
@@ -376,7 +404,7 @@ impl ExecCtx {
         if total.over {
             return Err(PassError::TooLarge);
         }
-        Ok(Pass::Admitted(members))
+        Ok(Pass::Admitted { members, hidden })
     }
 
     /// Conditions 2 and 3 of ADR-0112 A1: the declaration in effect at the object admits `principal` on the
@@ -443,7 +471,9 @@ impl ExecCtx {
             gate: None,
             defaults: None,
         };
-        Ok(matches!(self.inherit_pass(ask, std::slice::from_ref(decl))?, Pass::Admitted(m) if !m.is_empty()))
+        Ok(
+            matches!(self.inherit_pass(ask, std::slice::from_ref(decl))?, Pass::Admitted { members, .. } if !members.is_empty()),
+        )
     }
 
     /// The holder values of `wanted` with no object gate and no default, by name.
@@ -457,7 +487,7 @@ impl ExecCtx {
     ) -> std::result::Result<ByName, PassError> {
         let ask = Ask { path, principal, held, keep, project: Projection::All, gate: None, defaults: None };
         Ok(match self.inherit_pass(ask, wanted)? {
-            Pass::Admitted(members) => {
+            Pass::Admitted { members, .. } => {
                 members.into_iter().filter_map(|m| m.holder.map(|h| (m.name, (h, m.value)))).collect()
             }
             Pass::Denied { .. } => BTreeMap::new(),

@@ -213,20 +213,15 @@ const STATE_MEMBERS: [&str; 5] = ["totals", "periodSeconds", "ceilingCalls", "ce
 /// The pre-envelope accrual members, refused at the top level.
 const FLAT_MEMBERS: [&str; 4] = ["periodStart", "spentUsdMicros", "calls", "bySubject"];
 
-/// Refuses a budget that stores a member the host needs and its owner may not read: only a member the record does not
-/// store takes its default. The answer names no member (it reaches a guest); the log does.
-fn refuse_withheld(state_path: &str, withheld: &[String]) -> Result<(), InvokeError> {
-    let members: Vec<&str> =
-        STATE_MEMBERS.into_iter().chain(FLAT_MEMBERS).filter(|n| withheld.iter().any(|w| w == n)).collect();
-    if members.is_empty() {
-        return Ok(());
-    }
-    log_budget_refusal(
-        state_path,
-        "the budget's owner may not read members the host needs",
-        &[("members", &members.join(","))],
-    );
-    Err(unconfigured(format!("the budget at {state_path:?} stores a member the host needs and its owner may not read")))
+/// Refuses a budget when a member the host needs has a value its owner may not read, wherever it is: only a member
+/// with no value is read as absent. The answer names neither member nor place (it reaches a guest); the log does.
+fn refuse_withheld(state_path: &str, withheld: &[crate::wasm_exec::Withheld]) -> Result<(), InvokeError> {
+    let needed = STATE_MEMBERS.iter().chain(&FLAT_MEMBERS);
+    let Some(members) = crate::wasm_exec::withheld_for_log(withheld, needed) else { return Ok(()) };
+    log_budget_refusal(state_path, "the budget's owner may not read members the host needs", &[("members", &members)]);
+    Err(unconfigured(format!(
+        "the budget at {state_path:?}: a member the host needs has a value its owner may not read"
+    )))
 }
 
 /// `<b>`'s per-principal sub-ceiling, from the top-level `subCeilings` property:
@@ -4290,6 +4285,143 @@ mod tests {
             reserve_refuses_each_member_and_writes_nothing,
             a_readable_record_and_an_unstored_member_are_as_before,
             an_open_reservation_reconciles_after_a_ceiling_became_unreadable,
+        );
+    }
+
+    // ---- an inherited value or a default the budget's owner may not read -------
+
+    #[test]
+    fn a_budget_value_from_elsewhere_the_owner_may_not_read_cases() {
+        use crate::policy::Subject;
+        use crate::tests::fault_store_tests::FaultStore;
+        const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        const CLOSED: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+        /// Below the estimate of the reservation, and far above it.
+        const LIMIT: &str = "5";
+        const WIDE: &str = "100000";
+
+        struct Placed {
+            what: &'static str,
+            /// `$policy` and `ceilingUsdMicros` of `ws/b`, which carol owns.
+            above: Option<(&'static str, &'static str)>,
+            read: Subject,
+            default: Option<&'static str>,
+            logged: &'static str,
+        }
+
+        /// Ceilings alice may not read on her own budget.
+        fn hidden() -> [Placed; 4] {
+            let inherited = "ceilingUsdMicros(inherited:ws/b)";
+            [
+                Placed {
+                    what: "default",
+                    above: None,
+                    read: Subject::Sub("carol".into()),
+                    default: Some(LIMIT),
+                    logged: "ceilingUsdMicros(default)",
+                },
+                Placed {
+                    what: "closed ancestor",
+                    above: Some((CLOSED, LIMIT)),
+                    read: Subject::Public,
+                    default: None,
+                    logged: inherited,
+                },
+                Placed {
+                    what: "read list",
+                    above: Some((OPEN, LIMIT)),
+                    read: Subject::Sub("carol".into()),
+                    default: None,
+                    logged: inherited,
+                },
+                Placed {
+                    what: "wider default",
+                    above: Some((CLOSED, LIMIT)),
+                    read: Subject::Public,
+                    default: Some(WIDE),
+                    logged: inherited,
+                },
+            ]
+        }
+
+        /// alice's budget with no ceiling of its own; [`declare`] adds the declaration.
+        fn budget_under(p: &Placed) -> (Arc<FaultStore>, WasmtimeExecutor) {
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let e = WasmtimeExecutor::new(store.clone()).expect("executor");
+            let mut state = full_state();
+            state.remove("ceilingUsdMicros");
+            state.remove("subCeilings");
+            seed_state(&e, "ws/b", "alice", state);
+            if let Some((policy, value)) = p.above {
+                let attrs = [("$owner", "carol"), ("$policy", policy), ("ceilingUsdMicros", value)];
+                let attrs = attrs.map(|(k, v)| (k.to_string(), json!(v))).into();
+                crate::store::Store::put_attrs(&*store, "ws/b", &attrs).expect("seed");
+            }
+            (store, e)
+        }
+        fn declare(e: &WasmtimeExecutor, p: &Placed) {
+            let route = "ws/{b}/state:edit";
+            crate::tests::test_support::declare_inherited(e, route, &["ceilingUsdMicros"], p.read.clone(), p.default);
+        }
+        fn assert_refused(p: &Placed, r: Result<(), InvokeError>, events: &[(String, String)]) -> String {
+            let e = r.expect_err(p.what);
+            assert_eq!(refused_code(&e), BUDGET_UNCONFIGURED, "{}", p.what);
+            let logged = format!("members='{}'", p.logged);
+            let named = |(t, m): &(String, String)| {
+                t == crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM && m.contains(&logged) && m.contains("ws/b/state")
+            };
+            assert!(events.iter().any(named), "{}: {events:?}", p.what);
+            refused_detail(&e).to_string()
+        }
+
+        fn it_refuses_the_resolve_with_the_answer_for_a_stored_member() {
+            let e = exec();
+            seed_state(&e, "ws/b", "alice", full_state());
+            hide_from_owner(&e, "periodSeconds");
+            let stored = resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()).expect_err("stored and hidden");
+            for p in hidden() {
+                let (store, e) = budget_under(&p);
+                declare(&e, &p);
+                let from = store.get_attrs_log().len();
+                let (r, events) =
+                    crate::tests::test_support::logged(|| resolve_budget(e.ctx(), Some("ws/b"), "alice").map(|_| ()));
+                assert_eq!(assert_refused(&p, r, &events), refused_detail(&stored), "{}", p.what);
+                let reads = store.get_attrs_log()[from..].iter().filter(|x| *x == "ws/b").count();
+                assert_eq!(reads, 1, "{}: the ancestor is read once", p.what);
+            }
+        }
+        fn it_refuses_the_reserve_and_writes_nothing() {
+            for p in hidden() {
+                let (store, e) = budget_under(&p);
+                let stored = || crate::store::Store::get_attrs(&*store, "ws/b/state").expect("state");
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+                declare(&e, &p);
+                let before = stored();
+                let (r, events) = crate::tests::test_support::logged(|| {
+                    reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).map(|_| ())
+                });
+                assert_refused(&p, r, &events);
+                assert_eq!(stored(), before, "{}: a refused reserve writes nothing", p.what);
+            }
+        }
+        fn a_ceiling_the_owner_may_read_binds_as_before() {
+            for (what, above, default) in [
+                ("default", None, Some(LIMIT)),
+                ("ancestor", Some((OPEN, LIMIT)), None),
+                ("nearest", Some((OPEN, LIMIT)), Some(WIDE)),
+            ] {
+                let p = Placed { what, above, read: Subject::Public, default, logged: "" };
+                let (_, e) = budget_under(&p);
+                declare(&e, &p);
+                let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect(what);
+                let r = reserve(e.ctx(), &b, req("bob", 1, 10), WALL, 1_000, FOLD_AFTER).map(|_| ());
+                assert_eq!(refused_code(&r.expect_err(what)), BUDGET_EXHAUSTED, "{what}");
+            }
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_resolve_with_the_answer_for_a_stored_member,
+            it_refuses_the_reserve_and_writes_nothing,
+            a_ceiling_the_owner_may_read_binds_as_before,
         );
     }
 }
