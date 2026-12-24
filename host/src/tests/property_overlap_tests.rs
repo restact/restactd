@@ -439,15 +439,15 @@ async fn the_refusal_names_the_other_route_only_to_a_reader_and_nothing_of_its_o
 
         let r = w.props(LO, &lo, vec![rule(&n)]).await;
         w.refused(&r, "over a rule the caller may not read");
-        for secret in [hi.as_str(), ":hi", "'hi'", HI, ACL_MARK, DEFAULT_MARK] {
-            assert!(!r.text.contains(secret), "[{}] the refusal tells {secret}: {}", w.ctx, r.text);
+        for hidden in [hi.as_str(), ":hi", "'hi'", HI, ACL_MARK, DEFAULT_MARK] {
+            assert!(!r.text.contains(hidden), "[{}] the refusal tells {hidden}: {}", w.ctx, r.text);
         }
 
         let r = w.props(LO, &lo, vec![rule(&m)]).await;
         w.refused(&r, "over a rule the caller may read");
         assert!(r.text.contains(&shown), "[{}] the refusal names the readable route: {}", w.ctx, r.text);
-        for secret in [HI, ACL_MARK, DEFAULT_MARK] {
-            assert!(!r.text.contains(secret), "[{}] the refusal tells {secret}: {}", w.ctx, r.text);
+        for hidden in [HI, ACL_MARK, DEFAULT_MARK] {
+            assert!(!r.text.contains(hidden), "[{}] the refusal tells {hidden}: {}", w.ctx, r.text);
         }
     }
 }
@@ -463,8 +463,8 @@ async fn a_same_pattern_refusal_does_not_name_a_verb_the_caller_may_not_read() {
         w.saved(HI, &a, vec![marked(&n)]).await;
         let r = w.props(LO, &b, vec![rule(&n)]).await;
         w.refused(&r, "the same pattern");
-        for secret in ["hiddenOne", HI, ACL_MARK, DEFAULT_MARK] {
-            assert!(!r.text.contains(secret), "[{}] the refusal tells {secret}: {}", w.ctx, r.text);
+        for hidden in ["hiddenOne", HI, ACL_MARK, DEFAULT_MARK] {
+            assert!(!r.text.contains(hidden), "[{}] the refusal tells {hidden}: {}", w.ctx, r.text);
         }
     }
 }
@@ -615,8 +615,8 @@ async fn an_accepted_overlapping_save_logs_one_line_with_routes_and_names_only()
         for part in [&hi, &lo, &second, &n, &m] {
             assert!(got[0].contains(part.as_str()), "[{}] the line misses {part}: {}", w.ctx, got[0]);
         }
-        for secret in [HI, LO, ACL_MARK, DEFAULT_MARK] {
-            assert!(!got[0].contains(secret), "[{}] the line holds {secret}: {}", w.ctx, got[0]);
+        for hidden in [HI, LO, ACL_MARK, DEFAULT_MARK] {
+            assert!(!got[0].contains(hidden), "[{}] the line holds {hidden}: {}", w.ctx, got[0]);
         }
     }
 }
@@ -715,8 +715,8 @@ async fn both_verbs_of_an_overlapping_pair_list_it() {
         assert_eq!(w.overlaps(LO, &lo).await, Some(json!([entry(&n, "same-level", Some(&hi))])), "[{}] first", w.ctx);
         for (who, route, other) in [(HI, &hi, LO), (LO, &lo, HI)] {
             let listed = w.overlaps(who, route).await.map(|v| v.to_string()).unwrap_or_default();
-            for secret in [other, ACL_MARK, DEFAULT_MARK] {
-                assert!(!listed.contains(secret), "[{}] the list of {route} holds {secret}: {listed}", w.ctx);
+            for hidden in [other, ACL_MARK, DEFAULT_MARK] {
+                assert!(!listed.contains(hidden), "[{}] the list of {route} holds {hidden}: {listed}", w.ctx);
             }
         }
     }
