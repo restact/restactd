@@ -1700,6 +1700,9 @@ mod m9_deploy_tests {
         put_policy_status: u16,
         post_reply: Option<(u16, String)>,
         post_ok: Option<Value>,
+        /// What `PUT …/code` answers instead of 204. With it set the route also resolves for
+        /// `OPTIONS`, as a verb missing from the caller's listing does.
+        put_code_reply: Option<(u16, Value)>,
         features: Vec<&'static str>,
     }
 
@@ -1713,6 +1716,7 @@ mod m9_deploy_tests {
                 put_policy_status: 204,
                 post_reply: None,
                 post_ok: None,
+                put_code_reply: None,
                 features: vec!["conditional-requests"],
             }
         }
@@ -1777,7 +1781,13 @@ mod m9_deploy_tests {
                         problem_reply(world.put_policy_status, "policy")
                     }
                 }
-                ("PUT", p) if p == code => (204, String::new(), Vec::new()),
+                ("OPTIONS", p) if world.put_code_reply.is_some() && p == format!("/act/{ROUTE}") => {
+                    (204, "allow: POST, OPTIONS\r\n".into(), Vec::new())
+                }
+                ("PUT", p) if p == code => match &world.put_code_reply {
+                    Some((status, body)) => json_reply(*status, body),
+                    None => (204, String::new(), Vec::new()),
+                },
                 ("POST", "/act/modules") => {
                     if let Some((status, body)) = &world.post_reply {
                         return (
@@ -3052,5 +3062,90 @@ mod m9_deploy_tests {
             structured(&deploy(&h2, json!({"kind": "action", "http": true, "verify": "none"})).await.0)["reachable"],
             json!(SIGNED_ONLY)
         );
+    }
+
+    /// A redeploy of a verb the caller's listing omits, so it goes to `PUT …/code`.
+    async fn code_save(
+        status: u16,
+        body: Value,
+        caller_kind: &str,
+        options: restact::host::RequestOptions,
+    ) -> (CallToolResult, bool) {
+        let mut world = World::absent().born_private();
+        world.put_code_reply = Some((status, body));
+        let host = host_for(world).await;
+        let if_match = options.if_match.clone();
+        let out = deploy_with(&host, options, json!({"kind": caller_kind})).await;
+        let puts: Vec<_> = host.requests().into_iter().filter(|r| r.method == "PUT").collect();
+        assert_eq!(puts.len(), 1, "the code save must reach the mock: {:?}", requests_except_discovery(&host));
+        assert!(puts[0].path.starts_with(&format!("/act/{ROUTE}/code")), "{}", puts[0].path);
+        assert_eq!(puts[0].header("if-match"), if_match.as_deref());
+        assert!(module_posts(&host).is_empty());
+        out
+    }
+
+    #[track_caller]
+    fn assert_advises(result: &CallToolResult, kind: &str) {
+        let (yes, no) = match kind {
+            "function" => ("call_function", "call_action"),
+            _ => ("call_action", "call_function"),
+        };
+        let text = all_text(result);
+        assert!(text.contains(yes) && !text.contains(no), "expected {yes} advice: {text}");
+    }
+
+    #[tokio::test]
+    async fn code_save_answered_201_is_created_and_advised_by_the_hosts_kind() {
+        for (caller, stored) in [("function", "action"), ("action", "function")] {
+            let (result, changed) =
+                code_save(201, json!({"kind": stored, "sha256": "ab"}), caller, Default::default()).await;
+            assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+            assert_eq!(structured(&result)["created"], json!(true), "{caller} over {stored}");
+            assert_advises(&result, stored);
+            assert!(changed, "tools/list_changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn code_save_answered_201_reports_each_withheld_capability_once() {
+        let withheld = ["event is withheld: not granted by saving code", "llm is withheld: not granted by saving code"];
+        let body = json!({"kind": "action", "sha256": "ab", "warnings": withheld});
+        let (result, _) = code_save(201, body, "action", Default::default()).await;
+        let s = structured(&result);
+        assert_eq!(s["warnings"], json!(withheld), "{s}");
+        assert_eq!(s["host"]["warnings"], json!(withheld), "the host body is kept: {s}");
+        let text = all_text(&result);
+        for w in withheld {
+            assert_eq!(text.matches(w).count(), 1, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn code_save_answered_204_stays_an_update_with_the_callers_kind() {
+        for kind in ["function", "action"] {
+            let (result, changed) = code_save(204, Value::Null, kind, Default::default()).await;
+            assert_eq!(structured(&result)["created"], json!(false), "{kind}");
+            assert_advises(&result, kind);
+            assert!(changed);
+        }
+    }
+
+    #[tokio::test]
+    async fn code_save_answered_201_without_a_usable_kind_keeps_the_callers() {
+        for body in [json!({}), json!({"kind": "procedure"}), json!({"kind": 7})] {
+            for caller in ["function", "action"] {
+                let (result, changed) = code_save(201, body.clone(), caller, Default::default()).await;
+                assert_eq!(structured(&result)["created"], json!(true), "{body}");
+                assert_advises(&result, caller);
+                assert!(changed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn code_save_with_if_match_sends_it_and_reads_201_as_created() {
+        let options = restact::host::RequestOptions { if_match: Some("\"e1\"".into()), ..Default::default() };
+        let (result, _) = code_save(201, json!({"kind": "action"}), "action", options).await;
+        assert_eq!(structured(&result)["created"], json!(true));
     }
 }
