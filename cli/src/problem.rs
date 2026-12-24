@@ -36,8 +36,9 @@ pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<Stri
     Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
 }
 
-/// The `Location` field as sent. Servers send raw UTF-8 in it, which `HeaderValue::to_str` refuses, and a
-/// value read as missing would report a redirect with no target.
+/// The `Location` field as sent, with invalid UTF-8 replaced by U+FFFD. Servers send raw UTF-8 in it, which
+/// `HeaderValue::to_str` refuses, and a value read as missing would report a redirect with no target.
+/// It may hold control and bidi characters, so text built from it is sanitized.
 #[doc(hidden)]
 pub fn sent_location(headers: &reqwest::header::HeaderMap) -> Option<String> {
     headers.get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())

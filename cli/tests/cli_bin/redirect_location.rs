@@ -148,6 +148,12 @@ async fn a_relative_location_is_resolved_against_the_url_that_answered() {
 }
 
 #[tokio::test]
+async fn a_target_sent_as_raw_utf_8_is_named() {
+    let h = host(307, Some("http://other.example/caf\u{e9}?sig=zz-secret".into())).await;
+    assert_plain(&run(&h, &["get", "things/a"]).await, 307, Some("http://other.example/caf%C3%A9"));
+}
+
+#[tokio::test]
 async fn a_long_target_is_cut() {
     let long = format!("http://other.example/{}", "a".repeat(SYNTHESIZED_DETAIL_LIMIT * 2));
     let h = host(307, Some(long.clone())).await;
