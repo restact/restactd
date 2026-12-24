@@ -798,7 +798,8 @@ pub(crate) const BELOW_MOUNT_REFUSAL: &str = "an object cannot be written below 
 pub(crate) fn below_mount(pattern: &str, path: &str) -> bool {
     let slot = pattern.split('/').filter(|s| !s.is_empty()).count();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    segments.len() > slot && mount_matches(pattern, &segments[..slot].join("/"))
+    // A mount of no segments has nothing below it: its empty prefix would match every path.
+    slot > 0 && segments.len() > slot && mount_matches(pattern, &segments[..slot].join("/"))
 }
 
 pub(crate) fn is_wild_segment(seg: &str) -> bool {
@@ -1249,6 +1250,7 @@ mod tests {
             (two, "ws/w1/secrets/one/deep/er", true),
             ("{name}", "top", false),
             ("{name}", "a/b", true),
+            ("/", "a/b", false),
         ] {
             assert_eq!(below_mount(pattern, path), want, "{pattern} {path}");
         }

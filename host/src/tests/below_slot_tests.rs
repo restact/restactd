@@ -342,8 +342,8 @@ async fn allow_drops_patch_and_post_below_a_slot_only() {
     assert_eq!(allow(&r, BELOW).await, base, "below the slot");
 }
 
-async fn access(r: &Rig, path: &str) -> Value {
-    let mut q = Req::new("GET", &format!("/act/{path}")).by("alice");
+async fn access(r: &Rig, path: &str, by: &'static str) -> Value {
+    let mut q = Req::new("GET", &format!("/act/{path}")).by(by);
     q.query = "?meta=access";
     let res = send(r, q).await;
     assert_eq!(res.status, StatusCode::OK, "?meta=access {path}: {}", res.text);
@@ -358,12 +358,23 @@ async fn meta_access_reports_no_write_below_a_slot_only() {
     }
     for path in ["ws", "ws/secrets", SLOT] {
         assert_eq!(
-            access(&r, path).await,
+            access(&r, path, "alice").await,
             json!({"read": true, "write": true, "delete": true, "manage": true}),
             "{path}"
         );
     }
-    assert_eq!(access(&r, BELOW).await, json!({"read": true, "write": false, "delete": true, "manage": false}));
+    assert_eq!(
+        access(&r, BELOW, "alice").await,
+        json!({"read": true, "write": false, "delete": true, "manage": false})
+    );
+
+    // A write grant opens nothing below a slot either.
+    const BOB_WRITES: &str = r#"{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}"#;
+    for (path, write) in [(SLOT, true), (BELOW, false)] {
+        seed(&r, path, Some(BOB_WRITES));
+        let want = json!({"read": true, "write": write, "delete": false, "manage": false});
+        assert_eq!(access(&r, path, "bob").await, want, "{path} as bob");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -402,7 +413,7 @@ async fn a_host_with_no_mount_writes_below_that_shape() {
     assert_eq!(res.status, StatusCode::CREATED, "{}", res.text);
 }
 
-/// A mount configured over a store that already holds such objects: they are read, listed and deleted as before.
+/// A mount configured over a store that already holds such objects: they are still read, listed and deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_already_below_a_slot_is_read_listed_and_deleted() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
