@@ -9097,7 +9097,7 @@ async fn put_code_preconditions_cases() {
         // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
         // the untrusted-upload surface does not track upstream defaults.
         let st = fresh_state();
-        let probes: [(&str, &str); 17] = [
+        let probes: [(&str, &str); 18] = [
             ("gc", "(core module (func (result anyref) unreachable))"),
             // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
             // leaves on unless the pin turns them off, and it brings a GC heap into reach.
@@ -9165,6 +9165,8 @@ async fn put_code_preconditions_cases() {
                    (type $at (func async))
                    (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
             ),
+            // The component model's `map<K, V>` type.
+            ("cm-map", "(type (map string u32))"),
             // Stack switching: a continuation type.
             ("stack-switching", "(core module (type $ft (func)) (type $ct (cont $ft)))"),
         ];
