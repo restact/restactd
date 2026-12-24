@@ -1124,9 +1124,10 @@ async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
 async fn sb3_the_object_count_cap_counts_the_callers_creation_for_a_composed_binary_write() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
-        for (cap, want) in [(1, "quota"), (2, "ok")] {
+        // A target bob may not see answers like a free path.
+        for (cap, hidden, want) in [(1, false, "quota"), (1, true, "quota"), (2, false, "ok")] {
             for op in ["setbytes", "setbytesat"] {
-                let n = format!("atomic={atomic} cap={cap} {op}");
+                let n = format!("atomic={atomic} cap={cap} hidden={hidden} {op}");
                 let store: Arc<dyn Store> = Arc::new(MemStore::with_object_cap(Some(cap)));
                 let fx = Fx::new(&wasm, store, Opts { atomic, ..Opts::default() }).await;
                 let (home, kid, new) = (fx.p("c-home"), fx.p("c-kid"), fx.p("c-new"));
@@ -1135,6 +1136,9 @@ async fn sb3_the_object_count_cap_counts_the_callers_creation_for_a_composed_bin
                     "setbytes" => (&kid, "setbytes text/plain x".to_string()),
                     _ => (&new, format!("setbytesat {new} text/plain x")),
                 };
+                if hidden {
+                    fx.seed(made, json!({"k":"v"}), OWNER_ONLY).await;
+                }
                 let puts = fx.store.blob_puts();
                 let out = fx.run("bob", "caller", &home, &format!("set k v\ncall {kid}:run {write}"));
                 assert_eq!([line_code(&out[0]), line_code(&out[1])], ["ok", want], "[{n}] {out:?}");

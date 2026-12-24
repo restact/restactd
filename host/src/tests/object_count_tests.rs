@@ -1203,6 +1203,13 @@ async fn h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path() {
                 assert_eq!(r.status, StatusCode::OK, "[{n}] {kind}: {}", r.text);
                 assert_eq!(r.json, serde_json::json!(["ok", ["quota", "quota"], "ok"]), "[{n}] {kind}: {}", r.text);
             }
+            // The child's own bound object, hidden or absent.
+            for bound in ["hidden", "x"] {
+                let ops = format!(r#"[["set"],["call","{t}/{bound}:run",[["set"]]],["rm"]]"#);
+                let r = req(&st, "POST", &format!("/act/{t}/a:run"), Some(&alice), Some("text/plain"), &ops).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] bound {bound}: {}", r.text);
+                assert_eq!(r.json, serde_json::json!(["ok", ["quota"], "ok"]), "[{n}] bound {bound}: {}", r.text);
+            }
             assert_eq!(owner_of(&st, &format!("{t}/hidden")), Some(bob), "[{n}] the hidden object is untouched");
         }
     }
