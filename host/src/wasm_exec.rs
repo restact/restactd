@@ -507,7 +507,7 @@ pub(crate) struct ExecCtx {
     /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
     /// host that lacks the feature refuses a component importing them.
     object_delete_supported: bool,
-    /// The embedder's frozen site checks (ADR-0220); `None` when none are registered.
+    /// The embedder's frozen site checks (ADR-0221); `None` when none are registered.
     site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
@@ -5848,7 +5848,7 @@ fn clip_detail(detail: &str) -> &str {
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
-    /// The code of each detail kept, in order, so a covered frame's can be taken back (ADR-0220 D9). Kept only while
+    /// The code of each detail kept, in order, so a covered frame's can be taken back (ADR-0221 D9). Kept only while
     /// a site check is registered, which also reserves `result-refused` (D8).
     journal: Option<Vec<String>>,
 }
@@ -5933,7 +5933,7 @@ impl Drop for TreeScope {
 }
 
 /// Cuts the record back to where a covered frame began, on every way out of it, so nothing the frame's code chose
-/// stays attested beside what the checks saw (ADR-0220 D9).
+/// stays attested beside what the checks saw (ADR-0221 D9).
 struct CoveredRecord<'a> {
     refusal: &'a DelegationRefusal,
     mark: usize,
@@ -5964,7 +5964,7 @@ impl Drop for CoveredRecord<'_> {
     }
 }
 
-/// Whether the verb raised what its frame ended with, rather than the host ending it (ADR-0220 D5). Asked of the
+/// Whether the verb raised what its frame ended with, rather than the host ending it (ADR-0221 D5). Asked of the
 /// runtime's own result: a script runner reports its own ends as guest codes, unless one came from a sub-call.
 fn raised_by_verb(r: &std::result::Result<Vec<u8>, InvokeError>, is_script: bool, refusal: &DelegationRefusal) -> bool {
     match r {
@@ -7131,14 +7131,14 @@ fn invoke_core_resolved(
     // nothing. Any other frame passes its caller's bit down (ADR-0196 D1).
     let lent = if switches { !principal.is_anonymous() } else { caller.lent };
 
-    // The site's checks for this call (ADR-0220), looked up once; a host with none does nothing more.
+    // The site's checks for this call (ADR-0221), looked up once; a host with none does nothing more.
     let judge = ctx.site_checks.as_deref().and_then(|checks| {
         let bare_read =
             is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
         let covering = checks.covering(route, bare_read)?;
         Some(Judge { covering, route: route.trim_start_matches('/'), caller: invoker })
     });
-    // A preparation covers only a definition it can hold to its answer (ADR-0220 D6), decided on the one that runs.
+    // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
     let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
     if prepares && !crate::site_checks::prepare::eligible(&dv) {
         return Err(crate::site_checks::judge::refused());
@@ -7231,7 +7231,7 @@ fn invoke_core_resolved(
             }
         }
     });
-    // A prepared frame's wall counts from its preparation, and the guest gets what is left (ADR-0220 D10).
+    // A prepared frame's wall counts from its preparation, and the guest gets what is left (ADR-0221 D10).
     let prepared_wall = (prepares && loaded.is_ok()).then(|| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
     // Before any fuel is reserved, with no lock held and outside the epoch-interrupted call.
     let loaded = loaded.and_then(|pre| {
@@ -7374,7 +7374,7 @@ fn invoke_core_resolved(
                         raised = true;
                     }
                 }
-                // The one judging point, before the commit and with no lock held (ADR-0220 D5).
+                // The one judging point, before the commit and with no lock held (ADR-0221 D5).
                 if let Some(j) = &judge {
                     if dv.source_sha256.is_some() {
                         record_runner_refusal(&r, delegation_refusal);
@@ -7474,7 +7474,7 @@ struct TreeDeadline {
     /// `None` once started means no deadline: the wall overflows an `Instant`.
     at: std::sync::OnceLock<Option<std::time::Instant>>,
     /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
-    /// shortens no verb's run; only a host with registrations keeps it (ADR-0220 D10).
+    /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
     frames_end: Mutex<Option<std::time::Instant>>,
 }
 

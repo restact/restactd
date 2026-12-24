@@ -283,7 +283,7 @@ pub struct HostBuilder {
     reserved_prefixes: Vec<String>,
     // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
     compile_child_exe: Option<std::path::PathBuf>,
-    // In registration order; `serve()` validates and freezes them (ADR-0220).
+    // In registration order; `serve()` validates and freezes them (ADR-0221).
     site_checks: Vec<site_checks::Registration>,
 }
 
@@ -371,7 +371,7 @@ impl HostBuilder {
         self
     }
 
-    /// Judge every result the hook can see at the addresses `scope` covers (ADR-0220). All covering checks must accept.
+    /// Judge every result the hook can see at the addresses `scope` covers (ADR-0221). All covering checks must accept.
     ///
     /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
     /// start on an invalid registration, on a kind of result the scope can reach that no hook can see yet and
@@ -392,8 +392,9 @@ impl HostBuilder {
     /// Prepare each call of the function at `route` (`"club/rules:plan"`) and below, and judge its answer with the
     /// predicate the preparation returns. One preparation per route.
     ///
-    /// The target must be an uploaded function that runs as its caller and declares `application/json`; any other call there
-    /// is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers that theirs is ignored.
+    /// The target must be an uploaded function, not an HTTP verb, that runs as its caller and answers `application/json`;
+    /// any other call there is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers
+    /// that theirs is ignored.
     pub fn register_site_prepare<F, P>(
         mut self,
         route: impl Into<String>,

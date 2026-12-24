@@ -1,4 +1,4 @@
-//! What a check is shown of one frame's result and what its verdict becomes (ADR-0220 D4, D5, D7, D10).
+//! What a check is shown of one frame's result and what its verdict becomes (ADR-0221 D4, D5, D7, D10).
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -80,7 +80,7 @@ pub(crate) fn server_code(code: &str) -> Option<&'static str> {
     crate::http_util::CODES.iter().find(|row| row.0 == code && !row.2).map(|row| row.0)
 }
 
-/// The verb's own code and text would let it answer anything, so a prepared route sends fixed text (ADR-0220 D6).
+/// The verb's own code and text would let it answer anything, so a prepared route sends fixed text (ADR-0221 D6).
 /// `e` has passed the code gate; `forged` is the code the gate took from the verb.
 fn prepared_error(e: InvokeError, forged: Option<&'static str>) -> InvokeError {
     let Some((code, _)) = shown(&e) else { return e };

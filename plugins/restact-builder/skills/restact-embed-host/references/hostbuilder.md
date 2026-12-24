@@ -63,6 +63,25 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
 
+## Site checks
+
+Rules on what leaves an address. Full text and an example: `docs/building-applications.md`, section Site checks.
+
+```rust
+  .register_site_check(scope: site_checks::Scope, revision, hook: impl Into<Hook>) -> Self
+  .register_site_prepare(route, revision, prepare: Fn(&mut PrepareCall) -> impl IntoPreparation) -> Self
+```
+
+- `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
+  on the called address (deeper addresses included, whose text the caller chooses).
+- A check judges function results and raised errors (`fn(&SiteResult) -> bool` or `Result<bool, E>`). Every other kind the scope
+  can reach must be named in `Hook::skip` (`Actions`, `Responses`, `Objects`, `Listings`, `Events`) and is then unchecked.
+- `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`; it may `read` one member once, replace the
+  input and set `max_bytes`; `None` refuses.
+- Refusal = `422` `result-refused`; hook failure = `500`; late = `504`; oversize prepared input = `413`.
+- Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
+- Refuses to start under `RESTACT_ISOLATION=process`.
+
 ## Native verbs
 
 ```rust

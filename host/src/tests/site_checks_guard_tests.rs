@@ -1,5 +1,5 @@
 //! The edges of judging: refused commits, preparations, scripts' limits, the refusal record, hook deadlines and
-//! caps (ADR-0220 D5, D7, D9, D10).
+//! caps (ADR-0221 D5, D7, D9, D10).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};

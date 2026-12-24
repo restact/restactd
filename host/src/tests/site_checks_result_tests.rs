@@ -1,4 +1,4 @@
-//! Site checks on what a function returns (ADR-0220 D3 to D5, D7, D10), and the two entries only the engine sees:
+//! Site checks on what a function returns (ADR-0221 D3 to D5, D7, D10), and the two entries only the engine sees:
 //! a lifecycle hook and a custom route.
 //!
 //! cargo test -p restactd --lib site_checks

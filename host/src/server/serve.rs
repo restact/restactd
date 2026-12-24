@@ -44,7 +44,7 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));
     }
-    // A site rule that would cover nothing is a fail-open (ADR-0220 D2). What this server serves is judged below.
+    // A site rule that would cover nothing is a fail-open (ADR-0221 D2). What this server serves is judged below.
     if let Err(e) = site_checks::registry::SiteRegistry::validate(&builder.site_checks) {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         return Err(BootError::refused(e));

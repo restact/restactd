@@ -3829,7 +3829,7 @@ impl ExecCtx {
         })
     }
 
-    /// The one read a site preparation makes (ADR-0220 D6): with `caller`'s own permissions, of the value the object
+    /// The one read a site preparation makes (ADR-0221 D6): with `caller`'s own permissions, of the value the object
     /// at `path` itself stores, and only where `owner` owns it. The store is read, not a tree's held writes, and the
     /// path joins no read set. Every refusal is the same `result-refused`, so none says which condition failed.
     pub(crate) fn site_read(

@@ -1,5 +1,5 @@
 //! Rules an embedding application registers on [`HostBuilder`](crate::HostBuilder) for what leaves an address
-//! (ADR-0220). No verb, upload or policy change can add, replace or remove one.
+//! (ADR-0221). No verb, upload or policy change can add, replace or remove one.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -12,11 +12,11 @@ pub(crate) mod judge;
 pub(crate) mod prepare;
 pub(crate) mod registry;
 
-/// Attested by the server alone while a registration exists (ADR-0220 D8).
+/// Attested by the server alone while a registration exists (ADR-0221 D8).
 pub(crate) const RESULT_REFUSED_CODE: &str = "result-refused";
 pub(crate) const REFUSED_DETAIL: &str = "the site's rules refused this result";
 pub(crate) const CHECK_FAILED_DETAIL: &str = "the server could not check this result";
-/// All a prepared route says of an error its verb raised (ADR-0220 D6).
+/// All a prepared route says of an error its verb raised (ADR-0221 D6).
 const RAISED_DETAIL: &str = "the verb raised an error";
 const INPUT_TOO_LARGE_DETAIL: &str = "the input the server prepared is larger than a request may be";
 
@@ -93,7 +93,8 @@ impl Hook {
         Self { check: Arc::new(move |result| sealed::Verdict::verdict(check(result))), skips: Vec::new() }
     }
 
-    /// Leave these kinds unchecked. Whoever can deploy below the scope can then return such a result with anything in it.
+    /// Leave these kinds unchecked. Whoever can deploy at, below or above the scope can then return such a result with
+    /// anything in it.
     pub fn skip(mut self, kinds: impl IntoIterator<Item = Skip>) -> Self {
         for kind in kinds {
             if !self.skips.contains(&kind) {
@@ -177,8 +178,9 @@ impl<'a> SiteResult<'a> {
         self.value
     }
 
-    /// The text a reader would see: decoded JSON strings and member names, an error's code and message, or a text body as
-    /// written. `None` when the body is not UTF-8 or declares another charset: decide what to do with such a result.
+    /// Its text: decoded JSON strings and member names, an error's code and message, or a text body as written, with HTML
+    /// and XML character references not decoded. `None` when the body is not UTF-8 or declares another charset: decide what
+    /// to do with such a result.
     ///
     /// JSON text is listed depth first, each name before its value, with members in name order.
     pub fn strings(&self) -> Option<&[&str]> {
@@ -249,7 +251,8 @@ impl PrepareCall<'_> {
 
     /// Read one member of one stored object with the caller's own permissions, at most once per call. `owner` is the subject
     /// that must own the object. A member that is missing, not readable or on an object of another owner refuses the call,
-    /// whatever this hook does next, and the error does not say which. A second read is a failure of the hook.
+    /// whatever this hook does next, and the error does not say which. So does a `path` with a leading slash. A second read is
+    /// a failure of the hook.
     pub fn read(&mut self, path: &str, member: &str, owner: &str) -> Result<serde_json::Value, ReadRefused> {
         const REFUSED: ReadRefused = ReadRefused { _private: () };
         match self.reading {

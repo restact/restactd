@@ -1,4 +1,4 @@
-//! Site checks as HTTP and MCP clients see them: validators, accessors, operations, retries and caching (ADR-0220
+//! Site checks as HTTP and MCP clients see them: validators, accessors, operations, retries and caching (ADR-0221
 //! D7, D11).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

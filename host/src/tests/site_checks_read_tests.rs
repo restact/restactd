@@ -1,4 +1,4 @@
-//! The one read a preparation makes (ADR-0220 D6): with the caller's own permissions, of the stored member of an
+//! The one read a preparation makes (ADR-0221 D6): with the caller's own permissions, of the stored member of an
 //! object the named subject owns, and deciding the call when it fails.
 //!
 //! cargo test -p restactd --lib site_checks_read

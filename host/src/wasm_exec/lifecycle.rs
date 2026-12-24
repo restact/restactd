@@ -1205,7 +1205,7 @@ impl WasmtimeExecutor {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
     }
 
-    /// The embedder's site checks; `serve()` passes the registry it built at boot (ADR-0220).
+    /// The embedder's site checks; `serve()` passes the registry it built at boot (ADR-0221).
     pub(crate) fn set_site_checks(&mut self, site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>) {
         self.ctx.site_checks = site_checks;
     }

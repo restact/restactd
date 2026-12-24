@@ -211,7 +211,7 @@ pub(crate) async fn handle_act(
     }
 }
 
-/// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0220 D11).
+/// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0221 D11).
 fn site_covered(checks: &crate::site_checks::registry::SiteRegistry, path: &str, method: &Method) -> bool {
     let path = crate::registry::join_verb_alias(path);
     match act_shape(&path) {

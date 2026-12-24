@@ -43,6 +43,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Execution engine" {
                     identity = component "identity" "Pairwise caller identity: the keyed derivation a verb sees in place of a real subject, the key id that…" "Rust module" "Component"
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
+                    site_checks = component "site_checks" "Rules an embedding application registers on HostBuilder for what leaves an address." "Rust module" "Component"
                     wasm_exec = component "wasm_exec" "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits." "Rust module" "Component"
                 }
                 group "Capability confinement" {
@@ -108,7 +109,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     seed = component "seed" "Startup seeding from operator directories." "Rust module" "Component"
                     server = component "server" "The HTTP server: serve loop, router, middleware, /act dispatch, access log." "Rust module" "Component"
-                    site_checks = component "site_checks" "Rules an embedding application registers on HostBuilder for what leaves an address." "Rust module" "Component"
                     strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
@@ -798,14 +798,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_secrets_policy
             exclude r_secrets_store
             exclude r_site_checks_auth
-            exclude r_site_checks_registry
             exclude r_store_wasm_exec
             exclude r_telemetry_auth
             exclude r_telemetry_egress
             exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_registrations
-            exclude r_wasm_exec_site_checks
             autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
@@ -974,7 +972,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets_openbao
             include restactd.host.seed
             include restactd.host.server
-            include restactd.host.site_checks
             include restactd.host.store
             include restactd.host.strict_json
             include restactd.host.sub_tokens
@@ -989,7 +986,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_store_sync
             exclude r_store_wasm_exec
             exclude r_wasm_exec_process_exec
-            exclude r_wasm_exec_site_checks
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
             autoLayout tb

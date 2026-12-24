@@ -1,5 +1,5 @@
 //! The frozen list of site checks: what stops the host at startup, which addresses a rule covers, and in what order
-//! (ADR-0220 D2, D3).
+//! (ADR-0221 D2, D3).
 
 use std::collections::HashMap;
 use std::sync::Arc;

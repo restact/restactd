@@ -281,7 +281,7 @@ pub struct Failure {
     owner: String,
     /// The raw text, for the operator's log only.
     log_text: String,
-    /// The code and detail callers see instead of the kind's, once a site check refused the error (ADR-0220 D7).
+    /// The code and detail callers see instead of the kind's, once a site check refused the error (ADR-0221 D7).
     outward: Option<(&'static str, &'static str)>,
 }
 

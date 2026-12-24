@@ -1,4 +1,4 @@
-//! Preparations (ADR-0220 D6, D7, D9): the input a guest gets, the order they run in, which targets they take, how
+//! Preparations (ADR-0221 D6, D7, D9): the input a guest gets, the order they run in, which targets they take, how
 //! they fail, the time they use and what becomes of an error on a prepared route.
 //!
 //! cargo test -p restactd --lib site_checks_prepare

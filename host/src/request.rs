@@ -65,7 +65,7 @@ pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
 pub struct RequestContext {
     /// The request method (`GET`, `POST`, …).
     pub method: String,
-    /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0220 D3).
+    /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0221 D3).
     pub(crate) bare_read: bool,
     /// Request headers (names lowercased). A NATIVE verb is trusted host code, so it
     /// may read any of them — e.g. the federation inbox reading `Signature`/`Digest`/
@@ -98,7 +98,7 @@ pub struct RequestContext {
     /// avoid). See `read_set_headers`.
     read_paths_capped: Mutex<bool>,
     /// Set once any frame of the request got its input from a site preparation: the read set would then name what
-    /// that input chose (ADR-0220 D9).
+    /// that input chose (ADR-0221 D9).
     prepared_input: AtomicBool,
     /// The operator's listed redirect origins (ADR-0161 D11), which every frame of the tree checks a
     /// `Location` against.

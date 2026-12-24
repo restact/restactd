@@ -1,4 +1,4 @@
-//! Site-check registration (ADR-0220 D2, D3): what stops the host, which addresses a rule covers, and in what order.
+//! Site-check registration (ADR-0221 D2, D3): what stops the host, which addresses a rule covers, and in what order.
 //! The process-level half is `host/tests/site_checks_2373.rs`.
 //!
 //! One filter selects the file: cargo test -p restactd --lib site_checks_registry.

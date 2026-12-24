@@ -1,4 +1,4 @@
-//! Site checks on what a verb raises or passes on, what stays outside them, and the reserved code (ADR-0220 D4, D7 to D9).
+//! Site checks on what a verb raises or passes on, what stays outside them, and the reserved code (ADR-0221 D4, D7 to D9).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};

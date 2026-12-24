@@ -1,4 +1,4 @@
-//! An embedder's site checks at process level (ADR-0220 D2): an invalid list stops the real host with one line
+//! An embedder's site checks at process level (ADR-0221 D2): an invalid list stops the real host with one line
 //! before it binds, a worker that holds registrations runs no guest code, and without them neither backend changes.
 //!
 //! The target has its own `main` (`harness = false`), see `support/native_driver.rs`.

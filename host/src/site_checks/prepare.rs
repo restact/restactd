@@ -1,4 +1,4 @@
-//! Preparations (ADR-0220 D6, D7): which definitions take one, running those that cover a call, and what they leave
+//! Preparations (ADR-0221 D6, D7): which definitions take one, running those that cover a call, and what they leave
 //! for the frame. No host lock is held while a hook runs.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};

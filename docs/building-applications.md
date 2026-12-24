@@ -80,18 +80,20 @@ isolation label are process-global, so a second call after a failure keeps the f
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
-Embedding only adds native verbs and routes. The reference host serves no website, so `GET /` and
+Embedding only adds native verbs, routes and site checks. The reference host serves no website, so `GET /` and
 every other path outside the API are free for your own routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Three chainable methods:
+A builder collected before serving. Its chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/act HTTP route
     .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
+    .register_site_check(scope, revision, hook)   // a rule on results and errors, see Site checks
+    .register_site_prepare(route, revision, prepare)
 ```
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
@@ -302,6 +304,163 @@ shadow an object, so the host refuses to start and names the path. [`RouteRespon
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). `GET /` and the other paths outside the API are free custom-route territory.
+
+## Site checks
+
+A site check is a rule your application registers on `HostBuilder` for what leaves an address: only the games a caller may
+choose, no banned words. It holds whoever wrote the code there, also after the code is edited, inherited or replaced. No verb,
+upload or policy change can add, replace or remove one. The types are in `restactd::site_checks`.
+
+This example also needs `serde_json = "1"` in your `Cargo.toml`.
+
+```rust
+use restactd::site_checks::{Hook, Preparation, PrepareCall, ReadRefused, Scope, SiteResult, Skip};
+use restactd::HostBuilder;
+
+/// Accept text without the banned word. A result that is not text is refused.
+fn no_banned_words(result: &SiteResult<'_>) -> bool {
+    result.strings().is_some_and(|texts| texts.iter().all(|text| !text.to_lowercase().contains("mafia")))
+}
+
+/// Offer the function the club's games, and accept up to five of them by ID.
+fn club_evening(call: &mut PrepareCall<'_>) -> Result<Option<Preparation>, ReadRefused> {
+    let games = call.read("lineup", "games", "admin")?;
+    let Some(rows) = games.as_array() else { return Ok(None) };
+    let ids: Vec<serde_json::Value> = rows.iter().filter_map(|game| game.get("id").cloned()).collect();
+    let accept = Preparation::accept(move |answer| {
+        answer.value().as_array().is_some_and(|picked| picked.len() <= 5 && picked.iter().all(|id| ids.contains(id)))
+    });
+    Ok(Some(accept.input(games).max_bytes(512)))
+}
+
+fn main() -> std::process::ExitCode {
+    let skipped = [Skip::Actions, Skip::Responses, Skip::Objects, Skip::Listings, Skip::Events];
+    let builder = HostBuilder::new()
+        .register_site_check(Scope::under("club"), "banned-words-v1", Hook::new(no_banned_words).skip(skipped))
+        .register_site_prepare("club/rules:plan", "club-evening-v1", club_evening);
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => e.into(),
+    }
+}
+```
+
+The check reads every result under `club`. The preparation reads the club's games with the caller's own permissions, gives
+them to `club/rules:plan` as its input and accepts only an answer that picks from them. What a caller sends as input is
+ignored, so tell the people who call the function.
+
+### What is checked, and what you must skip
+
+A check sees two kinds of result: the answers of functions, and the errors a verb raises or passes on. That holds for a direct
+call, a composed call, an MCP tool call and an asynchronous operation. It does not yet see the other kinds. The host refuses to
+start unless the check names each of them that its scope can reach:
+
+| Scope | Name in `Hook::skip` |
+|---|---|
+| Any | `Skip::Actions`, and `Skip::Responses` when HTTP verbs are on |
+| `Scope::under`, or a `Scope::route` ending in `:get` | also `Skip::Objects` and `Skip::Listings` |
+| `Scope::under`, when eventing is on | also `Skip::Events` |
+
+A skipped kind is unchecked. Anyone who can deploy at, below or above the scope chooses the kind of verb, since a definition
+above also answers at the addresses below it. They can deploy an action or an HTTP verb and return anything. A skip stays in
+force when a later version can check that kind, so go through your skips after each upgrade. A plain read of a stored object under the scope returns it unchecked, and so do listings and
+events. `Skip::Errors` also leaves errors out, if you choose to. Metadata, discovery, verb source and your own custom routes are
+outside site checks. The same code called at an address outside the scope is not checked, and a verb outside the scope can read
+an object under it and return the content. Use `Scope::under("/")` for a rule that must hold everywhere.
+
+The host does not yet run checks in worker processes: with any registration it refuses to start under
+`RESTACT_ISOLATION=process`. It also refuses to start on a scope that is not one concrete address (a pattern, a percent
+escape, an empty segment), a second preparation on one route, a preparation on `:get`, or more than 256 registrations.
+
+The second argument of both methods is the revision, 1 to 128 visible ASCII characters. It names this version of the rule and
+appears in the log. Change it whenever the rule or its settings change.
+
+### Scopes
+
+Write object paths without the `/act` prefix of the URL: `club` covers `/act/club`. A scope is one concrete address, not a
+pattern. `Scope::route("club/rules:pick")` covers that verb at the path and at every path below it, and
+`Scope::under("club")` covers everything at `club` and below. `Scope::under("/")` is the whole site. Coverage follows the address
+that was called, whichever definition answers there. Where several rules cover a call, the deepest path goes first, then
+`route` before `under`, then registration order, and all must accept.
+
+The part of the address below the scope is the caller's to choose, and a function bound to `{id}` reads it through
+`obj.path()`. So on a covered or prepared route a caller can still pass text to the function through a deeper address.
+
+### What a check sees
+
+`SiteResult` carries the raw `bytes()`, the `media_type()` the server sends, the parsed `value()` of JSON, and `strings()`, its
+text: the decoded strings and member names of JSON, or any other text as written. HTML and XML character references are not
+decoded. `strings()` is `None` for a body that is not UTF-8 or declares another charset, so decide what to do
+with such a result. An error also has `code()` and `message()`. `caller()` is the caller who started the request, with the real
+subject and claims; for a schedule, a subscription or a lifecycle hook it is the registrant.
+
+- The declared type decides what is JSON. A JavaScript or Python verb that declares no `produces` is `application/json`, so one
+  that returns plain text is refused `422` at a covered address until it declares `text/plain`. A component that declares none
+  is shown as `application/octet-stream` text, and its `value()` is `None`. JSON escapes in it are not decoded, and an MCP
+  client may still receive it as parsed JSON, so refuse that media type if you search for words.
+- JSON is parsed strictly, with at most 64 nesting levels, 1,048,576 values and 65,536 non-empty objects, and no repeated member
+  name. An answer that does not parse, an empty one included, is refused without running a check.
+- `strings()` of JSON lists strings and member names, members in name order, not in the order written.
+- A check sees the parameters of `produces` in `media_type()`, and callers see them in `Content-Type`. A preparation's
+  predicate sees only the parsed value.
+
+### Preparations
+
+A preparation covers only an uploaded function that is not an HTTP verb, runs as its caller and answers `application/json` (a
+script that declares no type does). Any other call at its route is refused before it runs. `PrepareCall::read` reads one member of one stored object, once, with the caller's own
+permissions, and only if the subject you name owns the object. It never returns an inherited, default or shared value, or
+anything on the secrets mount, and its path has no leading slash. A read that fails refuses the call whatever the hook does
+next, and the error does not say why. Returning `None` refuses the call too.
+
+A function given prepared input can put it in an error it does not catch, and whoever may replace the failing code then reads it
+in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message). Do not prepare data that the function's editor may
+not see, and keep the caller's subject and claims out of it. A verb that calls the prepared function receives an answer picked
+from the original caller's data, also when that verb runs as its owner, so its author can learn what the caller may choose.
+
+### Hooks and time
+
+Hooks are ordinary blocking functions on the call's own thread. Their time counts against the call: it ends at the earliest wall
+of the verb and of the verbs that called it (`deadline()`), and a verdict given later is dropped. Nothing can interrupt a hook,
+so bound its work. A hook must not call this server. Its time is charged to no quota, and it holds the call's execution slot
+while it runs.
+
+A hook returns `bool`, or `Result<bool, E>` when it can fail; a preparation returns `Option<Preparation>`, or a `Result` of one.
+An error or a panic is logged, and the caller gets a fixed `500`. A refusal is logged only at `debug` (add
+`restact.invoke=debug` to `RESTACT_LOG`), with the rule's scope and revision. A malformed or oversized answer, or a target
+that a preparation cannot cover, is not logged.
+
+### What a client sees
+
+| Response | When |
+|---|---|
+| `422` `result-refused` | A check or predicate refused, the answer was malformed or over `max_bytes`, or the call was refused before it ran |
+| `500` `internal` | A hook failed, or a covered result is over 12 MiB |
+| `503` `unavailable` | The store failed during the preparation's read |
+| `504` `timeout` | The call's time passed, also after an accept |
+| `413` `payload-too-large` | The prepared input is over the request body limit |
+
+Every answer to a call of a covered verb, or to a request for a covered object, has `Cache-Control: private, no-cache` unless
+it is already `private` or `no-store`, skipped kinds included. Verb properties such as `:pick/meta`, the listing `GET /act` and
+a refusal sent before the request is dispatched are not marked. A response carries no `Restact-Read-Set`
+after a preparation replaced the input. While any rule is registered, only the host can raise `result-refused`: a verb that
+raises it gets `invalid-input`. A parent verb can catch a refusal and decide for itself. A stored operation result or an
+idempotent replay repeats what was accepted when the verb ran, so a tighter rule does not reach it.
+
+On a route with a preparation, an error keeps its code only if it is `invalid-input`, `forbidden`, `not-found` or
+`conflict`, or a refusal the host raised during the call. Any other, an exception the script did not catch included, becomes
+`422` `invalid-input`. The message is replaced with fixed text.
+
+### Differences from restact-js
+
+| Point | restactd | restact-js |
+|---|---|---|
+| Member names in `strings()` | Name order | Order written |
+| Error text on a prepared route | Every message replaced | A few fixed host texts kept |
+| Leading slash in the read's path | `422` | Stripped |
+| Malformed read arguments | `422` | `500` |
+| Actions, HTTP answers and stored objects | Not checked yet | Checked |
+| A preparation on `:get` | Refused at startup | Allowed |
+| Revision | Required | None |
 
 ## The enablers
 

@@ -37,7 +37,8 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`). Both return
+embedder builds a `HostBuilder` with native verbs, custom routes and site checks, then calls `run`; `handle_act` marks
+answers from covered verbs and objects `Cache-Control: private`, ADR-0221). Both return
 `Result<(), BootError>` (`host/src/boot_error.rs`): every refusal or failure is logged once where it
 happens and the library never exits the process, so the caller maps the error to an exit status
 (`e.into()`, 1).

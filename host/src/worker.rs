@@ -372,7 +372,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
     }
-    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0220 D12).
+    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0221 D12).
     if !builder.site_checks.is_empty() {
         return refuse_site_checks();
     }
