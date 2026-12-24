@@ -9,7 +9,7 @@ use crate::out;
 use clap::{Args, Subcommand, ValueEnum};
 use restact::cmdargs::{
     base64_encode, call_method, data_url_path, default_content_type, language_for_path, read_capped, rm_url_path,
-    route_url_path, with_query, write_scope_value,
+    route_url_path, with_query, write_scope_echo_confirms, write_scope_value,
 };
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
@@ -192,13 +192,27 @@ fn warn_missing_echo(reply: &Reply, sent: &Option<String>) {
         None => eprintln!(
             "warning: the server did not echo Restact-Write-Scope, so the write scope may not have been applied"
         ),
-        Some(applied) if applied.trim() != sent => eprintln!(
+        applied @ Some(text) if !write_scope_echo_confirms(sent, applied) => eprintln!(
             "warning: the server applied a different Restact-Write-Scope ({}) than the one sent ({}); the call ran under the applied scope",
-            sanitize_line(applied),
+            sanitize_line(text),
             sanitize_line(sent)
         ),
         Some(_) => {}
     }
+}
+
+/// Add to a write's `--json` document the scope the server says it applied, and a `warnings` member
+/// where [`warn_missing_echo`] warns.
+fn add_write_scope(doc: &mut Value, reply: &Reply, sent: &Option<String>) {
+    let shown = reply.write_scope.as_deref().map(|s| sanitize_line(s.trim()));
+    if let Some(sent) = sent.as_deref().filter(|s| !write_scope_echo_confirms(s, reply.write_scope.as_deref())) {
+        let warning = json!({ "code": "write-scope-unconfirmed", "sent": sent, "applied": shown });
+        match doc.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(list) => list.push(warning),
+            None => doc["warnings"] = json!([warning]),
+        }
+    }
+    doc["writeScope"] = json!(shown);
 }
 
 #[derive(Args)]
@@ -721,8 +735,13 @@ fn write_stdout_bytes(b: &[u8]) {
 }
 
 /// Print a response body: to a file with `-o`, as one JSON document with `--json`, sanitized on a
-/// terminal (binary refused), else as it is.
-fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliError> {
+/// terminal (binary refused), else as it is. `decorate` adds a command's own members to the document.
+fn emit_reply(
+    cx: &Ctx<'_>,
+    r: &Reply,
+    output: Option<&str>,
+    decorate: impl FnOnce(&mut Value),
+) -> Result<(), CliError> {
     if let Some(file) = output {
         std::fs::write(file, &r.body)
             .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
@@ -736,6 +755,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
             if let Some(l) = &r.location {
                 doc["location"] = json!(sanitize_line(l));
             }
+            decorate(&mut doc);
             print_json(&doc);
         }
         return Ok(());
@@ -747,6 +767,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         if let Some(l) = &r.location {
             doc["location"] = json!(sanitize_line(l));
         }
+        decorate(&mut doc);
         print_json(&doc);
         return Ok(());
     }
@@ -1020,7 +1041,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
     if let Some(l) = &reply.location {
         eprintln!("Location: {}", sanitize_line(l));
     }
-    emit_reply(cx, &reply, a.output.as_deref())
+    emit_reply(cx, &reply, a.output.as_deref(), |doc| add_write_scope(doc, &reply, &scope))
 }
 
 /// An error answer that is the verb's own (three-part test) names itself and shows its body;
@@ -1210,7 +1231,7 @@ pub async fn get(cx: &Ctx<'_>, a: &GetArgs) -> Result<(), CliError> {
             e
         }
     })?;
-    emit_reply(cx, &reply, a.output.as_deref())
+    emit_reply(cx, &reply, a.output.as_deref(), |_| {})
 }
 
 pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
@@ -1248,6 +1269,7 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     if cx.json {
         let mut doc = json!({ "path": a.path, "status": reply.status });
         add_warnings(&mut doc, &reply);
+        add_write_scope(&mut doc, &reply, &scope);
         print_json(&doc);
     }
     Ok(())
@@ -1432,7 +1454,9 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     })?;
     warn_missing_echo(&reply, &scope);
     if cx.json {
-        print_json(&json!({ "removed": a.path, "status": reply.status }));
+        let mut doc = json!({ "removed": a.path, "status": reply.status });
+        add_write_scope(&mut doc, &reply, &scope);
+        print_json(&doc);
     }
     Ok(())
 }
