@@ -54,6 +54,12 @@ const PROBE: &str = r#"function invoke(i) {
   if (a.op === "setAtIf") obj.setAtIf(a.p, a.n, a.v, a.x);
   if (a.op === "remove") obj.remove(a.n);
   if (a.op === "removeAt") obj.removeAt(a.p, a.n);
+  if (a.op === "setSet") { obj.set(a.n, "a"); obj.set(a.n, "b"); }
+  if (a.op === "setRemove") { obj.set(a.n, "a"); obj.remove(a.n); }
+  if (a.op === "atAt") { obj.setAt(a.p, a.n, "a"); obj.setAt(a.p, a.n, "b"); }
+  if (a.op === "atRemoveAt") { obj.setAt(a.p, a.n, "a"); obj.removeAt(a.p, a.n); }
+  if (a.op === "deleteSet") { obj.delete(); obj.set(a.n, a.v); }
+  if (a.op === "createAt") { obj.set(a.o, "x"); return out({ get: obj.get(a.n), at: obj.getAt(obj.path(), a.n) }); }
   return out("ok");
 }"#;
 
@@ -105,6 +111,7 @@ impl Arr {
 
 struct Fx {
     st: Arc<AppState>,
+    exec: Arc<WasmtimeExecutor>,
     ns: String,
     ctx: String,
     /// Holds the backend's temporary directory.
@@ -122,8 +129,9 @@ fn fixtures_with(atomic: bool, register: &Register) -> Vec<Fx> {
             let mut exec = WasmtimeExecutor::new(be.store.clone()).expect("executor");
             exec.set_atomic_invocation(atomic);
             register(&exec, &ns);
+            let exec = Arc::new(exec);
             let st = crate::tests::http_tests::mk_state_bound(
-                Arc::new(exec),
+                exec.clone(),
                 Some(SECRET.to_vec()),
                 Default::default(),
                 ObjectBinding::Implicit,
@@ -133,7 +141,7 @@ fn fixtures_with(atomic: bool, register: &Register) -> Vec<Fx> {
             let st = Arc::new(st);
             crate::bootstrap::bootstrap_js_runner(&st, &runner);
             let ctx = format!("{}{}", be.name, if atomic { "/atomic" } else { "" });
-            Fx { st, ns, ctx, _backend: be }
+            Fx { st, exec, ns, ctx, _backend: be }
         })
         .collect()
 }
@@ -263,14 +271,16 @@ impl Fx {
         self.st.store.get_attrs(path).expect("store read").get(n).cloned()
     }
 
-    /// One probe operation; the `v` of its answer, `Null` when the call did not answer `200`.
-    async fn probe(&self, tok: &str, route: &str, op: Value) -> Value {
-        let r = self.req(tok, "POST", &format!("/act/{}", self.path(route)), "text/plain", op.to_string()).await;
-        if r.status == StatusCode::OK {
-            r.json["v"].clone()
-        } else {
-            Value::Null
-        }
+    /// One probe operation, answer not judged.
+    async fn probe(&self, tok: &str, route: &str, op: Value) -> R {
+        self.req(tok, "POST", &format!("/act/{}", self.path(route)), "text/plain", op.to_string()).await
+    }
+
+    /// The `v` of a probe's read, which must answer `200`: a failed call is not a hidden value.
+    async fn peek(&self, tok: &str, route: &str, op: Value) -> Value {
+        let r = self.probe(tok, route, op.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "[{}] {route} {op}: {}", self.ctx, r.text);
+        r.json["v"].clone()
     }
 
     /// What `who` reads of `sub`'s `n` through each surface that returns a value.
@@ -282,12 +292,20 @@ impl Fx {
         assert_eq!(list.status, StatusCode::OK, "[{}] listing: {}", self.ctx, list.text);
         let entry = list.json["objects"].as_array().and_then(|a| a.iter().find(|e| e["path"] == sub.as_str()));
         let listed = entry.map(|e| e["values"][n].clone()).unwrap_or_default();
-        let bound = self.probe(&t, "sub:probe", json!({"op": "get", "n": n})).await;
-        let at = self.probe(&t, "other:probe", json!({"op": "getAt", "p": sub, "n": n})).await;
-        let rows = self.probe(&t, "other:probe", json!({"op": "query", "p": format!("{}/", self.ns)})).await;
+        let bound = self.peek(&t, "sub:probe", json!({"op": "get", "n": n})).await;
+        let at = self.peek(&t, "other:probe", json!({"op": "getAt", "p": sub, "n": n})).await;
+        let rows = self.peek(&t, "other:probe", json!({"op": "query", "p": format!("{}/", self.ns)})).await;
         let row = rows.as_array().and_then(|a| a.iter().find(|r| r["path"] == sub.as_str()));
         let queried = row.map(|r| r["props"][n].clone()).unwrap_or_default();
         vec![("GET", get.json[n].clone()), ("listing", listed), ("get", bound), ("get-at", at), ("query", queried)]
+    }
+
+    /// Bound `get` through the two verbs that declare `n`: their frames load inherited values up front.
+    async fn declaring_get(&self, who: &str, n: &str) -> Vec<(&'static str, Value)> {
+        let (t, op) = (token(who), json!({"op": "get", "n": n}));
+        let spec = self.peek(&t, "sub:spec", op.clone()).await;
+        let wide = self.peek(&t, "sub:wide", op).await;
+        vec![("get via sub:spec", spec), ("get via sub:wide", wide)]
     }
 
     /// The surfaces that only say whether `n` (holding `v`) is there for `who`.
@@ -298,12 +316,12 @@ impl Fx {
         let row_at = |rows: &Value| rows.as_array().is_some_and(|a| a.iter().any(|r| r["path"] == sub.as_str()));
         let filtered = self.get(who, &format!("/act?prefix={prefix}&filter={n}%3D{v}")).await;
         assert_eq!(filtered.status, StatusCode::OK, "[{}] filter: {}", self.ctx, filtered.text);
-        let shape = self.probe(&t, "sub:probe", json!({"op": "shape"})).await;
-        let shape_at = self.probe(&t, "other:probe", json!({"op": "shapeAt", "p": sub})).await;
+        let shape = self.peek(&t, "sub:probe", json!({"op": "shape"})).await;
+        let shape_at = self.peek(&t, "other:probe", json!({"op": "shapeAt", "p": sub})).await;
         let q = json!({"op": "query", "p": prefix, "key": n, "value": v});
-        let pred = self.probe(&t, "other:probe", q).await;
+        let pred = self.peek(&t, "other:probe", q).await;
         let q = json!({"op": "query", "p": prefix, "order": n});
-        let ordered = self.probe(&t, "other:probe", q).await;
+        let ordered = self.peek(&t, "other:probe", q).await;
         let order_value =
             ordered.as_array().and_then(|a| a.iter().find(|r| r["path"] == sub.as_str())).map(|r| r["order"].clone());
         vec![
@@ -315,31 +333,32 @@ impl Fx {
         ]
     }
 
-    /// One call that writes `n` on `sub` through the named surface. The answer is not judged.
-    async fn write(&self, tok: &str, op: &str, n: &str) {
+    /// One call that writes `n` on `sub` through the named surface; its status.
+    async fn write(&self, tok: &str, op: &str, n: &str) -> StatusCode {
         let sub = self.path("sub");
         let uri = format!("/act/{sub}");
         let json_ct = "application/json";
-        match op {
-            "put" => drop(self.req(tok, "PUT", &uri, json_ct, json!({n: "v2"}).to_string()).await),
-            "putnull" => drop(self.req(tok, "PUT", &uri, json_ct, json!({n: null}).to_string()).await),
+        let r = match op {
+            "put" => self.req(tok, "PUT", &uri, json_ct, json!({n: "v2"}).to_string()).await,
+            "putnull" => self.req(tok, "PUT", &uri, json_ct, json!({n: null}).to_string()).await,
             "patch" => {
                 let body = json!({"op": "set", "n": n, "v": "v2"}).to_string();
-                drop(self.req(tok, "PATCH", &uri, "text/plain", body).await)
+                self.req(tok, "PATCH", &uri, "text/plain", body).await
             }
-            "set" => drop(self.probe(tok, "sub:probe", json!({"op": "set", "n": n, "v": "v2"})).await),
-            "remove" => drop(self.probe(tok, "sub:probe", json!({"op": "remove", "n": n})).await),
+            "set" => self.probe(tok, "sub:probe", json!({"op": "set", "n": n, "v": "v2"})).await,
+            "remove" => self.probe(tok, "sub:probe", json!({"op": "remove", "n": n})).await,
             "setat" => {
                 let op = json!({"op": "setAt", "p": sub, "n": n, "v": "v2"});
-                drop(self.probe(tok, "other:probe", op).await)
+                self.probe(tok, "other:probe", op).await
             }
             "setatif" => {
                 let op = json!({"op": "setAtIf", "p": sub, "n": n, "v": "v2", "x": "v1"});
-                drop(self.probe(tok, "other:probe", op).await)
+                self.probe(tok, "other:probe", op).await
             }
-            "removeat" => drop(self.probe(tok, "other:probe", json!({"op": "removeAt", "p": sub, "n": n})).await),
+            "removeat" => self.probe(tok, "other:probe", json!({"op": "removeAt", "p": sub, "n": n})).await,
             other => panic!("unknown write {other}"),
-        }
+        };
+        r.status
     }
 
     /// The stored value after `op` when it took effect.
@@ -453,7 +472,7 @@ async fn a_hidden_value_does_not_move_its_row_in_an_ordered_query() {
                 for v in ["a", "z"] {
                     fx.seed(&fx.path("sub"), &[(n.clone(), v)]);
                     let q = json!({"op": "query", "p": format!("{}/", fx.ns), "order": n});
-                    let rows = fx.probe(&token(c), "other:probe", q).await;
+                    let rows = fx.peek(&token(c), "other:probe", q).await;
                     let paths: Vec<Value> = rows.as_array().expect("rows").iter().map(|r| r["path"].clone()).collect();
                     orders.push(paths);
                 }
@@ -487,8 +506,11 @@ async fn an_inherited_value_and_a_default_need_every_read_list_too() {
             fx.pair(arr, decls(&ADMIT_WIDE), decls(&ADMIT_SPEC)).await;
             for c in CALLERS {
                 for (n, v) in [(&held, "from-holder"), (&dflt, "declared")] {
-                    for (surface, got) in fx.read_value(c, n).await {
-                        if (got == v) != (c == BOTH) {
+                    let want = if c == BOTH { json!(v) } else { Value::Null };
+                    let mut got = fx.read_value(c, n).await;
+                    got.extend(fx.declaring_get(c, n).await);
+                    for (surface, got) in got {
+                        if got != want {
                             bad.push(format!("[{}/{arr:?}] {v} through {surface} by {c}: {got}", fx.ctx));
                         }
                     }
@@ -528,11 +550,22 @@ async fn every_write_surface_needs_every_write_list() {
             let spec = cells.iter().map(|c| rule(&c.2, &PUBLIC, &ADMIT_SPEC)).collect();
             fx.pair(arr, wide, spec).await;
             for (op, c, n) in &cells {
-                fx.write(&token(c), op, n).await;
+                let status = fx.write(&token(c), op, n).await;
                 let got = fx.stored(&fx.path("sub"), n);
                 let want = if *c == BOTH { Fx::after(op) } else { Some(json!("v1")) };
                 if got != want {
                     bad.push(format!("[{}/{arr:?}] {op} by {c}: stored {got:?}, want {want:?}", fx.ctx));
+                }
+                if matches!(*op, "put" | "putnull") && *c != BOTH && status != StatusCode::FORBIDDEN {
+                    bad.push(format!("[{}/{arr:?}] {op} by {c}: answered {status}", fx.ctx));
+                }
+            }
+            // Control: these callers may write a name nobody declares, so a refusal above is the declarations'.
+            for c in [WIDE, SPEC] {
+                let free = name("free");
+                let status = fx.write(&token(c), "put", &free).await;
+                if !status.is_success() || fx.stored(&fx.path("sub"), &free) != Some(json!("v2")) {
+                    bad.push(format!("[{}/{arr:?}] undeclared name by {c}: {status}", fx.ctx));
                 }
             }
         }
@@ -564,16 +597,156 @@ async fn final_on_either_declaration_makes_the_property_write_once() {
                 fx.pair(arr, decls(wide_is_final), decls(!wide_is_final)).await;
                 let which = if wide_is_final { "wide" } else { "specific" };
                 for (op, n) in &cells {
-                    fx.write(&token(BOTH), op, n).await;
+                    let status = fx.write(&token(BOTH), op, n).await;
                     let got = fx.stored(&fx.path("sub"), n);
                     if got != Some(json!("v1")) {
                         bad.push(format!("[{}/{arr:?}] final on the {which} one, {op}: stored {got:?}", fx.ctx));
+                    }
+                    if matches!(*op, "put" | "putnull") && status != StatusCode::CONFLICT {
+                        bad.push(format!("[{}/{arr:?}] final on the {which} one, {op}: answered {status}", fx.ctx));
                     }
                 }
                 fx.write(&token(BOTH), "set", &unset).await;
                 let got = fx.stored(&fx.path("sub"), &unset);
                 if got != Some(json!("v2")) {
                     bad.push(format!("[{}/{arr:?}] the first write of a final property: {got:?}", fx.ctx));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// A caller one read list leaves out has no value to compare with, so no `set-at-if` of theirs swaps.
+async fn set_at_if_compares_nothing_for_a_caller_one_read_list_leaves_out() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            // (caller, inherited, the expected value it names; empty for "absent").
+            let mut cells: Vec<(&str, bool, &str)> = Vec::new();
+            for (inherited, current) in [(false, "v1"), (true, "from-holder")] {
+                for c in [WIDE, SPEC] {
+                    cells.extend([(c, inherited, ""), (c, inherited, current)]);
+                }
+                cells.push((BOTH, inherited, current));
+            }
+            // An inherited name is not stored on the object: it is read from its holder.
+            let own = name("r");
+            let names: Vec<String> = (0..cells.len()).map(|i| format!("{own}_{i}")).collect();
+            let at_holder: Vec<(String, &str)> =
+                cells.iter().zip(&names).filter(|(c, _)| c.1).map(|(_, n)| (n.clone(), "from-holder")).collect();
+            let at_object: Vec<(String, &str)> =
+                cells.iter().zip(&names).filter(|(c, _)| !c.1).map(|(_, n)| (n.clone(), "v1")).collect();
+            fx.seed(&fx.ns, &at_holder);
+            fx.seed(&fx.path("sub"), &at_object);
+            let decls = |read: &[&str]| {
+                cells
+                    .iter()
+                    .zip(&names)
+                    .map(|(c, n)| with(rule(n, read, &PUBLIC), "inherit", json!(c.1)))
+                    .collect::<Vec<_>>()
+            };
+            fx.pair(arr, decls(&ADMIT_WIDE), decls(&ADMIT_SPEC)).await;
+            for ((c, inherited, guess), n) in cells.iter().zip(&names) {
+                let x = if guess.is_empty() { Value::Null } else { json!(guess) };
+                let before = fx.stored(&fx.path("sub"), n);
+                let op = json!({"op": "setAtIf", "p": fx.path("sub"), "n": n, "v": "v2", "x": x});
+                let r = fx.probe(&token(c), "other:probe", op).await;
+                let got = fx.stored(&fx.path("sub"), n);
+                let want = if *c == BOTH { Some(json!("v2")) } else { before };
+                if got != want {
+                    bad.push(format!(
+                        "[{}/{arr:?}] inherited={inherited}, expected {x} by {c}: stored {got:?} ({})",
+                        fx.ctx, r.status
+                    ));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// `final` holds against the call's own earlier write too.
+async fn final_on_either_declaration_holds_within_one_call() {
+    let mut bad = Vec::new();
+    for (arr, atomic) in [(Arr::HigherWide, false), (Arr::HigherWide, true), (Arr::HigherSpec, true)] {
+        for wide_is_final in [true, false] {
+            for fx in fixtures(atomic) {
+                fx.tree().await;
+                fx.probes().await;
+                let base = name("tw");
+                let ops = [("setSet", "sub:probe"), ("setRemove", "sub:probe"), ("atAt", "other:probe")];
+                let ops = ops.into_iter().chain([("atRemoveAt", "other:probe")]).collect::<Vec<_>>();
+                let decls = |is_final: bool| {
+                    ops.iter()
+                        .map(|(op, _)| with(rule(&format!("{base}_{op}"), &PUBLIC, &PUBLIC), "final", json!(is_final)))
+                        .collect::<Vec<_>>()
+                };
+                fx.pair(arr, decls(wide_is_final), decls(!wide_is_final)).await;
+                fx.seed(&fx.path("sub"), &[(name("own"), "x")]);
+                let which = if wide_is_final { "wide" } else { "specific" };
+                for (op, route) in &ops {
+                    let n = format!("{base}_{op}");
+                    let r = fx.probe(&token(BOTH), route, json!({"op": op, "p": fx.path("sub"), "n": n})).await;
+                    let got = fx.stored(&fx.path("sub"), &n);
+                    if r.status == StatusCode::OK || got == Some(json!("b")) {
+                        bad.push(format!(
+                            "[{}/{arr:?}] final on the {which} one, {op}: {} stored {got:?}",
+                            fx.ctx, r.status
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// Each list's `prop:` resolves against the ancestor that holds the inherited value, not the object.
+async fn prop_subjects_of_an_inherited_value_resolve_against_its_holder() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (same, split) = (name("same"), name("split"));
+            let (a1, b1, a2, b2) = (name("a"), name("b"), name("a"), name("b"));
+            fx.seed(
+                &fx.ns,
+                &[
+                    (a1.clone(), BOTH),
+                    (b1.clone(), BOTH),
+                    (a2.clone(), WIDE),
+                    (b2.clone(), SPEC),
+                    (same.clone(), "v1"),
+                    (split.clone(), "v1"),
+                ],
+            );
+            fx.seed(&fx.path("sub"), &[&a1, &b1, &a2, &b2].map(|n| (n.clone(), NONE)));
+            let prop = |n: &str, attr: &str| {
+                let p = format!("prop:{attr}");
+                with(rule(n, &[&p], &OWNER), "inherit", json!(true))
+            };
+            fx.pair(arr, vec![prop(&same, &a1), prop(&split, &a2)], vec![prop(&same, &b1), prop(&split, &b2)]).await;
+            for c in CALLERS {
+                for (n, admitted) in [(&same, c == BOTH), (&split, false)] {
+                    let want = if admitted { json!("v1") } else { Value::Null };
+                    let mut got = fx.read_value(c, n).await;
+                    got.extend(fx.declaring_get(c, n).await);
+                    for (surface, v) in got {
+                        if v != want {
+                            bad.push(format!("[{}/{arr:?}] {surface} of {n} by {c}: {v}, want {want}", fx.ctx));
+                        }
+                    }
+                    // An ordered query orders by stored values, so it says nothing about an inherited one.
+                    let presence = fx.read_presence(c, n, "v1").await;
+                    for (surface, seen) in presence.into_iter().filter(|p| p.0 != "query order value") {
+                        if seen != admitted {
+                            bad.push(format!("[{}/{arr:?}] {surface} of {n} by {c}: {seen}", fx.ctx));
+                        }
+                    }
                 }
             }
         }
@@ -673,8 +846,11 @@ async fn added_up_write_cases() {
     crate::tests::test_support::run_async_cases!(
         every_write_surface_needs_every_write_list,
         final_on_either_declaration_makes_the_property_write_once,
+        final_on_either_declaration_holds_within_one_call,
+        set_at_if_compares_nothing_for_a_caller_one_read_list_leaves_out,
         an_unstated_write_list_counts_as_the_owner,
         prop_subjects_of_each_list_resolve_against_the_objects_attributes,
+        prop_subjects_of_an_inherited_value_resolve_against_its_holder,
     );
 }
 
@@ -838,28 +1014,53 @@ async fn added_up_instance_over_shared_cases() {
 // ---- three declarations, natives, redeploy ----------------------------------------------------------------
 
 async fn three_declarations_apply_together() {
+    const FOUR: [&str; 4] = ["c-all", "c-12", "c-13", "c-23"];
     let mut bad = Vec::new();
     for fx in fixtures(false) {
         fx.tree().await;
         fx.data_object("mid").await;
         let leaf = "mid/leaf";
-        fx.data_object(leaf).await;
+        fx.object(OWN, &fx.path(leaf), &FOUR).await;
+        fx.deploy(HI, &fx.path("{a}/{b}:probe")).await;
         let n = name("t");
+        // One name per writer, and one per place of the only `final`.
+        let written = FOUR.map(|c| format!("{n}_{}", short(c)));
+        let finals = [0, 1, 2].map(|i| format!("{n}_final{i}"));
         fx.seed(&fx.path(leaf), &[(n.clone(), "v1")]);
+        let seeded: Vec<(String, &str)> = written.iter().chain(&finals).map(|n| (n.clone(), "v1")).collect();
+        fx.seed(&fx.path(leaf), &seeded);
         // Each caller but `c-all` is left out by exactly one list.
         let routes = [
             (fx.path("{a}/{b}:one"), ["sub:c-all", "sub:c-12", "sub:c-13"]),
             (fx.path("{a}/leaf:two"), ["sub:c-all", "sub:c-12", "sub:c-23"]),
             (fx.path("mid/leaf:three"), ["sub:c-all", "sub:c-13", "sub:c-23"]),
         ];
-        for (route, list) in &routes {
+        for (i, (route, list)) in routes.iter().enumerate() {
             fx.deploy(HI, route).await;
-            fx.declare(HI, route, vec![rule(&n, list, &OWNER)]).await;
+            let mut decls = vec![rule(&n, list, &OWNER)];
+            decls.extend(written.iter().map(|w| rule(w, &PUBLIC, list)));
+            decls.extend(
+                finals.iter().enumerate().map(|(j, f)| with(rule(f, &PUBLIC, &PUBLIC), "final", json!(i == j))),
+            );
+            fx.declare(HI, route, decls).await;
         }
-        for c in ["c-all", "c-12", "c-13", "c-23"] {
+        for c in FOUR {
             let got = fx.get(c, &format!("/act/{}", fx.path(leaf))).await;
-            if got.json.get(&n).is_some() != (c == "c-all") {
+            if got.status != StatusCode::OK || got.json.get(&n).is_some() != (c == "c-all") {
                 bad.push(format!("[{}] {c} reads: {}", fx.ctx, got.text));
+            }
+        }
+        for (c, w) in FOUR.iter().zip(&written) {
+            fx.probe(&token(c), "mid/leaf:probe", json!({"op": "set", "n": w, "v": "v2"})).await;
+            let want = if *c == "c-all" { "v2" } else { "v1" };
+            if fx.stored(&fx.path(leaf), w) != Some(json!(want)) {
+                bad.push(format!("[{}] set by {c}: want {want}", fx.ctx));
+            }
+        }
+        for (i, f) in finals.iter().enumerate() {
+            fx.probe(&token("c-all"), "mid/leaf:probe", json!({"op": "set", "n": f, "v": "v2"})).await;
+            if fx.stored(&fx.path(leaf), f) != Some(json!("v1")) {
+                bad.push(format!("[{}] final on {} alone was not applied", fx.ctx, routes[i].0));
             }
         }
     }
@@ -869,12 +1070,11 @@ async fn three_declarations_apply_together() {
 async fn a_natives_declaration_adds_up_with_an_uploaded_one() {
     let mut bad = Vec::new();
     let n = name("nat");
-    let declared = n.clone();
-    let register: Register = Box::new(move |exec, ns| {
+    let declare_native = |exec: &WasmtimeExecutor, ns: &str, n: &str| {
         let mut spec = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous"));
         let list = || ADMIT_WIDE.iter().map(|s| crate::policy::Subject::Sub(s[4..].to_string())).collect();
         spec.data_properties = vec![crate::policy::PropertyDef {
-            name: declared.clone(),
+            name: n.to_string(),
             scope: crate::policy::PropScope::Instance,
             final_: false,
             ty: None,
@@ -883,25 +1083,35 @@ async fn a_natives_declaration_adds_up_with_an_uploaded_one() {
             acl: crate::policy::PropAcl { read: list(), write: list() },
         }];
         exec.register_native_verb(&format!("{ns}/{{id}}:nat"), spec, Arc::new(|_| Ok(Vec::new())));
-    });
-    for fx in fixtures_with(false, &register) {
-        fx.tree().await;
-        fx.probes().await;
-        fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
-        let up = fx.path("sub:up");
-        fx.deploy(HI, &up).await;
-        fx.declare(HI, &up, vec![rule(&n, &ADMIT_SPEC, &ADMIT_SPEC)]).await;
-        for c in CALLERS {
-            let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
-            if got.json.get(&n).is_some() != (c == BOTH) {
-                bad.push(format!("[{}] {c} reads: {}", fx.ctx, got.text));
+    };
+    // The upload on a narrower pattern than the native's, then on the native's own. The save check refuses the
+    // second once the native is there, so there the native is registered after the upload is stored.
+    for (route, native_last) in [("sub:up", false), ("{id}:up", true)] {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            if !native_last {
+                declare_native(&fx.exec, &fx.ns, &n);
             }
-        }
-        for c in [WIDE, SPEC, BOTH] {
             fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
-            fx.write(&token(c), "set", &n).await;
-            if (fx.stored(&fx.path("sub"), &n) == Some(json!("v2"))) != (c == BOTH) {
-                bad.push(format!("[{}] set by {c}", fx.ctx));
+            let up = fx.path(route);
+            fx.deploy(HI, &up).await;
+            fx.declare(HI, &up, vec![rule(&n, &ADMIT_SPEC, &ADMIT_SPEC)]).await;
+            if native_last {
+                declare_native(&fx.exec, &fx.ns, &n);
+            }
+            for c in CALLERS {
+                let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+                if got.status != StatusCode::OK || got.json.get(&n).is_some() != (c == BOTH) {
+                    bad.push(format!("[{}] {route}: {c} reads: {}", fx.ctx, got.text));
+                }
+            }
+            for c in [WIDE, SPEC, BOTH] {
+                fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+                fx.write(&token(c), "set", &n).await;
+                if (fx.stored(&fx.path("sub"), &n) == Some(json!("v2"))) != (c == BOTH) {
+                    bad.push(format!("[{}] {route}: set by {c}", fx.ctx));
+                }
             }
         }
     }
@@ -931,12 +1141,186 @@ async fn redeploying_a_declaring_verb_keeps_the_rules_added_up() {
     no_mismatches(bad);
 }
 
+/// Two shared declarations of different owners, which only natives or older records can hold: every list
+/// applies, each list's `owner` is its own verb's owner, and the value lives on the most specific path.
+async fn two_shared_declarations_keep_each_lists_owner() {
+    use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+    let mut bad = Vec::new();
+    let (x, y) = (name("x"), name("y"));
+    let names = (x.clone(), y.clone());
+    let register: Register = Box::new(move |exec, ns| {
+        // Each owner is admitted to `x` by name in the other's list only.
+        for (route, owner, other) in [("{id}:na", HI, LO), ("sub:nb", LO, HI)] {
+            let mut spec = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for(owner));
+            let of_x = vec![Subject::Owner, Subject::Sub(other.to_string())];
+            spec.data_properties = [(&names.0, of_x), (&names.1, vec![Subject::Owner])]
+                .into_iter()
+                .map(|(n, list)| PropertyDef {
+                    name: n.clone(),
+                    scope: PropScope::Shared,
+                    final_: false,
+                    ty: None,
+                    default: None,
+                    inherit: false,
+                    acl: PropAcl { read: list.clone(), write: list },
+                })
+                .collect();
+            exec.register_native_verb(&format!("{ns}/{route}"), spec, Arc::new(|_| Ok(Vec::new())));
+        }
+    });
+    for fx in fixtures_with(false, &register) {
+        fx.tree().await;
+        fx.probes().await;
+        // A verb of another definition, bound to `sub`: its `get` reads the shared value from the store.
+        fx.deploy(HI, &fx.path("{id}:outside")).await;
+        let (key, wide_key) = (format!("@shared/{}", fx.path("sub")), format!("@shared/{}", fx.path("{id}")));
+        fx.seed(&key, &[(x.clone(), "v1"), (y.clone(), "v1")]);
+        fx.seed(&wide_key, &[(x.clone(), "wide-value"), (y.clone(), "wide-value")]);
+        for c in [HI, LO, OWN, BOTH] {
+            for (n, admitted) in [(&x, c == HI || c == LO), (&y, false)] {
+                let want = if admitted { json!("v1") } else { Value::Null };
+                let get = fx.peek(&token(c), "sub:outside", json!({"op": "get", "n": n})).await;
+                let op = json!({"op": "getAt", "p": fx.path("sub"), "n": n});
+                let at = fx.peek(&token(c), "other:probe", op).await;
+                for (surface, v) in [("get", get), ("get-at", at)] {
+                    if v != want {
+                        bad.push(format!("[{}] {surface} of {n} by {c}: {v}, want {want}", fx.ctx));
+                    }
+                }
+                fx.probe(&token(c), "sub:probe", json!({"op": "set", "n": n, "v": "v2"})).await;
+                let got = fx.stored(&key, n);
+                if got != Some(json!(if admitted { "v2" } else { "v1" })) {
+                    bad.push(format!("[{}] set of {n} by {c}: stored {got:?}", fx.ctx));
+                }
+                fx.seed(&key, &[(n.clone(), "v1")]);
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn added_up_many_declaration_cases() {
     crate::tests::test_support::run_async_cases!(
         three_declarations_apply_together,
         a_natives_declaration_adds_up_with_an_uploaded_one,
         redeploying_a_declaring_verb_keeps_the_rules_added_up,
+        two_shared_declarations_keep_each_lists_owner,
+    );
+}
+
+// ---- a wide instance rule beside a specific shared one, on a path no verb is anchored at ------------------
+
+/// `ns/{a}/{b}:wide` declares `instance`, `ns/{a}/leaf:spec` declares `shared`, `ns/{a}/{b}:probe` calls;
+/// `ns/mid/leaf` is stored and `ns/other/leaf` is not.
+async fn leaf_pair(fx: &Fx, instance: Vec<Value>, sh: Vec<Value>) {
+    fx.tree().await;
+    fx.data_object("mid").await;
+    fx.data_object("mid/leaf").await;
+    let (w, s) = (fx.path("{a}/{b}:wide"), fx.path("{a}/leaf:spec"));
+    fx.deploy(HI, &w).await;
+    fx.deploy(LO, &s).await;
+    fx.deploy(HI, &fx.path("{a}/{b}:probe")).await;
+    fx.declare(LO, &s, sh).await;
+    fx.declare(HI, &w, instance).await;
+}
+
+fn both_public(n: &str) -> (Vec<Value>, Vec<Value>) {
+    (vec![rule(n, &PUBLIC, &PUBLIC)], vec![shared(n, &PUBLIC, &PUBLIC)])
+}
+
+// Each case runs a control first: the same call on a name only the instance rule declares.
+
+/// The control's name beside `n`'s two declarations.
+fn with_control(n: &str, ctl: &str) -> (Vec<Value>, Vec<Value>) {
+    let (mut inst, sh) = both_public(n);
+    inst.push(rule(ctl, &PUBLIC, &PUBLIC));
+    (inst, sh)
+}
+
+/// The name is the object's own, so deleting the object closes it for the rest of the call.
+async fn a_delete_closes_the_member() {
+    for fx in fixtures(false) {
+        let (n, ctl) = (name("d"), name("ctl"));
+        let (inst, sh) = with_control(&n, &ctl);
+        leaf_pair(&fx, inst, sh).await;
+        for m in [&ctl, &n] {
+            let op = json!({"op": "deleteSet", "n": m, "v": "v2"});
+            let r = fx.probe(&token(OWN), "mid/leaf:probe", op).await;
+            let shared_value = fx.stored(&format!("@shared/{}", fx.path("{a}/leaf")), m);
+            assert!(
+                r.status == StatusCode::CONFLICT && shared_value.is_none(),
+                "[{}] set of {m} after delete: {} {}, shared {shared_value:?}",
+                fx.ctx,
+                r.status,
+                r.text
+            );
+        }
+    }
+}
+
+async fn a_removal_on_an_absent_object_finds_nothing() {
+    for fx in fixtures(false) {
+        let (n, ctl) = (name("rm"), name("ctl"));
+        let (inst, sh) = with_control(&n, &ctl);
+        leaf_pair(&fx, inst, sh).await;
+        for m in [&ctl, &n] {
+            let r = fx.probe(&token(BOTH), "other/leaf:spec", json!({"op": "remove", "n": m})).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{}] remove of {m}: {}", fx.ctx, r.text);
+        }
+    }
+}
+
+/// The write lands on the object, so a write scope of that object admits it.
+async fn a_write_scope_of_the_object_admits_the_write() {
+    for fx in fixtures(false) {
+        let (n, ctl) = (name("ws"), name("ctl"));
+        let (inst, sh) = with_control(&n, &ctl);
+        leaf_pair(&fx, inst, sh).await;
+        let leaf = fx.path("mid/leaf");
+        for m in [&ctl, &n] {
+            for (scope, want) in [(fx.path("other"), None), (leaf.clone(), Some(json!("v2")))] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/act/{leaf}:probe"))
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token(BOTH)))
+                    .header("restact-write-scope", format!("\"{scope}\""))
+                    .body(Body::from(json!({"op": "set", "n": m, "v": "v2"}).to_string()))
+                    .expect("request");
+                let status = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response").status();
+                assert_eq!(fx.stored(&leaf, m), want, "[{}] {m} under scope {scope}: {status}", fx.ctx);
+            }
+        }
+    }
+}
+
+/// A call that creates the object reads an inherited member through `get-at` of its own path as `get` does.
+async fn get_at_of_a_created_object_reads_as_get_does() {
+    for fx in fixtures(false) {
+        let (n, ctl) = (name("in"), name("ctl"));
+        let inst = [&n, &ctl].map(|m| with(rule(m, &PUBLIC, &PUBLIC), "inherit", json!(true))).to_vec();
+        leaf_pair(&fx, inst, vec![shared(&n, &PUBLIC, &PUBLIC)]).await;
+        fx.seed(&fx.ns, &[(n.clone(), "from-holder"), (ctl.clone(), "from-holder")]);
+        // Each call creates the object, so it is removed between the two.
+        for m in [&ctl, &n] {
+            let op = json!({"op": "createAt", "o": name("own"), "n": m});
+            let got = fx.peek(&token(OWN), "other/leaf:probe", op).await;
+            assert_eq!(got, json!({"get": "from-holder", "at": "from-holder"}), "[{}] {m}", fx.ctx);
+            let uri = format!("/act/{}", fx.path("other/leaf"));
+            let r = fx.req(&token(OWN), "DELETE", &uri, "text/plain", String::new()).await;
+            assert!(r.status.is_success(), "[{}] removing the created object: {}", fx.ctx, r.text);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_bound_frame_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_delete_closes_the_member,
+        a_removal_on_an_absent_object_finds_nothing,
+        a_write_scope_of_the_object_admits_the_write,
+        get_at_of_a_created_object_reads_as_get_does,
     );
 }
 
@@ -950,11 +1334,13 @@ enum MidCall {
     SecondExcludes,
     /// The higher owner adds a declaration that admits the writer.
     SecondAdmits,
+    /// The same, and it says `final` for a property that already has a value.
+    SecondFinal,
 }
 
 async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
     let mut bad = Vec::new();
-    for change in [MidCall::Narrowed, MidCall::SecondExcludes, MidCall::SecondAdmits] {
+    for change in [MidCall::Narrowed, MidCall::SecondExcludes, MidCall::SecondAdmits, MidCall::SecondFinal] {
         let (reached_tx, reached_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
@@ -1001,6 +1387,10 @@ async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
                     MidCall::Narrowed => fx.declare(LO, &s, vec![rule(&n, &PUBLIC, &OWNER)]).await,
                     MidCall::SecondExcludes => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE[..1])]).await,
                     MidCall::SecondAdmits => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE)]).await,
+                    MidCall::SecondFinal => {
+                        let d = with(rule(&n, &PUBLIC, &ADMIT_WIDE), "final", json!(true));
+                        fx.declare(HI, &w, vec![d]).await
+                    }
                 }
             };
             tokio::time::timeout(Duration::from_secs(20), change_rules).await.expect("the save waits on the call");

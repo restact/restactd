@@ -145,8 +145,13 @@ suite_addup() {
   code "[$m] the wide declarations, the higher owner's" 204 -X PUT -H "$hi" -H "$JA" -d "$P" "$B/act/au/{id}:wide/props"
 
   body  "[$m] read: a caller both lists admit sees the value" '"r":"v1"' -H "$both" "$B/act/au/sub"
+  code  "[$m] read: the object is readable to the specific list's caller" 200 -H "$spec" "$B/act/au/sub"
   nbody "[$m] read: admitted by the specific list only" '"r":' -H "$spec" "$B/act/au/sub"
+  code  "[$m] read: the object is readable to the wide list's caller" 200 -H "$wide" "$B/act/au/sub"
   nbody "[$m] read: admitted by the wide list only" '"r":' -H "$wide" "$B/act/au/sub"
+  body  "[$m] verb read: a caller both lists admit" 'v1' -X POST -H "$both" --data-binary 'get r' "$B/act/au/sub:spec"
+  body  "[$m] verb read: admitted by the specific list only" '<none>' -X POST -H "$spec" --data-binary 'get r' "$B/act/au/sub:spec"
+  body  "[$m] verb read: admitted by the wide list only" '<none>' -X POST -H "$wide" --data-binary 'get r' "$B/act/au/sub:spec"
   body  "[$m] instance over shared: the stored instance value is served" '"s":"inst"' -H "$both" "$B/act/au/sub"
   for q in spec wide; do
     who="${!q}"
