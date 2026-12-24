@@ -519,7 +519,7 @@ Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path
 
 ```sh
 GET /act                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
-GET /act?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
+GET /act?pageSize=50&pageToken=<token>    # next page
 GET /act?prefix=library/book/             # only objects whose path begins with "library/book/"
 GET /act?filter=kind=note                 # only objects whose readable `kind` property == "note" (a stored string matches byte-for-byte; a non-string matches when its canonical JSON equals the literal, so `filter=n=5` matches both "5" and 5)
 GET /act?readMask=title,kind              # add a "values" map of just these readable properties to each entry
@@ -530,6 +530,12 @@ bound to the filter and the caller, so pass it back unchanged on the same
 request shape. A `pageToken` the server did not issue for that listing and caller (built by hand,
 altered, from another filter or another subject) answers `400 invalid-input`. An empty `pageToken`
 means the first page. `pageSize` may change between pages.
+
+A page may hold fewer objects than `pageSize`, or none, and still carry a `nextPageToken`. Go on until
+a response has no `nextPageToken`; a short page does not mean the listing has ended. A page ends at
+`pageSize`, when the values it returns reach 64 MiB, or when the server has examined 10,000 objects or
+made about 20,000 ancestor reads for it. A listing still running past the request's deadline
+(`RESTACT_REQUEST_TIMEOUT_MS`) answers `504` `timeout` and returns no partial page.
 
 `prefix` (feature `object-listing-prefix`) keeps only the objects whose path starts with the given
 string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not

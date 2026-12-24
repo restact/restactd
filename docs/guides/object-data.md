@@ -139,7 +139,7 @@ curl 'localhost:8080/act?pageSize=2&filter=kind=note&readMask=title,kind'
 ```
 
 - `pageSize` sets the page length.
-- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
+- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. A page may be shorter than `pageSize`, even empty, and still carry a `nextPageToken`, so go on until a response has none. A listing that runs past the request's deadline answers `504` `timeout`.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
 - `readMask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count. `read_mask` is an accepted alias of `readMask`; a request that carries both with different values is `400 invalid-input`.
 - `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (two leading `/`, `a//`, a segment starting with `@`, a NUL), answers `400 invalid-input`. One leading `/` is read as if it were not there. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
@@ -246,7 +246,7 @@ curl -g 'localhost:8080/act/proj/p1:openTasks'
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is opaque and chosen by the server, so never build or edit one. A page may hold fewer rows than `limit`, even none, and still carry a cursor, so go on until `next` is `null`, which means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
 NEXT=$(curl -sg 'localhost:8080/act/proj/p1:openTasks' | jq -c .next)
@@ -266,7 +266,7 @@ The options, all optional:
 | `orderBy` | A property name to sort by. Default: path order. A row the caller may read the property on sorts on its stored value (not an inherited one); a row where the caller may not read it sorts as if the property were absent, and reports `orderValue` `text("")`, so a hidden value never shows in the order or the cursor. Rows that tie, hidden ones included, sort by path, and `descending` reverses the whole order, the path tie-break included. A declaration by any verb counts. If the order needs every row examined (the property's read access depends on the object, as `owner` and `prop:` do) and the prefix holds more rows than one call may examine, the call fails `501` `unsupported-feature`; narrow the prefix, for instance one prefix per owner (`tasks/<owner>/`), since the count is of every row under the prefix before any filter. |
 | `descending` | `true` to reverse the order. |
 | `predicate` | `{key, value}`: keep objects whose `key` property equals `value`. |
-| `limit` | Page size. The host clamps it to its per-call maximum. |
+| `limit` | Page size. The host clamps it to its per-call maximum. A page also ends when its returned values reach 64 MiB. |
 | `cursor` | The `cursor` of the previous page. |
 
 Ordering by a property costs a pass over the whole prefix on every store; see [Query cost](../operate/storage.md#query-cost).
