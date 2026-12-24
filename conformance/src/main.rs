@@ -14398,6 +14398,7 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             for (what, header) in [
                 ("Prefer: respond-async", ("prefer", "respond-async")),
                 ("Idempotency-Key", ("idempotency-key", key.as_str())),
+                ("If-Match", ("if-match", "*")),
             ] {
                 let got = seal(c, ah, &p, &next, &[header])?;
                 if got.status != 400 || problem_code(&got) != "invalid-input" {
@@ -14408,7 +14409,6 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     ));
                 }
             }
-            client_error(&seal(c, ah, &p, &next, &[("if-match", "*")])?, "a seal with If-Match")?;
             let absent = fresh("refa");
             for (what, body) in [
                 ("an unknown member", serde_json::json!({"value": SEAL_VALUE_2, "ifversion": version})),
