@@ -481,6 +481,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
         r_wasm_exec_query_params = restactd.host.wasm_exec -> restactd.host.query_params "uses" "" "Minor"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses"
+        r_wasm_exec_registrations = restactd.host.wasm_exec -> restactd.host.registrations "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
@@ -681,6 +682,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_invoke
             exclude r_server_edge_auth
             exclude r_wasm_exec_app_state
+            exclude r_wasm_exec_registrations
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
@@ -711,6 +713,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_replay_floor_store
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
+            exclude r_wasm_exec_registrations
             exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
@@ -775,6 +778,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_egress
             exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_registrations
             autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
@@ -792,6 +796,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_grants_auth
             exclude r_pg_auth
             exclude r_registrations_auth
+            exclude r_wasm_exec_registrations
             autoLayout lr
         }
         component restactd.host "HostExecutorBackends1" {
