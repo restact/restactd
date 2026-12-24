@@ -2069,6 +2069,31 @@ async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after
     );
 }
 
+async fn t1c_u17_a_refused_override_of_an_inherited_verb_compiles_nothing() {
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let secs = Some(Duration::from_secs(60));
+    // Bob may not read the first, and saving code cannot copy the second's authority even for its owner.
+    let (hidden, elevated) = (vname(), vname());
+    for (n, name, extra) in [(273, &hidden, ""), (274, &elevated, "&runs_as=owner")] {
+        let (o, v) = name.split_once(':').expect("a route");
+        let first = deploy_at(&r.st, "alice", &format!("{o}/%7Bid%7D:{v}{extra}"), &wat_unique(n), secs).await;
+        assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    }
+    let at = |name: &str| name.replacen(':', "/42:", 1);
+    let base = spawns(&r);
+    for (who, name, n, want) in
+        [("bob", &hidden, 275, StatusCode::FORBIDDEN), ("alice", &elevated, 276, StatusCode::CONFLICT)]
+    {
+        let refused = write(&r.st, who, Write::Code, &at(name), 0, n, secs).await;
+        assert_eq!(refused.status, want, "{who}: {}", refused.text);
+        assert_eq!((spawns(&r), r.sched.waiting()), (base, 0), "{who}: a refused override spawns and queues nothing");
+    }
+    // Control: the same write by a caller it admits does compile.
+    let made = write(&r.st, "alice", Write::Code, &at(&hidden), 0, 277, secs).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text);
+    assert_eq!(spawns(&r), base + 1, "an admitted override compiles once");
+}
+
 async fn t1c_u17_a_dropped_code_replace_leaves_no_child() {
     let r = rig(RigOpts { exe: probe_exe, cpu_seconds: SLOW_CPU, ..RigOpts::default() });
     let verb = vname();
@@ -2134,6 +2159,7 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
 async fn t1c_u17_a_write_dropped_rollback_cases() {
     crate::tests::test_support::run_async_cases!(
         t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once,
+        t1c_u17_a_refused_override_of_an_inherited_verb_compiles_nothing,
         t1c_u17_a_dropped_code_replace_leaves_no_child,
         t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409,
     );

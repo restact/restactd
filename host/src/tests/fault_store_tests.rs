@@ -58,6 +58,9 @@ pub(crate) struct FaultStore {
     fail_nth: Mutex<Option<(String, usize, usize)>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    fail_count: std::sync::atomic::AtomicBool,
+    /// Every `owner_object_count` call, faulted ones included.
+    count_reads: AtomicUsize,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -108,6 +111,12 @@ pub(crate) struct FaultStore {
 }
 
 impl FaultStore {
+    pub(crate) fn fail_object_count(&self) {
+        self.fail_count.store(true, Ordering::SeqCst);
+    }
+    pub(crate) fn object_count_reads(&self) -> usize {
+        self.count_reads.load(Ordering::SeqCst)
+    }
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -119,6 +128,8 @@ impl FaultStore {
             fail_nth: Mutex::new(None),
             injected: AtomicUsize::new(0),
             fail_query: std::sync::atomic::AtomicBool::new(false),
+            fail_count: std::sync::atomic::AtomicBool::new(false),
+            count_reads: AtomicUsize::new(0),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -637,6 +648,10 @@ impl Store for FaultStore {
         self.inner.object_cap()
     }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.count_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_count.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected count fault"));
+        }
         self.inner.owner_object_count(o)
     }
     fn storage_cap(&self) -> Option<u64> {

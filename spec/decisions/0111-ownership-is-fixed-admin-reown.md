@@ -328,6 +328,7 @@ it carries no `actor`.
   newly created verb is never paused. A policy write at an instance path of a paused hook creates
   a shadow registration for that one instance; it is not a new verb, it inherits its definition's
   `paused`, and only an owner code act clears it.
+  *Amended by ADR-0215:* that policy write answers `404` and creates no shadow registration.
 - **`runs_as=owner` and the invoker grant** are re-enabled only as they were first enabled: by the
   owner re-registering with `runs_as=owner` or `invoker=1`. A code `PUT` keeps both as they are
   (false after a reown).
