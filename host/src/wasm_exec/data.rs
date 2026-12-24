@@ -3242,8 +3242,8 @@ impl ExecCtx {
         self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
-    /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
-    /// count has not seen (a verb frame's `set-bytes-at`, #227).
+    /// [`Self::object_put_blob`] for a verb frame's `set-bytes-at`: `pending` is the invocation's other
+    /// creations the owner's count has not seen.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob_pending(
         &self,
@@ -4487,8 +4487,8 @@ impl ExecCtx {
     /// Rejects the reserved `@`/`$` namespaces (a verb may not set another object's
     /// `$policy`/`$owner` or forge `@shared` state); `shared`-scoped declared
     /// properties are rejected inside `write_object_props_held`.
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has
-    /// not seen yet (the bound object's buffered create): the count check adds them.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
@@ -4581,8 +4581,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has
-    /// not seen yet: the count check adds them. A swap of the pending object itself passes 0.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
