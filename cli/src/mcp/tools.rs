@@ -1039,7 +1039,8 @@ pub(crate) fn target_too_long(e: &restact::cmdargs::TargetTooLong, title: &str) 
 
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
-/// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
+/// agent can tell "the host is slow" from "the bridge broke". So are a request whose URL is over the limit and
+/// a refused route, which are the caller's to change; anything else stays the
 /// protocol-level `host call failed`. An over-cap body (`BodyTooLarge`) falls to that too,
 /// worded neutrally; the inline data paths use `inline_failure` instead.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {

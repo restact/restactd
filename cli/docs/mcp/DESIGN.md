@@ -116,7 +116,9 @@ unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolRes
 `isError: true` and the problem document carried verbatim as structured content. The bridge itself
 stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
 is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
-for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
+for "the tool failed" that doesn't tear down the session. A request whose URL is over 65,534 bytes (the
+server address counts) is never sent, and a tool answers it with the tool error `request too long`, since
+the caller can shorten it; a resource request keeps a protocol error with the same message. A genuine transport failure (the host
 unreachable, a malformed response) is different in kind — that becomes an MCP internal
 error, because it isn't the host telling the agent no, it's the bridge failing to ask.
 

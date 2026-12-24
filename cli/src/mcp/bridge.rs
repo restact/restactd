@@ -12333,7 +12333,8 @@ mod long_url_tests {
     async fn host() -> MockHost {
         let doc = json!({
             "service": {"features": ["data-plane", "object-listing", "object-listing-prefix", "object-query",
-                "verb-http-handler", "verb-http-query"]},
+                "verb-http-handler", "verb-http-query",
+                "object-policy-read"]},
             "verbs": [entry("demo:go", "action"), entry("demo:fetch", "function")]
         });
         mock_router(move |req| {
@@ -12416,6 +12417,43 @@ mod long_url_tests {
                 assert_eq!(result.ok().and_then(|r| r.is_error), Some(true), "one over is a tool error");
                 assert!(sent(&h).is_empty());
             }
+        }
+    }
+
+    /// The admin tools put a route or path in the URL too; `get_policy`'s own query is not what is too long.
+    #[tokio::test]
+    async fn an_admin_tool_with_an_over_long_path_names_no_field() {
+        let path = format!("demo/{}", "a".repeat(70_000));
+        // `verb_history` probes a route discovery omits, so the probe is what refuses it.
+        for (tool, args) in
+            [("get_policy", json!({"path": path})), ("verb_history", json!({"object": path, "verb": "x"}))]
+        {
+            let h = host().await;
+            let result = match bounded(server(&h.url).call_admin_tool_impl(tool, object(args), None)).await {
+                Ok(result) => result,
+                Err(e) => panic!("{tool}: a tool error, not a protocol error (code {:?})", e.code),
+            };
+            let body = result.structured_content.clone().unwrap_or_default();
+            assert_eq!(body["title"], json!("request too long"), "{tool}");
+            assert_eq!(body["field"], Value::Null, "{tool}");
+            assert_message(tool, &serde_json::to_string(&result).unwrap());
+            assert!(sent(&h).is_empty(), "{tool}: {} requests sent", sent(&h).len());
+        }
+    }
+
+    /// A query piece with no `=` is all value, a long name is cut, and a fragment counts toward the limit.
+    #[tokio::test]
+    async fn an_over_long_resource_uri_never_echoes_its_query_or_fragment() {
+        let long = "a".repeat(70_000);
+        for (what, tail) in
+            [("bare", format!("?{long}")), ("name", format!("?{long}=1")), ("fragment", format!("#{long}"))]
+        {
+            let h = host().await;
+            let uri = format!("{}/act/demo{tail}", h.url);
+            let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err(what);
+            assert_message(what, &err.message);
+            assert_eq!(err.message.contains("largest field"), what == "name", "{what}");
+            assert!(sent(&h).is_empty(), "{what}: {} requests sent", sent(&h).len());
         }
     }
 

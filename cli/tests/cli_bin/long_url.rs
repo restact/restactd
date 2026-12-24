@@ -98,4 +98,8 @@ async fn an_over_long_path_is_refused_without_naming_a_field() {
         let out = run(&h.url, &args);
         assert_refused(args[0], &out, &h, None);
     }
+    // A short query beside the long route is not what to shorten.
+    let h = host().await;
+    let out = run(&h.url, &["call", &verb, "--get", "--query", "a=b"]);
+    assert_refused("call --get --query", &out, &h, None);
 }
