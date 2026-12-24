@@ -119,7 +119,8 @@ order and cursors are the same on every store.
 - **Long values.** Rows whose order values are equal in their first 1,024 bytes are read again during the pass,
   to compare the values in full. Order by a short property where cost matters.
 - **PostgreSQL.** The ordered statement returns keys. Records are read by primary key in short statements,
-  starting at 64 rows and growing while every row is used. Every statement is read to its end.
+  starting at 64 rows and growing while every row is used. After a load that reached its limit the next load
+  asks for about twice what was used. Every statement is read to its end.
 
 **Alternatives considered.** One pass per load would need no second read of a row but costs the whole prefix
 each time, the shape this ADR removed. Ending a PostgreSQL result early leaves the rest of it to be read by the
