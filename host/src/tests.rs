@@ -320,6 +320,8 @@ pub(crate) mod secret_seal_authz_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_registry_tests;
 #[cfg(test)]
+pub(crate) mod secret_seal_reserved_tests;
+#[cfg(test)]
 pub(crate) mod secret_seal_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_grant_tests;

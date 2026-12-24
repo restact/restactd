@@ -92,6 +92,10 @@ pub(crate) struct Opts {
     pub(crate) store: Option<Arc<dyn Store>>,
     /// The `atomic-invocation` consistency level.
     pub(crate) atomic: bool,
+    /// No secrets mount at all.
+    pub(crate) no_mount: bool,
+    /// Leave the pin to the test, so it can store verbs first.
+    pub(crate) late_pin: bool,
 }
 
 pub(crate) struct Rig {
@@ -105,8 +109,10 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     let store: Arc<dyn Store> = opts.store.unwrap_or_else(|| Arc::new(MemStore::new()));
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let backend = Arc::new(Recorder::default());
-    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-    exec.set_secrets_backend(backend.clone());
+    if !opts.no_mount {
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(backend.clone());
+    }
     exec.set_policy_inheritance(opts.governed);
     exec.set_governed_creation(opts.governed);
     if let Some(fuel) = opts.quota_fuel {
@@ -114,7 +120,9 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     }
     exec.set_atomic_invocation(opts.atomic);
     setup(&exec);
-    exec.pin_secret_seal(MOUNT);
+    if !opts.no_mount && !opts.late_pin {
+        exec.pin_secret_seal(MOUNT);
+    }
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -123,8 +131,14 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
     st.event_bus = exec.event_bus();
     st.policy_inheritance = opts.governed;
     st.governed_creation = opts.governed;
-    st.secrets_mount = Some(MOUNT.to_string());
-    st.secrets_backend = Some(backend.clone());
+    if !opts.no_mount {
+        st.secrets_mount = Some(MOUNT.to_string());
+        st.secrets_backend = Some(backend.clone());
+    }
+    if opts.no_mount || opts.late_pin {
+        // Root-scope routes are operator-only.
+        st.reset_policy = Some(vec![Subject::Sub("alice".to_string())]);
+    }
     Rig { st: Arc::new(st), exec, store, backend }
 }
 

@@ -1440,6 +1440,34 @@ secret_seal_cells() { # <label> [KEY=VAL...]
   done
 }
 
+# ---- the seal name off the mount ----------------------------------------------------------------------
+# While a mount is set `seal` is reserved at every path (ADR-0087): off the mount it is 404, whatever is stored.
+want_not_found() {
+  case "$ST:$BODY" in 404:*'"restact_code":"not-found"'*) ok "$1 -> 404 not-found" ;; *) bad "$1: wanted 404 not-found, got $ST $BODY" ;; esac
+}
+seal_off_mount_cells() { # <label> [KEY=VAL...]
+  local p="$1"; shift
+  if [ "$HAVE_JS" != 1 ]; then echo "  (skip) [$p] seal off the mount cells need $JS_RUNNER"; return; fi
+  local sec="$RUN_DIR/seal-off-$p.json" k="sk-test-offmount-$p" path what n=0
+  local stored="sm/1/notes/stored" none="sm/1/none/x"
+  printf '{}' >"$sec"; chmod 600 "$sec"
+  start_ws "$@" || return 1
+  dep js "$AH" "$stored:seal" action 'function invoke(i){ return "stored-ran"; }'
+  act "$AH" "$stored:seal" x; want_status "[$p] control: with no mount the stored seal runs" 200
+  boot_same "${WS_ENV[@]}" RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='sm/{sm}/secrets/{name}' RESTACT_LOG=trace "$@" || return 1
+  for path in "$stored" "$none"; do
+    n=$((n + 1)); what=stored; [ "$path" = "$none" ] && what="nothing stored"
+    seal_req "$AH" "$path" "{\"value\":\"$k-$n\"}" -H "Idempotency-Key: \"off-$p-$n\"" -H 'Prefer: respond-async'
+    want_not_found "[$p] a call off the mount with both fields ($what)"
+    req -H "$AH" "$B/act/$path:seal?value=$k-$n"; want_not_found "[$p] GET off the mount ($what)"
+    in_files "$k-$n" "$LOG" && bad "[$p] the off-mount value is in the host log ($what)" || ok "[$p] the off-mount value is not in the host log ($what)"
+    in_files "$k-$n" "$DATA" && bad "[$p] the off-mount value is in the data directory ($what)" || ok "[$p] the off-mount value is not in the data directory ($what)"
+    dep js "$AH" "sealoff$p$n:act" action "$COMPOSER" "&calls=$path:seal"
+    act "$AH" "sealoff$p$n:act" "$path:seal x"; want_not_found "[$p] a composed call off the mount ($what)"
+  done
+  [ "$(cat "$sec")" = '{}' ] && ok "[$p] nothing off the mount reached the secrets backend" || bad "[$p] the secrets backend changed"
+}
+
 # ---- PUT <verb>/code --------------------------------------------------------------------------------
 # leb N: N as an unsigned LEB128, written as printf escapes.
 leb() {
@@ -1563,6 +1591,10 @@ secret_seal_cells isolation RESTACT_ISOLATION=process
 say "Composed seal is refused"
 seal_cells inproc
 seal_cells isolation RESTACT_ISOLATION=process
+
+say "The seal name off the mount"
+seal_off_mount_cells inproc
+seal_off_mount_cells isolation RESTACT_ISOLATION=process
 
 policy_graph_cells inproc
 policy_graph_cells isolation RESTACT_ISOLATION=process

@@ -25,8 +25,6 @@ use crate::wasm_exec::{Limits, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 const MOUNT: &str = "{t}/secrets/{n}";
 /// The mount as the registry renders it.
 const ROUTE: &str = "{id}/secrets/{id}:seal";
-const NATIVE_KEY: &str = "the verb at this route is provided by the server and cannot be written";
-const NATIVE_SHADOW: &str = "a server-provided verb covers this route";
 
 struct Rig {
     st: Arc<AppState>,
@@ -134,7 +132,7 @@ fn public_policy(owner: &str) -> Policy {
 }
 
 /// A stored upload as the registry holds it, inserted past the deploy gate.
-fn uploaded(props: Vec<crate::policy::PropertyDef>) -> DeployedVerb {
+pub(crate) fn uploaded(props: Vec<crate::policy::PropertyDef>) -> DeployedVerb {
     DeployedVerb {
         call_owners: Default::default(),
         declared: Default::default(),
@@ -232,14 +230,10 @@ fn pin_beats_stored_upload() {
         assert_pinned(&r.exec, "a/secrets/b");
         assert_pinned(&r.exec, "z/secrets/y");
         let listed: Vec<String> = r.exec.registry().descriptors().into_iter().map(|d| d.route).collect();
-        assert!(
-            !listed.contains(&"a/secrets/{id}:seal".to_string()),
-            "the upload inside the mount is dormant: {listed:?}"
-        );
-        assert!(listed.contains(&"{id}/{id}/{id}:seal".to_string()), "a partial overlap stays listed: {listed:?}");
-        let (dv, path) = r.exec.registry().resolve_def("a/b/c", "seal").expect("the overlap serves off the mount");
-        assert!(dv.native.is_none(), "a/b/c is the upload's");
-        assert_eq!(path, "{id}/{id}/{id}");
+        for dormant in ["a/secrets/{id}:seal", "{id}/{id}/{id}:seal"] {
+            assert!(!listed.contains(&dormant.to_string()), "a stored seal is dormant: {listed:?}");
+        }
+        assert!(r.exec.registry().resolve_def("a/b/c", "seal").is_none(), "nothing serves seal off the mount");
         assert!(
             r.exec.registry().resolve_property("a/secrets/b", "label").is_some(),
             "before={before}: the dormant upload's property declarations still apply"
@@ -287,46 +281,42 @@ async fn writes(r: &Rig, route: &str, i: usize) -> Vec<(&'static str, R)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn deploy_conflict_table() {
     let refused = [
-        ("{a}/secrets/{b}:seal", NATIVE_KEY, "the mount's own key"),
-        ("ws/secrets/{n}:seal", NATIVE_SHADOW, "inside the mount"),
-        ("ws/secrets/gh:seal", NATIVE_SHADOW, "one slot of the mount"),
-        ("acme/{x}/{y}:seal", NATIVE_SHADOW, "an overlap that would win"),
+        ("{a}/secrets/{b}:seal", "the mount's own key"),
+        ("ws/secrets/{n}:seal", "inside the mount"),
+        ("ws/secrets/gh:seal", "one slot of the mount"),
+        ("acme/{x}/{y}:seal", "an overlap"),
+        ("{a}/{b}/{c}:seal", "another overlap"),
+        ("{t}/secrets/{n}/sub:seal", "deeper"),
+        ("{t}:seal", "shallower"),
     ];
-    for (i, (route, detail, what)) in refused.into_iter().enumerate() {
+    for (i, (route, what)) in refused.into_iter().enumerate() {
         let r = rig_with(Opts { quota_fuel: Some(1), ..Default::default() }, |_| {});
         for (door, res) in writes(&r, route, 1000 + 10 * i).await {
             assert_eq!(res.status, StatusCode::FORBIDDEN, "{what} ({route}) {door}: {}", res.text);
             assert_eq!(res.json["restact_code"], "forbidden", "{what} {door}: {}", res.text);
-            assert_eq!(res.json["detail"], detail, "{what} {door}: {}", res.text);
+            let detail = res.json["detail"].as_str().unwrap_or("");
+            assert!(detail.contains("reserved"), "{what} {door}: {}", res.text);
         }
         assert!(r.store.deployments().expect("deployments").is_empty(), "{what}: a refused write stored a record");
         assert!(r.exec.quota_exceeded("alice").is_none(), "{what}: a refused write debited quota");
     }
 
-    // Removing at the mount key is refused too.
+    // With nothing stored there is nothing to delete at the mount key either.
     let r = rig();
     let del = call(&r, "DELETE", &format!("/act/{}/code", enc(ROUTE)), Some(&token("alice")), None, Vec::new()).await;
-    assert_eq!(del.status, StatusCode::FORBIDDEN, "DELETE :seal/code: {}", del.text);
-    assert_eq!(del.json["detail"], NATIVE_KEY, "{}", del.text);
+    assert_eq!(del.status, StatusCode::NOT_FOUND, "DELETE :seal/code: {}", del.text);
 
-    let allowed = [
-        ("{a}/{b}/{c}:seal", "an overlap that loses"),
-        ("{t}/secrets/{n}/sub:seal", "deeper"),
-        ("{t}:seal", "shallower"),
-        ("{t}/secrets/{n}:rotate", "another verb on the mount"),
-    ];
-    for (i, (route, what)) in allowed.into_iter().enumerate() {
-        let r = rig();
-        let res = upload(&r, route, wat_unique(1100 + i)).await;
-        assert_eq!(res.status, StatusCode::CREATED, "{what} ({route}): {}", res.text);
-    }
+    let r = rig();
+    let res = upload(&r, "{t}/secrets/{n}:rotate", wat_unique(1100)).await;
+    assert_eq!(res.status, StatusCode::CREATED, "another verb on the mount: {}", res.text);
 }
 
 // ---- 5: seeding --------------------------------------------------------------------------------
 
 #[test]
 fn seed_manifest_naming_the_route_is_refused() {
-    for (route, detail) in [("acme/{x}/{y}:seal", Some(NATIVE_SHADOW)), ("ws/secrets/gh:seal", None)] {
+    let routes = ["acme/{x}/{y}:seal", "ws/secrets/gh:seal", "{t}:seal", ":seal", "{t}/secrets/{n}/sub:seal"];
+    for route in routes {
         let r = rig();
         let d = tempfile::tempdir().expect("bundle");
         let manifest = json!({"restact_seed": 1, "entries": [{"verb": route, "module": "a.wasm", "optional": false}]});
@@ -336,9 +326,9 @@ fn seed_manifest_naming_the_route_is_refused() {
             .map_err(|e| e.to_string())
             .and_then(|plan| crate::seed::apply(&r.st, &plan).map_err(|e| e.to_string()));
         let err = res.expect_err(&format!("seeding {route} must be refused"));
-        // Inside the mount the seed's own mount rule may answer first; off its literals only the server route can.
-        if let Some(detail) = detail {
-            assert!(err.contains(detail), "{route}: {err}");
+        // Inside the mount the seed's own mount rule may answer first.
+        if !route.starts_with("ws/") {
+            assert!(err.contains("reserved"), "{route}: {err}");
         }
         assert!(r.store.deployments().expect("deployments").is_empty(), "{route}: the seed stored a record");
     }
@@ -363,10 +353,10 @@ fn boot_logs_each_shadowed_route() {
         .events()
         .iter()
         .filter_map(|e| e.fields.get("message").map(|m| (e.level.clone(), format!("{m} {:?}", e.fields))))
-        .filter(|(_, m)| m.contains("secrets/"))
+        .filter(|(_, m)| m.contains("reserved"))
         .collect();
-    assert_eq!(lines.len(), 2, "one line per shadowed definition: {lines:?}");
-    for needle in ["ws/secrets/gh:seal", "il/secrets/{id}:seal"] {
+    assert_eq!(lines.len(), 3, "one line per stored definition: {lines:?}");
+    for needle in ["ws/secrets/gh:seal", "il/secrets/{id}:seal", "ws/other:seal"] {
         assert_eq!(lines.iter().filter(|(_, m)| m.contains(needle)).count(), 1, "{needle}: {lines:?}");
     }
     for (level, m) in &lines {
@@ -560,7 +550,7 @@ async fn shape_and_meta_do_not_list_seal() {
     assert!(verbs.contains(&"rotate".to_string()), "control: the object lists its verbs: {verbs:?}");
     assert!(!verbs.contains(&"seal".to_string()), "no verb could call seal here: {verbs:?}");
     let off = r.exec.ctx().object_shape("a/b/c", &alice).verbs;
-    assert!(off.contains(&"seal".to_string()), "off the mount the upload is an ordinary verb: {off:?}");
+    assert!(!off.contains(&"seal".to_string()), "off the mount the upload is not served: {off:?}");
 }
 
 // ---- 11: no mount ------------------------------------------------------------------------------
@@ -589,11 +579,10 @@ async fn literal_mount_segments_stay_literal() {
     assert!(paths.len() == 1 && paths[0].0.contains("/x/"), "{paths:?}");
     assert_eq!(r.exec.registry().info("x/a/secrets/b", "seal").expect("the pin").route, LIT_ROUTE);
     let own = upload(&r, "x/{a}/secrets/{b}:seal", wat_unique(1400)).await;
-    assert_eq!((own.status, &own.json["detail"]), (StatusCode::FORBIDDEN, &json!(NATIVE_KEY)), "{}", own.text);
+    assert_eq!(own.status, StatusCode::FORBIDDEN, "{}", own.text);
     let other = upload(&r, "y/{a}/secrets/{b}:seal", wat_unique(1401)).await;
-    assert_eq!(other.status, StatusCode::CREATED, "another literal is off the mount: {}", other.text);
-    let dv = r.exec.registry().resolve("y/a/secrets/b", "seal").expect("the upload resolves");
-    assert!(dv.native.is_none(), "y/a/secrets/b is the upload's");
+    assert_eq!(other.status, StatusCode::FORBIDDEN, "the name is reserved off the mount too: {}", other.text);
+    assert!(r.exec.registry().resolve("y/a/secrets/b", "seal").is_none(), "nothing serves y/a/secrets/b");
 }
 
 // ---- 13: a declared call to the pinned verb -------------------------------------------------------
@@ -754,19 +743,18 @@ fn a_deep_lookup_joins_one_ancestor() {
     let deep = vec!["a"; 500].join("/");
     crate::registry::work::reset();
     assert!(r.exec.registry().resolve(&deep, "seal").is_none());
-    assert_eq!(crate::registry::work::mount_join(), 1, "only the mount's depth is compared as a path");
+    assert!(crate::registry::work::mount_join() <= 1, "only the mount's depth is compared as a path");
 }
 
 #[test]
-fn a_shallower_upload_serves_below_a_slot_and_not_the_slot() {
+fn a_shallower_upload_serves_nothing() {
     for route in ["a", "a/secrets", "{x}"] {
         let r = rig_with(Opts::default(), |e| {
             e.registry().insert(route, "seal", uploaded(vec![]));
         });
         assert_pinned(&r.exec, "a/secrets/b");
         for below in ["a/secrets/b/c", "a/secrets/b/c/d"] {
-            let dv = r.exec.registry().resolve(below, "seal").unwrap_or_else(|| panic!("{route} serves {below}"));
-            assert!(dv.native.is_none(), "{route} at {below}");
+            assert!(r.exec.registry().resolve(below, "seal").is_none(), "{route} at {below}");
         }
     }
 }
@@ -804,17 +792,19 @@ fn boot_warnings(routes: &[String]) -> Vec<String> {
         .iter()
         .filter(|e| e.level == "WARN")
         .filter_map(|e| e.fields.get("message").cloned())
-        .filter(|m| m.contains("server-provided seal"))
+        .filter(|m| m.contains("is reserved"))
         .collect()
 }
 
 #[test]
-fn boot_warnings_name_a_partial_overlap_and_are_capped() {
-    let lines = boot_warnings(&["a/secrets/gh".to_string(), "{x}/{y}/{z}".to_string()]);
+fn boot_warnings_name_each_stored_seal_and_are_capped() {
+    let lines = boot_warnings(&["a/secrets/gh".to_string(), "notes/{n}".to_string()]);
     assert_eq!(lines.len(), 2, "{lines:?}");
-    for (route, partial) in [("a/secrets/gh:seal", false), ("{id}/{id}/{id}:seal", true)] {
-        let line = lines.iter().find(|m| m.contains(route)).unwrap_or_else(|| panic!("{route}: {lines:?}"));
-        assert_eq!(line.contains("still serves its other paths"), partial, "{line}");
+    for route in ["a/secrets/gh:seal", "notes/{id}:seal"] {
+        let want = format!(
+            "warning: the name seal is reserved while a secrets mount is set; the stored verb {route} is not served"
+        );
+        assert!(lines.contains(&want), "{route}: {lines:?}");
     }
     let lines = boot_warnings(&(0..25).map(|i| format!("a/secrets/n{i:02}")).collect::<Vec<_>>());
     assert_eq!(lines.len(), 21, "20 lines and the count of the rest: {lines:?}");

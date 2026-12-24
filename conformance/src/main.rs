@@ -14590,7 +14590,14 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
 
     r.run("OPT/SECRETS-SEAL-OFF-MOUNT", opt, |c| {
         let p = format!("{}/o", httpv_fresh_key("sealoff"));
-        status(&seal(c, ah, &p, &value, &[])?, 404).map_err(|e| format!("seal off the mount: {e}"))?;
+        let both = [("idempotency-key", "\"sealoff\""), ("prefer", "respond-async")];
+        for extra in [&[][..], &both[..]] {
+            let res = seal(c, ah, &p, &value, extra)?;
+            status(&res, 404).map_err(|e| format!("seal off the mount {extra:?}: {e}"))?;
+            if problem_code(&res) != "not-found" {
+                return Err(format!("seal off the mount {extra:?} is not `not-found`: {}", truncate(&res.body)));
+            }
+        }
         status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
             .map_err(|e| format!("seal off the mount stored something: {e}"))
     });
@@ -14606,6 +14613,13 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 drop_verb("seal");
             }
             client_error(&seal_dep, "a deployment at the mount path's `seal`")?;
+            // The name is reserved off the mount too.
+            let off = httpv_fresh_key("sealdep");
+            let off_dep = deploy_kind(c, ah, &format!("{off}/o:seal"), "action", "&exec=public", PLAIN_SRC_RO)?;
+            if (200..300).contains(&off_dep.status) {
+                let _ = c.send("DELETE", &format!("/act/{off}/o:seal/code"), &[("authorization", ah)], None);
+            }
+            client_error(&off_dep, "a deployment of `seal` off the mount")?;
             // Control: another verb name deploys at the same path, so the refusal is about the server's route.
             let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
             drop_verb("rotate");
