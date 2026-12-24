@@ -3874,6 +3874,7 @@ mod tests {
         ("limits", r#"{"timeoutMs":"5"}"#),
     ];
 
+    #[allow(clippy::type_complexity)]
     fn call_with_owner_only(
         extra: &[(&str, &str)],
         members: &[&str],
@@ -3946,7 +3947,7 @@ mod tests {
             assert_eq!(sent, 1, "{r:?}");
             // Without `models` the request names no model, which is refused on its own terms.
             let (r, _, _, _) = call_with_owner_only(&[("$policy", READ_BY_BOB), ("models", "")], &all, &bob());
-            assert!(r.expect_err("no model").detail.contains("model"));
+            assert_eq!(r.expect_err("no model").code, LLM_MODEL_NOT_ALLOWED);
         }
         crate::tests::test_support::run_cases!(
             each_host_read_member_refuses_the_call_before_a_reservation,

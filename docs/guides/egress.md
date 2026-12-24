@@ -253,7 +253,7 @@ These answers are the host working as intended:
 | A connector that stores a member the host needs and the caller may not read | `egress-connector-invalid`; the host's log names the member |
 | A connector the secret does not list in its `connectors` member | `secret-not-bound`: a secret travels only where both its owners point |
 
-A verb deployed under the connector prefix can declare a connector's members with a `read` list of their own. Give everyone on the connector's `$policy.read` list the right to read each member the host needs: `kind`, `destination`, `secretRefs`, `splice`, `pathPrefixes` and `limits`, and for an `llm` connector `provider`, `budget`, `models`, `meterTier`, `estimateUsdMicrosPerCall` and `pricing` as well (`limits` does not matter there). The host reads the connector as the caller and refuses the call if the caller may not read one of them; the answer does not name the member. A member the connector does not store keeps its default, whoever may read it.
+A verb deployed under the connector prefix can declare a connector's members with a `read` list of their own. Give everyone on the connector's `$policy.read` list the right to read each member the host needs: `kind`, `destination`, `secretRefs`, `splice`, `pathPrefixes` and `limits`, and for an `llm` connector `provider`, `budget`, `models`, `meterTier`, `estimateUsdMicrosPerCall` and `pricing` as well (`limits` does not matter there). The host reads the connector as the caller and refuses the call if the caller may not read one of them; the answer does not name the member. A member that the connector does not store never causes this refusal.
 
 ## Who a budget bills
 

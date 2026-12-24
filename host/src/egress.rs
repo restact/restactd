@@ -2149,7 +2149,7 @@ pub(crate) fn connector_policy(raw: Option<String>, connector: &str) -> Result<O
 const HOST_READ_MEMBERS: &[&str] = &["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits"];
 
 /// Refuses a connector that stores a member of `needed` the caller may not read: only a member the record does not
-/// store takes its default. The answer names no member, so it tells the caller nothing the ACL hides; the log does.
+/// store takes its default. The answer does not say which member; the log does.
 pub(crate) fn refuse_withheld(connector: &str, withheld: &[String], needed: &[&str]) -> Result<(), EgressError> {
     let members: Vec<&str> = needed.iter().copied().filter(|n| withheld.iter().any(|w| w == n)).collect();
     if members.is_empty() {
