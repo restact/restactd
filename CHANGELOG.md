@@ -44,6 +44,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 - **Breaking:** a verb's held removals are limited to 1,024 distinct names, and 1 MiB of names, of one object in a call; the next one returns `object-too-large`. The detail text of an error a host call returns is cut to 4,096 bytes.
 - The x-restact schema refuses a document that advertises `verb-relative-location` or `request-api-root` without `verb-http-handler`, as the HTTP Verbs draft requires. restactd never sends such a document.
 - **Breaking:** with `RESTACT_MCP_ALLOW_DEPLOY` off, `delete_object` in `restact mcp` no longer removes verbs. It asks the server to refuse the delete while any verb is stored on the object, and on a server with strict object binding that does not advertise `delete-refuse-cascade` it deletes nothing.
+- **Breaking:** an `llm` connector whose `budget` is not a valid object path is refused `422` `egress-connector-invalid` before the budget is read or anything is sent. A trailing `/` is still accepted.
 
 ### Added
 
