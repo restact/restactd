@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use crate::policy::{Policy, PropertyDef};
+use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
@@ -827,32 +827,31 @@ impl Registry {
         self.inner.write_safe().clear();
     }
 
-    /// Find a data-property `name` in `names` that is already declared by a
-    /// DIFFERENT verb on the same object (same definition pattern as `route`'s
-    /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
-    /// reject ambiguous declarations so property resolution (hence the ACL it
-    /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
-    /// `natives_only` restricts the scan to host-registered verbs (identical on every node, never
-    /// stored): a multi-node host checks uploads against the store instead (restact#1168).
-    pub fn property_conflict(
+    /// The verbs but `route`'s own that declare one of `names` on a pattern overlapping its own,
+    /// ordered by route with a native first. `natives_only` leaves uploads to the store (a multi-node
+    /// host).
+    fn overlapping_verbs(
         &self,
-        object_path: &str,
-        verb: &str,
-        names: &[String],
+        route: &str,
+        names: &HashSet<&str>,
+        deeper: bool,
         natives_only: bool,
-    ) -> Option<(String, String)> {
+    ) -> Vec<OverlappingVerb> {
+        let (object_path, verb) = crate::wasm_exec::split_route(route);
         let pattern = parse_pattern(object_path);
-        let r = self.inner.read_safe();
-        for e in r.iter_all() {
-            if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
-                for p in &e.dv.data_properties {
-                    if names.iter().any(|n| n == &p.name) {
-                        return Some((p.name.clone(), e.verb.clone()));
-                    }
-                }
+        let mut found = Vec::new();
+        for e in self.inner.read_safe().iter_all() {
+            if (natives_only && !e.is_native) || (e.path == pattern && e.verb == verb) {
+                continue;
+            }
+            let Some(longer) = overlap(&pattern, &e.path, deeper) else { continue };
+            if e.dv.data_properties.iter().any(|p| names.contains(p.name.as_str())) {
+                let route = render_route(&e.path, &e.verb);
+                found.push(OverlappingVerb { route, is_native: e.is_native, deeper: longer, dv: e.dv.clone() });
             }
         }
-        None
+        found.sort_by(|a, b| a.route.cmp(&b.route).then(b.is_native.cmp(&a.is_native)));
+        found
     }
 
     /// Deploy `verb` defined on object-path `object_path` (e.g. `docs/{id}`,
@@ -1536,29 +1535,142 @@ pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
-/// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
-/// (the registry may lag a peer). The caller holds `props:<pattern>`.
-pub(crate) fn stored_property_conflict(
-    store: &dyn crate::store::Store,
-    route: &str,
-    names: &[String],
-) -> std::io::Result<Option<(String, String)>> {
-    let own = canonical_route(route);
-    let (object_path, _) = crate::wasm_exec::split_route(route);
-    let path = render_path(&parse_pattern(object_path));
-    for r in store.deployment_routes(&format!("{path}:"), None)? {
-        // A `:` inside the object path lists under the same prefix; compare paths as `property_conflict` does.
-        if r == own || crate::wasm_exec::split_route(&r).0 != path {
-            continue;
+/// One verb's declaration of a data property, found on a pattern that overlaps another verb's.
+#[derive(Clone)]
+pub(crate) struct Declaration {
+    pub name: String,
+    /// The declaring verb's canonical route, and the policy a read of it is checked against.
+    pub route: Arc<str>,
+    pub policy: Arc<Policy>,
+    pub shared: bool,
+    /// The declaring pattern has more segments than the one asked about.
+    pub deeper: bool,
+}
+
+/// A verb of this node's registry whose pattern overlaps the one asked about.
+struct OverlappingVerb {
+    route: String,
+    is_native: bool,
+    deeper: bool,
+    dv: Arc<DeployedVerb>,
+}
+
+/// Whether `other` has as many segments as `own` (or, with `deeper`, more) and at each of `own`'s
+/// positions the two are the same literal or one is a wildcard. `Some(true)`: it has more.
+fn overlap(own: &[Seg], other: &[Seg], deeper: bool) -> Option<bool> {
+    let longer = other.len() > own.len();
+    if other.len() < own.len() || (longer && !deeper) {
+        return None;
+    }
+    let meet = own.iter().zip(other).all(|(a, b)| matches!((a, b), (Seg::Wild, _) | (_, Seg::Wild)) || a == b);
+    meet.then_some(longer)
+}
+
+/// The object paths made of the leading segments two routes' patterns spell as the same literal, top first.
+pub(crate) fn shared_object_paths(a: &str, b: &str) -> Vec<String> {
+    let pattern = |route| parse_pattern(crate::wasm_exec::split_route(route).0);
+    let (a, b) = (pattern(a), pattern(b));
+    let mut paths: Vec<String> = Vec::new();
+    for (x, y) in a.iter().zip(&b) {
+        let (Seg::Lit(x), Seg::Lit(y)) = (x, y) else { break };
+        if x != y {
+            break;
         }
-        if let Some(rec) = store.deployment(&r)? {
-            if let Some(p) = rec.data_properties.iter().find(|p| names.contains(&p.name)) {
-                return Ok(Some((p.name.clone(), crate::wasm_exec::split_route(&r).1.to_string())));
+        paths.push(paths.last().map_or_else(|| x.clone(), |p| format!("{p}/{x}")));
+    }
+    paths
+}
+
+/// Visits every other verb's declaration of one of `names` on a pattern that overlaps `route`'s: as
+/// many segments, or with `deeper` also more. With `store` (a multi-node host) uploads are read from
+/// it, since the registry may lag a peer. `visit` runs with no registry or store lock held.
+pub(crate) fn visit_overlapping_declarations(
+    registry: &Registry,
+    store: Option<&dyn crate::store::Store>,
+    route: &str,
+    names: &HashSet<&str>,
+    deeper: bool,
+    visit: &mut dyn FnMut(Declaration),
+) -> std::io::Result<()> {
+    // The names declared by a native, which stands for its route over a record stored there.
+    let mut native_names: HashMap<Arc<str>, HashSet<String>> = HashMap::new();
+    let verbs = registry.overlapping_verbs(route, names, deeper, store.is_some());
+    for at_route in verbs.chunk_by(|a, b| a.route == b.route) {
+        let Some(first) = at_route.first() else { continue };
+        let route: Arc<str> = first.route.as_str().into();
+        let mut seen = HashSet::new();
+        for verb in at_route {
+            let policy = Arc::new(verb.dv.policy.clone());
+            for p in verb.dv.data_properties.iter().filter(|p| names.contains(p.name.as_str())) {
+                if seen.insert(p.name.as_str()) {
+                    let shared = p.scope == PropScope::Shared;
+                    let (name, route, policy) = (p.name.clone(), route.clone(), policy.clone());
+                    visit(Declaration { name, route, policy, shared, deeper: verb.deeper });
+                }
             }
         }
+        if first.is_native {
+            native_names.insert(route, seen.into_iter().map(str::to_string).collect());
+        }
     }
-    Ok(None)
+    let Some(store) = store else { return Ok(()) };
+    let own = parse_pattern(crate::wasm_exec::split_route(route).0);
+    visit_stored_overlapping(store, route, deeper, &mut |rec| {
+        let (object_path, verb) = crate::wasm_exec::split_route(&rec.route);
+        let pattern = parse_pattern(object_path);
+        let Some(longer) = overlap(&own, &pattern, deeper) else { return };
+        let other: Arc<str> = render_route(&pattern, verb).into();
+        let policy = Arc::new(rec.policy);
+        let native = native_names.get(&other);
+        let mut seen = HashSet::new();
+        for p in rec.declared.iter().filter(|p| names.contains(p.name.as_str())) {
+            if !native.is_some_and(|n| n.contains(&p.name)) && seen.insert(p.name.as_str()) {
+                let shared = PropScope::from_str(&p.scope) == PropScope::Shared;
+                let (name, route, policy) = (p.name.clone(), other.clone(), policy.clone());
+                visit(Declaration { name, route, policy, shared, deeper: longer });
+            }
+        }
+    })
+}
+
+/// [`visit_overlapping_declarations`] collected, ordered by name and route.
+pub(crate) fn overlapping_declarations(
+    registry: &Registry,
+    store: Option<&dyn crate::store::Store>,
+    route: &str,
+    names: &[String],
+    deeper: bool,
+) -> std::io::Result<Vec<Declaration>> {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut found = Vec::new();
+    visit_overlapping_declarations(registry, store, route, &names, deeper, &mut |d| found.push(d))?;
+    found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.route.cmp(&b.route)));
+    Ok(found)
+}
+
+/// Visits the stored records, other than `route`'s own, whose pattern overlaps it; only those are read.
+fn visit_stored_overlapping(
+    store: &dyn crate::store::Store,
+    route: &str,
+    deeper: bool,
+    visit: &mut dyn FnMut(crate::store::StoredDeclarations),
+) -> std::io::Result<()> {
+    let own = canonical_route(route);
+    let pattern = parse_pattern(crate::wasm_exec::split_route(&own).0);
+    let keep = |r: &str| {
+        let other = parse_pattern(crate::wasm_exec::split_route(r).0);
+        r != own && overlap(&pattern, &other, deeper).is_some()
+    };
+    let mut prefixes = Vec::new();
+    // Any first segment overlaps a wildcard one, so only a literal one narrows the listing.
+    if let Some(Seg::Lit(first)) = pattern.first() {
+        // A one-segment pattern is followed by its verb, a longer one by a further segment.
+        let tails = [(pattern.len() == 1).then_some(':'), (pattern.len() > 1 || deeper).then_some('/')];
+        for head in [first.as_str(), "{id}"] {
+            prefixes.extend(tails.into_iter().flatten().map(|tail| format!("{head}{tail}")));
+        }
+    }
+    store.visit_declarations(&prefixes, &keep, visit)
 }
 
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
@@ -2066,10 +2178,10 @@ mod tests {
             assert!(r.resolve_property("feed/1", "secret").is_some());
             assert_eq!(r.effective_properties("feed/1").len(), 1);
             assert_eq!(r.declarations_named_under("secret", "feed/").len(), 1);
-            assert_eq!(
-                r.property_conflict("feed/{id}", "other", &["secret".to_string()], false),
-                Some(("secret".to_string(), "tally".to_string()))
-            );
+            let declared = overlapping_declarations(&r, None, "feed/{id}:other", &["secret".to_string()], false);
+            let declared = declared.expect("no store is read");
+            let routes: Vec<&str> = declared.iter().map(|d| &*d.route).collect();
+            assert_eq!(routes, ["feed/{id}:tally"]);
         }
 
         // clear() keeps natives and drops uploads, rebuilding deny index.

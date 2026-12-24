@@ -241,7 +241,7 @@ async fn a_policy_write_on_a_function_that_imports_llm_answers_as_its_deploy_doe
     let r = send(&open_with_llm(store.clone()), "POST", q, "application/wasm", &code).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     let mut rec = store.deployments().expect("records").pop().expect("one record");
-    rec.kind = "function".to_string();
+    rec.kind = crate::wasm_exec::VerbKind::Function;
     store.put_deployment(&rec).expect("write the record");
 
     let st = open_with_llm(store);

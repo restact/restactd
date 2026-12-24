@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::policy::{parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject};
 use crate::sync::LockExt;
+use crate::wasm_exec::{VerbKind, UNKNOWN_KIND};
 
 /// An object's attribute map: property name to typed JSON value (ADR-0136).
 pub type Attrs = BTreeMap<String, serde_json::Value>;
@@ -76,7 +77,7 @@ pub fn now_unix() -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeploymentRecord {
     pub route: String,
-    pub kind: String, // "function" | "action"
+    pub kind: VerbKind,
     pub sha256: String,
     pub fuel: u64,
     pub memory_bytes: usize,
@@ -384,7 +385,7 @@ pub struct DeploymentHistoryEntry {
     /// echo triple in a rollback request unambiguous).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_media_type: Option<String>,
-    pub kind: String,
+    pub kind: VerbKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +394,35 @@ pub struct DeploymentHistoryEntry {
     /// ADR-0109 D6 c / D9: the version's provenance, kept with the entry.
     #[serde(default, skip_serializing_if = "VersionProvenance::is_empty")]
     pub delegation: VersionProvenance,
+}
+
+/// A declaration's name and scope.
+pub struct DeclaredName {
+    pub name: String,
+    pub scope: String,
+}
+
+/// What a stored record declares, and the policy a read of it is checked against.
+pub struct StoredDeclarations {
+    pub route: String,
+    /// The owner and the `read` list; the other actions are empty, so they admit nobody.
+    pub policy: crate::policy::Policy,
+    pub declared: Vec<DeclaredName>,
+}
+
+impl StoredDeclarations {
+    pub(crate) fn new(route: String, owner: String, read: &[String], declared: Vec<DeclaredName>) -> Self {
+        let read = crate::policy::parse_verb_subjects(read);
+        let policy = crate::policy::Policy { owner, read, execute: Vec::new(), write: Vec::new() };
+        Self { route, policy, declared }
+    }
+}
+
+impl From<DeploymentRecord> for StoredDeclarations {
+    fn from(rec: DeploymentRecord) -> Self {
+        let declared = rec.data_properties.into_iter().map(|p| DeclaredName { name: p.name, scope: p.scope });
+        Self::new(rec.route, rec.owner, &rec.read, declared.collect())
+    }
 }
 
 impl DeploymentRecord {
@@ -484,7 +514,7 @@ impl DeploymentRecord {
                 sha256: prior.sha256.clone(),
                 source_sha256: prior.source_sha256.clone(),
                 source_media_type: prior.source_sha256.as_ref().map(|_| prior.source_media_type.clone()),
-                kind: prior.kind.clone(),
+                kind: prior.kind,
                 deployed_by: prior.deployed_by.clone(),
                 code_deployed_at_unix: prior.code_deployed_at_unix,
                 superseded_at_unix: now,
@@ -871,7 +901,7 @@ fn default_write_acl() -> Vec<String> {
 /// (the current form, e.g. `["role:editor","role:admin"]`). A bare string loads
 /// as a one-element list, so old deployment manifests upgrade with no migration
 /// step.
-fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+pub(crate) fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -2466,6 +2496,34 @@ pub trait Store: Send + Sync {
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
     }
+
+    /// Visits what each stored record declares, for the records whose route begins with one of
+    /// `prefixes` (any route when there are none) and satisfies `keep`, in no particular order.
+    /// A record that cannot be read or parsed is an error. This default reads one record at a time, and
+    /// with no prefix lists the routes through [`Store::deployments_where`]; PostgreSQL overrides it to
+    /// list them from the route index and read them in small batches.
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(StoredDeclarations),
+    ) -> io::Result<()> {
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            routes.extend(self.deployments_where(keep)?.into_iter().map(|r| r.route));
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        for route in routes {
+            if let Some(rec) = self.deployment(&route)? {
+                visit(rec.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a deployment record by route (the content-addressed blob is left
     /// in place — it may be shared by other verbs).
     fn delete_deployment(&self, route: &str) -> io::Result<()>;
@@ -3574,6 +3632,9 @@ impl Store for MemStore {
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
     }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        Ok(self.deployments.lock_safe().get(route).cloned())
+    }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =
             self.deployments.lock_safe().values().filter(|r| keep(&r.route)).cloned().collect();
@@ -4206,6 +4267,60 @@ pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<BlobIntegrityFault>())
 }
 
+/// Where a stored record holds a kind that is neither `function` nor `action`, for the guest log line.
+pub(crate) struct UnknownKind {
+    route: String,
+    field: String,
+    value: String,
+}
+
+impl UnknownKind {
+    // Caps on stored text in the log line; the route cap covers the default route limit. A cut text ends in `…`.
+    const ROUTE_CHARS: usize = 1100;
+    const VALUE_CHARS: usize = 64;
+
+    /// The first such kind in a deployment record, its history included.
+    pub(crate) fn in_record(record: &serde_json::Value) -> Option<Self> {
+        let unknown = |holder: &serde_json::Value| {
+            holder.get("kind").and_then(|k| k.as_str()).filter(|k| VerbKind::parse(k).is_none()).map(str::to_string)
+        };
+        let (field, value) = unknown(record).map(|v| ("kind".to_string(), v)).or_else(|| {
+            let history = record.get("history")?.as_array()?;
+            history.iter().enumerate().find_map(|(i, e)| unknown(e).map(|v| (format!("history[{i}].kind"), v)))
+        })?;
+        let route = record.get("route").and_then(|r| r.as_str()).unwrap_or_default();
+        Some(Self { route: route.to_string(), field, value })
+    }
+
+    /// When `e` is the refusal of an unknown kind, names the record on the guest log target and returns the detail
+    /// for the error, which holds no stored text (ADR-0100 D10).
+    pub(crate) fn refusal(e: &serde_json::Error, found: impl FnOnce() -> Option<Self>) -> Option<String> {
+        if !e.to_string().starts_with(UNKNOWN_KIND) {
+            return None;
+        }
+        // The plain re-read can miss it: a repeated key, or a syntax error further on. Then no line is promised.
+        let Some(at) = found() else { return Some(UNKNOWN_KIND.to_string()) };
+        let capped = |s: &str, n: usize| {
+            let mut out: String = s.chars().take(n).collect();
+            if out.len() < s.len() {
+                out.push('…');
+            }
+            out
+        };
+        let route = capped(&at.route, Self::ROUTE_CHARS);
+        let value = capped(&at.value, Self::VALUE_CHARS);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "refused a deployment record: route '{}', field {}, value '{}'",
+            crate::egress::escape_field(&route),
+            at.field,
+            crate::egress::escape_field(&value)
+        );
+        let target = crate::telemetry::facade::TARGET_GUEST_WASM;
+        Some(format!("{UNKNOWN_KIND}; the {target} log line names the record"))
+    }
+}
+
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
 /// refusing rather than silently substituting an empty list when the file is
 /// PRESENT but fails to parse (ADR-0100's F-2 amendment, 2026-09-24). A MISSING
@@ -4224,15 +4339,25 @@ pub fn is_blob_integrity_fault(e: &io::Error) -> bool {
 fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &str) -> io::Result<Vec<T>> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|e| {
+            // Only a deployment record holds a `VerbKind`; the file is re-read as plain JSON to name it.
+            let bad_kind = UnknownKind::refusal(&e, || {
+                let records: Vec<serde_json::Value> = serde_json::from_slice(&data).ok()?;
+                records.iter().find_map(UnknownKind::in_record)
+            });
+            let at = parse_position(&e);
+            let why = match bad_kind {
+                Some(detail) => format!(
+                    "({at}: {detail}); refusing to load — set that record's kind to 'function' or 'action', \
+                     or restore {kind} from a backup"
+                ),
+                None => format!(
+                    "({at}); refusing to load — restore {kind} from a backup, or move the file aside \
+                     to start with no {kind}"
+                ),
+            };
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "{kind} manifest at {} is corrupt ({}); \
-                     refusing to load — restore {kind} from a backup, or move the file aside \
-                     to start with no {kind}",
-                    path.display(),
-                    parse_position(&e),
-                ),
+                format!("{kind} manifest at {} is corrupt {why}", path.display()),
             )
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -5835,6 +5960,9 @@ impl Store for FsStore {
         let mut v: Vec<DeploymentRecord> = self.manifest.lock_safe().values().cloned().collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        Ok(self.manifest.lock_safe().get(route).cloned())
     }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =
@@ -7926,7 +8054,7 @@ mod tests {
             declarations_written_by: None,
             props_written_by: None,
             route: route.to_string(),
-            kind: "action".to_string(),
+            kind: VerbKind::Action,
             sha256: sha.to_string(),
             fuel: 1,
             memory_bytes: 2,
@@ -8546,7 +8674,7 @@ mod tests {
                 sha256: "h0".to_string(),
                 source_sha256: None,
                 source_media_type: None,
-                kind: "action".to_string(),
+                kind: VerbKind::Action,
                 deployed_by: Some("alice".to_string()),
                 code_deployed_at_unix: Some(50),
                 superseded_at_unix: 100,
@@ -8578,7 +8706,7 @@ mod tests {
         /// and carries `first_deployed_at_unix` forward verbatim.
         fn apply_history_code_change_pushes_exactly_one_entry() {
             let mut prior = rec("a:b", "h1");
-            prior.kind = "function".to_string();
+            prior.kind = VerbKind::Function;
             prior.deployed_by = Some("alice".to_string());
             prior.first_deployed_at_unix = Some(100);
             prior.code_deployed_at_unix = Some(100);
@@ -8591,7 +8719,7 @@ mod tests {
             assert_eq!(e.sha256, "h1");
             assert_eq!(e.source_sha256, None);
             assert_eq!(e.source_media_type, None, "a wasm entry never carries a source media type");
-            assert_eq!(e.kind, "function");
+            assert_eq!(e.kind, VerbKind::Function);
             assert_eq!(e.deployed_by.as_deref(), Some("alice"));
             assert_eq!(e.code_deployed_at_unix, Some(100));
             assert!(e.superseded_at_unix > 0);
@@ -8689,7 +8817,7 @@ mod tests {
                     sha256: format!("h{i}"),
                     source_sha256: None,
                     source_media_type: None,
-                    kind: "action".to_string(),
+                    kind: VerbKind::Action,
                     deployed_by: None,
                     code_deployed_at_unix: None,
                     superseded_at_unix: i as u64,
@@ -8737,7 +8865,7 @@ mod tests {
                     sha256: "sha-B".to_string(),
                     source_sha256: None,
                     source_media_type: None,
-                    kind: "action".to_string(),
+                    kind: VerbKind::Action,
                     deployed_by: None,
                     code_deployed_at_unix: None,
                     superseded_at_unix: 2,
@@ -8747,7 +8875,7 @@ mod tests {
                     sha256: "sha-C".to_string(),
                     source_sha256: None,
                     source_media_type: None,
-                    kind: "action".to_string(),
+                    kind: VerbKind::Action,
                     deployed_by: None,
                     code_deployed_at_unix: None,
                     superseded_at_unix: 1,

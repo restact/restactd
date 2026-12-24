@@ -296,7 +296,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 
 A [data property](http-api.md#verb-properties) may be `instance`-scoped (one value per concrete
 object, the default) or `shared` (one value on the definition ancestor). A declaration can also
-set `final` to make a property write-once and restrict reads and writes with an ACL.
+set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
+same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML.
