@@ -313,9 +313,8 @@ the verb's call, on every tier and also when the verb catches the error:
   may catch it and keeps its own writes.
 
 A write to another object that already committed stays. At the default `conditional` level `set-at`, `remove-at`,
-`set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not undone, and
-restactd does not fully meet the specification's rule that such a refusal discards every state change of the
-invocation. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
+`set-at-if`, `set-bytes-at` and `delete-at` commit when they are called, so one made before the refusal is not
+undone. Under `atomic-invocation`, and in an HTTP verb, those writes are held and dropped too.
 
 Other refusals stay the verb's to handle: the object's own policy, a reserved name, the caller's write scope, a size
 limit, a failed compare-and-swap, and the `not-found` that a caller gets for an object it may not read. To avoid the
