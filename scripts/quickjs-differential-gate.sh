@@ -8,8 +8,8 @@
 # one figure of the row `name`, measured with that many unused names before the script. A row is gated on the overhead of the
 # per-side median fuel over the offsets and name counts, against its budget (2%, 2.5% for /16, 3% for COST_EXCEPTIONS rows and
 # regexp_replace_delete, or its limit in EXCEPTION_LIMITS). A control moves between a few exact figures with the names made
-# before it, so at every offset the two sides must share a figure, and the lowest patched figure must be no higher than the
-# lowest pristine one, both within CONTROL_TOLERANCE_PCT. A row on one side only fails. QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
+# before it, so at every offset more than half of each side's figures must have an equal, within CONTROL_TOLERANCE_PCT, among
+# the other side's. A row on one side only fails. QUICKJS_DIFF_EXCEPTION_LIMITS replaces the list (the self-test).
 set -euo pipefail
 dir="${1:?usage: quickjs-differential-gate.sh DIR}"
 # Fuel counts wasm instructions, so a control's figure is exact, but the allocator patch 0020 moves the arena rebuilds its
@@ -45,16 +45,18 @@ awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v na
   function abs(x) { return x < 0 ? -x : x }
   BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
   # why control NAME (m figures a side) changed, or "": judged at each offset over its name counts
-  function control(name, m,   o, j, q, x, y, lo, hi, both, why) {
+  function control(name, m,   o, j, q, k, x, y, a, b, why) {
     for (o in offs) {
-      lo = hi = ""; both = 0
+      k = a = b = 0
       for (j = 1; j <= m; j++) if (at[name, j] == o) {
-        x = pr[name, j]; if (lo == "" || x < lo) lo = x
-        y = pa[name, j]; if (hi == "" || y < hi) hi = y
-        for (q = 1; q <= m; q++) if (at[name, q] == o && abs(pct(x, pa[name, q])) <= tol) both = 1
+        k++; x = y = 0
+        for (q = 1; q <= m; q++) if (at[name, q] == o) {
+          if (abs(pct(pr[name, j], pa[name, q])) <= tol) x = 1
+          if (abs(pct(pr[name, q], pa[name, j])) <= tol) y = 1
+        }
+        a += x; b += y
       }
-      if (!both) why = why " (offset " o ": no figure in common)"
-      else if (pct(lo, hi) > tol) why = why " (offset " o ": lowest " lo " pristine, " hi " patched)"
+      if (2 * a <= k || 2 * b <= k) why = why " (offset " o ": " a " of " k " pristine and " b " of " k " patched figures have an equal)"
     }
     return why
   }

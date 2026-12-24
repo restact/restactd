@@ -136,14 +136,16 @@ fxn() {
 }
 d="$tmp/n1"; fxn "$d" 0 control_calls 0:87203306:89303441 7:89303306:87203441 14:87203306:87203441
 check "a control whose sides collide at different counts: pass" 0 'control_calls ' "$d" $none
-d="$tmp/n2"; fxn "$d" 0 control_array 0:78211048:77473019 7:78211048:78211291
+d="$tmp/n2"; fxn "$d" 0 control_array 0:78211048:77473019 7:78211048:78211291 14:78211048:78211291
 check "a control with a cheaper patched figure beside the common one: pass" 0 '' "$d" $none
 d="$tmp/n3"; fxn "$d" 0 control_calls 0:87203306:87754526 7:89303306:89854526
-check "a poll that moves every figure: fail" 1 'FAIL: an interpreter-only control changed \(offset 0: no figure in common\)' "$d" $none
+check "a poll that moves every figure: fail" 1 'FAIL: an interpreter-only control changed \(offset 0: 0 of 2 pristine and 0 of 2 patched figures have an equal\)' "$d" $none
 d="$tmp/n4"; fxn "$d" 0 control_calls 0:87203306:89303441 7:89303306:91403441
-check "a poll that costs what a collision does shares a figure, but its lowest is higher: fail" 1 'offset 0: lowest 87203306 pristine, 89303441 patched' "$d" $none
+check "a poll that costs what a collision does shares a figure, but only with half of them: fail" 1 'offset 0: 1 of 2 pristine and 1 of 2 patched' "$d" $none
+d="$tmp/n10"; fxn "$d" 0 control_calls 0:87202410:87203441 7:87203306:87203350 14:87203306:87203441
+check "a cheaper pristine figure that the patched side lacks: pass" 0 '' "$d" $none
 d="$tmp/n5"; fxn "$d" 0 control_calls 0:87203306:87203441; fxn "$d" 16 control_calls 0:87203306:87754526
-check "a control with a common figure at one offset of two: fail, naming the other" 1 'changed \(offset 16: no figure in common\)$' "$d" $none
+check "a control with a common figure at one offset of two: fail, naming the other" 1 'changed \(offset 16: 0 of 1 pristine and 0 of 1 patched figures have an equal\)$' "$d" $none
 d="$tmp/n6"; fxn "$d" 0 row_a/2047 0:1000000:1025000 7:1000000:1019000 14:1000000:1018000
 check "the median is over the name counts: 2.5, 1.9 and 1.8% pass the 2% budget" 0 'row_a/2047 +median +\+1\.90%' "$d" $none
 d="$tmp/n7"; fxn "$d" 0 row_a/2047 0:1000000:1019000 7:1000000:1025000 14:1000000:1024000
