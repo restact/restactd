@@ -5,10 +5,11 @@
 //! `cargo test -p restactd --test boot_config -- jwt_max_ttl_boot::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ fn text(l: &Log) -> String {
 }
 
 struct Proc {
-    child: Child,
+    child: KillOnDrop,
     stdout: Log,
     stderr: Log,
     stdout_reader: Option<std::thread::JoinHandle<()>>,
@@ -48,7 +49,7 @@ fn spawn(env: &[(&str, OsString)]) -> Proc {
         c.env(k, v);
     }
     let mut child =
-        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     Proc { child, stdout, stderr, stdout_reader, stderr_reader }

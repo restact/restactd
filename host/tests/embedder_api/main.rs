@@ -9,6 +9,8 @@ pub(crate) mod bound_port;
 pub(crate) mod drained;
 #[path = "../common/fresh_process.rs"]
 pub(crate) mod fresh_process;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../common/shared_compile_cache.rs"]

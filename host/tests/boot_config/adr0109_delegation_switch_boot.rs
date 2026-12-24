@@ -11,10 +11,11 @@
 //!
 //! Run with `cargo test -p restactd --test boot_config -- adr0109_delegation_switch_boot::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn spawn(data: &std::path::Path, delegation: &str) -> Child {
+fn spawn(data: &std::path::Path, delegation: &str) -> KillOnDrop {
     Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_JWT_SECRET", "serve-wiring-test-secret-0123456789abcdef")
         .env("RESTACT_BIND", "127.0.0.1:0")
@@ -33,7 +34,7 @@ fn spawn(data: &std::path::Path, delegation: &str) -> Child {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .expect("spawn restactd")
 }
 

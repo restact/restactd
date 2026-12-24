@@ -4,9 +4,10 @@
 //! Run with `cargo test -p restactd --test boot_config -- wasi_limits_boot_1235::`.
 
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ const VARS: [&str; 6] = [
     "RESTACT_WASM_MAX_TABLE_ELEMENTS",
 ];
 
-fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
+fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> KillOnDrop {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in VARS.iter().chain(["RESTACT_JWT_SECRET", "RESTACT_DATABASE_URL"].iter()) {
         c.env_remove(v);
@@ -33,7 +34,7 @@ fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn restactd")
 }
 
 fn text(log: &Log) -> String {

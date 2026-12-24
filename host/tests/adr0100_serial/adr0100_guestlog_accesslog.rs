@@ -47,11 +47,12 @@
 //! mechanism differs for an integration-test crate; no assertion, fixture,
 //! expected string or count below is affected by this line.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,7 @@ use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
@@ -183,7 +184,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));

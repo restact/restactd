@@ -159,6 +159,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
+    "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
@@ -193,6 +194,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-REGISTRATION" Delegation "Delegated tokens";
     "AUTHZ/DELEG-REVOKE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ROLLBACK-RESTAMP" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-COMPOSE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-FACET" Mcp "Model Context Protocol Facet";
     "AUTHZ/DELEG-SECRET-VALUE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN" Delegation "Delegated tokens";
     "AUTHZ/DELEG-TRACES" Delegation "Delegated tokens";
@@ -209,6 +212,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/MCP-BADTOKEN-401" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
+    "AUTHZ/DATAPLANE-QUERY" Core "Refusing a caller who may not read";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
@@ -348,6 +352,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";
     "OPT/CODE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-01" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-02" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-03" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-05" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-06" Core "Verb properties (the program itself)";
     "OPT/COMP-01" Core "Composition";
     "OPT/COMP-02" Core "Composition";
     "OPT/COMP-03" Core "Composition";
@@ -370,6 +380,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/BINARY-COND-02" Objects "Relationship to REST:ACT";
     "OPT/DATAPLANE-CREATE-201" Core "Object data (the noun)";
     "OPT/DATAPLANE-CREATE-201-BLOB" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-01" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-02" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-02" Core "Object data (the noun)";
     "OPT/DATAPLANE-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-04" Core "Object data (the noun)";
@@ -532,12 +545,14 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-COMPOSE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DEPLOY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DISCOVERY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-FACET" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-IFVERSION" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-OFF-MOUNT" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
+    "OPT/SECRETS-SEAL-QUERY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-IN-FLIGHT" HttpVerbs "Replay";
@@ -557,6 +572,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
     "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
     "OPT/OBJACCESS-GRANT-01" Core "Native representation";
+    "OPT/DELETE-REFUSE-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
@@ -571,6 +587,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
+    "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
     "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
@@ -608,6 +625,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-QUERY-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";

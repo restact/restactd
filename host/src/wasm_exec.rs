@@ -62,9 +62,11 @@ pub(crate) mod component_charge;
 mod data;
 mod deploy;
 mod governor_hold;
-pub(crate) use deploy::{begin_validation_ledger, effective_llm_grant, take_validation_spend};
+pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
+pub(crate) use manage::owner_only_reasons;
+pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
 #[rustfmt::skip]
@@ -330,7 +332,8 @@ struct ScriptRuntime {
     imports: Vec<String>,
 }
 
-/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180).
+/// What a worker sends the parent for a component: its sha and this engine's fingerprint (ADR-0180). The closure
+/// adds the time left ([`lazy_time_left_ms`]), so it must run on the invoking thread.
 pub(crate) type ArtifactAsk = dyn Fn(&str, &restact_cwasm::Fingerprint) -> Result<crate::frames::DecodedAnswer, crate::frames::FrameError>
     + Send
     + Sync;
@@ -653,7 +656,7 @@ impl ExecCtx {
     fn load_blob(&self, sha256: &str, class: crate::store::BlobClass) -> std::result::Result<Vec<u8>, InvokeError> {
         match crate::store::read_blob(&*self.store, sha256, class) {
             Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Ok(None) => Err(blob_missing(sha256)),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
     }
@@ -797,8 +800,10 @@ impl ExecCtx {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            // No give-up time: the parent holds the slot, and bounds the wait for it.
+            match self.lazy_flights.join(sha, deadline, None) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 Role::Follower(_) => continue,
@@ -1063,21 +1068,33 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         sha: &str,
     ) -> std::result::Result<VerbPre, PreError> {
-        use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
+        self.share_lazy(lazy, sha, deadline, lazy.sched.give_up(deadline))
+    }
+
+    /// [`Self::pre_for_sha_lazy`] for a caller that already has its deadline and give-up time.
+    fn share_lazy(
+        &self,
+        lazy: &crate::compile_cache::lazy::LazyCompiler,
+        sha: &str,
+        deadline: Option<std::time::Instant>,
+        give_up: std::time::Instant,
+    ) -> std::result::Result<VerbPre, PreError> {
+        use crate::compile_cache::lazy::{Role, Shared};
         let key = current_load_key();
         loop {
             if let Ok(p) = self.cached_as(sha, &key) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
-            match self.lazy_flights.join(sha, deadline) {
+            match self.lazy_flights.join(sha, deadline, Some(give_up)) {
                 Role::TimedOut => return Err(InvokeError::Timeout.into()),
+                Role::Busy => return Err(lazy_busy().into()),
                 Role::Follower(Some(Shared::Link(m))) => return Err(PreError::Link(anyhow::anyhow!(m))),
                 Role::Follower(Some(Shared::Failed(f))) => return Err(lazy_invoke_error(&f).into()),
                 // Built: the leader cached it, so the next pass hits. Nothing shared: this caller takes the lead.
                 Role::Follower(_) => continue,
-                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, deadline, &key),
+                Role::Leader(lead) => return self.lead_lazy(lazy, lead, sha, (deadline, give_up), &key),
             }
         }
     }
@@ -1087,7 +1104,7 @@ impl ExecCtx {
         lazy: &crate::compile_cache::lazy::LazyCompiler,
         lead: crate::compile_cache::lazy::Lead,
         sha: &str,
-        deadline: Option<std::time::Instant>,
+        (deadline, give_up): (Option<std::time::Instant>, std::time::Instant),
         key: &pre_cache::Key,
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
@@ -1131,7 +1148,7 @@ impl ExecCtx {
                     lead.finish(None);
                     // `None`: another waiter's run built it, so the cache answers.
                     self.reload_lazy(lazy, sha, &bytes, deadline, key)
-                        .unwrap_or_else(|| self.pre_for_sha_lazy(lazy, sha))
+                        .unwrap_or_else(|| self.share_lazy(lazy, sha, deadline, give_up))
                 }
                 Err(f) => {
                     lead.finish(Shared::of_failure(&f));
@@ -1139,9 +1156,15 @@ impl ExecCtx {
                 }
             };
         }
-        let (component, census, pending, opened, lease) = match lazy.compile(&bytes, deadline) {
+        let reread = || self.load_blob(sha, crate::store::BlobClass::Component);
+        let compiled = lazy.compile_first(bytes, deadline, give_up, Some(&lead), reread);
+        let (component, census, pending, opened, lease) = match compiled {
             Ok(x) => x,
-            Err(f) => {
+            Err(crate::compile_cache::lazy::Unbuilt::Gone(e)) => {
+                lead.finish(None);
+                return Err(e.unwrap_or_else(|| blob_missing(sha)).into());
+            }
+            Err(crate::compile_cache::lazy::Unbuilt::Failed(f)) => {
                 if f.charge {
                     if let Some(t) = charged {
                         self.compile_negative.lock_safe().record_with(
@@ -1327,6 +1350,22 @@ fn lazy_deadline() -> Option<std::time::Instant> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// The answer for a verb whose stored code is not there.
+fn blob_missing(sha256: &str) -> InvokeError {
+    InvokeError::Trap(format!("blob {sha256} missing from store"))
+}
+
+/// What an isolation worker tells its parent it has left for a component; `u64::MAX` when nothing bounds it.
+pub(crate) fn lazy_time_left_ms() -> u64 {
+    let left = lazy_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    left.map_or(u64::MAX, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A sharer whose give-up time passed behind a queued compile.
+fn lazy_busy() -> InvokeError {
+    lazy_invoke_error(&crate::compile_cache::lazy::LazyFailure::busy())
 }
 
 /// What a failed first-use compile answers (ADR-0164 D6).
@@ -2002,6 +2041,11 @@ fn hold_removal(
 impl ObjData {
     fn held(&self) -> Held<'_> {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
+    }
+
+    /// The foreign creations staged and not yet stored, which count against the owner's object cap.
+    fn staged_creations(&self) -> u64 {
+        self.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64
     }
 
     /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
@@ -3205,8 +3249,7 @@ fn bound_creation_admission(
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged =
-                d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+            let staged = d.staged_creations();
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
@@ -3739,6 +3782,7 @@ impl HostState {
         }
         // restact#451: resolve an inherited member the frame keeps no answer for, and remember it (a miss
         // included) so repeated gets agree and do not re-walk. One that does not fit is resolved again each time.
+        // A frame on lent authority remembers none (ADR-0112).
         let mut unkept = BTreeMap::new();
         {
             let Some(d) = self.data.as_mut() else { return Ok(None) };
@@ -3746,13 +3790,18 @@ impl HostState {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name, d.held())?
                 {
-                    match found.and_then(|hv| d.keep_inherited(name.clone(), hv).err()) {
-                        Some(hv) => {
-                            unkept.insert(name.clone(), hv);
+                    let unfit = match found {
+                        found if self.lent => found,
+                        found => {
+                            let unfit = found.and_then(|hv| d.keep_inherited(name.clone(), hv).err());
+                            if unfit.is_none() {
+                                d.inherit_checked.insert(name.clone());
+                            }
+                            unfit
                         }
-                        None => {
-                            d.inherit_checked.insert(name.clone());
-                        }
+                    };
+                    if let Some(hv) = unfit {
+                        unkept.insert(name.clone(), hv);
                     }
                 }
             }
@@ -3790,7 +3839,7 @@ impl HostState {
                 Some(d) => d,
                 None => return Err(ie("forbidden", "object-data state unavailable".into())),
             };
-            self.ctx.buffered_prop_write_check(
+            self.ctx.buffered_set_check(
                 &d.object_path,
                 &d.stored_instance,
                 &d.shared_attrs,
@@ -3798,6 +3847,7 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
+                Some((&value, d)),
             )
         };
         let d = match self.data.as_mut() {
@@ -4166,9 +4216,14 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+        let staged = d.staged_creations();
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
+        let own = || {
+            let mut own = data::own_writes(&d.instance_attrs, &d.wrote_instance);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
         ctx.blob_write_gate(
             path,
             &self.principal,
@@ -4178,6 +4233,7 @@ impl HostState {
             staged,
             data.len() as u64,
             &inflight,
+            &own,
         )
         .map_err(object_write_error_to_ie)?;
         if d.pending_create {
@@ -4256,6 +4312,11 @@ impl HostState {
         };
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
+        let own = || {
+            let mut own = data::own_writes(&buf.attrs, &buf.wrote);
+            data::insert_blob_ref(&mut own, &sha, &ct, data.len());
+            own
+        };
         let checked = ctx
             .blob_write_gate(
                 path,
@@ -4266,6 +4327,7 @@ impl HostState {
                 pending_creates,
                 data.len() as u64,
                 &inflight,
+                &own,
             )
             // The ancestor-creation guard, at the call, after the authorization gates; a create
             // the guard admitted once is not asked again for this buffer.
@@ -4425,6 +4487,7 @@ impl HostState {
                             &self.principal,
                             &buf.attrs,
                             &incoming,
+                            &data::own_writes(&buf.attrs, &buf.wrote),
                             pending_creates,
                             e,
                         )
@@ -5425,13 +5488,13 @@ impl rest_act::plugin::event::Host for HostState {
         let topic = strip_leading_slash(topic);
         PROBE_TIMED_OUT.with(|c| c.set(false));
         trap_on_probe_timeout((|| -> std::result::Result<(), InvocationError> {
-            if !self.effective.event {
-                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
-            }
-            // Function purity (C2): publishing an event is an observable side effect, so
-            // a `function` (a `GET`) may not publish.
+            // Function purity (C2): publishing an event is an observable side effect, so a `function` may not
+            // publish. Judged before the grant, which a function never holds.
             if self.kind == VerbKind::Function {
                 return Err(ie("forbidden-side-effect", format!("function '{}' may not publish events", self.verb)));
+            }
+            if !self.effective.event {
+                return Err(ie("forbidden", not_granted(&self.verb, "event-publish", "event", self.own.event)));
             }
             // Before the topic is validated and before the payload is charged, retained, buffered or delivered, as for
             // `set-at`: a refused event leaves no trace.
@@ -6901,12 +6964,16 @@ fn invoke_core_resolved(
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
     let readers_resolver = crate::request::RequestScopedReaders(ctx);
-    if !dv.policy.allows(Action::Execute, principal, &readers_resolver) {
-        return Err(if principal.is_anonymous() {
-            InvokeError::Unauthorized
-        } else {
-            InvokeError::Forbidden(format!("may not execute '{route}'"))
-        });
+    match dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+        crate::policy::Decision::Admits => {}
+        crate::policy::Decision::Unknown => return Err(undecided_error()),
+        crate::policy::Decision::Refuses => {
+            return Err(if principal.is_anonymous() {
+                InvokeError::Unauthorized
+            } else {
+                InvokeError::Forbidden(format!("may not execute '{route}'"))
+            });
+        }
     }
 
     // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
@@ -7147,7 +7214,7 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                match try_load_frame_snapshot(ctx, object_path, &def_path, &dv, principal, lent) {
                     Ok(d) => Some(d),
                     Err(e) => {
                         call_stack.lock_safe().pop();
@@ -7454,13 +7521,15 @@ mod worker_deadline_tests {
 ///
 /// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
 /// 503): the invocation fails before the verb runs rather than seeing an empty object
-/// (restact#1011). A never-created object is `Ok` with empty attrs.
-fn try_load_object_snapshot(
+/// (restact#1011). A never-created object is `Ok` with empty attrs. A `lent` frame is seeded with no
+/// inherited value (ADR-0112).
+fn try_load_frame_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
+    lent: bool,
 ) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
@@ -7496,7 +7565,7 @@ fn try_load_object_snapshot(
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
-        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+        if lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
@@ -7533,6 +7602,18 @@ fn try_load_object_snapshot(
         let _ = data.keep_inherited(name, found);
     }
     Ok(data)
+}
+
+/// [`try_load_frame_snapshot`] of a frame that runs as its caller.
+#[cfg(test)]
+fn try_load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> std::result::Result<ObjData, InvokeError> {
+    try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, false)
 }
 
 /// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
@@ -7598,7 +7679,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+        match try_load_frame_snapshot(ctx, object_path, def_path, dv, principal, lent) {
             Ok(d) => Some(d),
             Err(e) => {
                 call_stack.lock_safe().pop();
@@ -8344,7 +8425,7 @@ impl WasmtimeExecutor {
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
-            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {

@@ -29,7 +29,6 @@
       "produces": "text/plain",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "optional": true
     },
@@ -39,7 +38,6 @@
       "module": "playground/examples/whoami.js",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "optional": true
     },
@@ -59,7 +57,6 @@
       "produces": "text/plain",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "optional": true
     },
@@ -69,7 +66,6 @@
       "module": "playground/examples/whoami.py",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "optional": true
     },
@@ -88,7 +84,6 @@
       "module": "render-html/target/wasm32-wasip1/release/render_html.wasm",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "produces": "text/html",
       "optional": true
@@ -99,7 +94,6 @@
       "module": "render-pdf/target/wasm32-wasip1/release/render_pdf.wasm",
       "compose": "deny",
       "object": "allow",
-      "event": "allow",
       "llm": "allow",
       "produces": "application/pdf",
       "optional": true

@@ -22,7 +22,7 @@ use crate::executors::Executor;
 use crate::failure::Failure;
 pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
-use crate::policy::{Action, Policy};
+use crate::policy::{Action, Decision, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
@@ -264,7 +264,7 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
-    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
     /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
     target: String,
@@ -275,8 +275,8 @@ impl HttpRun {
     /// The declared header fields are selected only for a caller the pinned record's execute policy
     /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
     /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
-    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
-    /// the order the in-process backend uses.
+    /// one pinned record. A refusal, a policy that could not be decided among them, is held in `refusal` for
+    /// the caller to answer after the quota check, the order the in-process backend uses.
     pub(crate) fn new(
         exec: &WasmtimeExecutor,
         route: &str,
@@ -288,11 +288,14 @@ impl HttpRun {
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let exec_readers = crate::executors::ExecutorReaders(exec);
         let readers = crate::request::RequestScopedReaders(&exec_readers);
-        let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
+        let may_execute = pinned.as_ref().map(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => {
-                entry.extracted(decl, VerbKind::from_str(&p.rec.kind))
-            }
+            Some((p, decl)) if required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => match may_execute {
+                Some(Decision::Admits) => entry.extracted(decl, VerbKind::from_str(&p.rec.kind)),
+                // The worker's own check may admit, and would run without the declared fields.
+                Some(Decision::Unknown) => Err(crate::wasm_exec::undecided_error()),
+                Some(Decision::Refuses) | None => Ok(entry.unextracted()),
+            },
             _ => Ok(entry.unextracted()),
         };
         let (entry, refusal) = match selected {
@@ -545,6 +548,20 @@ pub enum StoreFaultKind {
     ReadError,
     /// The code blob is absent: needs an operator.
     Missing,
+    /// The deployments could not be listed: retryable, and about no one verb.
+    ListError,
+}
+
+impl StoreFaultKind {
+    /// The parent's own answer to what a worker reported.
+    fn refusal(self) -> InvokeError {
+        use crate::registry::CodeFault;
+        match self {
+            Self::ReadError => crate::wasm_exec::code_fault_error(CodeFault::ReadError),
+            Self::Missing => crate::wasm_exec::code_fault_error(CodeFault::Missing),
+            Self::ListError => crate::wasm_exec::list_fault_error(),
+        }
+    }
 }
 
 impl From<crate::registry::CodeFault> for StoreFaultKind {
@@ -552,15 +569,6 @@ impl From<crate::registry::CodeFault> for StoreFaultKind {
         match f {
             crate::registry::CodeFault::ReadError => Self::ReadError,
             crate::registry::CodeFault::Missing => Self::Missing,
-        }
-    }
-}
-
-impl From<StoreFaultKind> for crate::registry::CodeFault {
-    fn from(k: StoreFaultKind) -> Self {
-        match k {
-            StoreFaultKind::ReadError => Self::ReadError,
-            StoreFaultKind::Missing => Self::Missing,
         }
     }
 }
@@ -1330,6 +1338,7 @@ impl ProcessExecutor {
         let member =
             |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
         let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        let Some(left_ms) = body.get("left_ms").and_then(serde_json::Value::as_u64) else { return fault() };
         if fp != self.engine_fp_hex {
             // Once per executor: a worker of another engine would otherwise log on every ask.
             if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1361,6 +1370,8 @@ impl ProcessExecutor {
         }
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        // The worker is untrusted: its time left can only bring the deadline closer.
+        let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
         // A component past the upload cap is never held: the store bounds the read itself. A store error
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
@@ -1709,9 +1720,9 @@ impl ProcessExecutor {
             crate::request::mark_unknown_outcome();
         }
         // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
-        // parent's own, the ones the in-process executor gives a fenced verb.
+        // parent's own, the ones the in-process executor gives for the same fault.
         if let Some(kind) = resp.store_fault {
-            return (Err(crate::wasm_exec::code_fault_error(kind.into())), 0, WorkerExit::Ok, None);
+            return (Err(kind.refusal()), 0, WorkerExit::Ok, None);
         }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
@@ -1810,17 +1821,13 @@ impl ProcessExecutor {
         for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
             // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
             // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
-            // earlier owner's history. A verdict or a budget that would withhold it narrows its read set to
-            // admit no one instead (ADR-0159).
+            // earlier owner's history. A budget or a read set that would withhold it narrows the set to admit no
+            // one instead (ADR-0159).
             if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
                 let set_len = read_set.as_deref().map_or(0, str::len);
                 lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
-                // The run's own pending commit holds this event back like any other change (ADR-0158 D11), and a
-                // path's own tombstone governs its descendants, not its own topic (D4).
-                let withheld = !matches!(
-                    verdicts.get(topic),
-                    Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
-                );
+                // No floor verdict here: the carried set, taken under the delete lock, alone says who is told
+                // (ADR-0158 D7).
                 let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
@@ -1832,7 +1839,7 @@ impl ProcessExecutor {
                     .map(std::sync::Arc::new)
                     // A reply the parent does not trust to speak for the run has no say over who is told.
                     .filter(|_| events_allowed);
-                let narrowed = withheld || !in_budget || decoded.is_none();
+                let narrowed = !in_budget || decoded.is_none();
                 let set = match &decoded {
                     Some(d) if !narrowed => d.clone(),
                     _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
@@ -1963,8 +1970,8 @@ impl ProcessExecutor {
         }
         // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
         // it cannot read this bus's counter. Date exactly the objects it reports. The mark is read after the
-        // commit, so it bounds every event accepted before it; the run's own events on those topics were
-        // already dropped above.
+        // commit, so it bounds every event accepted before it; the run's own events on those topics, its
+        // `onDelete` aside, were already dropped above.
         for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
             self.inner.replace_pending_replay_floor(path);
         }
@@ -2256,6 +2263,26 @@ impl Executor for ProcessExecutor {
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, media_type, deployed_by, via, hint)
     }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<crate::wasm_exec::CodeTarget>> {
+        self.inner.code_target(route)
+    }
+    fn prepare_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_override(from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Result<crate::wasm_exec::Overridden, DeployError> {
+        self.inner.commit_override(from, copy, bytes, hint)
+    }
     fn prepare_replace(
         &self,
         route: &str,
@@ -2511,7 +2538,7 @@ impl Executor for ProcessExecutor {
         // A stored-state read over committed shared-store state, not verb execution.
         self.inner.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(object_path, principal)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
@@ -2616,107 +2643,70 @@ impl ProcessExecutor {
         account: &CostAccount,
         mut http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
-        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
-        // seam — under process isolation THIS impl IS that seam (the
-        // wasmtime backend's own `invoke` never runs for a process-isolated
-        // request), so it gets its own span rather than sharing the
-        // in-process backend's. `None` (an undeployed route) leaves this
-        // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `Remote{status:404,"verb-not-deployed"}` (ADR-0138
-        // D7) needs no route/kind/tier fields to report. Short-circuiting here, as
-        // `WasmtimeExecutor::invoke` does, was rejected: the worker's answer is the contract
-        // `worker_invocation_round_trips_through_real_host_binary` pins, and the worker still
-        // spawns for an undeployed route, its own `restact.worker{exit=ok}` span sitting under
-        // `restact.auth` with no `restact.invoke` sibling.
-        let info = self.inner.verb_info(route);
-        // ADR-0100 D4: mirror
-        // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
-        // under process isolation too — the SAME observability-only
-        // re-evaluation of the SAME route/principal (real enforcement still
-        // runs inside the worker; the eventual `Err` this function returns is
-        // unaffected). Entered only long enough for `invoke_span` below to
-        // pick it up as parent, exactly like the wasmtime backend.
-        let policy = self.inner.verb_policy(route);
-        let mut may_execute = true;
-        let policy_span = policy.as_ref().map(|_| crate::telemetry::facade::policy_span());
-        let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
-        if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
+        // The in-process order (ADR-0138 D7): the registry's own refusal, the route, the method, the quota.
+        if let Some(e) = self.inner.restore_refusal() {
+            return Err(e);
+        }
+        // An absent route has no span, and no worker is spawned for it.
+        let (dv, route_pattern) = self.inner.resolve_call(route)?;
+        // ADR-0100 D4: `WasmtimeExecutor::invoke`'s `restact.policy` pre-check and `restact.invoke` span, which
+        // this seam takes under process isolation. Observability only: the worker enforces the policy.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
+        let mut may_execute = false;
+        let span = {
+            let _policy_entered = policy_span.enter();
             let exec_readers = crate::executors::ExecutorReaders(&self.inner);
             let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
-            if policy.allows(Action::Execute, principal, &readers_resolver) {
-                crate::telemetry::facade::record_policy_allow(policy_span);
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
+                may_execute = true;
+                crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
-                may_execute = false;
                 crate::telemetry::facade::record_policy_deny(
-                    policy_span,
+                    &policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
                 );
             }
-        }
-        let isolated_caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
-        let metric_labels = info.as_ref().map(|i| {
-            (
-                i.route.clone(),
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
-                isolated_caller_kind,
-            )
-        });
-        let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
-                &i.route,
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
+                &route_pattern,
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                isolated_caller_kind,
+                caller_kind,
             )
-        });
-        drop(_policy_entered);
-        let _entered = span.as_ref().map(tracing::Span::enter);
+        };
+        let _entered = span.enter();
         let metric_start = std::time::Instant::now();
+        let verb_kind = dv.kind.as_str();
+        let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
+        let record_outcome = |outcome: crate::telemetry::facade::InvokeOutcome| {
+            crate::telemetry::facade::record_invoke_outcome(&span, outcome);
+            crate::telemetry::facade::record_invoke_duration_metric(
+                &route_pattern,
+                verb_kind,
+                verb_tier,
+                outcome,
+                caller_kind,
+                metric_start.elapsed().as_secs_f64(),
+            );
+        };
+        let refuse = |e: InvokeError| {
+            let result = Err(e);
+            record_outcome(crate::telemetry::facade::invoke_outcome(&result));
+            result
+        };
+        if required.is_some_and(|k| k != dv.kind) {
+            return refuse(InvokeError::MethodMismatch(dv.kind));
+        }
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
-            let result = Err(InvokeError::Quota(hit));
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(InvokeError::Quota(hit));
         }
-        // A declared header the request got wrong is answered after the quota check and recorded like any
-        // other refusal, the order and the telemetry the in-process backend has.
+        // A declared header the request got wrong, or a policy that could not be decided, is answered after
+        // the quota check.
         if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
-            let result = Err(refusal);
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(refusal);
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
@@ -2728,20 +2718,17 @@ impl ProcessExecutor {
             Some(e) => (Err(e), 0, None),
             None => self.run_in_worker(route, required, principal, input, http),
         };
-        // ADR-0138 D7: the parent never takes a worker's word over its own registry. A worker's
-        // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
-        // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
+        // ADR-0138 D7: the parent never takes a worker's word over its own registry, which resolved the route.
+        // A call racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
         let result = match result {
-            Err(InvokeError::Remote { code, detail, .. })
-                if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() =>
-            {
+            Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) => {
                 Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false })
             }
             other => other,
         };
         // A kill reports no usage: charge the root limit plus the forfeits read before it (ADR-0180). The span and
         // fuel metric record `consumed_fuel`, which on a kill is that forfeit sum, as in-process.
-        let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
+        let charged_fuel = charged_fuel(&result, consumed_fuel, Some(dv.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
@@ -2754,33 +2741,11 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        if let Some(span) = &span {
-            // Record the WORKER's own native
-            // classification when it sent one — computed in-process, on the
-            // fully-typed error, before it was ever flattened to the `code`
-            // string a guest could otherwise steer. Falls back to re-deriving
-            // one from `code` only for the host-side failure paths that never
-            // reached a worker to classify anything (spawn/decode/timeout/…)
-            // — `code` there is always a HOST-minted sentinel
-            // (`host_err`'s `"internal"`, or none at all for `Timeout`),
-            // never one a guest chose: a guest-chosen `code` only ever
-            // reaches THIS fallback through a `wire_outcome` that is already
-            // `Some(..)`, which means it never reaches this fallback at all.
-            let outcome = wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
-            crate::telemetry::facade::record_invoke_outcome(span, outcome);
-            crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    outcome,
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-                crate::telemetry::facade::record_invoke_fuel_metric(route, kind, consumed_fuel);
-            }
-        }
+        // The worker's classification was made on the typed error, before it became a `code` a guest could
+        // choose. Only host-side failures that reached no worker are re-derived here.
+        record_outcome(wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result)));
+        crate::telemetry::facade::record_invoke_fuel(&span, consumed_fuel);
+        crate::telemetry::facade::record_invoke_fuel_metric(&route_pattern, verb_kind, consumed_fuel);
         result
     }
 }
@@ -3931,24 +3896,86 @@ mod tests {
                 pe.invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec()).expect_err("memory bomb");
             assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
 
-            // A method mismatch (function required on an action) → Remote 405.
+            // A method mismatch (function required on an action) is the parent's own answer.
             let err = pe
                 .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
                 .expect_err("method mismatch");
-            assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+            assert!(matches!(err, InvokeError::MethodMismatch(VerbKind::Action)), "got {err:?}");
 
-            // An unknown route → Remote 404.
+            // So is an unknown route.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("unknown route");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "got {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "got {err:?}");
+        }
+        /// Route, then method, then quota, on both backends (ADR-0138 D7): an over-quota caller still
+        /// learns that a route is absent or takes another method.
+        fn route_and_method_are_judged_before_the_quota_on_both_backends() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let (action, function) = (Some(VerbKind::Action), Some(VerbKind::Function));
+            let cases: [(&str, &str, Option<VerbKind>, &str); 7] = [
+                ("absent route", "no:such", action, "absent"),
+                ("absent route, no method", "no:such", None, "absent"),
+                ("unaddressable object", "a/../b:act", action, "not-found"),
+                ("function call on an action", "mq:act", function, "takes-action"),
+                ("action call on a function", "mq:fn", action, "takes-function"),
+                ("right action", "mq:act", action, "run"),
+                ("right function", "mq:fn", function, "run"),
+            ];
+            let anon = Principal::anonymous();
+            let mut wrong = Vec::new();
+            for (isolated, over) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let mut inner = WasmtimeExecutor::new(store).unwrap();
+                if over {
+                    inner.set_quotas(None, Some(0));
+                }
+                let exec: Box<dyn Executor> = if isolated {
+                    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                    pe.set_confinement(None);
+                    pe.with_test_compile_child();
+                    pe.set_exe(host.clone());
+                    Box::new(pe)
+                } else {
+                    Box::new(inner)
+                };
+                exec.deploy("mq:act", &demo, opts()).expect("deploy action");
+                exec.deploy("mq:fn", &demo, DeployOptions { kind: VerbKind::Function, ..opts() })
+                    .expect("deploy function");
+                for (name, route, required, want) in cases {
+                    let want = if want == "run" && over { "quota" } else { want };
+                    let got = exec.invoke(route, required, &anon, b"echo hi".to_vec());
+                    let answered = match &got {
+                        Ok(_) => "run",
+                        Err(InvokeError::VerbNotDeployed) => "absent",
+                        Err(InvokeError::NotFound) => "not-found",
+                        Err(InvokeError::MethodMismatch(VerbKind::Action)) => "takes-action",
+                        Err(InvokeError::MethodMismatch(VerbKind::Function)) => "takes-function",
+                        Err(InvokeError::Quota(_)) => "quota",
+                        Err(_) => "other",
+                    };
+                    if answered != want {
+                        wrong.push(format!(
+                            "[isolated={isolated} over={over}] {name}: want {want}, got {:?}",
+                            got.map(|_| "run")
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
         crate::tests::test_support::run_cases!(
             management_and_data_planes_delegate_to_inner,
             worker_refuses_a_verb_requiring_an_unadvertised_feature,
             a_worker_of_an_executor_without_a_confinement_decision_refuses,
             worker_invocation_round_trips_through_real_host_binary,
+            route_and_method_are_judged_before_the_quota_on_both_backends,
         );
     }
 
@@ -4043,13 +4070,60 @@ mod tests {
         }
     }
 
+    /// A function's publish is `forbidden-side-effect` whatever its `event` grant; an action without the grant
+    /// is `forbidden`. The same on both backends.
+    #[test]
+    fn a_functions_publish_is_a_side_effect_refusal_on_both_backends() {
+        let Some(runner) = js_runner_bytes() else {
+            require_llm_test_artifacts_or_skip("js runner not built");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let src = br#"function invoke(i){ publish("pf/t","ping","{}"); return "published"; }"#;
+        let anon = Principal::anonymous();
+        let mut wrong = Vec::new();
+        for isolated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let exec: Box<dyn Executor> = if isolated {
+                let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                pe.with_test_compile_child();
+                pe.set_exe(host.clone());
+                Box::new(pe)
+            } else {
+                Box::new(inner)
+            };
+            exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+            for (route, kind, grant_event, want) in [
+                ("pf/a:fn", VerbKind::Function, true, "forbidden-side-effect"),
+                ("pf/b:fn", VerbKind::Function, false, "forbidden-side-effect"),
+                ("pf/c:act", VerbKind::Action, false, "forbidden"),
+            ] {
+                exec.deploy_source(route, src, DeployOptions { kind, grant_event, ..js_llm_opts() }).expect("deploy");
+                let code = match exec.invoke(route, Some(kind), &anon, Vec::new()) {
+                    Ok(_) => "ran".to_string(),
+                    Err(InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. }) => code,
+                    Err(e) => format!("{e:?}"),
+                };
+                if code != want {
+                    wrong.push(format!("[isolated={isolated}] {route} grant={grant_event}: want {want}, got {code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_workers_verb_cases() {
-        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
-        /// taken only when the parent's own registry also resolves nothing for the route. A route the
-        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
-        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
-        fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        /// The parent resolves the route before it starts a worker, so a worker that then finds no verb raced a
+        /// deploy or a delete. The caller gets the fail-closed `not-found`: the parent never takes a worker's
+        /// word over its own registry (ADR-0138 D7).
+        fn a_workers_verb_not_deployed_is_answered_not_found() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
@@ -4067,12 +4141,9 @@ mod tests {
             pe.set_exe(host);
             let anon = Principal::anonymous();
 
-            // The intercept fired: the worker speaks the code when neither side resolves the route.
+            // A route the parent does not resolve is answered by the parent.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "both agree the route is absent: {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "the route is absent: {err:?}");
 
             // Deployed through the parent, then removed from the store behind its back: the worker finds
             // nothing, the parent's registry still resolves the route.
@@ -4336,7 +4407,7 @@ mod tests {
             );
         }
         crate::tests::test_support::run_cases!(
-            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_workers_verb_not_deployed_is_answered_not_found,
             a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
             readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
             llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
@@ -4775,6 +4846,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4849,6 +4921,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4890,6 +4963,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             let nonexistent = dir.path().join("no-such-restactd-binary");
@@ -4915,6 +4989,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
 
@@ -5556,6 +5631,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -5584,6 +5660,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(None, Some(0));
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let err = pe
@@ -5714,6 +5791,25 @@ mod tests {
             let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
             assert_eq!(got, want, "{code} {typed:?}");
         }
+    }
+
+    /// A worker that could not list the deployments says so by kind, and the parent answers in its own words.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_could_not_list_deployments_is_answered_about_the_list() {
+        let mut reply = serde_json::to_value(failed_reply("unavailable", None)).unwrap();
+        reply["store_fault"] = "list-error".into();
+        reply["detail"] = R14_MARK.into();
+        let (pe, _dir) = stub_worker(&reply.to_string());
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a store fault");
+        assert!(matches!(err, InvokeError::Busy { retry_after_secs: 1, .. }), "Retry-After: 1: {err:?}");
+        let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+        assert_eq!(
+            (status.as_u16(), code.as_str(), detail.as_str()),
+            (503, "unavailable", "the list of deployed verbs could not be read; retry")
+        );
     }
 
     #[test]
@@ -5968,6 +6064,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6169,6 +6266,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6543,6 +6641,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6673,6 +6772,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -6747,6 +6847,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -7105,28 +7206,224 @@ mod tests {
             let bus = pe.inner.event_bus();
             assert!(bus.deletion_floor("wk/anc/x") > 0, "the child's deletion floor did not advance");
             assert!(bus.deletion_floor("wk/anc") > 0, "the anchor's deletion floor did not advance");
-            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
-            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
-            assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
-            // The child is gone, so its gap reaches only those the delete's own read set admits.
-            let gap = ex.iter().find(|e| e.floor_gap).expect("the child's gap");
-            let set = gap.pre_delete_read.as_deref().expect("a gap on a deleted topic carries the delete's read set");
-            assert!(set.admits(&alice()), "the gap's read set refuses a reader of the deleted child: {gap:?}");
-            assert!(
-                !set.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
-                "the gap's read set admits a principal who could not read the deleted child"
+            only_its_reader_is_handed_the_delete("the child", &ex);
+            only_its_reader_is_handed_the_delete("the anchor", &ea);
+        }
+        fn bob() -> Principal {
+            Principal { subject: Some("bob".into()), ..Default::default() }
+        }
+        /// One onDelete, for the readers its set names (alice) and nobody else, and no gap.
+        fn only_its_reader_is_handed_the_delete(what: &str, evs: &[crate::events::Event]) {
+            let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
+            assert_eq!(del.len(), 1, "{what}: {evs:?}");
+            let set = del[0].pre_delete_read.as_deref().expect("the onDelete carries a read set");
+            assert!(set.admits(&alice()), "{what}: the onDelete was withheld from its reader: {evs:?}");
+            assert!(!set.admits(&bob()), "{what}: a principal the carried set does not name is admitted");
+            assert!(!set.admits(&Principal::anonymous()), "{what}: anonymous is admitted");
+            assert!(!evs.iter().any(|e| e.floor_gap), "{what}: a gap was sent beside a delivered onDelete: {evs:?}");
+        }
+        /// A pending replay-floor tombstone at `anchor`, as a worker's delete of a marked anchor stores it: every
+        /// descendant topic is withheld.
+        fn pend_tombstone(pe: &ProcessExecutor, anchor: &str) {
+            let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
             );
-            assert!(
-                admits_alice(&ea),
-                "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
-            );
+            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key(anchor), &attrs).unwrap();
         }
         /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
-        /// holds the child's onDelete back behind the run's own pending anchor mark with a gap (ADR-0158 amendment,
-        /// D11), records both boundaries (ADR-0143 D2, ADR-0156 D8), and delivers the anchor's own onDelete, which
-        /// its own tombstone does not govern (ADR-0158 D4).
+        /// records both boundaries (ADR-0143 D2, ADR-0156 D8), and each onDelete goes to the readers it carries,
+        /// the child's too although the run's own pending anchor mark holds that topic's floor (ADR-0158 D7).
         fn odi_children_then_anchor_records_both_boundaries() {
             check_children_then_anchor(true);
+        }
+        /// The subscription loop's tap sees the child's onDelete with its read set, so a subscribed verb is fired.
+        fn odi_a_childs_ondelete_reaches_the_global_tap() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set.encode()]]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let mut seen = Vec::new();
+            while let Ok(ev) = tap.try_recv() {
+                seen.push(ev);
+            }
+            only_its_reader_is_handed_the_delete("the tap", &seen);
+        }
+        /// A change another principal makes during the run moves the floor; the run's onDelete is still decided by
+        /// its carried set.
+        fn odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/pol", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            only_its_reader_is_handed_the_delete("the moved topic", &live_events(&mut rx));
+        }
+        /// Only the onDelete passes a moved floor: what the run published on the same topic before and after it,
+        /// by the host or by the verb, stays withheld even from a reader admitted since, with one plain gap.
+        fn odi_the_runs_other_events_stay_withheld_beside_its_ondelete() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "note", "{\"m\":\"PRE\"}", true],
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()],
+                ["wk/pol", "onCreate", "{}", false],
+                ["wk/pol", "note", "{\"m\":\"POST\"}", true]
+            ]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            let live = live_events(&mut rx);
+            assert!(
+                live.iter().all(|e| e.name == "onDelete" || e.name == "gap"),
+                "a withheld event reached a live subscriber: {live:?}"
+            );
+            let plain = live.iter().filter(|e| e.floor_gap && e.pre_delete_read.is_none()).count();
+            assert_eq!(plain, 1, "one gap for the withheld events: {live:?}");
+            while let Ok(ev) = tap.try_recv() {
+                assert!(ev.name == "onDelete", "a withheld event reached the tap: {ev:?}");
+            }
+            let replay = replay_names(&pe, "wk/pol");
+            assert!(replay.iter().all(|n| n == "onDelete"), "a withheld event was retained: {replay:?}");
+        }
+        /// A failed sequence reservation dates the run at 0 (ADR-0158 D7): every marked topic withholds the run's
+        /// other events, and its onDelete still goes to the readers it carries.
+        fn odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails() {
+            type Published = (String, Option<(bool, bool)>);
+            struct Reserving {
+                reserved: Option<u64>,
+                asked: Arc<std::sync::atomic::AtomicBool>,
+                log: Arc<std::sync::Mutex<Vec<Published>>>,
+            }
+            impl crate::events::EventTransport for Reserving {
+                fn publish(&self, _t: &str, n: &str, _d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    let readers = p.map(|s| (s.admits(&alice()), s.admits(&bob())));
+                    self.log.lock().unwrap().push((n.to_string(), readers));
+                    20
+                }
+                fn reserve_seq(&self) -> Option<u64> {
+                    self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.reserved
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 5))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
+            }
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()]
+            ]));
+            // With a reservation past the mark the onChange goes out too, so only the failure can withhold it.
+            for reserved in [Some(9), None] {
+                let (pe, _dir) = stub_worker(&reply);
+                let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let bus = pe.inner.event_bus();
+                bus.set_transport(Arc::new(Reserving { reserved, asked: asked.clone(), log: log.clone() }));
+                let mut attrs = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut attrs, &bus.replay_mark().expect("the transport's mark"));
+                pe.inner.store().put_attrs("wk/pol", &attrs).unwrap();
+                let (_, mut rx) = bus.subscribe("wk/pol", 0);
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no reservation");
+                let got = log.lock().unwrap().clone();
+                let delete = ("onDelete".to_string(), Some((true, false)));
+                let gaps = live_events(&mut rx).iter().filter(|e| e.floor_gap).count();
+                if reserved.is_some() {
+                    assert_eq!(got, [("onChange".to_string(), None), delete], "control: a reserved run");
+                    assert_eq!(gaps, 0, "control: a reserved run");
+                } else {
+                    assert_eq!(got, [delete], "an undated run");
+                    assert_eq!(gaps, 1, "one gap for the withheld onChange");
+                }
+            }
+        }
+        /// Neither a verb's own event named onDelete nor a host onDelete on a topic no object can have gets past a
+        /// floor: the name alone decides nothing.
+        fn odi_only_the_hosts_ondelete_of_an_object_passes_a_floor() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/anc/verb", "onDelete", "{}", true, set.encode()],
+                ["wk/anc/@sys/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc/say", "say", "{}", true]
+            ]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let topics = ["wk/anc/verb", "wk/anc/@sys/x", "wk/anc/say"];
+            let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                let live = live_events(rx);
+                assert!(live.iter().all(|e| e.name == "gap"), "{t}: published: {live:?}");
+                assert!(replay_names(&pe, t).is_empty(), "{t}: retained");
+            }
+            let tapped = tap.try_recv();
+            assert!(tapped.is_err(), "published to the tap: {tapped:?}");
+            assert!(pe.inner.event_bus().deletion_floor("wk/anc/verb") == 0, "a verb's onDelete recorded a boundary");
+        }
+        /// A missing, undecodable or oversized read set admits no one and sends one gap, whether or not the floor
+        /// holds the topic.
+        fn odi_a_bad_read_set_admits_no_one_with_one_gap() {
+            let huge = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(
+                "a".repeat(crate::events::max_event_data_bytes() + 1024),
+            )]);
+            let topics = ["wk/anc/absent", "wk/anc/junk", "wk/anc/huge"];
+            for floored in [false, true] {
+                let reply = events_reply(serde_json::json!([
+                    [topics[0], "onDelete", "{}", false],
+                    [topics[1], "onDelete", "{}", false, "{not a set"],
+                    [topics[2], "onDelete", "{}", false, huge.encode()]
+                ]));
+                let (mut pe, _dir) = stub_worker(&reply);
+                pe.inner.set_policy_inheritance(true);
+                if floored {
+                    pend_tombstone(&pe, "wk/anc");
+                }
+                let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                    let evs = live_events(rx);
+                    assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "{t} floored={floored}: {evs:?}");
+                    assert_eq!(evs.iter().filter(|e| e.name == "onDelete").count(), 1, "{t} floored={floored}");
+                    for e in &evs {
+                        let admitted = e
+                            .pre_delete_read
+                            .as_deref()
+                            .is_some_and(|s| s.admits(&alice()) || s.admits(&Principal::anonymous()));
+                        assert!(!admitted, "{t} floored={floored}: a bad set admitted someone: {e:?}");
+                    }
+                }
+            }
         }
         /// odi_children_then_anchor_with_an_unreported_pending_mark: the same outcome when the pending mark at the
         /// anchor path is not in the worker's report.
@@ -7170,7 +7467,7 @@ mod tests {
             assert!(evs.iter().any(|e| e.name == "onDelete"), "the onDelete was dropped: {evs:?}");
             assert!(!admits_alice(&evs), "an onDelete past the total must admit no one");
             assert!(pe.inner.event_bus().deletion_floor("wk/ov/del") > 0, "no boundary was recorded");
-            assert!(evs.iter().any(|e| e.floor_gap), "narrowing to deny-all signalled no gap: {evs:?}");
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "narrowing to deny-all sends one gap: {evs:?}");
         }
         /// odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused: the host's own onDelete names an object, so
         /// a topic no object can have is not forwarded even unmarked.
@@ -7270,13 +7567,16 @@ mod tests {
             assert_eq!(got, vec!["wk/own/t:onDelete", "wk/own/u:onCreate"], "got {got:?}");
         }
         /// odi_recreated_topic_still_gets_a_plain_gap: a run that deletes and re-creates a withheld path tells the
-        /// new object's readers, whom the old delete's read set does not name, with a gap of their own.
+        /// new object's readers, whom the old delete's read set does not name, with a gap of their own, also when the
+        /// old delete sent its own gap for a set it could not read.
         fn odi_recreated_topic_still_gets_a_plain_gap() {
-            let set = the_set("alice");
-            let events = serde_json::json!([
-                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
-                ["wk/anc/x", "onCreate", "{}", false]
-            ]);
+            for set in [the_set("alice").encode().to_string(), "{not a set".to_string()] {
+                recreated_topic_gets_a_plain_gap(&set);
+            }
+        }
+        fn recreated_topic_gets_a_plain_gap(set: &str) {
+            let events =
+                serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set], ["wk/anc/x", "onCreate", "{}", false]]);
             let reply = serde_json::json!({
                 "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": ["wk/anc"]
             });
@@ -7357,6 +7657,7 @@ mod tests {
                 assert!(replay_names(&pe, t).is_empty(), "{t}: another event of a refused reply was forwarded");
             }
             let evs = live_events(&mut rx);
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "one gap for the narrowed delete: {evs:?}");
             let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
             assert_eq!(del.len(), 1, "{evs:?}");
             let got = del[0].pre_delete_read.as_deref().expect("with a set");
@@ -7366,6 +7667,12 @@ mod tests {
             odi_http_breach_still_records_the_delete_boundary,
             odi_recreated_topic_still_gets_a_plain_gap,
             odi_children_then_anchor_records_both_boundaries,
+            odi_a_childs_ondelete_reaches_the_global_tap,
+            odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change,
+            odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails,
+            odi_the_runs_other_events_stay_withheld_beside_its_ondelete,
+            odi_only_the_hosts_ondelete_of_an_object_passes_a_floor,
+            odi_a_bad_read_set_admits_no_one_with_one_gap,
             odi_ondelete_boundary_survives_another_delete_during_the_run,
             odi_ondelete_is_not_dropped_by_the_lifecycle_total,
             odi_children_then_anchor_with_an_unreported_pending_mark,
@@ -8171,6 +8478,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
         inner.set_quotas(Some(500), None);
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);

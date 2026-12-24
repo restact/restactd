@@ -142,13 +142,11 @@ one. The byte and row bounds delete rows sooner on a busy log.
 
 ### D5. Composition with ADR-0143 and ADR-0158
 
-- **ADR-0158 D7 (late deliveries).** Every PostgreSQL event is late. For a late `onDelete` the gate
-  runs the set check first, then the floor check; both must pass. Whichever change lands second adds
-  its term to the branch.
+- **ADR-0158 D7 (late deliveries).** The carried set alone decides an `onDelete`, at the republish and
+  at every delivery gate. The floor is not applied to it (ADR-0158 D7).
 - **ADR-0158 D4 (tombstones).** The tombstone and the set are produced in the same critical section.
   `floor(topic)` counts tombstones at ancestor paths only, so deleting a marked anchor never withholds
-  that anchor's own `onDelete`. A later change on an ancestor raises the floor above the event's seq
-  and withholds a late delivery, the safe direction. A test pins both.
+  that anchor's own `onDelete`.
 - **Fields.** The late mark and the set are separate never-serialized `Event` fields, and
   `deliver_since` sets both.
 - **ADR-0143.** Unchanged. Replay holds no `onDelete`, so it never needs the set, and the replay

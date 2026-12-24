@@ -21,11 +21,12 @@
 //!
 //! Run with `cargo test -p restactd --test admin_durable -- admin_lock_551::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ fn text(l: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stdout: Log,
     stderr: Log,
@@ -104,7 +105,7 @@ fn boot(data: &Path, ckpt: &Path, pause: &Path, backend: &[(&str, &str)]) -> Hos
     for (k, v) in backend {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn");
     let stdout = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
     let end = Instant::now() + Duration::from_secs(90);

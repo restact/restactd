@@ -123,6 +123,7 @@ impl Runner {
         // cannot share this constant, so a change to one is made to both.
         const BINDING_CHECKS: &[&str] = &[
             "OPT/OBJBIND",
+            "OPT/DELETE-REFUSE",
             "AUTHZ/FRESHKEY",
             "AUTHZ/WRITE-AUTHORITY",
             "AUTHZ/CASCADE",
@@ -1886,7 +1887,7 @@ fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// The rows of the CORS Header Fields registry (`registries/cors-header-fields.md` at restact/restact commit
-/// 366b36c60): (field, binding token; `None` is every server).
+/// bff40dbe7): (field, binding token; `None` is every server).
 const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -1896,6 +1897,7 @@ const CORS_REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
+    ("mcp-protocol-version", Some("mcp-facet")),
 ];
 const CORS_RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
@@ -2596,6 +2598,45 @@ fn checks(r: &mut Runner, disc: &Resp) {
             c.send("PUT", "/act/conf-things/2", &[("content-type", "application/json")], Some(br#""not-an-object""#))?;
         status(&r, 400)
     });
+    // A built-in object method takes no query parameter it did not name (draft §Object data).
+    r.run("OPT/DATAPLANE-QUERY-01", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/a{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("control, no query: {e}"))?;
+        let zz = format!("{path}?zz=1");
+        let got = c.send("GET", &zz, &[], None)?;
+        vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("GET: {e}"))?;
+        detail_names(&got, "zz")?;
+        let put = c.send("PUT", &zz, j, Some(br#"{"v":"new"}"#))?;
+        vnd_problem(&put, 400, "invalid-input").map_err(|e| format!("PUT: {e}"))?;
+        let now = c.send("GET", &path, &[], None)?;
+        status(&now, 200).and_then(|_| contains(&now.body, "old")).map_err(|e| format!("a refused PUT stored: {e}"))?;
+        vnd_problem(&c.send("DELETE", &zz, &[], None)?, 400, "invalid-input").map_err(|e| format!("DELETE: {e}"))?;
+        status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("a refused DELETE removed the object: {e}"))
+    });
+    // `access_token` and `_` names are refused however they are spelled, and the value is never echoed.
+    r.run("OPT/DATAPLANE-QUERY-02", Optional("data-plane"), |c| {
+        let j = &[("content-type", "application/json")];
+        let path = format!("/act/conf-query/b{}", run_uid());
+        stored(&c.send("PUT", &path, j, Some(br#"{"v":"old"}"#))?)?;
+        for (cell, q) in
+            ["access_token=sekrit9", "access%5Ftoken=sekrit9", "_x=sekrit9", "%5Fx=sekrit9"].into_iter().enumerate()
+        {
+            for (method, body) in [("GET", None), ("PUT", Some(&br#"{"v":"new"}"#[..]))] {
+                let headers: &[(&str, &str)] = if body.is_some() { j } else { &[] };
+                let got = c.send(method, &format!("{path}?{q}"), headers, body)?;
+                if got.body.contains("sekrit9") {
+                    return Err(format!("{method}, query {cell}: the value is echoed"));
+                }
+                vnd_problem(&got, 400, "invalid-input").map_err(|e| format!("{method}, query {cell}: {e}"))?;
+            }
+        }
+        Ok(())
+    });
+    r.run("OPT/DATAPLANE-QUERY-03", Optional("data-plane"), |c| {
+        status(&c.send("GET", &format!("/act/conf-query/absent{}?zz=1", run_uid()), &[], None)?, 404)
+    });
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
     // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
     // members beside it.
@@ -2637,6 +2678,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // An unknown meta facet is a 400; a missing object is a 404.
         status(&c.send("GET", "/act/conf-pol/1?meta=bogus", &[], None)?, 400)?;
         status(&c.send("GET", "/act/conf-pol/absent?meta=policy", &[], None)?, 404)
+    });
+    r.run("OPT/OBJLIST-QUERY-01", Optional("object-listing"), |c| {
+        status(&c.send("GET", "/act?pageSize=1", &[], None)?, 200).map_err(|e| format!("control: {e}"))?;
+        let got = c.send("GET", "/act?zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
     });
     // Object collection listing (draft §Object collection listing): GET /act lists
     // the objects with stored data that the caller may read — each as a path +
@@ -3562,6 +3609,29 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
+    });
+
+    r.run("OPT/ACCESSOR-QUERY-01", Optional("bare-path-accessor-dispatch"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        stored(&c.send("PUT", "/act/confqp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?)?;
+        let dep = c.send(
+            "POST",
+            "/act/modules?verb=confqp:get&kind=function",
+            &[("content-type", "application/wasm")],
+            Some(&wc),
+        )?;
+        if dep.status != 201 {
+            return Err(format!(
+                "{UNAVAILABLE}cannot deploy a :get accessor here ({}): {}",
+                dep.status,
+                truncate(&dep.body)
+            ));
+        }
+        let ok = c.send("GET", "/act/confqp?input=alpha%20beta%20gamma", &[], None)?;
+        status(&ok, 200).and_then(|_| contains(&ok.body, "3")).map_err(|e| format!("control, input only: {e}"))?;
+        let got = c.send("GET", "/act/confqp?input=alpha%20beta&zz=1", &[], None)?;
+        vnd_problem(&got, 400, "invalid-input")?;
+        detail_names(&got, "zz")
     });
 
     // Preconditions on a function's output are a plain requirement (RFC 9110 13, draft Verb
@@ -5289,6 +5359,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     } else {
         r.skip("OPT/OBJBIND-ELEVATED-DELETE", "runs-as-owner or code-management is not advertised");
     }
+    refuse_cascade_check(r, &binding_mode);
     // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
     {
         let mode = binding_mode.clone();
@@ -6368,6 +6439,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
+    code_override_checks(r, alice.clone(), bob.clone());
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(
             r,
@@ -6384,6 +6456,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/ANON-401",
                 "AUTHZ/OTHER-403",
                 "AUTHZ/BADTOKEN-401",
+                "AUTHZ/DATAPLANE-QUERY",
                 "AUTHZ/MCP-BADTOKEN-401",
                 "AUTHZ/MCP-ANON-TOOL-ERROR",
                 "AUTHZ/OWNER-FIXED-OBJ",
@@ -6400,6 +6473,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 "AUTHZ/WRITE-AUTHORITY-OWNER-403",
                 "AUTHZ/CASCADE-FAILCLOSED",
                 "AUTHZ/CASCADE-PARITY",
+                "AUTHZ/CASCADE-REFUSE-PARITY",
                 "AUTHZ/ANCESTOR-CLAIM",
                 "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
                 "AUTHZ/ANCHOR-DELETE",
@@ -9000,6 +9074,136 @@ fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result
     Ok(())
 }
 
+/// `OPT/CODE-OVERRIDE-*`: saving code at a path that only inherits its verb creates the caller's own definition there.
+fn code_override_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
+    const TOK: &str = "code-management";
+    let (Some(alice), Some(bob)) = (alice, bob) else {
+        for id in [
+            "OPT/CODE-OVERRIDE-01",
+            "OPT/CODE-OVERRIDE-02",
+            "OPT/CODE-OVERRIDE-03",
+            "OPT/CODE-OVERRIDE-04",
+            "OPT/CODE-OVERRIDE-05",
+            "OPT/CODE-OVERRIDE-06",
+        ] {
+            r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
+        }
+        return;
+    };
+    let ah = format!("Bearer {alice}");
+    let bh = format!("Bearer {bob}");
+    let (ah, bh) = (ah.as_str(), bh.as_str());
+
+    // `{o}/{id}:v` owned by alice. A coupled host also needs the caller to own the object saved at.
+    let parent = |c: &Client, extra: &str| -> Result<String, String> {
+        let o = format!("confco-{}", run_uid());
+        if client::coupled() {
+            let open = br#"{"$policy":{"read":["public"],"write":["public"]}}"#;
+            let json = "application/json";
+            stored(&c.send(
+                "PUT",
+                &format!("/act/{o}"),
+                &[("authorization", ah), ("content-type", json)],
+                Some(open),
+            )?)?;
+            for (id, who) in [("1", ah), ("2", bh), ("3", bh), ("4", ah)] {
+                let h = [("authorization", who), ("content-type", json)];
+                stored(&c.send("PUT", &format!("/act/{o}/{id}"), &h, Some(br#"{"k":"v"}"#))?)?;
+            }
+        }
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h = [("authorization", ah), ("content-type", "application/wasm")];
+        let dep = format!("/act/modules?verb={o}/%7Bid%7D:v&kind=action{extra}");
+        status(&c.send("POST", &dep, &h, Some(&demo))?, 201)?;
+        Ok(o)
+    };
+    let save = |c: &Client, auth: &str, path: &str| -> Result<Resp, String> {
+        let code = fixture("RESTACT_FIX_WC")?;
+        let h = [("authorization", auth), ("content-type", "application/wasm")];
+        c.send("PUT", &format!("/act/{path}/code"), &h, Some(&code))
+    };
+    let code_of = |c: &Client, auth: &str, path: &str| -> Result<Resp, String> {
+        c.send("GET", &format!("/act/{path}/code"), &[("authorization", auth)], None)
+    };
+    let open_read = |c: &Client, o: &str| -> Result<(), String> {
+        let h = [("authorization", ah), ("content-type", "application/json")];
+        let p = format!("/act/{o}/%7Bid%7D:v/policy");
+        let r = c.send("PUT", &p, &h, Some(br#"{"read":["public"]}"#))?;
+        if (200..300).contains(&r.status) {
+            Ok(())
+        } else {
+            Err(format!("{UNAVAILABLE}the owner could not open the code to readers (got {})", r.status))
+        }
+    };
+
+    r.run("OPT/CODE-OVERRIDE-01", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let above = format!("{o}/%7Bid%7D:v");
+        let before = code_of(c, ah, &above)?;
+        status(&before, 200)?;
+        status(&save(c, ah, &format!("{o}/1:v"))?, 201)?;
+        let here = code_of(c, ah, &format!("{o}/1:v"))?;
+        status(&here, 200)?;
+        if here.body == before.body {
+            return Err("the saved code is not served at the path".into());
+        }
+        if code_of(c, ah, &above)?.body != before.body {
+            return Err("saving at a path changed the inherited definition".into());
+        }
+        Ok(())
+    });
+    r.run("OPT/CODE-OVERRIDE-02", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/1:v");
+        status(&save(c, ah, &path)?, 201)?;
+        let again = save(c, ah, &path)?;
+        if !(200..300).contains(&again.status) || again.status == 201 {
+            return Err(format!("a second save edits the definition, got {}", again.status));
+        }
+        Ok(())
+    });
+    r.run("OPT/CODE-OVERRIDE-03", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/1:nothing");
+        let res = save(c, ah, &path)?;
+        status(&res, 404).and_then(|_| contains(&res.body, "not-found"))?;
+        status(&code_of(c, ah, &path)?, 404)
+    });
+    r.run("OPT/CODE-OVERRIDE-04", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        open_read(c, &o)?;
+        let path = format!("{o}/2:v");
+        status(&save(c, bh, &path)?, 201)?;
+        let again = save(c, bh, &path)?;
+        if !(200..300).contains(&again.status) {
+            return Err(format!("the saver owns the new definition, got {} on their next save", again.status));
+        }
+        status(&save(c, ah, &path)?, 403).map_err(|e| format!("the inherited owner must not write it: {e}"))
+    });
+    r.run("OPT/CODE-OVERRIDE-05", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/3:v");
+        let read = code_of(c, bh, &path)?;
+        if read.status == 200 {
+            return Err(format!("{UNAVAILABLE}a fresh definition's code is readable by others here"));
+        }
+        status(&save(c, bh, &path)?, read.status)?;
+        let above = code_of(c, ah, &format!("{o}/%7Bid%7D:v"))?;
+        if code_of(c, ah, &path)?.body != above.body {
+            return Err("a refused save defined something at the path".into());
+        }
+        Ok(())
+    });
+    if r.features.contains("runs-as-owner") {
+        r.run("OPT/CODE-OVERRIDE-06", Level::Optional(TOK), |c| {
+            let o = parent(c, "&runs_as=owner")?;
+            status(&save(c, ah, &format!("{o}/4:v"))?, 409)
+        });
+    } else {
+        r.skip("OPT/CODE-OVERRIDE-06", "runs-as-owner is not advertised");
+    }
+}
+
 /// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
 fn object_access_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
     const TOK: &str = "object-access-read";
@@ -9603,6 +9807,132 @@ fn cascade_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Resul
     Ok(())
 }
 
+/// `?_cascade=refuse` on an object's DELETE: refused while it would remove a verb, and any other value is `400`.
+fn refuse_cascade_check(r: &mut Runner, binding_mode: &str) {
+    const ID: &str = "OPT/DELETE-REFUSE-CASCADE";
+    const TOK: &str = "delete-refuse-cascade";
+    if !(gate(r, ID, TOK) && gate(r, ID, "code-management") && gate(r, ID, "verb-reference-deployment")) {
+        return;
+    }
+    let mode = binding_mode.to_string();
+    r.run("OPT/DELETE-REFUSE-CASCADE", Level::Optional(TOK), move |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let o = format!("confrefuse{}", run_uid());
+        let outcome = refuse_cascade(c, &o, &wc, &mode);
+        remove_fixtures(
+            c,
+            &[],
+            &[&format!("/act/{o}:v/code"), &format!("/act/{o}/%7Bid%7D:w/code"), &format!("/act/{o}")],
+        );
+        outcome
+    });
+}
+
+fn refuse_cascade(c: &Client, o: &str, wc: &[u8], mode: &str) -> Result<(), String> {
+    let ct = [("content-type", "application/wasm")];
+    let j = [("content-type", "application/json")];
+    let object = format!("/act/{o}");
+    let guarded = format!("{object}?_cascade=refuse");
+    let (exact, beneath) = (format!("{object}:v"), format!("{object}/%7Bid%7D:w"));
+    stored(&c.send("PUT", &object, &j, Some(br#"{"k":"v"}"#))?)?;
+    status(&c.send("POST", &format!("/act/modules?verb={o}:v&kind=function"), &ct, Some(wc))?, 201)?;
+    status(&c.send("POST", &format!("/act/modules?verb={o}/%7Bid%7D:w&kind=function"), &ct, Some(wc))?, 201)?;
+    let stands = |after: &str| -> Result<(), String> {
+        for path in [object.clone(), format!("{exact}/meta"), format!("{beneath}/meta")] {
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("{after}, GET {path}: {e}"))?;
+        }
+        Ok(())
+    };
+    let bad = c.send("DELETE", &format!("{object}?_cascade=true"), &[], None)?;
+    status(&bad, 400).map_err(|e| format!("another value of _cascade: {e}"))?;
+    contains(&bad.body, "invalid-input")?;
+    contains(&bad.body, "_cascade")?;
+    stands("after the refused value")?;
+    let del = c.send("DELETE", &guarded, &[], None)?;
+    if mode == "implicit" {
+        status(&del, 204).map_err(|e| format!("implicit binding removes no verb: {e}"))?;
+        status(&c.send("GET", &object, &[], None)?, 404)?;
+        for path in [format!("{exact}/meta"), format!("{beneath}/meta")] {
+            status(&c.send("GET", &path, &[], None)?, 200).map_err(|e| format!("the verb stays: {e}"))?;
+        }
+        return Ok(());
+    }
+    status(&del, 409)?;
+    let problem: serde_json::Value =
+        serde_json::from_str(&del.body).map_err(|e| format!("not a problem document: {e}"))?;
+    if problem["restact_code"] != "object-binding" {
+        return Err(format!("restact_code must be object-binding: {}", truncate(&del.body)));
+    }
+    // A server may bound the list and fixes no order.
+    let routes = [format!("{o}:v"), format!("{o}/{{id}}:w")];
+    let listed = problem["restact_blocking_verbs"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|v| routes.iter().any(|r| r == v))));
+    if !listed {
+        return Err(format!("restact_blocking_verbs must list some of {routes:?}: {}", truncate(&del.body)));
+    }
+    stands("after the refused delete")?;
+    for code in [format!("{exact}/code"), format!("{beneath}/code")] {
+        stored(&c.send("DELETE", &code, &[], None)?)?;
+    }
+    status(&c.send("DELETE", &guarded, &[], None)?, 204).map_err(|e| format!("with no verb left: {e}"))?;
+    status(&c.send("GET", &object, &[], None)?, 404)
+}
+
+/// A caller refused without `?_cascade=refuse` gets the same status and code with it, on an object it may
+/// read, one it may not, and an absent one.
+fn cascade_refuse_parity_check(c: &Client, ah: &str, bh: &str) -> Result<(), String> {
+    let demo = fixture("RESTACT_FIX_DEMO")?;
+    let o = format!("confrpar{}", run_uid());
+    let outcome = cascade_refuse_parity(c, &o, &demo, ah, bh);
+    let a = [("authorization", ah)];
+    for name in [&o, &format!("{o}hidden")] {
+        remove_fixtures(c, &a, &[&format!("/act/{name}:v/code"), &format!("/act/{name}")]);
+    }
+    outcome
+}
+
+fn cascade_refuse_parity(c: &Client, o: &str, demo: &[u8], ah: &str, bh: &str) -> Result<(), String> {
+    let aw = [("authorization", ah), ("content-type", "application/wasm")];
+    let aj = [("authorization", ah), ("content-type", "application/json")];
+    let a = [("authorization", ah)];
+    let b = [("authorization", bh)];
+    let hidden = format!("{o}hidden");
+    for (name, read) in [(o, "public"), (hidden.as_str(), "owner")] {
+        let body = format!(r#"{{"k":"v","$policy":{{"read":["{read}"],"delete":["public"]}}}}"#);
+        stored(&c.send("PUT", &format!("/act/{name}"), &aj, Some(body.as_bytes()))?)?;
+        deploy_replaced(&c.send("POST", &format!("/act/modules?verb={name}:v&kind=action"), &aw, Some(demo))?)?;
+    }
+    let answer = |path: &str| -> Result<(u16, String), String> {
+        let r = c.send("DELETE", path, &b, None)?;
+        let code = serde_json::from_str::<serde_json::Value>(&r.body)
+            .ok()
+            .and_then(|v| v["restact_code"].as_str().map(String::from))
+            .unwrap_or_default();
+        Ok((r.status, code))
+    };
+    for name in [o, hidden.as_str(), &format!("{o}absent")] {
+        let plain = answer(&format!("/act/{name}"))?;
+        if !(400..500).contains(&plain.0) {
+            return Err(format!(
+                "{UNAVAILABLE}the second caller's DELETE answered {}, so nothing is compared",
+                plain.0
+            ));
+        }
+        let with = answer(&format!("/act/{name}?_cascade=refuse"))?;
+        if with != plain {
+            return Err(format!("the parameter changed the answer for {name}: {plain:?} became {with:?}"));
+        }
+    }
+    for name in [o, hidden.as_str()] {
+        status(&c.send("GET", &format!("/act/{name}"), &a, None)?, 200)
+            .map_err(|e| format!("a refused DELETE removes nothing: {e}"))?;
+        status(&c.send("GET", &format!("/act/{name}:v/meta"), &a, None)?, 200)
+            .map_err(|e| format!("the verb stays: {e}"))?;
+    }
+    Ok(())
+}
+
 /// The checks of single rules that need no second caller.
 fn draft_rule_checks(r: &mut Runner) {
     use Level::{Must, Optional};
@@ -10028,6 +10358,17 @@ fn authz_checks(
         && gate(r, "AUTHZ/CASCADE-PARITY", "verb-reference-deployment")
     {
         r.run("AUTHZ/CASCADE-PARITY", Level::Optional("object-binding"), |c| cascade_parity_check(c, &ah, &bh));
+    }
+    const REFUSE_PARITY: &str = "AUTHZ/CASCADE-REFUSE-PARITY";
+    if gate(r, REFUSE_PARITY, "delete-refuse-cascade")
+        && gate(r, REFUSE_PARITY, "object-binding")
+        && gate(r, REFUSE_PARITY, "object-policy")
+        && gate(r, REFUSE_PARITY, "code-management")
+        && gate(r, REFUSE_PARITY, "verb-reference-deployment")
+    {
+        r.run("AUTHZ/CASCADE-REFUSE-PARITY", Level::Optional("delete-refuse-cascade"), |c| {
+            cascade_refuse_parity_check(c, &ah, &bh)
+        });
     }
     r.run("AUTHZ/CASCADE-FAILCLOSED", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
@@ -11399,6 +11740,33 @@ fn authz_checks(
         // alice (both grants) succeeds through the same verb.
         status(&c.send("POST", "/act/cnarv/1:setter", &[("authorization", ah.as_str())], Some(b"x"))?, 200)
     });
+    // A parameter never tells a non-reader whether an object exists: hidden and absent answer alike.
+    if gate(r, "AUTHZ/DATAPLANE-QUERY", "object-policy") {
+        r.run("AUTHZ/DATAPLANE-QUERY", Level::Optional("data-plane"), |c| {
+            let owner = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let other = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let id = run_uid();
+            let (hidden, absent) = (format!("/act/conf-qh/h{id}"), format!("/act/conf-qh/a{id}"));
+            let policy = br#"{"v":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+            stored(&c.send("PUT", &hidden, &owner, Some(policy))?)?;
+            let get = |p: &str| c.send("GET", &format!("{p}?zz=1"), &[("authorization", bh.as_str())], None);
+            let (gh, ga) = (get(&hidden)?, get(&absent)?);
+            status(&gh, 404).map_err(|e| format!("GET of a hidden object: {e}"))?;
+            status(&ga, 404).map_err(|e| format!("GET of an absent object: {e}"))?;
+            let put = |p: &str| c.send("PUT", &format!("{p}?zz=1"), &other, Some(br#"{"v":"2"}"#));
+            let (ph, pa) = (put(&hidden)?, put(&absent)?);
+            if (ph.status, problem_code(&ph)) != (pa.status, problem_code(&pa)) {
+                return Err(format!(
+                    "PUT tells a hidden object from an absent one: {} {} vs {} {}",
+                    ph.status,
+                    truncate(&ph.body),
+                    pa.status,
+                    truncate(&pa.body)
+                ));
+            }
+            Ok(())
+        });
+    }
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /act` (listing ⊆
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft
@@ -12096,7 +12464,8 @@ fn authz_checks(
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     secrets_birth_checks(r, &ah, &bh);
-    secrets_seal_checks(r, &ah, has_js);
+    secrets_seal_checks(r, &ah, &bh, has_js);
+    deleg_seal_checks(r, &ah, &bh, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -13688,7 +14057,8 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 /// shared owner after waiting out the window, so the case still runs.
 ///
 /// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
-/// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
+/// `deleg_more_checks`, `deleg_provenance_checks`, `deleg_actor_checks` and the two of
+/// `deleg_seal_checks`. Together they stay
 /// under 30 per window only because the QUIET/settle waits in those cases (at least 64 s at the
 /// 2 s schedule interval, 104 s at 10 s, between her 28th and 29th write, per review; the fixed window is 60 s) span a window boundary. Recount over those
 /// functions before shortening any wait.
@@ -13749,6 +14119,47 @@ fn names_seal_tool(name: &str, path: &str) -> bool {
         && (tokens.len() == 1 || tokens.iter().any(|t| *t == collection || *t == collection.trim_end_matches('s')))
 }
 
+/// What a caller sees of an answer, by part: the status, each header field but `Date`, and each member of the body.
+type AnswerParts = std::collections::BTreeMap<String, String>;
+
+/// `path` is masked, so answers at two paths can be compared.
+fn answer_parts(r: &Resp, path: &str) -> AnswerParts {
+    let mut parts = AnswerParts::from([("status".to_string(), r.status.to_string())]);
+    for (name, value) in r.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("date")) {
+        let part = parts.entry(format!("header {}", name.to_ascii_lowercase())).or_default();
+        part.push_str(&value.replace(path, "<path>"));
+        part.push('\n');
+    }
+    match serde_json::from_str::<serde_json::Value>(&r.body) {
+        Ok(serde_json::Value::Object(members)) => {
+            parts.extend(members.iter().map(|(k, v)| (format!("body {k}"), v.to_string().replace(path, "<path>"))));
+        }
+        _ => {
+            parts.insert("body".into(), r.body.replace(path, "<path>"));
+        }
+    }
+    parts
+}
+
+/// A part that tells the answers at existing references from those at free paths: one side always gives one value (or
+/// always lacks the part), and the other never does. A part that varies within both sides, such as a request id, a
+/// timing or a hash of the body, tells nothing.
+fn telling_part(existing: &[AnswerParts], free: &[AnswerParts]) -> Option<String> {
+    let values = |side: &[AnswerParts], part: &str| -> Vec<Option<String>> {
+        let mut seen: Vec<_> = side.iter().map(|a| a.get(part).cloned()).collect();
+        seen.sort();
+        seen.dedup();
+        seen
+    };
+    let parts: std::collections::BTreeSet<&String> = existing.iter().chain(free).flat_map(|a| a.keys()).collect();
+    parts.into_iter().find_map(|part| {
+        let (held, open) = (values(existing, part), values(free, part));
+        let marks = |one: &[Option<String>], other: &[Option<String>]| one.len() == 1 && !other.contains(&one[0]);
+        let tells = marks(&held, &open) || marks(&open, &held);
+        tells.then(|| format!("{part}: {held:?} where a reference exists, {open:?} at a free path"))
+    })
+}
+
 /// Runs `check` with a fresh name under the mount, then deletes every reference it named.
 fn with_references<T>(c: &Client, ah: &str, check: impl FnOnce(&mut dyn FnMut(&str) -> String) -> T) -> T {
     let mut made: Vec<String> = Vec::new();
@@ -13783,6 +14194,26 @@ fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, ta
     Ok(())
 }
 
+/// Both invocation tools refuse `seal` at the free path `p` for the credential `auth`, and nothing is stored there.
+fn facet_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
+    let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
+    for tool in ["call_function", "call_action"] {
+        let got = mcp_tool_result(&mcp_tool_call(c, auth, tool, args.clone())?)?;
+        let problem = &got["structuredContent"];
+        if !mcp_is_error(&got) || problem["status"] != 403 || problem["restact_code"] != "forbidden" {
+            return Err(format!(
+                "{tool} of the mount's `seal` is not a tool error with a 403 forbidden problem: {got}"
+            ));
+        }
+        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+            .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
+    }
+    // Control: `ah` may seal the same path over HTTP, so the refusal is the facet's.
+    seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+        .map(|_| ())
+        .map_err(|e| format!("control: seal over HTTP: {e}"))
+}
+
 /// The facet names no `seal` of the mount and calls none, so no secret reaches it through a model.
 fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
     if !gate(r, "OPT/SECRETS-SEAL-FACET", "mcp-facet") {
@@ -13803,19 +14234,164 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
         }
         with_references(c, ah, |fresh| {
             let p = fresh("facet");
-            let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
-            for tool in ["call_function", "call_action"] {
-                let got = mcp_tool_result(&mcp_tool_call(c, ah, tool, args.clone())?)?;
-                if !mcp_is_error(&got) {
-                    return Err(format!("{tool} of the mount's `seal` is not refused: {got}"));
-                }
-                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                    .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
+            facet_refuses_seal(c, ah, ah, &p)
+        })
+    });
+}
+
+/// A verb that declares `seal` and calls it is refused, for a caller who may seal the same path over HTTP.
+fn secrets_seal_compose_check(r: &mut Runner, ah: &str, has_js: bool) {
+    if !js_gate(r, has_js, "OPT/SECRETS-SEAL-COMPOSE", "composition") {
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-COMPOSE", Level::Optional("secrets-management"), |c| {
+        with_references(c, ah, |fresh| composition_refuses_seal(c, ah, ah, &fresh("cmp")))
+    });
+}
+
+/// A verb of `ah` that declares `seal` at the free path `p` and calls it, invoked with the credential `auth`, is
+/// refused as `forbidden`, and nothing is stored there.
+fn composition_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
+    let c = &c.anonymous();
+    let space = httpv_fresh_key("sealcmp");
+    let (plain, run, seal_route) = (format!("{space}:plain"), format!("{space}:run"), format!("{p}:seal"));
+    let res = (|| {
+        status(&deploy_kind(c, ah, &plain, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+        // A body `seal` takes, so a server that ran it would store the value.
+        let input = format!(r#"'{{"value":"{SEAL_VALUE}"}}'"#);
+        let src = VND_JS_COMPOSER.replace(r#""p""#, &input);
+        let calls = format!("&exec=public&calls={plain},{seal_route}");
+        status(&deploy_kind(c, ah, &run, "action", &calls, src.as_bytes())?, 201)
+            .map_err(|e| format!("deploying a verb that calls `seal`: {e}"))?;
+        let call = |target: &str| {
+            let got = c.send("POST", &format!("/act/{run}"), &[("authorization", auth)], Some(target.as_bytes()))?;
+            status(&got, 200)?;
+            Ok::<_, String>(got.body)
+        };
+        let ran = call(&plain)?;
+        if !ran.starts_with("ok:") {
+            return Err(format!("control: a composed call of a plain verb: {}", truncate(&ran)));
+        }
+        let got = call(&seal_route)?;
+        if !got.starts_with("caught:forbidden:") {
+            return Err(format!("a composed call of `seal` is not refused as forbidden: {}", truncate(&got)));
+        }
+        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+            .map_err(|e| format!("the refused call stored something: {e}"))?;
+        // Control: the verb's owner may seal this path over HTTP, so the refusal is the composition's.
+        seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+            .map(|_| ())
+            .map_err(|e| format!("control: seal over HTTP: {e}"))
+    })();
+    let made = [format!("/act/{run}/code"), format!("/act/{plain}/code"), format!("/act/{space}")];
+    remove_fixtures(c, &[("authorization", ah)], &made.each_ref().map(String::as_str));
+    res
+}
+
+/// `seal` under a delegated token, where the refusal is the one any caller gets and not `delegation-bound`.
+fn deleg_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    let has_path = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").is_ok_and(|p| !p.is_empty());
+    let has_mount = r.features.contains("secrets-management");
+    if !has_path || !has_mount {
+        for id in ["AUTHZ/DELEG-SECRET-FACET", "AUTHZ/DELEG-SECRET-COMPOSE"] {
+            if has_mount {
+                r.skip(id, "needs RESTACT_CONFORMANCE_SECRETS_PATH");
+            } else {
+                r.absent(id, "secrets-management");
             }
-            // Control: the same path is sealable over HTTP, so the refusal is the facet's.
-            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-                .map(|_| ())
-                .map_err(|e| format!("control: seal over HTTP: {e}"))
+        }
+        return;
+    }
+    r.run("AUTHZ/DELEG-SECRET-FACET", Level::Optional("mcp-delegated-tokens"), |c| {
+        let c = &c.anonymous();
+        let reap = Reap::new();
+        let res = with_references(c, ah, |fresh| {
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            // Controls: the facet admits the token, and its grant is read-only.
+            let listed = mcp_tool_result(&mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?)?;
+            if mcp_is_error(&listed) {
+                return Err(format!("control: list_verbs under the delegated token: {listed}"));
+            }
+            let h = [("authorization", dt.as_str()), ("content-type", "application/json")];
+            let put = c.send("PUT", &format!("/act/{}", fresh("dgro")), &h, Some(br#"{"label":"x"}"#))?;
+            is_delegation_bound(&put).map_err(|e| format!("control: a write under a read-only grant: {e}"))?;
+            facet_refuses_seal(c, ah, &dt, &fresh("dgfacet"))
+        });
+        reap.reap(c);
+        res
+    });
+    if js_gate(r, has_js, "AUTHZ/DELEG-SECRET-COMPOSE", "composition") {
+        r.run("AUTHZ/DELEG-SECRET-COMPOSE", Level::Optional("delegated-tokens"), |c| {
+            let c = &c.anonymous();
+            let reap = Reap::new();
+            let res = with_references(c, ah, |fresh| {
+                let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                composition_refuses_seal(c, ah, &dt, &fresh("dgcmp"))
+            });
+            reap.reap(c);
+            res
+        });
+    }
+}
+
+/// A query parameter on `seal` is refused without looking at the reference, so a caller who may not read it (`bh`)
+/// gets one answer whether or not it exists.
+fn secrets_seal_query_check(r: &mut Runner, ah: &str, bh: &str) {
+    r.run("OPT/SECRETS-SEAL-QUERY", Level::Optional("secrets-management"), |c| {
+        with_references(c, ah, |fresh| {
+            // Tags of one length, so no two paths differ in a `Content-Length`.
+            let held = [fresh("qh1"), fresh("qh2")];
+            let free = [fresh("qf1"), fresh("qf2")];
+            let mut versions = Vec::new();
+            for path in &held {
+                versions.push(seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?);
+            }
+            for path in held.iter().chain(&free) {
+                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", bh)], None)?, 404)
+                    .map_err(|e| format!("control: the second caller must not read {path}: {e}"))?;
+            }
+            for query in ["conformance=1", "input=1"] {
+                let ask = |auth: &str, path: &str| -> Result<Resp, String> {
+                    let h = [("authorization", auth), ("content-type", "application/json")];
+                    let body = serde_json::json!({"value": SEAL_VALUE_2}).to_string();
+                    let got = c.send("POST", &format!("/act/{path}:seal?{query}"), &h, Some(body.as_bytes()))?;
+                    if got.status != 400 || problem_code(&got) != "invalid-input" {
+                        return Err(format!(
+                            "a seal with ?{query} is not 400 invalid-input: {} {}",
+                            got.status,
+                            truncate(&got.body)
+                        ));
+                    }
+                    Ok(got)
+                };
+                ask(ah, &held[0]).map_err(|e| format!("the owner, an existing reference: {e}"))?;
+                ask(ah, &free[0]).map_err(|e| format!("the owner, a free path: {e}"))?;
+                let (mut at_held, mut at_free) = (Vec::new(), Vec::new());
+                // Each round turns the order, so a value that moves with time or with the replica sits on both sides.
+                for round in 0..4 {
+                    for existing in [round % 2 == 0, round % 2 != 0] {
+                        let (path, side, what) = if existing {
+                            (&held[round / 2], &mut at_held, "an existing reference")
+                        } else {
+                            (&free[round / 2], &mut at_free, "a free path")
+                        };
+                        let got = ask(bh, path).map_err(|e| format!("a caller who may not read it, {what}: {e}"))?;
+                        side.push(answer_parts(&got, path));
+                    }
+                }
+                if let Some(part) = telling_part(&at_held, &at_free) {
+                    return Err(format!("the refusal of ?{query} tells a caller whether the reference exists: {part}"));
+                }
+            }
+            for path in &free {
+                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("a refused seal created the reference: {e}"))?;
+            }
+            for (path, version) in held.iter().zip(versions) {
+                seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
+                    .map_err(|e| format!("a refused seal changed the version: {e}"))?;
+            }
+            Ok(())
         })
     });
 }
@@ -13861,9 +14437,11 @@ fn secrets_seal_registration_check(r: &mut Runner, ah: &str, has_js: bool) {
     });
 }
 
-fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
-    const IDS: [&str; 9] = [
+fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const IDS: [&str; 11] = [
         "OPT/SECRETS-SEAL-FACET",
+        "OPT/SECRETS-SEAL-COMPOSE",
+        "OPT/SECRETS-SEAL-QUERY",
         "OPT/SECRETS-SEAL-REGISTRATION",
         "OPT/SECRETS-SEAL",
         "OPT/SECRETS-SEAL-IFVERSION",
@@ -13880,6 +14458,8 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
         return;
     };
     secrets_seal_facet_check(r, ah, &path);
+    secrets_seal_compose_check(r, ah, has_js);
+    secrets_seal_query_check(r, ah, bh);
     let opt = Level::Optional("secrets-management");
     secrets_seal_registration_check(r, ah, has_js);
     let value = serde_json::json!({"value": SEAL_VALUE});
@@ -13945,13 +14525,20 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
             let p = fresh("ref");
             let version = seal_version(&seal(c, ah, &p, &value, &[])?)?;
             let key = httpv_fresh_key("sealkey");
+            let next = serde_json::json!({"value": SEAL_VALUE_2});
             for (what, header) in [
                 ("Prefer: respond-async", ("prefer", "respond-async")),
                 ("Idempotency-Key", ("idempotency-key", key.as_str())),
                 ("If-Match", ("if-match", "*")),
             ] {
-                let next = serde_json::json!({"value": SEAL_VALUE_2});
-                client_error(&seal(c, ah, &p, &next, &[header])?, &format!("a seal with {what}"))?;
+                let got = seal(c, ah, &p, &next, &[header])?;
+                if got.status != 400 || problem_code(&got) != "invalid-input" {
+                    return Err(format!(
+                        "a seal with {what} is not 400 invalid-input: {} {}",
+                        got.status,
+                        truncate(&got.body)
+                    ));
+                }
             }
             let absent = fresh("refa");
             for (what, body) in [
@@ -15840,6 +16427,68 @@ mod tests {
         repeated_field_outcome, Outcome, Record, Resp,
     };
 
+    fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Resp {
+        Resp { status, headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..problem(body) }
+    }
+
+    #[test]
+    fn telling_part_finds_what_marks_one_side_and_nothing_that_varies_within_it() {
+        let body = |path: &str, detail: &str| {
+            format!(
+                r#"{{"status":400,"restact_code":"invalid-input","detail":"{detail}","instance":"/act/{path}:seal"}}"#
+            )
+        };
+        // Four answers at two paths of one side, the n-th made by `at(n, path)`.
+        let side = |s: &str, at: &dyn Fn(usize, &str) -> Resp| -> Vec<super::AnswerParts> {
+            (0..4)
+                .map(|n| {
+                    let path = format!("m/{s}{}", n / 2);
+                    super::answer_parts(&at(n, &path), &path)
+                })
+                .collect()
+        };
+        let plain = |_: usize, p: &str| answer(400, &[("vary", "origin")], &body(p, "no"));
+        let held = side("a", &plain);
+        assert_eq!(super::telling_part(&held, &side("b", &plain)), None);
+
+        // Tags the mask leaves alone, so these values differ between the sides too: the date, a request id, a hash
+        // over a body that names the path, a coarse clock.
+        let noisy = |ticks: [&'static str; 4]| {
+            move |n: usize, p: &str| {
+                let tag = p.replace('/', "-");
+                let (id, hash) = (format!("{tag}-{n}"), format!("\"{tag}\""));
+                let h = [("date", id.as_str()), ("x-request-id", &id), ("etag", &hash), ("x-service-time", ticks[n])];
+                answer(400, &h, &body(p, "no"))
+            }
+        };
+        let (a, b) = (side("a", &noisy(["1", "1", "1", "1"])), side("b", &noisy(["1", "1", "2", "2"])));
+        assert_eq!(super::telling_part(&a, &b), None);
+
+        let told = |part: &str, got: Option<String>| {
+            let got = got.unwrap_or_else(|| panic!("{part}: the difference was missed"));
+            assert!(got.starts_with(&format!("{part}:")), "{part}: {got}");
+        };
+        let h = [("vary", "origin")];
+        type At<'a> = &'a dyn Fn(usize, &str) -> Resp;
+        let cases: [(&str, At); 8] = [
+            ("status", &|_, p| answer(404, &h, &body(p, "no"))),
+            ("header vary", &|_, p| answer(400, &[], &body(p, "no"))),
+            ("header etag", &|_, p| answer(400, &[h[0], ("etag", "\"1\"")], &body(p, "no"))),
+            ("body detail", &|_, p| answer(400, &h, &body(p, "yes"))),
+            ("body extra", &|_, p| answer(400, &h, &body(p, "no").replace("{\"status\"", "{\"extra\":1,\"status\""))),
+            ("body", &|_, _| answer(400, &h, "not JSON")),
+            // A value of its own for each reference, where a free path always gives the same.
+            ("body detail", &|n, p| answer(400, &h, &body(p, &format!("version {}", n / 2)))),
+            // A new value each time, on one side only.
+            ("header x-backend-id", &|n, p| answer(400, &[h[0], ("x-backend-id", &n.to_string())], &body(p, "no"))),
+        ];
+        for (part, at) in cases {
+            let other = side("b", at);
+            told(part, super::telling_part(&held, &other));
+            told(part, super::telling_part(&other, &held));
+        }
+    }
+
     #[test]
     fn runner_helpers_formatting_leak_scan_and_identity() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -15853,9 +16502,11 @@ mod tests {
         assert!(super::Runner::anchoring("OPT/DATAPLANE-04"));
         for id in [
             "OPT/OBJBIND-STRICT",
+            "OPT/DELETE-REFUSE-CASCADE",
             "AUTHZ/FRESHKEY-01",
             "AUTHZ/CASCADE-FAILCLOSED",
             "AUTHZ/CASCADE-PARITY",
+            "AUTHZ/CASCADE-REFUSE-PARITY",
             "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME",
             "AUTHZ/ROOT-SCOPE-DEFINE-403",
         ] {

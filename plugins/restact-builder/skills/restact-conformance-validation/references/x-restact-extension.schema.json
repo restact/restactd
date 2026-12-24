@@ -83,6 +83,7 @@
         "object-binary",
         "object-binary-write",
         "object-binding",
+        "delete-refuse-cascade",
         "ancestor-creation-guard",
         "object-policy",
         "object-policy-read",
@@ -652,6 +653,16 @@
           "if": {
             "required": ["features"],
             "properties": { "features": { "contains": { "const": "verb-http-query" } } }
+          },
+          "then": {
+            "properties": { "features": { "contains": { "const": "verb-http-handler" } } }
+          }
+        },
+        {
+          "$comment": "A server MUST NOT advertise verb-relative-location or request-api-root without verb-http-handler.",
+          "if": {
+            "required": ["features"],
+            "properties": { "features": { "contains": { "enum": ["verb-relative-location", "request-api-root"] } } }
           },
           "then": {
             "properties": { "features": { "contains": { "const": "verb-http-handler" } } }

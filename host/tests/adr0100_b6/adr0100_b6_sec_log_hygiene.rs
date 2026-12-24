@@ -122,12 +122,13 @@
 //! adr0100_b6_sec_log_hygiene -- --test-threads=4` (add `--features openbao`
 //! for the P-4 pins).
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -231,7 +232,7 @@ fn wait_for(buf: &Arc<Mutex<Vec<u8>>>, ready: &dyn Fn(&str) -> bool) -> String {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
@@ -267,7 +268,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(45));
@@ -429,7 +430,7 @@ fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         cmd.env(k, v);
     }
     let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let err_t = std::thread::spawn(move || {

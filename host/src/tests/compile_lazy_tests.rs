@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use axum::http::{header, StatusCode};
 
 use crate::app_state::AppState;
-use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
+use crate::compile_cache::sched::{LazyNegativeCache, Scheduler, MAX_WAITING_FIRST_USES};
 use crate::compile_child::{ChildConfig, Class, CompileMode};
 use crate::store::MemStore;
 use crate::tests::compile_deploy_tests::{
@@ -435,6 +435,271 @@ async fn a_stored_component_child_deadline_calls_cases() {
     );
 }
 
+// -------------------------------------------------------------------------------- held bytes
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_first_use_reads_the_component_again_once_it_has_the_slot() {
+    let a = route("a");
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let h = restart(Seed::over(fs.clone(), false, &[(&a, wat_unique(14), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let call = h.start(&a, Some(Duration::from_secs(60)));
+    until("the first use to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let while_waiting = fs.blob_reads();
+    drop(lease);
+    let (r, _) = call.await.unwrap();
+    assert!(ok(&r), "{} {}", r.status, r.text);
+    let all = fs.blob_reads();
+    assert!(all > while_waiting, "no read after the grant ({while_waiting} before, {all} in all): the bytes were held");
+}
+
+/// How a test takes a component away from a first use that is waiting for its slot.
+pub(crate) type Fault = fn(&crate::tests::fault_store_tests::FaultStore, &str);
+
+pub(crate) fn remove_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.hide_blob(sha);
+}
+
+pub(crate) fn replace_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.replace_blob(sha, wat_unique(99));
+}
+
+pub(crate) fn break_blob(fs: &crate::tests::fault_store_tests::FaultStore, sha: &str) {
+    fs.fail_get_blob(sha);
+}
+
+/// Every waiting place is free: with the one slot held, a full set of first uses can still queue.
+pub(crate) async fn assert_every_first_use_place_is_free(sched: &Arc<Scheduler>) {
+    let held = sched.acquire_lazy(None).await.expect("the slot was given back");
+    let waiting: Vec<_> = (0..MAX_WAITING_FIRST_USES)
+        .map(|_| {
+            let s = sched.clone();
+            tokio::spawn(async move { s.acquire_lazy(Some(Duration::from_secs(600))).await.is_some() })
+        })
+        .collect();
+    until("every first use to queue or be refused", CHILD_WAIT, || {
+        sched.priority_waiters() == MAX_WAITING_FIRST_USES || waiting.iter().any(|w| w.is_finished())
+    })
+    .await;
+    assert_eq!(sched.priority_waiters(), MAX_WAITING_FIRST_USES, "a waiting place was never freed");
+    for w in waiting {
+        w.abort();
+        let _ = w.await;
+    }
+    drop(held);
+}
+
+/// The parts of a problem reply that say what happened.
+fn problem(r: &Reply) -> (StatusCode, serde_json::Value, serde_json::Value) {
+    let body: serde_json::Value = serde_json::from_str(&r.text).unwrap_or_default();
+    (r.status, body["restact_code"].clone(), body["detail"].clone())
+}
+
+async fn a_component_gone_while_its_first_use_waits_answers_as_a_bad_blob_does_and_leaves_nothing() {
+    // (what happens during the wait, the fault, the fault whose un-waited answer it must match)
+    let cases: [(&str, Fault, Fault); 3] = [
+        ("removed", remove_blob, remove_blob),
+        ("replaced", replace_blob, remove_blob),
+        ("unreadable", break_blob, break_blob),
+    ];
+    for (what, fault, like) in cases {
+        let a = route("a");
+        let bytes = wat_unique(17);
+        let sha = crate::store::sha256_hex(&bytes);
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let seed = Seed::over(fs.clone(), true, &[(&a, bytes.clone(), None)]);
+        seed.evict(&bytes);
+        let h = restart_deadline(seed, true);
+        like(&fs, &sha);
+        let unwaited = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert!(!ok(&unwaited), "[{what}] {} {}", unwaited.status, unwaited.text);
+        fs.heal();
+
+        let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+        let call = h.start(&a, Some(Duration::from_secs(60)));
+        until("the first use to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+        let fired = fs.injected();
+        fault(&fs, &sha);
+        drop(lease);
+        let (r, _) = call.await.unwrap();
+        assert!(fs.injected() > fired, "[{what}] the fault never reached a read");
+        assert_eq!(problem(&r), problem(&unwaited), "[{what}] {}", r.text);
+        assert_eq!(h.spawned(), 0, "[{what}] nothing is compiled");
+        assert!(!h.seed.entry_exists(&bytes), "[{what}] no cache entry is stored");
+        assert_eq!((h.sched.running(), h.sched.priority_waiters()), (0, 0), "[{what}] the slot is free");
+        assert_every_first_use_place_is_free(&h.sched).await;
+
+        fs.heal();
+        let later = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert!(ok(&later), "[{what}] restored, the next use succeeds: {} {}", later.status, later.text);
+        assert_eq!(h.spawned(), 1, "[{what}]");
+    }
+}
+
+async fn two_callers_of_one_cold_component_take_one_waiting_place() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(18), None)]);
+    let h = restart_deadline(seed, false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let first = h.start(&a, Some(Duration::from_secs(60)));
+    until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let second = h.start(&a, Some(REQUEST_DEADLINE));
+    let mut most = 0;
+    until("the second caller to give up", CHILD_WAIT, || {
+        most = most.max(h.sched.priority_waiters());
+        second.is_finished()
+    })
+    .await;
+    let (s, took) = second.await.unwrap();
+    assert_eq!(most, 1, "the second caller took a place of its own");
+    // Behind a queued compile it gives up at half its time, as a caller with a place of its own would.
+    assert_busy(&s);
+    assert!(took >= REQUEST_DEADLINE / 4 && took < REQUEST_DEADLINE, "about half of {REQUEST_DEADLINE:?}: {took:?}");
+    drop(lease);
+    let (f, _) = first.await.unwrap();
+    assert!(ok(&f), "{} {}", f.status, f.text);
+    assert_eq!(h.spawned(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_use_that_waited_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_component_gone_while_its_first_use_waits_answers_as_a_bad_blob_does_and_leaves_nothing,
+        two_callers_of_one_cold_component_take_one_waiting_place,
+    );
+}
+
+// ----------------------------------------------------------------- callers that share one compile
+
+/// ADR-0164 D4: the answer of a caller that stopped waiting for a slot.
+fn assert_busy(r: &Reply) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "busy: {}", r.text);
+    assert_eq!(r.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{}", r.text);
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+async fn a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile() {
+    let a = route("a");
+    let h = restart_deadline(Seed::new(false, &[(&a, wat_unique(19), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let first = h.start(&a, Some(secs(60)));
+    until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let started = Instant::now();
+    let second = h.start(&a, Some(secs(14)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.flag("gate.1", "");
+    drop(lease);
+    h.child_spawned(1, "the leader got the slot").await;
+    // Past the sharer's give-up time of 7 s, short of its deadline.
+    tokio::time::sleep(secs(8).saturating_sub(started.elapsed())).await;
+    assert!(!second.is_finished(), "a sharer of a running compile waits to its deadline");
+    h.flag("go.1", "");
+    for call in [first, second] {
+        let (r, _) = call.await.unwrap();
+        assert!(ok(&r), "{} {}", r.status, r.text);
+    }
+    assert_eq!(h.spawned(), 1);
+}
+
+async fn a_sharer_that_takes_the_lead_keeps_its_first_give_up_time() {
+    let a = route("a");
+    let h = restart_deadline(Seed::new(false, &[(&a, wat_unique(20), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    // The leader gives up at 6 s and the sharer at 9 s; half of what the sharer has left at 6 s would end at 12 s.
+    let first = h.start(&a, Some(secs(12)));
+    until("the first caller to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let second = h.start(&a, Some(secs(18)));
+    let mut took_the_lead = false;
+    until("the second caller to give up", secs(20), || {
+        took_the_lead |= first.is_finished() && h.sched.priority_waiters() == 1;
+        second.is_finished()
+    })
+    .await;
+    assert_busy(&first.await.unwrap().0);
+    let (s, took) = second.await.unwrap();
+    assert!(took_the_lead, "the second caller never queued for the slot itself");
+    assert_busy(&s);
+    assert!(took >= secs(7) && took < Duration::from_millis(10_500), "9 s from its arrival: {took:?}");
+    drop(lease);
+}
+
+async fn a_sharer_past_its_give_up_time_still_takes_a_free_slot() {
+    let a = route("a");
+    let h = restart_deadline(Seed::new(false, &[(&a, wat_unique(21), None)]), false);
+    h.flag("gate.1", "");
+    // The leader's compile ends on its deadline at 12 s, after the sharer's give-up time of 8 s.
+    let first = h.start(&a, Some(secs(12)));
+    h.child_spawned(1, "the leader").await;
+    let second = h.start(&a, Some(secs(16)));
+    let (f, _) = first.await.unwrap();
+    assert_eq!(f.status, StatusCode::GATEWAY_TIMEOUT, "{}", f.text);
+    let (s, took) = second.await.unwrap();
+    assert!(took > secs(8), "the sharer led only after its give-up time: {took:?}");
+    assert!(ok(&s), "a free slot is not a wait: {} {}", s.status, s.text);
+    assert_eq!(h.spawned(), 2);
+}
+
+async fn a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queues() {
+    let a = route("a");
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let h = restart_deadline(Seed::over(fs.clone(), false, &[(&a, wat_unique(22), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let (entered, at_read) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    fs.after_next_get_blob(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = released.recv_timeout(secs(30));
+    }));
+    let first = h.start(&a, Some(secs(60)));
+    until("the leader to be reading", CHILD_WAIT, || at_read.try_recv().is_ok()).await;
+    let second = h.start(&a, Some(secs(12)));
+    // Past the sharer's give-up time of 6 s, with the leader not yet queued.
+    tokio::time::sleep(secs(7)).await;
+    assert!(!second.is_finished(), "a sharer of a compile that is not queued yet waits");
+    release.send(()).unwrap();
+    let (s, took) = second.await.unwrap();
+    assert_busy(&s);
+    assert!(took < secs(11), "at once, not at its deadline: {took:?}");
+    drop(lease);
+    let (f, _) = first.await.unwrap();
+    assert!(ok(&f), "{} {}", f.status, f.text);
+}
+
+async fn a_waiting_sharer_holds_no_component_bytes() {
+    let a = route("a");
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let h = restart_deadline(Seed::over(fs.clone(), false, &[(&a, wat_unique(23), None)]), false);
+    let lease = h.sched.acquire_lazy(None).await.expect("the free slot");
+    let before = fs.blob_reads();
+    let first = h.start(&a, Some(secs(60)));
+    until("the leader to wait for a slot", CHILD_WAIT, || h.sched.priority_waiters() == 1).await;
+    let sharers: Vec<_> = (0..4).map(|_| h.start(&a, Some(secs(60)))).collect();
+    tokio::time::sleep(secs(1)).await;
+    assert!(sharers.iter().all(|s| !s.is_finished()), "control: the sharers are waiting");
+    assert_eq!(fs.blob_reads() - before, 1, "only the leader has read the component");
+    drop(lease);
+    for call in std::iter::once(first).chain(sharers) {
+        let (r, _) = call.await.unwrap();
+        assert!(ok(&r), "{} {}", r.status, r.text);
+    }
+    assert_eq!(fs.blob_reads() - before, 2, "the leader's two reads, before and after its wait, are all");
+    assert_eq!(h.spawned(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sharers_of_one_compile_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_sharer_that_outlives_the_queued_phase_waits_for_the_leaders_compile,
+        a_sharer_that_takes_the_lead_keeps_its_first_give_up_time,
+        a_sharer_past_its_give_up_time_still_takes_a_free_slot,
+        a_sharer_past_its_give_up_time_answers_busy_as_soon_as_the_leader_queues,
+        a_waiting_sharer_holds_no_component_bytes,
+    );
+}
+
 // -------------------------------------------------------------------------------- single-flight
 
 async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked() {
@@ -442,16 +707,15 @@ async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked()
     let (a_bytes, b_bytes) = (wat_unique(11), wat_unique(12));
     let seed = Seed::new(true, &[(&a, a_bytes.clone(), None), (&b, b_bytes, None)]);
     seed.evict(&a_bytes);
-    let h = restart(seed, true);
+    let h = restart_deadline(seed, true);
     h.flag("gate.1", "");
     let blocked = h.start(&a, Some(Duration::from_secs(60)));
     h.child_spawned(1, "sha A's first use").await;
-    let t = Instant::now();
-    let other = tokio::time::timeout(Duration::from_secs(3), h.invoke(&b, Some(Duration::from_secs(60))))
+    // A is held until `go.1`, so B answering at all shows it did not wait for A; the timeout only ends a hang.
+    let other = tokio::time::timeout(CHILD_WAIT, h.invoke(&b, Some(Duration::from_secs(60))))
         .await
         .expect("B's first use waited behind A's compile");
     assert!(ok(&other), "{} {}", other.status, other.text);
-    assert!(t.elapsed() < Duration::from_secs(2), "B answered promptly: {:?}", t.elapsed());
     assert_eq!(h.spawned(), 1, "B was a cache hit: no second child");
     assert!(!blocked.is_finished(), "A is still compiling");
     h.flag("go.1", "");

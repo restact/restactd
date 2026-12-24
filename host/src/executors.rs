@@ -9,7 +9,7 @@
 //! layer. See [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
-use crate::policy::Policy;
+use crate::policy::{Decision, Policy};
 use crate::quota::QuotaHit;
 use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
@@ -34,7 +34,8 @@ impl ReownVerbOutcome {
 }
 
 use crate::wasm_exec::{
-    DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
+    CodeTarget, DeployError, DeployInfo, DeployOptions, InheritedDefinition, InvokeError, Overridden, OverrideWrite,
+    PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
 };
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
@@ -238,9 +239,10 @@ pub(crate) trait Executor: Send + Sync {
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
 
     /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
-    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy does not
-    /// admit, a differing kind, or `account` over its quota. Required of every executor so a wrapper cannot skip
-    /// it. Reads the policy, so call it off the reactor.
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy refuses, a
+    /// differing kind, or `account` over its quota. A policy that could not be decided is a refusal here, the `503`
+    /// (ADR-0108 D7). Required of every executor so a wrapper cannot skip it. Reads the policy, so call it off the
+    /// reactor.
     fn query_refusal(
         &self,
         route: &str,
@@ -291,7 +293,8 @@ pub(crate) trait Executor: Send + Sync {
     /// token is refused and hidden against none, so invocation and discovery share one predicate.
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
 
-    /// Replace an existing verb's code, preserving its other metadata.
+    /// Replace an existing verb's code, preserving its other metadata. `None` without a registration
+    /// at exactly `route`; an inherited path is `commit_override`'s.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.
     fn replace_code(
         &self,
@@ -315,10 +318,31 @@ pub(crate) trait Executor: Send + Sync {
         hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
+    /// What a `PUT :verb/code` at `route` writes; `Ok(None)` when the store and the registry disagree about
+    /// the exact route (ADR-0215). This and the two below are required, so no executor skips them.
+    fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>>;
+
+    /// [`Self::prepare_replace`] for an override; the result goes to `commit_override` as its `hint`.
+    fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace>;
+
+    /// Store the saver's own definition from `from`; refused if the route holds a record.
+    fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> Result<Overridden, DeployError>;
+
     /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
     /// slow half runs outside them: `media_type` is `None` for a wasm component, else the
     /// source language. The result goes to `replace_code` / `replace_source` as their `hint`.
-    /// `None` when the verb does not exist.
+    /// `None` without a registration at exactly `route`.
     fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace>;
 
     /// [`Self::prepare_replace`] for a rollback to the named history entry; the result goes to
@@ -601,11 +625,11 @@ pub(crate) trait Executor: Send + Sync {
     }
 
     /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
-    /// `object_path` right now? Live, fail closed on any store error (with a
+    /// `object_path` right now? Live, `Unknown` on a store error (with a
     /// `warn`), and confined by the principal's path-scoped sub-token if it has
     /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
     /// that one is a disclosure filter whose anchor walk skips store errors.
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> Decision;
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
@@ -768,12 +792,12 @@ pub(crate) trait Executor: Send + Sync {
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
 /// to [`Executor::readers_can_read`], which reads the live store on
-/// every call (no cache) and answers `false` for an absent object or a store
-/// error, for exactly the principal passed.
+/// every call (no cache) and refuses for an absent object, `Unknown` for a
+/// store error, for exactly the principal passed.
 pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.0.readers_can_read(path, principal)
     }
 }

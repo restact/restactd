@@ -167,6 +167,34 @@ qrefused() {
     *) bad "$d — wanted 422 invalid-input, got HTTP $c: '$out'";;
   esac
 }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
+
+# query_names_leg <label> [curl auth args]: GET /act takes exactly its six names (ADR-0216).
+query_names_leg() {
+  local p="$1" q tok a; shift
+  say "[$p] query parameters on the object listing"
+  code "[$p] seed qn/1" 201 -X PUT "$@" -H 'Content-Type: application/json' -d '{"v":"1"}' "$B/act/qn/1"
+  code "[$p] seed qn/2" 201 -X PUT "$@" -H 'Content-Type: application/json' -d '{"v":"2"}' "$B/act/qn/2"
+  tok="$(curl -gs "$@" "$B/act?prefix=qn/&pageSize=1" | pagetok_of)"
+  urlsafe "[$p] control: a page token to send back" "$tok"
+  for q in "prefix=qn/" "pageSize=5" "filter=v%3D1" "readMask=v" "read_mask=v" "prefix=qn/&prefix=qn/" "prefix=qn/&pageSize=1&pageToken=$tok"; do
+    code "[$p] the listing takes $q" 200 "$@" "$B/act?$q"
+  done
+  for q in zz=1 meta=policy input=x pagesize=1 after=1; do
+    refused "[$p] the listing refuses $q" "${q%=*}" "$@" "$B/act?$q"
+  done
+  code "[$p] HEAD refuses it too" 400 -I "$@" "$B/act?zz=1"
+  refused "[$p] an unknown name outranks a bad prefix" zz "$@" "$B/act?prefix=bad&zz=1"
+  refused "[$p] a _ name" _ "$@" "$B/act?_=1"
+  a="$(curl -gs -w '\n%{http_code}' "$@" "$B/act?access_token=sekrit")"
+  case "$a" in *sekrit*) bad "[$p] access_token value echoed: $a";; *$'\n400') ok "[$p] access_token is 400 and not echoed";; *) bad "[$p] access_token: wanted 400, got $a";; esac
+}
+
 orderval_of() { sed -n 's/.*"orderValue":"\([^"]*\)".*/\1/p'; }
 pagetok_of()  { sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p'; }
 # Fail unless $2 is URL-safe base64 with no padding and no slash (so not an object path).
@@ -428,6 +456,7 @@ pg_legs() {
     order_scope_leg "$label"
     wide_rows_leg "$label" -H "Authorization: Bearer $(mint alice)"
     row_dependent_leg "$label"
+    query_names_leg "$label" -H "Authorization: Bearer $(mint alice)"
   }
   pg_leg "pg"
   pg_leg "pg-isolation" RESTACT_ISOLATION=process
@@ -659,6 +688,7 @@ body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/
 
 matrix "inproc"
 typed_query_matrix "inproc"
+query_names_leg "inproc"
 cap_leg
 wide_rows_leg "inproc"
 
@@ -731,6 +761,7 @@ say "Under process isolation (the capability runs in the worker over the same st
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
+query_names_leg "isolation"
 wide_rows_leg "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"

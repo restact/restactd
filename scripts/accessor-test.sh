@@ -37,6 +37,67 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
+
+# suite_query_names <label>: a dispatched accessor takes only the parameters its kind allows (ADR-0216).
+suite_query_names() {
+  local m="$1" q
+  say "[$m] query parameters on accessor-dispatched object paths"
+  local JSH='Content-Type: text/javascript' JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+  local PYR="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+  code "[$m] deploy qa/{id}:get (component)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=qa/{id}:get&kind=function&$WALL"
+  body  "[$m] component :get takes input" '3' "$B/act/qa/1?input=a%20b%20c"
+  refused "[$m] component :get refuses zz" zz "$B/act/qa/1?zz=1"
+  refused "[$m] component :get refuses zz beside input" zz "$B/act/qa/1?input=a&zz=1"
+  refused "[$m] component :get refuses raw" raw "$B/act/qa/1?raw=1"
+  code "[$m] deploy ql/{id}:list" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=ql/{id}:list&kind=function&$WALL"
+  body "[$m] control: :list runs" '1' "$B/act/ql/1?input=a"
+  refused "[$m] :list refuses a listing name" prefix "$B/act/ql/1?prefix=a/"
+
+  code "[$m] seed qu/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qu/1"
+  code "[$m] deploy qu/{id}:update (component)" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=qu/{id}:update&kind=action&$WALL"
+  for q in input=x zz=1 meta=policy; do
+    refused "[$m] component :update refuses $q" "${q%=*}" -X PUT --data-binary 'set k v' "$B/act/qu/1?$q"
+  done
+  body "[$m] the refused updates wrote nothing" '"k":"0"' "$B/act/qu/1"
+  body "[$m] control: :update with no parameter runs" 'ok' -X PUT --data-binary 'set k v' "$B/act/qu/1"
+  body "[$m] ... and writes" '"k":"v"' "$B/act/qu/1"
+  local g; g="$(curl -gs -w '\n%{http_code}' -X PUT -H 'If-Match: "x"' --data-binary 'set k p' "$B/act/qu/1?zz=1")"
+  case "$g" in *"'zz'"*) bad "[$m] a precondition on an accessor write keeps its own 400: $g";; *$'\n400') ok "[$m] a precondition on an accessor write keeps its own 400";; *) bad "[$m] precondition on an accessor write: wanted 400, got $g";; esac
+
+  if [ ! -f "$JSR" ]; then
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$m] JS runner missing ($JSR)"; else say "[$m] skip: JS runner not built"; fi
+  else
+    code "[$m] deploy qj/{id}:get (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "ran:" + i; }' "$B/act/modules?verb=qj/{id}:get&kind=function&exec=public&lang=text/javascript&$WALL"
+    body "[$m] JS :get takes input" 'ran:x' "$B/act/qj/1?input=x"
+    refused "[$m] JS :get refuses zz" zz "$B/act/qj/1?input=x&zz=1"
+    nbody "[$m] the refused JS :get did not run" 'ran:' "$B/act/qj/1?input=x&zz=1"
+    code "[$m] seed qs/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qs/1"
+    code "[$m] deploy qs/{id}:update (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ obj.set("ran", "1"); return "ok"; }' "$B/act/modules?verb=qs/{id}:update&kind=action&exec=public&lang=text/javascript&$WALL"
+    refused "[$m] JS :update refuses input" input -X PUT -d x "$B/act/qs/1?input=x"
+    refused "[$m] JS :update refuses zz" zz -X PUT -d x "$B/act/qs/1?zz=1"
+    nbody "[$m] the refused JS :update wrote nothing" '"ran"' "$B/act/qs/1"
+    code "[$m] seed qd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/qd/1"
+    code "[$m] deploy qd/{id}:delete (JS)" 201 -X POST -H "$JSH" --data-binary 'function invoke(i){ return "ran:" + i; }' "$B/act/modules?verb=qd/{id}:delete&kind=action&exec=public&lang=text/javascript&$WALL"
+    local plain with
+    plain="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1")"
+    with="$(curl -gs -w '\n%{http_code}' -X DELETE "$B/act/qd/1?_cascade=refuse")"
+    case "$plain" in ran:*200) ok "[$m] JS :delete serves the DELETE";; *) bad "[$m] JS :delete did not serve the DELETE: $plain";; esac
+    [ "$with" = "$plain" ] && ok "[$m] JS :delete runs under ?_cascade=refuse and does not see it" || bad "[$m] ?_cascade=refuse on JS :delete: '$with' vs '$plain'"
+    code "[$m] qd/1 stays" 200 "$B/act/qd/1"
+  fi
+  if [ -f "$PYR" ]; then
+    code "[$m] deploy qp/{id}:get (Python)" 201 -X POST -H 'Content-Type: text/x-python' --data-binary $'def invoke(i):\n    return "ran:" + i\n' "$B/act/modules?verb=qp/{id}:get&kind=function&exec=public&lang=text/x-python&$WALL"
+    body "[$m] Python :get takes input" 'ran:x' "$B/act/qp/1?input=x"
+    refused "[$m] Python :get refuses zz" zz "$B/act/qp/1?input=x&zz=1"
+  elif [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$m] Python runner missing ($PYR)"
+  fi
+}
 # Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
 # match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
 # so a failed call can never pass vacuously.
@@ -272,9 +333,11 @@ build_guest component word-count || { echo "word-count build failed"; exit 2; }
 
 say "Backend: in-process"
 start_host && suite "in-process"
+start_host && suite_query_names "in-process"
 
 say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
+start_host RESTACT_ISOLATION=process && suite_query_names "process"
 
 
 # suite_precond <label> — restact#576 / restact#659: a precondition the host can't evaluate honestly
@@ -423,6 +486,35 @@ suite_inherit_auth() {
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/9:probe"
 }
 
+# suite_lent_reads <label>: a frame on lent authority reads an inherited value afresh, here after a
+# composed child's write; a verb that runs as its caller keeps what its first get returned.
+suite_lent_reads() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local PROPS='{"dataProperties":[{"name":"q","inherit":true}]}'
+  local TWICE=$'multi\nget q\ncall ln/1:child setat ln q new\nget q'
+  local DEP="kind=action&exec=public&$WALL"
+
+  say "[$m] Inherited values on lent authority are read afresh"
+  code "[$m] alice PUT ln (the holder)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice deploys ln:decl"               201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln:decl&$DEP"
+  code "[$m] alice declares q inherit"            204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln:decl/props"
+  code "[$m] alice PUT the leaf ln/1"             201 "${A[@]}" -X PUT -H "$JA" -d '{"own":"x"}' "$B/act/ln/1"
+  code "[$m] alice deploys the composed child"    201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:child&$DEP"
+  code "[$m] alice deploys ln/1:lent"             201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:lent&$DEP&runs_as=owner&calls=ln/1:child"
+  code "[$m] alice deploys ln/1:plain"            201 "${A[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ln/1:plain&$DEP&calls=ln/1:child"
+  body "[$m] runs_as=owner: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+  body "[$m] and the write is stored"             '"q":"new"' "${A[@]}" "$B/act/ln"
+  code "[$m] alice restores q"                    204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  body "[$m] runs as caller: the second get answers as the first" $'old\nok\nold' "${A[@]}" -X POST --data "$TWICE" "$B/act/ln/1:plain"
+  body "[$m] though its child's write is stored"  '"q":"new"' "${A[@]}" "$B/act/ln"
+  # The same when the verb itself declares the property, which a verb that runs as its caller loads up front.
+  code "[$m] alice restores q again"              204 "${A[@]}" -X PUT -H "$JA" -d '{"q":"old"}' "$B/act/ln"
+  code "[$m] alice declares q on ln/1:lent"       204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/act/ln/1:lent/props"
+  body "[$m] runs_as=owner, declaring q: the second get reads the child's write" $'old\nok\nnew' "${BOB[@]}" -X POST --data "$TWICE" "$B/act/ln/1:lent"
+}
+
 # suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
 # `$policy` set: the anchor's owner reads a child's policy, with or without a `$policy` of the
 # child's own, and the child's owner (bob, who created it) never does.
@@ -513,11 +605,11 @@ suite_manage() {
 
 if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth" && suite_lent_reads "in-process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth" && suite_lent_reads "process+lent"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
@@ -703,6 +795,12 @@ suite_http_accessor() {
   case "$r" in *invalid-verb-response*) ok "[$m] ... invalid-verb-response";; *) bad "[$m] 500 lacks invalid-verb-response: $r";; esac
   case "$r" in *[Ll]ocation:*) bad "[$m] a Location was served from a get accessor";; *) ok "[$m] no Location is served";; esac
 
+  code "[$m] seed hd/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/act/hd/1"
+  hdep "[$m] deploy hd/{id}:delete echoing its input" 'hd/%7Bid%7D:delete' action "def handle(i):
+    return {'status': 200, 'body': 'ran:' + str(i)}"
+  body "[$m] HTTP :delete serves a DELETE with ?_cascade=refuse" 'ran:' -X DELETE "$B/act/hd/1?_cascade=refuse"
+  nbody "[$m] ... and does not see the parameter" '_cascade' -X DELETE "$B/act/hd/1?_cascade=refuse"
+
   # The accessor sees the request's method. The GET accessor is the control (it always saw GET).
   local M="def handle(i):
     return {'status': 200, 'body': request.method()}" pair verb meth obj
@@ -732,6 +830,7 @@ start_host RESTACT_ACCESSOR_DISPATCH=off || true
 code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/act/modules?verb=nodisp/{id}:get&kind=function&$WALL"
 code "[off] PUT nodisp/1 data -> 201"          201 -X PUT -H "$JA" -d '{"z":"9"}' "$B/act/nodisp/1"
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/act/nodisp/1"
+refused "[off] with dispatch off the object read takes no input" input "$B/act/nodisp/1?input=x"
 body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
 nbody "[off] no bare-path-accessor feature"    'bare-path-accessor-dispatch' -X GET "$B/.well-known/restact"
 nbody "[off] no set-list-accessors feature"    'set-list-accessors' -X GET "$B/.well-known/restact"

@@ -20,6 +20,30 @@ const FAILURE_NAME_LIMIT: usize = 1024;
 /// body shouldn't get embedded whole into an error either).
 pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
+/// `location` resolved against the URL that answered, without userinfo, query or fragment, on one
+/// line of at most `SYNTHESIZED_DETAIL_LIMIT` characters. `None` unless it is an http(s) URL.
+/// Public only for the command line, which names a refused redirect the same way.
+#[doc(hidden)]
+pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<String> {
+    let mut url = answered.join(location).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
+}
+
+/// The `Location` field as sent, with invalid UTF-8 replaced by U+FFFD. Servers send raw UTF-8 in it, which
+/// `HeaderValue::to_str` refuses, and a value read as missing would report a redirect with no target.
+/// It may hold control and bidi characters, so text built from it is sanitized.
+#[doc(hidden)]
+pub fn sent_location(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
+
 // hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
 (restactd: 64 KiB); send large input in the request body";
@@ -36,7 +60,8 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
-    /// `Location` of a 3xx answer (never followed).
+    /// `Location` of a 3xx answer (never followed), as sent: it may carry credentials, so it is not
+    /// for messages or logs.
     pub location: Option<String>,
     /// `Content-Type` of the error or redirect answer, when it had one.
     pub content_type: Option<String>,
@@ -138,14 +163,18 @@ impl Problem {
     }
 
     /// A 3xx answer that was not followed, kept as a problem so every caller that only knows
-    /// problems reports it; `location` rides along for the one caller that renders 302/303 as
-    /// success.
-    pub fn redirect(status: u16, location: Option<&str>, content_type: Option<&str>) -> Problem {
-        let detail = match location {
-            Some(l) => {
-                let l: String = l.chars().take(SYNTHESIZED_DETAIL_LIMIT).collect();
-                format!("the host redirected to Location: {l}; the redirect was not followed")
-            }
+    /// problems reports it. The detail names the target without its credential-carrying parts,
+    /// resolved against `answered`; `location` rides along as sent for the two callers that render
+    /// 302/303 as success.
+    pub fn redirect(
+        status: u16,
+        answered: &reqwest::Url,
+        location: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Problem {
+        let detail = match location.map(|l| loggable_location(answered, l)) {
+            Some(Some(shown)) => format!("the host redirected to Location: {shown}; the redirect was not followed"),
+            Some(None) => "the host redirected to a Location that is not an http(s) URL; it was not followed".into(),
             None => "the host sent a redirect without a Location; it was not followed".into(),
         };
         let mut p =

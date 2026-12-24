@@ -319,7 +319,7 @@ fi
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs once per executor backend: in-process and under process isolation.
 if [ -n "$ALICE" ] && leg objbind; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,OPT/DELETE-REFUSE,AUTHZ/FRESHKEY,AUTHZ/WRITE-AUTHORITY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM,AUTHZ/ROOT-SCOPE' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
     env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_RESET=sub:conf-operator ./target/debug/restactd
@@ -399,7 +399,7 @@ webhook_leg() {
     RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
     ./target/debug/restactd
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
-  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET-VALUE' RESTACT_CONFORMANCE_NO_SETUP=1 \
+  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE,OPT/SECRETS,AUTHZ/DELEG-SECRET' RESTACT_CONFORMANCE_NO_SETUP=1 \
     RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
     RESTACT_CONFORMANCE_SECRETS_PATH=ws/1/secrets/conf-birth \
     CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
@@ -407,7 +407,8 @@ webhook_leg() {
   grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
   for id in OPT/SECRETS-BIRTH-POLICY OPT/SECRETS-SEAL OPT/SECRETS-SEAL-IFVERSION OPT/SECRETS-SEAL-REFUSALS \
       OPT/SECRETS-SEAL-DISCOVERY OPT/SECRETS-SEAL-OFF-MOUNT OPT/SECRETS-SEAL-DEPLOY OPT/SECRETS-PUT-VALUE \
-      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-REGISTRATION AUTHZ/DELEG-SECRET-VALUE; do
+      OPT/SECRETS-SEAL-FACET OPT/SECRETS-SEAL-COMPOSE OPT/SECRETS-SEAL-QUERY OPT/SECRETS-SEAL-REGISTRATION \
+      AUTHZ/DELEG-SECRET-VALUE AUTHZ/DELEG-SECRET-FACET AUTHZ/DELEG-SECRET-COMPOSE; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label webhook): $id must PASS"; RC=1; }
   done
   if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 6 ]; then echo "FAIL ($label webhook): all six OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi

@@ -26,6 +26,16 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+/// Registers an action at `route` on a stub worker's parent: it resolves a call before it spawns a worker, so
+/// the stubbed reply is reached only for a route it holds.
+pub(crate) fn register_stub_route(inner: &crate::wasm_exec::WasmtimeExecutor, route: &str) {
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("stub"),
+    );
+    inner.register_native_verb(route, spec, Arc::new(|_| Ok(Vec::new())));
+}
+
 /// The request that writes a secrets-mount value. Tests whose subject is not the write door use this or [`seal`], so
 /// a change of door is one edit. `path` is the object path, with or without `/act/`; no token sends it anonymously.
 pub(crate) fn seal_request(token: Option<&str>, path: &str, value: &str) -> axum::http::Request<axum::body::Body> {

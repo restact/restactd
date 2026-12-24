@@ -129,6 +129,28 @@ gate_checks() {
   esac
 }
 
+# refuse_cascade_checks <mode> — a DELETE with `?_cascade=refuse` removes no verb: refused while one is bound
+# under strict, and the object goes alone under implicit (ADR-0219).
+refuse_cascade_checks() {
+  local m="$1" u="$B/act/rcobj"
+  body "[$m] discovery advertises delete-refuse-cascade" '"delete-refuse-cascade"' -X GET "$B/.well-known/restact"
+  code "[$m] create rcobj" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$u"
+  code "[$m] deploy rcobj:do" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
+  if [ "$m" = strict ]; then
+    code  "[$m] DELETE refusing the cascade -> 409" 409 -X DELETE "$u?_cascade=refuse"
+    body  "[$m] ... listing the verb" '"restact_blocking_verbs":["rcobj:do"]' -X DELETE "$u?_cascade=refuse"
+    nbody "[$m] ... not as an elevated verb" 'as its owner' -X DELETE "$u?_cascade=refuse"
+    code  "[$m] the object stays" 200 "$u"
+    code  "[$m] the verb stays" 200 "$u:do/code"
+    code  "[$m] delete the verb" 204 -X DELETE "$u:do/code"
+    code  "[$m] then the refusing DELETE succeeds" 204 -X DELETE "$u?_cascade=refuse"
+  else
+    code "[$m] DELETE refusing the cascade -> 204" 204 -X DELETE "$u?_cascade=refuse"
+    code "[$m] the verb stays" 200 "$u:do/code"
+  fi
+  code "[$m] the object is gone" 404 "$u"
+}
+
 # core_smoke <mode> — mode-agnostic "the rest still works" checks. Pre-creates the
 # verb's backing object so the deploy also passes under strict.
 core_smoke() {
@@ -363,6 +385,28 @@ empty_write_authority() {
   nbody "[$L] ew/priv provenance never names bob"        '"bob"' -H "$AH" -X GET "$B/act/ew/priv?meta=provenance"
   nbody "[$L] ew/pub provenance never names bob"         '"bob"' -H "$AH" -X GET "$B/act/ew/pub?meta=provenance"
   code "[$L] the owner's empty write still proceeds"     204 -H "$AH" -X PUT -H "$JA" -d '{}' "$B/act/ew/pub"
+  stop_host
+}
+
+# override_gate <label> [extra KEY=VAL env...] — implicit binding: saving code at an inherited path creates the
+# caller's own definition and needs no object; saving again edits it.
+override_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH W='Content-Type: application/wasm'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice deploys ov/{id}:v"                201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/act/modules?verb=ov/{id}:v&kind=action&wall_ms=30000"
+  code "[$L] bob saves without read -> 403"          403 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] alice lets anyone read it"              204 -H "$AH" -X PUT -H "$JA" -d '{"read":["public"]}' "$B/act/ov/{id}:v/policy"
+  code "[$L] bob saves over it, no object -> 201"    201 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] bob saves again -> 204"                 204 -H "$BH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] the definition's owner edits hers -> 204" 204 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/{id}:v/code"
+  code "[$L] alice may not write bob's -> 403"       403 -H "$AH" -X PUT -H "$W" --data-binary @"$DEMO" "$B/act/ov/1:v/code"
+  code "[$L] bob sets the policy of his own -> 204"  204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/1:v/policy"
+  body "[$L] a policy write at an inherited path says to define it first" 'define it there first' -H "$AH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/2:v/policy"
+  code "[$L] ... and is 404"                         404 -H "$AH" -X PUT -H "$JA" -d '{"read":["owner"]}' "$B/act/ov/2:v/policy"
+  code "[$L] ... and stored nothing: bob still reads it" 200 -H "$BH" "$B/act/ov/2:v/code"
   stop_host
 }
 
@@ -774,12 +818,17 @@ for mode in implicit strict; do
   start_host "$mode" || continue
   gate_checks "$mode"
   core_smoke "$mode"
+  refuse_cascade_checks "$mode"
 done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
 say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
 store_fault_gate strict "strict/store-fault"
+
+say "Saving code over an inherited verb (implicit binding)"
+override_gate "implicit/override"
+override_gate "implicit/override/isolation" RESTACT_ISOLATION=process
 
 say "A verb definition needs write authority over the object, not only ownership"
 write_authority_gate strict "strict/write-authority"
@@ -851,6 +900,7 @@ for mode in implicit strict; do
   grep -q 'per-request worker process' "$LOG" && ok "[$mode/iso] worker isolation enabled" || bad "[$mode/iso] isolation not enabled (see $LOG)"
   gate_checks "$mode"
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
+  refuse_cascade_checks "$mode"
 done
 
 # The gate itself runs parent-side, but these two legs dispatch a verb (fresh_key_gate invokes

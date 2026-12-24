@@ -33,12 +33,16 @@ key, no cache grant and no child process.
 **D1. Only the server holds K and touches the cache directory.** Under `RESTACT_ISOLATION=process` a worker receives neither K, nor
 the cache root, nor the compile-child hand-off (`WireCompile`). The server alone reads, verifies, compiles, stores and evicts.
 
-**D2. The artifact query.** A worker obtains a component by sending the server a `Query` frame `{id, kind: "artifact", sha, fp}`, where
-`sha` is 64 lowercase hex and `fp` is the worker engine's fingerprint, and reading the `Answer` frame with that id.
+**D2. The artifact query.** A worker obtains a component by sending the server a `Query` frame `{id, kind: "artifact", sha, fp, left_ms}`, where
+`sha` is 64 lowercase hex, `fp` is the worker engine's fingerprint and `left_ms` is the time the worker's call tree has left, and reading the `Answer` frame with that id.
 
 - **Shape.** A bad sha, or an `fp` that differs from the server's, is answered `ok:false` (`internal`), and the server logs one line
   naming both fingerprints. `ok:false` is for protocol faults only. The cap of 256 queries per exchange applies; the 257th
   ends the exchange as a violation.
+- **Time left.** *Amended 2026-12-23, accepted by Christopher Byrd (restactd#1716):* `left_ms` is an unsigned integer of
+  milliseconds; the largest value means the tree has no deadline. A missing or malformed value is a protocol fault, as a bad
+  sha is. The server waits and compiles by the earlier of this and its own deadline (ADR-0164 D4), so the value can only
+  shorten the wait.
 - **The class is derived by the server.** The first ask for a sha in an exchange is a `First` load; a repeat is a `Reload`, since a
   worker re-asks only after its own cache evicted the component. A worker cannot choose the priority class.
 - **The principal is the request's.** The scheduler's ring key comes from the server's own copy of the principal, never from the query.

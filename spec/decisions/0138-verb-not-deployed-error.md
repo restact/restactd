@@ -75,7 +75,7 @@ marked new is today's behaviour.
 | H3 | The object part is not addressable (an `@` or empty segment) | over HTTP an `@` segment is refused `400 invalid-input` at the edge, like a dot segment; any other unaddressable route `404 not-found` (D2.4). Never `verb-not-deployed` |
 | H4 | The route resolves to no definition | **new: `404 verb-not-deployed`**, identical for every caller, whatever is stored at the path and whoever may read it |
 | H5 | A definition resolves; the method does not match its kind | `405` |
-| H6 | The caller is over quota | `429` (#803 covers the isolation order) |
+| H6 | The caller is over quota | `429`, after the route and the method are judged, on both backends |
 | H7 | The execute policy denies the caller, a born-private verb (ADR-0108) included | `401` / `403`, never `verb-not-deployed` |
 | H8 | A `runs_as=owner` or delegation refusal; a stored verb that no longer links | `403 delegation-bound` / `500 verb-unlinkable` |
 | H9 | The verb ran and failed with `not-found` | `404 not-found` |
@@ -224,9 +224,9 @@ try {
   to D1's texts in `invoke_error_parts`, `restact_status` and `invoke_error_to_ie`. `NotFound`
   stays for objects and unaddressable routes, with a neutral detail instead of `no verb deployed`.
 - **Process isolation.** The worker runs the same `invoke_metered`, `run_tree` and `invoke_core`;
-  its answer crosses as `Remote { 404, "verb-not-deployed", .. }`. The parent accepts that code
-  only when its own `verb_info(route)` also resolves nothing, else it answers `not-found`. That is
-  one comparison, and a call racing a deploy gets the fail-closed answer. As in ADR-0130 D4, the
+  its answer crosses as `Remote { 404, "verb-not-deployed", .. }`. The parent resolves the
+  route before it starts a worker and answers `verb-not-deployed` itself, so it answers `not-found`
+  for that code from any worker: a call racing a deploy gets the fail-closed answer. As in ADR-0130 D4, the
   parent never takes a worker's word over its own registry.
 - **Host `/mcp` facet (ADR-0093).** `invoke_verb`'s pre-check answers `verb-not-deployed` for an
   absent route and `400 invalid-input` for a dot segment, as HTTP does (D6.1 parity).
@@ -241,8 +241,6 @@ try {
   not-found` for an absent verb: they answer about management resources, and discovery answers
   absence there. Deploy-time refusals are unchanged.
 - Async `POST` still answers `202` before resolution (H11).
-- Isolation checks quota before resolution (`429` where in-process answers `404`/`405`); this
-  predates this ADR and is #803.
 
 ## Draft and registry changes
 

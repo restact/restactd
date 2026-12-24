@@ -78,12 +78,15 @@ fn have_runner() -> bool {
 }
 
 /// Finish a state: share the backend store with the grants API and the
-/// registration registry (so a reload sees both), no min gap on subscriptions.
+/// registration registry, no min gap on subscriptions. The registry starts empty:
+/// on PostgreSQL the store holds other tests' registrations, and a sweep would fire
+/// them. [`W::holding`] loads the ones a test shares between its worlds.
 fn finish(st: Arc<AppState>, store: &Arc<dyn Store>) -> Arc<AppState> {
     crate::bootstrap::bootstrap_js_runner(&st, runner_path().to_str().expect("utf8 path"));
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
     st.regs = Arc::new(crate::registrations::RegState::new(store.clone(), true, 10, 32, 32, 0));
+    st.regs.test_clear();
     Arc::new(st)
 }
 
@@ -111,12 +114,24 @@ impl W {
         W { st, store, clock: AtomicU64::new(now_unix() + 1_000_000), seq: AtomicU64::new(1), _dir: dir }
     }
 
+    /// This world with the registrations `of` holds, read back from the store. One missing there fails the test.
+    fn holding(self, of: &W) -> W {
+        let ids = of.st.regs.snapshot();
+        for rec in self.store.registrations().expect("registrations") {
+            if ids.contains_key(&rec.id) {
+                self.st.regs.test_insert(rec);
+            }
+        }
+        assert_eq!(self.st.regs.snapshot().len(), ids.len(), "the store holds every registration of the other world");
+        self
+    }
+
     /// The same data, a NEW process image: a fresh executor and registry loaded
-    /// from the same store.
+    /// from the same store, with the registrations this world holds.
     fn reload(&self) -> W {
         let exec = WasmtimeExecutor::new(self.store.clone()).expect("executor");
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-        W::from(finish(st, &self.store), self.store.clone(), None)
+        W::from(finish(st, &self.store), self.store.clone(), None).holding(self)
     }
 
     /// `RESTACT_ISOLATION=process`: a `ProcessExecutor` over an `FsStore`, the
@@ -424,6 +439,28 @@ async fn deleg_registration_follows_its_grant() {
         };
         eprintln!("[{}]", b.name);
         reg_follows_its_grant(&w).await;
+    }
+}
+
+/// Two tests' worlds share one database on PostgreSQL, so a world sweeps only the registrations made through it.
+/// Kills: a world that loads every stored registration, whose sweep fires another test's schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_fires_only_its_own_registrations() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, _bob, _bt) = pair();
+        let own = uniq("own");
+        w.obj(&at, &own).await;
+        w.must_deploy(&at, &format!("{own}:tick"), "kind=action", COUNT).await;
+        let sid = w.schedule(&at, &format!("{own}:tick")).await;
+        W::new(w.store.clone()).expect("a second world").sweep().await;
+        assert_eq!(w.num(&at, &own, "n").await, 0, "[{n}] another world's sweep fired this one's schedule");
+        w.reload().sweep().await;
+        assert_eq!(w.num(&at, &own, "n").await, 1, "[{n}] control: a reload of the world fires it");
+        w.req("DELETE", &format!("/act/schedules/{sid}"), Some(&at), None).await;
     }
 }
 
@@ -2170,16 +2207,17 @@ pub(crate) fn host_binary() -> Option<PathBuf> {
 // closed." One test per D6 b/c site (fix round 1, B1).
 // =========================================================================
 
-/// Node A: the SAME store as `on`, delegation switched OFF -- booted off before
+/// Node A: the SAME store and registrations as `on`, delegation switched OFF -- booted off before
 /// the grant existed, so the boot revocation never saw it.
-fn off_node(store: &Arc<dyn Store>) -> W {
+fn off_node(on: &W) -> W {
+    let store = &on.store;
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_delegation_enabled(false);
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let st = finish(st, store);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
     st.delegation_enabled = false;
-    W::from(Arc::new(st), store.clone(), None)
+    W::from(Arc::new(st), store.clone(), None).holding(on)
 }
 
 /// Site 1: the authority switch into a stamped `runs_as=owner` verb. The
@@ -2195,7 +2233,7 @@ async fn b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&runs_as=owner&exec=public", COUNT).await;
         is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B (on): live");
-        let a = off_node(&w.store);
+        let a = off_node(&w);
         bound(&a.hit(&bt, &format!("{sw}:act")).await, &format!("[{}] node A (off)", b.name));
         // Control: node B is still serving it, so the refusal is the switch.
         is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B still live");
@@ -2213,8 +2251,9 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT).await;
-        let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
-        let a = off_node(&w.store);
+        let sid = w.schedule(&dt, &format!("{sw}:act")).await;
+        let a = off_node(&w);
+        assert!(a.st.regs.snapshot().contains_key(&sid), "control: node A holds the schedule");
         let before = a.num(&at, &sw, "n").await;
         a.sweep().await;
         assert_eq!(
@@ -2252,7 +2291,7 @@ async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&dt, &format!("{hk}:onChange"), "kind=action", &hook_src(&hm)).await;
         assert!(w.bound_via(&at, &format!("{hk}:onChange")).await.is_some());
-        let a = off_node(&w.store);
+        let a = off_node(&w);
         let r = a.req("PUT", &format!("/act/{hk}"), Some(&at), Some(json!({"seed": "2"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
         assert_eq!(
@@ -2363,10 +2402,11 @@ async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT).await;
-        let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
+        let sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
-        let c = W::from(finish(st, &w.store), w.store.clone(), None);
+        let c = W::from(finish(st, &w.store), w.store.clone(), None).holding(&w);
+        assert!(c.st.regs.snapshot().contains_key(&sid), "control: node C holds the schedule");
         // Counts are read through the signing node: node C cannot verify alice's token.
         let before = w.num(&at, &sw, "n").await;
         c.sweep().await;
@@ -2515,6 +2555,10 @@ mod mcpd;
 // restactd#2137: lent authority runs only code its owner wrote (child module).
 #[path = "lent_authority_tests.rs"]
 mod lent;
+
+// Saving code over an inherited verb (child module).
+#[path = "code_override_tests.rs"]
+mod code_override;
 
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]

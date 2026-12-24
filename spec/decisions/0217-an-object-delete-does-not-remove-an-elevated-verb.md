@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0217 — An object's DELETE does not remove an elevated verb (restactd#2190)
 
+Amended by [ADR-0219](0219-an-object-delete-can-refuse-to-cascade.md): a `DELETE` that carries `_cascade=refuse` is refused while it would remove any verb, and `restact_blocking_verbs` then lists them all.
+
 **Status.** Accepted 2026-12-22, approved by Chris Byrd. · **Date:** 2026-12-22 · **Amends:** ADR-0030 (the cascade),
 ADR-0208 (the status of `object-binding`) · **Feature token:** none; the rule is part of `object-binding` ·
 **Driven by:** restactd#2190, restactd#2335, restactd#2278 · **Relates to:** ADR-0044, ADR-0084, ADR-0109, ADR-0187,

@@ -137,6 +137,20 @@ pub(crate) struct RequestMarks {
     pub store_fault: Option<(String, crate::registry::CodeFault)>,
 }
 
+/// The store fault a reply names, from typed, host-set state only: a restore that could not list the deployments,
+/// else the fence check refusing the root frame's own route.
+fn reply_store_fault(
+    restore_fault: bool,
+    mark: Option<(String, crate::registry::CodeFault)>,
+    root: &str,
+    refused: bool,
+) -> Option<process_exec::StoreFaultKind> {
+    if restore_fault {
+        return Some(process_exec::StoreFaultKind::ListError);
+    }
+    mark.filter(|(route, _)| route == root && refused).map(|(_, f)| f.into())
+}
+
 /// The debug-only seam that makes a worker describe itself on stderr right after it applied (or skipped) its
 /// confinement: `<path>[:<path>...]`, each path read and reported, `PARENT_ENVIRON` standing for
 /// `/proc/<ppid>/environ`. A release build never reads it.
@@ -424,13 +438,15 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     boot_key,
                     Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
                         let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex}))
-                            .inspect_err(|_| {
-                                // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
-                                // error and write; the parent sees the frame error and answers `internal`.
-                                eprintln!("restactd worker: the artifact channel failed; exiting");
-                                std::process::exit(1);
-                            })
+                        // The parent waits by the smaller of this and its own deadline (ADR-0164 D4).
+                        let left_ms = wasm_exec::lazy_time_left_ms();
+                        let body = serde_json::json!({"sha": sha, "fp": hex, "left_ms": left_ms});
+                        frames::ask(frames::QueryKind::Artifact, &body).inspect_err(|_| {
+                            // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
+                            // error and write; the parent sees the frame error and answers `internal`.
+                            eprintln!("restactd worker: the artifact channel failed; exiting");
+                            std::process::exit(1);
+                        })
                     }),
                 );
             }
@@ -546,12 +562,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;
-        // Typed, host-set only: the restore check above, or the fence check refusing the root frame's own route.
-        let store_fault = if restore_fault {
-            Some(process_exec::StoreFaultKind::ReadError)
-        } else {
-            marks.store_fault.filter(|(route, _)| *route == req.root && result.is_err()).map(|(_, f)| f.into())
-        };
+        let store_fault = reply_store_fault(restore_fault, marks.store_fault, &req.root, result.is_err());
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -639,8 +650,39 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_in_request_context;
+    use super::{reply_store_fault, run_in_request_context};
+    use crate::process_exec::StoreFaultKind;
+    use crate::registry::CodeFault;
     use crate::write_scope::from_wire;
+
+    /// An unlisted registry is reported as such, never as one verb's code, and the reverse.
+    #[test]
+    fn the_reply_tells_an_unlisted_registry_from_one_verbs_unread_code() {
+        let mark = |fault| Some(("a:run".to_string(), fault));
+        for (what, got, want) in [
+            ("unlisted", reply_store_fault(true, None, "a:run", true), Some(StoreFaultKind::ListError)),
+            (
+                "unlisted with a mark",
+                reply_store_fault(true, mark(CodeFault::Missing), "a:run", true),
+                Some(StoreFaultKind::ListError),
+            ),
+            (
+                "unread code",
+                reply_store_fault(false, mark(CodeFault::ReadError), "a:run", true),
+                Some(StoreFaultKind::ReadError),
+            ),
+            (
+                "missing code",
+                reply_store_fault(false, mark(CodeFault::Missing), "a:run", true),
+                Some(StoreFaultKind::Missing),
+            ),
+            ("another route", reply_store_fault(false, mark(CodeFault::ReadError), "b:run", true), None),
+            ("not refused", reply_store_fault(false, mark(CodeFault::ReadError), "a:run", false), None),
+            ("no fault", reply_store_fault(false, None, "a:run", true), None),
+        ] {
+            assert_eq!(got, want, "{what}");
+        }
+    }
 
     /// ADR-0187: the worker rebuilds the scope from the parent's text, and a text it cannot read is a refusal (the
     /// caller asked for a bound, so the worker never runs the verb unbounded).

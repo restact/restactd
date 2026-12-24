@@ -123,7 +123,7 @@ pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Valu
 /// `shape` call, reads the store at most once per distinct `readers:` path.
 pub(crate) struct RequestReaders<'a> {
     inner: &'a dyn crate::policy::ReadersResolver,
-    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    seen: std::cell::RefCell<std::collections::HashMap<String, crate::policy::Decision>>,
 }
 
 impl<'a> RequestReaders<'a> {
@@ -133,7 +133,7 @@ impl<'a> RequestReaders<'a> {
 }
 
 impl crate::policy::ReadersResolver for RequestReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> crate::policy::Decision {
         if let Some(v) = self.seen.borrow().get(path) {
             return *v;
         }
@@ -413,6 +413,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
         "invocation-write-scope",
+        // `DELETE /act/<obj>?_cascade=refuse` (ADR-0219): both binding modes and no off-switch, since the
+        // parameter can only refuse.
+        "delete-refuse-cascade",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

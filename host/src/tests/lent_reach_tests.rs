@@ -488,12 +488,13 @@ async fn firings(w: &W) {
     }
     w.must_deploy(&ct, &format!("{inst}:tick"), "kind=action&exec=public", &tick_src(&mk, "carol")).await;
     w.sweep().await;
+    assert_eq!(w.text(&at, &mk, "v").await, "alice", "nothing of carol's code ran for the schedule");
     assert_eq!(w.num(&at, &mk, "n").await, 2, "the shadow did not run for the schedule");
-    assert_eq!(w.text(&at, &mk, "v").await, "alice", "nothing of carol's code ran");
     let rec = record(w, "schedules", &sid, &at).await;
     assert_eq!(rec["lastOutcome"], "error", "{rec}");
     assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
     w.deliver(&topic).await;
+    assert_eq!(w.text(&at, &mk, "v").await, "alice", "nothing of carol's code ran for the subscription");
     assert_eq!(w.num(&at, &mk, "n").await, 2, "the shadow did not run for the subscription");
     let rec = record(w, "subscriptions", &uid, &at).await;
     assert_eq!(rec["lastOutcome"], "error", "{rec}");
@@ -547,6 +548,7 @@ async fn firing_pin_persists(w: &W) {
     let w2 = w.reload();
     w2.must_deploy(&ct, &format!("{inst}:tick"), "kind=action&exec=public", &tick_src(&mk, "carol")).await;
     w2.sweep().await;
+    assert_eq!(w2.text(&at, &mk, "v").await, "", "nothing of carol's code ran");
     assert_eq!(w2.num(&at, &mk, "n").await, 0, "the reloaded registration refuses the shadow");
     assert_eq!(record(&w2, "schedules", &sid, &at).await["lastOutcome"], "error");
 }
@@ -570,8 +572,8 @@ async fn firing_pin_resolved(w: &W) {
     assert_eq!(record(w, "schedules", &sid, &at).await["lastOutcome"], "ok", "control");
     w.must_deploy(&ct, &format!("{inst}:tick"), "kind=action&exec=public", &tick_src(&mk, "carol")).await;
     w.sweep().await;
-    assert_eq!(w.num(&at, &mk, "n").await, 1, "the shadow did not run");
     assert_eq!(w.text(&at, &mk, "v").await, "zed", "nothing of carol's code ran");
+    assert_eq!(w.num(&at, &mk, "n").await, 1, "the shadow did not run");
     let rec = record(w, "schedules", &sid, &at).await;
     assert_eq!(rec["lastOutcome"], "error", "{rec}");
     assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");

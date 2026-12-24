@@ -61,7 +61,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
                     phase_timing = component "phase_timing" "Per-phase timing of one isolated invocation, for scripts/bench-isolation.sh." "Rust module" "Component"
                     process_exec = component "process_exec" "Process-isolation Executor backend." "Rust module" "Component"
-                    query_params = component "query_params" "Declared query parameters on a verb call: the decoding of the raw query, the two refusal classes the…" "Rust module" "Component"
+                    query_params = component "query_params" "Query parameters on a verb call and on an object path: the decoding of the raw query, the two refusal classes the core…" "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
                     webhook_replay = component "webhook_replay" "The webhook replay guard's types and pure rules." "Rust module" "Component"
                     webhook_replay_fs = component "webhook_replay_fs" "The replay guard's append-only log on a filesystem store." "Rust module" "Component"
@@ -383,6 +383,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses"
         r_pg_webhook_replay = restactd.host.pg -> restactd.host.webhook_replay "uses"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
+        r_preconditions_wasm_exec = restactd.host.preconditions -> restactd.host.wasm_exec "uses" "" "Minor"
         r_principal_inflight_app_state = restactd.host.principal_inflight -> restactd.host.app_state "uses" "" "Minor"
         r_principal_inflight_auth = restactd.host.principal_inflight -> restactd.host.auth "uses" "" "Minor"
         r_principal_inflight_http_verb = restactd.host.principal_inflight -> restactd.host.http_verb "uses" "" "Minor"
@@ -480,6 +481,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
         r_wasm_exec_query_params = restactd.host.wasm_exec -> restactd.host.query_params "uses" "" "Minor"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses"
+        r_wasm_exec_registrations = restactd.host.wasm_exec -> restactd.host.registrations "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
@@ -680,6 +682,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_invoke
             exclude r_server_edge_auth
             exclude r_wasm_exec_app_state
+            exclude r_wasm_exec_registrations
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
@@ -710,6 +713,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_replay_floor_store
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
+            exclude r_wasm_exec_registrations
             exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
@@ -774,6 +778,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_egress
             exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_registrations
             autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
@@ -791,6 +796,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_grants_auth
             exclude r_pg_auth
             exclude r_registrations_auth
+            exclude r_wasm_exec_registrations
             autoLayout lr
         }
         component restactd.host "HostExecutorBackends1" {
@@ -915,6 +921,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets
             include restactd.host.wasm_exec
             exclude r_http_verb_request
+            exclude r_preconditions_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_reown_wasm_exec

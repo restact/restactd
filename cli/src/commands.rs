@@ -135,7 +135,7 @@ pub struct DeployArgs {
     /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
     #[arg(long, value_name = "FILE")]
     pub lib: Vec<String>,
-    /// Replace the code of an existing verb (PUT .../code)
+    /// Replace a verb's code (PUT .../code); over an inherited verb this creates your own definition
     #[arg(long)]
     pub update: bool,
     /// Fail with 412 if the verb already exists
@@ -660,10 +660,17 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     if !cx.json {
         print_deploy_warnings(&reply);
     }
+    // A code write answers 201 when it defined the caller's own verb over an inherited one.
+    let created = a.update && reply.status == 201;
+    let action = match (created, a.update) {
+        (true, _) => "created",
+        (false, true) => "updated",
+        (false, false) => "deployed",
+    };
     if cx.json {
         let mut doc = json!({
             "route": a.verb,
-            "action": if a.update { "updated" } else { "deployed" },
+            "action": action,
             "status": reply.status,
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
         });
@@ -677,7 +684,8 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         print_json(&doc);
     } else {
-        out(&format!("{} {}\n", if a.update { "updated" } else { "deployed" }, sanitize_line(&a.verb)));
+        let over = if created { " (your own definition, over the inherited verb)" } else { "" };
+        out(&format!("{action} {}{over}\n", sanitize_line(&a.verb)));
     }
     Ok(())
 }
@@ -1004,7 +1012,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .and_then(|d| restact::http_verb::find_verb(d, &route_key))
             .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
         if !admitted {
-            return Err(crate::client::redirect_error(reply.status, reply.location.as_deref()));
+            return Err(crate::client::redirect_error(reply.status, &reply.url, reply.location.as_deref()));
         }
     }
     warn_missing_echo(&reply, &scope);

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListResourceTemplatesResult,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
     ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
@@ -1253,8 +1253,57 @@ impl BridgeServer {
                 Ok(call) => call,
                 Err(refused) => return Ok(refused),
             };
-            tools::delete_object_impl(&call, args).await
+            let call = match self.keep_verbs_on_delete(call, host, bearer).await? {
+                Ok(call) => call,
+                Err(refused) => return Ok(refused),
+            };
+            let mut result = tools::delete_object_impl(&call, args).await?;
+            if !self.allow_deploy && is_binding_refusal(&result) {
+                result.content.push(ContentBlock::text(KEEP_VERBS_NOTE));
+            }
+            Ok(result)
         }
+    }
+
+    /// With verb deploys off, an object delete must not take verbs with it (ADR-0219): ask the host to
+    /// refuse that, or send nothing where it cannot be asked. Discovery is read for every delete, so a
+    /// host that changed is seen, and a failed read refuses.
+    async fn keep_verbs_on_delete<'a>(
+        &self,
+        call: restact::host::HostCall<'a>,
+        host: &HostClient,
+        bearer: Option<&str>,
+    ) -> Result<Result<restact::host::HostCall<'a>, CallToolResult>, McpError> {
+        const UNREAD: &str = "Nothing was deleted: the host's discovery document, which decides whether this \
+                              delete is safe to send, could not be read.";
+        if self.allow_deploy {
+            return Ok(Ok(call));
+        }
+        let doc = match Self::discover_for_tool(host, bearer).await {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(mut refused)) => {
+                refused.content.push(ContentBlock::text(UNREAD));
+                return Ok(Err(refused));
+            }
+            Err(mut err) => {
+                err.message = format!("{UNREAD} {}", err.message).into();
+                return Err(err);
+            }
+        };
+        if doc.service.has_feature(restact::host::DELETE_REFUSE_CASCADE) {
+            return Ok(Ok(call.with_refuse_cascade()));
+        }
+        // A document that names no mode describes `implicit`, where a delete removes no verb. Any other
+        // value, known or not, may remove them.
+        if matches!(doc.service.object_binding.as_deref(), None | Some("implicit")) {
+            return Ok(Ok(call));
+        }
+        Ok(Err(CallToolResult::error(vec![ContentBlock::text(
+            "Nothing was deleted. This host's object binding mode is not implicit, so it may delete the verbs stored \
+             on an object along with it; it cannot be asked not to (it does not advertise delete-refuse-cascade), \
+             and verb deploys are off on this bridge. Tell the person you are working for that the object was not \
+             deleted.",
+        )])))
     }
 
     /// A `put_object`/`delete_object` can dispatch an `:update`/`:delete` accessor that runs as the
@@ -2004,6 +2053,17 @@ fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
          — omitting its template",
         restact::output::sanitize_line(err_text)
     )
+}
+
+/// Follows the host's own advice, which is to delete the verbs first (ADR-0219).
+const KEEP_VERBS_NOTE: &str = "Verb deploys are off on this bridge, so removing those verbs is a person's decision. \
+                               Do not delete the verbs another way: tell the person you are working for which verbs \
+                               are in the way.";
+
+/// The host refused an object delete because of the verbs stored on the object.
+fn is_binding_refusal(result: &CallToolResult) -> bool {
+    let code = result.structured_content.as_ref().and_then(|v| v.get("restact_code")).and_then(|c| c.as_str());
+    result.is_error == Some(true) && code == Some("object-binding")
 }
 
 #[cfg(test)]
@@ -8855,6 +8915,36 @@ mod http_verb_result_tests {
         assert_leads_with(&r, "the verb answered 302; Location: /act/notes/2");
     }
 
+    async fn a_non_ascii_location_is_in_the_envelope_and_the_text() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/caf\u{e9}\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/act/caf\u{e9}"}));
+        assert_leads_with(&r, "the verb answered 303; Location: /act/caf\u{e9}");
+    }
+
+    async fn a_location_with_control_and_bidi_characters_is_cleaned_in_the_text() {
+        let headers = "location: /act/a\u{202e}b\u{9b}c\r\n";
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, headers, b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_leads_with(&r, "the verb answered 303; Location: /act/a\u{fffd}b\u{fffd}c");
+    }
+
+    /// The same header on a verb with no `httpVerb`, and on a redirect that is a refusal.
+    async fn a_non_ascii_location_is_read_for_a_plain_verb_and_in_a_refusal() {
+        let h = host("action", "none", &PRODUCES, None, reply(302, "location: /caf\u{e9}\r\n", b"")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r)["location"], json!("/caf\u{e9}"));
+
+        let h = host("action", "none", &PRODUCES, None, reply(307, "location: /caf\u{e9}?k=q\r\n", b"")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_eq!(r.is_error, Some(true));
+        let text = texts(&r).join("\n");
+        assert!(text.contains(&format!("Location: {}/caf%C3%A9; the redirect was not followed", h.url)), "{text}");
+    }
+
     async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
         let target = "https://elsewhere.example/landing";
         let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b""))
@@ -9143,6 +9233,9 @@ mod http_verb_result_tests {
     async fn http_verb_redirect_envelopes() {
         a_granted_303_is_a_success_whose_structured_content_is_the_envelope().await;
         a_granted_302_from_a_function_is_the_same_envelope().await;
+        a_non_ascii_location_is_in_the_envelope_and_the_text().await;
+        a_location_with_control_and_bidi_characters_is_cleaned_in_the_text().await;
+        a_non_ascii_location_is_read_for_a_plain_verb_and_in_a_refusal().await;
         a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope().await;
     }
 
@@ -11720,5 +11813,485 @@ mod resource_uri_tests {
                 "{plain}"
             );
         }
+    }
+}
+
+/// A redirect the bridge does not admit names its target without the parts that carry credentials.
+#[cfg(test)]
+mod refused_redirect_target_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    /// In every userinfo, query and fragment below; no refused redirect may show it.
+    const SECRET: &str = "zz-secret";
+    const WITH_SECRETS: &str = "http://zz-secret-user:zz-secret-pw@other.example/land?sig=zz-secret-q#zz-secret-frag";
+    const STRIPPED: &str = "http://other.example/land";
+    const NO_LOCATION: &str = "without a Location";
+
+    /// One per way the client core reports a redirect, and the status that is refused there.
+    const CALLERS: [(&str, u16); 7] = [
+        ("get_object", 302),
+        ("resources/read", 307),
+        ("call_function", 307),
+        ("an HTTP verb's own tool", 303),
+        ("call_action on an HTTP verb", 303),
+        ("get_verb source", 307),
+        ("get_blob", 307),
+    ];
+
+    /// Discovery, `meta` and `policy` answer; every other request is `status` with `location`.
+    async fn host(status: u16, location: Option<&str>) -> MockHost {
+        let head = location.map(|l| format!("location: {l}\r\n")).unwrap_or_default();
+        let http = |redirects: &str| json!({"requestHeaders": [], "produces": [], "redirects": redirects});
+        let doc = json!({
+            "service": {"features": ["data-plane", "binary-values", "verb-http-handler"]},
+            "verbs": [
+                {"route": "demo:shout", "verb": {"name": "shout", "kind": "function",
+                    "sourceMediaType": "text/javascript"}},
+                {"route": "demo:stay", "verb": {"name": "stay", "kind": "action", "httpVerb": http("none")}},
+                {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": http("same-origin")}},
+            ],
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if path == "/.well-known/restact" {
+                json_reply(200, &doc)
+            } else if path.ends_with("/meta") {
+                json_reply(
+                    200,
+                    &json!({"route": "demo:shout", "verb": {"name": "shout", "kind": "function",
+                    "sourceMediaType": "text/javascript"}}),
+                )
+            } else if path.ends_with("/policy") {
+                json_reply(200, &json!({"owner": "alice"}))
+            } else {
+                (status, head.clone(), Vec::new())
+            }
+        })
+        .await
+    }
+
+    fn server(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_file_root(std::env::temp_dir())
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        value.as_object().cloned()
+    }
+
+    async fn call(srv: &BridgeServer, caller: &str) -> Result<CallToolResult, McpError> {
+        match caller {
+            "get_object" => {
+                let a = args(json!({"path": "ws/a"})).unwrap();
+                bounded(srv.call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, Some(a), None)).await
+            }
+            "call_function" => {
+                bounded(srv.call_verb_tool_impl("call_function", args(json!({"route": "demo:shout"})), None)).await
+            }
+            "an HTTP verb's own tool" => {
+                bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route("demo:stay"), None, None)).await
+            }
+            "call_action on an HTTP verb" => {
+                bounded(srv.call_verb_tool_impl("call_action", args(json!({"route": "demo:stay"})), None)).await
+            }
+            "get_verb source" => {
+                let a = args(json!({"object": "demo", "verb": "shout", "source": true}));
+                bounded(srv.call_admin_tool_impl(admin_tools::GET_VERB, a, None)).await
+            }
+            "get_blob" => {
+                let a = args(json!({"path": "art/logo", "file": "unused.bin", "inline": true}));
+                bounded(srv.call_admin_tool_impl("get_blob", a, None)).await
+            }
+            other => unreachable!("no such caller: {other}"),
+        }
+    }
+
+    /// Everything the client of the bridge is told, and the path of the request that was redirected.
+    async fn answer(caller: &str, status: u16, location: Option<&str>) -> (String, String, String) {
+        let h = host(status, location).await;
+        let srv = server(&h.url);
+        let all = if caller == "resources/read" {
+            let uri = resources::build_uri(&h.url, "ws/a");
+            let err = bounded(srv.read_resource_impl(&uri, None)).await.err();
+            format!("{:?}", err.expect("a redirected read is an error"))
+        } else {
+            match call(&srv, caller).await {
+                Ok(result) => {
+                    assert_eq!(result.is_error, Some(true), "{caller}: a refused redirect is a tool error");
+                    serde_json::to_string(&result).unwrap()
+                }
+                Err(err) => format!("{err:?}"),
+            }
+        };
+        let redirected = h
+            .requests()
+            .into_iter()
+            .map(|r| r.path.split('?').next().unwrap_or("").to_string())
+            .find(|p| p.starts_with("/act/") && !p.ends_with("/meta") && !p.ends_with("/policy"))
+            .expect("the redirected request was never sent");
+        (all, h.url.clone(), redirected)
+    }
+
+    // Failures are collected as fixed text: the answer itself holds what must not be printed.
+
+    #[tokio::test]
+    async fn a_refused_redirect_names_the_target_without_userinfo_query_or_fragment() {
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            let (all, ..) = answer(caller, status, Some(WITH_SECRETS)).await;
+            if all.contains(SECRET) {
+                failures.push(format!("{caller}: shows part of the Location"));
+            }
+            if !all.contains(STRIPPED) {
+                failures.push(format!("{caller}: does not name the stripped target"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_relative_refused_redirect_is_named_resolved_against_the_url_that_answered() {
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            let (all, url, path) = answer(caller, status, Some("elsewhere?sig=zz-secret#zz-secret")).await;
+            if all.contains(SECRET) {
+                failures.push(format!("{caller}: shows part of the Location"));
+            }
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if !all.contains(&format!("{url}{parent}/elsewhere")) {
+                failures.push(format!("{caller}: does not name the resolved target"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_redirect_that_is_not_http_names_no_target() {
+        let locations = [
+            "javascript:alert('zz-secret')",
+            "ftp://zz-secret-user:zz-secret-pw@other.example/land",
+            "http://[zz-secret",
+        ];
+        let mut failures = Vec::new();
+        for (caller, status) in CALLERS {
+            for (case, location) in locations.into_iter().enumerate() {
+                let (all, ..) = answer(caller, status, Some(location)).await;
+                if all.contains(SECRET) || all.contains("other.example") {
+                    failures.push(format!("{caller}, case {case}: shows part of the Location"));
+                }
+                if all.contains(NO_LOCATION) || !all.contains("not followed") {
+                    failures.push(format!("{caller}, case {case}: the sentence is not true of this answer"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_redirect_without_a_location_says_so() {
+        for (caller, status) in CALLERS {
+            let (all, ..) = answer(caller, status, None).await;
+            assert!(all.contains(NO_LOCATION), "{caller}: the missing-Location sentence is gone");
+        }
+    }
+
+    // Control: a 302 or 303 that is the verb's own answer is a success carrying it as sent.
+    #[tokio::test]
+    async fn an_admitted_redirect_carries_its_location_as_sent() {
+        for (tool, route, status) in [("call_function", "demo:shout", 302), ("call_action", "demo:go", 303)] {
+            let h = host(status, Some(WITH_SECRETS)).await;
+            let srv = server(&h.url);
+            // The error is not printed: it could hold the Location.
+            let Ok(result) = bounded(srv.call_verb_tool_impl(tool, args(json!({"route": route})), None)).await else {
+                panic!("{tool}: no tool result");
+            };
+            assert_ne!(result.is_error, Some(true), "{tool}: an admitted redirect is a success");
+            let location = result.structured_content.map(|s| s["location"].clone());
+            assert!(location == Some(Value::from(WITH_SECRETS)), "{tool}: the Location is not as sent");
+        }
+    }
+}
+
+/// `delete_object` with verb deploys off: the host must be asked to refuse rather than remove verbs with the
+/// object, and a host that cannot be asked gets no delete at all (ADR-0219).
+#[cfg(test)]
+mod delete_refuse_cascade_tests {
+    use super::*;
+    use restact::testing::{bounded, drop_reply, json_reply, mock_router, CapturedRequest, MockHost, Reply};
+    use serde_json::{json, Value};
+
+    const PATH: &str = "library/book/1";
+    const PLAIN: &str = "DELETE /act/library/book/1";
+    const REFUSING: &str = "DELETE /act/library/book/1?_cascade=refuse";
+
+    fn discovery(token: bool, binding: &str) -> Value {
+        let features: &[&str] = if token {
+            &["data-plane", "conditional-requests", "delete-refuse-cascade"]
+        } else {
+            &["data-plane", "conditional-requests"]
+        };
+        json!({"service": {"features": features, "objectBinding": binding}, "verbs": []})
+    }
+
+    /// Answers discovery with `doc` and every DELETE with `delete`.
+    async fn host(doc: Reply, delete: Reply) -> MockHost {
+        mock_router(move |req| match req.method.as_str() {
+            "GET" => doc.clone(),
+            _ => delete.clone(),
+        })
+        .await
+    }
+
+    async fn advertising(token: bool, binding: &str) -> MockHost {
+        host(json_reply(200, &discovery(token, binding)), deleted()).await
+    }
+
+    fn deleted() -> Reply {
+        (204, String::new(), Vec::new())
+    }
+
+    fn server(urls: &[&str], allow_deploy: bool, foreign: crate::mcp::foreign::ForeignActions) -> BridgeServer {
+        let names = ["alpha", "beta"];
+        BridgeServer::new(
+            urls.iter().map(|url| HostClient::new(url, None).unwrap()).collect(),
+            names.iter().take(urls.len()).map(|n| n.to_string()).collect(),
+            urls.len() > 1,
+            allow_deploy,
+            true,
+            None,
+            vec![None; urls.len()],
+            vec![true; urls.len()],
+            foreign,
+        )
+    }
+
+    fn deploys_off(mock: &MockHost) -> BridgeServer {
+        server(&[&mock.url], false, crate::mcp::foreign::ForeignActions::Allow)
+    }
+
+    async fn delete(server: &BridgeServer, arguments: Value, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+        let arguments = arguments.as_object().cloned();
+        bounded(server.call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, arguments, bearer)).await
+    }
+
+    fn line(req: &CapturedRequest) -> String {
+        format!("{} {}", req.method, req.path)
+    }
+
+    fn lines(mock: &MockHost) -> Vec<String> {
+        mock.requests().iter().map(line).collect()
+    }
+
+    fn deletes(mock: &MockHost) -> Vec<String> {
+        lines(mock).into_iter().filter(|l| l.starts_with("DELETE ")).collect()
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn assert_succeeded(result: Result<CallToolResult, McpError>) {
+        let result = result.unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    }
+
+    /// Discovery was read before the one DELETE, which carried the parameter.
+    fn assert_refusing_delete(mock: &MockHost) {
+        assert_eq!(deletes(mock), [REFUSING]);
+        assert_eq!(lines(mock).first().map(String::as_str), Some("GET /.well-known/restact"), "{:?}", lines(mock));
+    }
+
+    #[tokio::test]
+    async fn an_advertising_strict_host_is_asked_to_refuse() {
+        let mock = advertising(true, "strict").await;
+        assert_succeeded(delete(&deploys_off(&mock), json!({"path": PATH}), None).await);
+        assert_refusing_delete(&mock);
+    }
+
+    #[tokio::test]
+    async fn an_advertising_implicit_host_is_asked_to_refuse() {
+        let mock = advertising(true, "implicit").await;
+        assert_succeeded(delete(&deploys_off(&mock), json!({"path": PATH}), None).await);
+        assert_refusing_delete(&mock);
+    }
+
+    #[tokio::test]
+    async fn a_strict_host_without_the_token_gets_no_delete() {
+        let mock = advertising(false, "strict").await;
+        let result = delete(&deploys_off(&mock), json!({"path": PATH}), None).await.unwrap();
+        assert_eq!(deletes(&mock), Vec::<String>::new());
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        let why = text(&result).to_lowercase();
+        assert!(why.contains("verb"), "the error says why: {why}");
+        assert!(why.contains("strict") || why.contains("delete-refuse-cascade"), "the error says why: {why}");
+    }
+
+    // Control: no verb goes with an object on an implicit host, so nothing needs refusing.
+    #[tokio::test]
+    async fn an_implicit_host_without_the_token_gets_a_plain_delete() {
+        let mock = advertising(false, "implicit").await;
+        assert_succeeded(delete(&deploys_off(&mock), json!({"path": PATH}), None).await);
+        assert_eq!(deletes(&mock), [PLAIN]);
+    }
+
+    // A document that names no mode describes `implicit` (draft §Discovery); a mode this bridge does
+    // not know may delete verbs.
+    #[tokio::test]
+    async fn a_document_naming_no_binding_mode_gets_a_plain_delete() {
+        let doc = json!({"service": {"features": ["data-plane"]}, "verbs": []});
+        let mock = host(json_reply(200, &doc), deleted()).await;
+        assert_succeeded(delete(&deploys_off(&mock), json!({"path": PATH}), None).await);
+        assert_eq!(deletes(&mock), [PLAIN]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_binding_mode_without_the_token_gets_no_delete() {
+        let mock = advertising(false, "owned").await;
+        let result = delete(&deploys_off(&mock), json!({"path": PATH}), None).await.unwrap();
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        assert!(!text(&result).contains("strict"), "the host named another mode: {}", text(&result));
+        assert_eq!(deletes(&mock), Vec::<String>::new());
+    }
+
+    async fn assert_nothing_deleted_when_discovery_answers(doc: Reply) {
+        let mock = host(doc, deleted()).await;
+        let outcome = delete(&deploys_off(&mock), json!({"path": PATH}), None).await;
+        assert_eq!(deletes(&mock), Vec::<String>::new());
+        assert!(!lines(&mock).is_empty(), "discovery was never asked");
+        if let Ok(result) = outcome {
+            assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_error_status_sends_no_delete() {
+        assert_nothing_deleted_when_discovery_answers(json_reply(500, &json!({"status": 500}))).await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_discovery_document_sends_no_delete() {
+        let html = (200, "content-type: text/html\r\n".to_string(), b"<html>sign in</html>".to_vec());
+        assert_nothing_deleted_when_discovery_answers(html).await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_discovery_connection_sends_no_delete() {
+        assert_nothing_deleted_when_discovery_answers(drop_reply()).await;
+    }
+
+    #[tokio::test]
+    async fn support_is_read_again_for_every_delete() {
+        let mut reads = 0;
+        let mock = mock_router(move |req| match req.method.as_str() {
+            "GET" => {
+                reads += 1;
+                json_reply(200, &discovery(reads == 1, "strict"))
+            }
+            _ => deleted(),
+        })
+        .await;
+        let server = deploys_off(&mock);
+        assert_succeeded(delete(&server, json!({"path": PATH}), None).await);
+        let second = delete(&server, json!({"path": PATH}), None).await.unwrap();
+        assert_eq!(second.is_error, Some(true), "{}", text(&second));
+        assert_eq!(deletes(&mock), [REFUSING]);
+    }
+
+    #[tokio::test]
+    async fn the_host_the_delete_goes_to_decides() {
+        let alpha = advertising(true, "strict").await;
+        let beta = advertising(false, "strict").await;
+        let server = server(&[&alpha.url, &beta.url], false, crate::mcp::foreign::ForeignActions::Allow);
+
+        let refused = delete(&server, json!({"path": PATH, "host": "beta"}), None).await.unwrap();
+        assert_eq!(refused.is_error, Some(true), "{}", text(&refused));
+        assert_eq!(deletes(&beta), Vec::<String>::new());
+
+        assert_succeeded(delete(&server, json!({"path": PATH, "host": "alpha"}), None).await);
+        assert_eq!(deletes(&alpha), [REFUSING]);
+    }
+
+    #[tokio::test]
+    async fn the_callers_bearer_and_if_match_survive() {
+        let mock = advertising(true, "strict").await;
+        let server = server(&[&mock.url], false, crate::mcp::foreign::ForeignActions::ReadOnly);
+        let arguments = json!({"path": PATH, "if_match": "\"v1\""});
+        assert_succeeded(delete(&server, arguments, Some("alice")).await);
+        assert_eq!(deletes(&mock), [REFUSING]);
+        let requests = mock.requests();
+        let sent = requests.iter().find(|r| r.method == "DELETE").unwrap();
+        assert!(sent.header("authorization") == Some("Bearer alice"), "the DELETE is not sent as the caller");
+        assert_eq!(sent.header("if-match"), Some("\"v1\""));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_host_names_the_blocking_verbs() {
+        let problem = json!({
+            "status": 409, "restact_code": "object-binding", "detail": "verbs are attached",
+            "restact_blocking_verbs": ["library/book/1:lend", "library/book/1:note"]
+        });
+        let conflict =
+            (409, "content-type: application/problem+json\r\n".to_string(), problem.to_string().into_bytes());
+        let mock = host(json_reply(200, &discovery(true, "strict")), conflict).await;
+        let result = delete(&deploys_off(&mock), json!({"path": PATH}), None).await.unwrap();
+        assert_eq!(deletes(&mock), [REFUSING]);
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        let shown = format!("{} {}", text(&result), result.structured_content.unwrap_or_default());
+        for verb in ["library/book/1:lend", "library/book/1:note"] {
+            assert!(shown.contains(verb), "{verb} is not named: {shown}");
+        }
+        assert!(shown.contains("Do not delete the verbs another way"), "{shown}");
+    }
+
+    // Any other refusal says nothing about verbs, and with deploys on the host's own advice stands.
+    #[tokio::test]
+    async fn only_a_binding_refusal_with_deploys_off_gets_the_note() {
+        for (code, allow_deploy) in [("conflict", false), ("object-binding", true)] {
+            let problem = json!({"status": 409, "restact_code": code, "detail": "no"});
+            let conflict =
+                (409, "content-type: application/problem+json\r\n".to_string(), problem.to_string().into_bytes());
+            let mock = host(json_reply(200, &discovery(true, "strict")), conflict).await;
+            let server = server(&[&mock.url], allow_deploy, crate::mcp::foreign::ForeignActions::Allow);
+            let result = delete(&server, json!({"path": PATH}), None).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{}", text(&result));
+            assert!(!text(&result).contains("another way"), "{code}: {}", text(&result));
+        }
+    }
+
+    // Control: with deploys on the bridge can delete verbs anyway, so nothing changes.
+    #[tokio::test]
+    async fn with_deploys_on_the_delete_is_plain_and_nothing_else_is_asked() {
+        for (token, binding) in [(true, "strict"), (false, "strict"), (true, "implicit")] {
+            let mock = advertising(token, binding).await;
+            let server = server(&[&mock.url], true, crate::mcp::foreign::ForeignActions::Allow);
+            assert_succeeded(delete(&server, json!({"path": PATH}), None).await);
+            assert_eq!(lines(&mock), [PLAIN], "token {token}, {binding}");
+        }
+    }
+
+    // Control: the parameter is the bridge's own choice, never a caller's.
+    #[tokio::test]
+    async fn the_tool_takes_no_cascade_argument() {
+        let mock = advertising(true, "strict").await;
+        for name in ["_cascade", "cascade"] {
+            let mut arguments = json!({"path": PATH});
+            arguments[name] = json!("delete");
+            let err = delete(&deploys_off(&mock), arguments, None).await.unwrap_err();
+            assert!(err.message.contains("unexpected argument"), "{}", err.message);
+        }
+        assert_eq!(lines(&mock), Vec::<String>::new());
     }
 }
