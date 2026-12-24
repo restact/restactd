@@ -516,6 +516,7 @@ impl WasmtimeExecutor {
             ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
             object_binding: crate::policy::ObjectBinding::Strict,
             object_delete_supported: true,
+            site_checks: None,
             verb_cap: None,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
@@ -1202,6 +1203,11 @@ impl WasmtimeExecutor {
     /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
     pub(crate) fn set_loaded_auth(&self, auth: bool) {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
+    }
+
+    /// The embedder's site checks; `serve()` passes the registry it built at boot (ADR-0221).
+    pub(crate) fn set_site_checks(&mut self, site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>) {
+        self.ctx.site_checks = site_checks;
     }
 
     /// The most a loaded component may be charged on this host.
