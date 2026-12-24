@@ -1999,6 +1999,7 @@ mod tests {
             ("ScriptLimit::Memory", || InvokeError::ScriptLimit { limit: ScriptLimit::Memory, detail: "x".into() }),
             ("Unauthorized", || InvokeError::Unauthorized),
             ("Forbidden", || InvokeError::Forbidden("x".into())),
+            ("PropertyForbidden", || InvokeError::PropertyForbidden("x".into())),
             ("PreconditionFailed", || InvokeError::PreconditionFailed("x".into())),
             ("FunctionSideEffect", || InvokeError::FunctionSideEffect("x".into())),
         ];
