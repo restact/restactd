@@ -923,7 +923,7 @@ fn grant_true() -> bool {
 /// An ordered, prefix-scoped query over object state — the Collections query
 /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). The store
 /// returns CANDIDATE rows; per-property read-ACL filtering is applied ABOVE the
-/// store (which has no principal). See `Executor::query_objects`.
+/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the replay floor's scan whole rows.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
@@ -940,17 +940,36 @@ pub struct Query {
     pub limit: usize,
     /// Keyset continuation: return rows strictly after this `(order_value, path)`.
     pub cursor: Option<Cursor>,
-    /// Wall limit of the calling invocation: Mem, Fs and the default `Store::query` fail `TimedOut` before a
-    /// row read past it. PostgreSQL ignores it; its LIMIT and `statement_timeout` bound a round trip.
+    /// Wall limit of the calling invocation: Mem, Fs and the default methods fail `TimedOut` before a record
+    /// read past it, PostgreSQL's `page_keys` before its statement. PostgreSQL's `query` ignores it; its
+    /// LIMIT and `statement_timeout` bound a round trip.
     pub deadline: Option<std::time::Instant>,
 }
 
-/// `TimedOut` once `q`'s deadline has passed, checked before each row read of a scan.
-fn query_deadline_check(q: &Query) -> io::Result<()> {
-    if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+/// `TimedOut` once `deadline` has passed, checked before each record read of a scan.
+pub(crate) fn deadline_check(deadline: Option<std::time::Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the query's deadline passed"));
     }
     Ok(())
+}
+
+/// The exclusive upper end of the byte range holding every string that starts with `prefix`
+/// (ADR-0028 amendment L7): drop trailing U+10FFFF characters, then replace the last
+/// remaining char with the next Unicode scalar value (skipping the surrogate gap). `None`
+/// when the prefix is empty or nothing is left, meaning the range has no upper end.
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while chars.last() == Some(&'\u{10FFFF}') {
+        chars.pop();
+    }
+    let last = chars.pop()?;
+    let next = match last as u32 {
+        0xD7FF => '\u{E000}',
+        n => char::from_u32(n + 1)?,
+    };
+    chars.push(next);
+    Some(chars.into_iter().collect())
 }
 
 /// One row of a [`Query`] result: the object path and its full attribute map.
@@ -976,6 +995,14 @@ pub struct QueryObject {
     pub order_value: String,
     /// D4 type rank of `order_value` (see `order_key`).
     pub order_rank: u8,
+}
+
+/// One row of a listing: how many members the caller reads on the object, and the values it asked for.
+#[derive(Clone, Debug)]
+pub(crate) struct ListedObject {
+    pub(crate) path: String,
+    pub(crate) members: usize,
+    pub(crate) values: Attrs,
 }
 
 /// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0136 D4).
@@ -1029,16 +1056,69 @@ fn canon_text(v: Option<&serde_json::Value>) -> String {
 /// Total order over `(rank, text, path)` keys per D4: within a rank strings compare bytewise,
 /// numbers numerically, booleans `false < true`, containers tie; the path breaks every tie.
 pub(crate) fn cmp_keys(a: &(u8, String, String), b: &(u8, String, String)) -> std::cmp::Ordering {
+    cmp_parts((a.0, &a.1, &a.2), (b.0, &b.1, &b.2))
+}
+
+pub(crate) fn cmp_parts(a: (u8, &str, &str), b: (u8, &str, &str)) -> std::cmp::Ordering {
     a.0.cmp(&b.0)
         .then_with(|| match a.0 {
             2 => {
                 let n = |s: &str| s.parse::<f64>().unwrap_or(f64::NAN);
-                n(&a.1).partial_cmp(&n(&b.1)).unwrap_or(std::cmp::Ordering::Equal)
+                n(a.1).partial_cmp(&n(b.1)).unwrap_or(std::cmp::Ordering::Equal)
             }
             4 | 5 => std::cmp::Ordering::Equal,
-            _ => a.1.cmp(&b.1),
+            _ => a.1.cmp(b.1),
         })
-        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.2.cmp(b.2))
+}
+
+/// The most bytes of a string sort value a [`PageKey`] holds; the order is still by all of them.
+pub(crate) const ORDER_KEY_PREFIX_BYTES: usize = 1024;
+
+/// One row of a page's order without its record, in bounded size: what [`Store::page_keys`] returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageKey {
+    pub path: String,
+    /// D4 type rank of the sort value (see `order_key`); `1` in path order.
+    pub rank: u8,
+    /// A string cut to [`ORDER_KEY_PREFIX_BYTES`] at a character boundary, or a number's or boolean's text.
+    /// Empty in path order, and for an array or object, which tie.
+    pub value: String,
+    /// SHA-256 of the whole string, when `value` is cut.
+    pub digest: Option<[u8; 32]>,
+}
+
+impl PageKey {
+    /// The key of the record at `path` under `order_by`: a record still at its place has an equal one.
+    pub(crate) fn of(order_by: Option<&str>, path: &str, attrs: &Attrs) -> Self {
+        let (rank, value) = order_by.map_or((1, String::new()), |col| sort_value(attrs.get(col)));
+        Self::cut(path.to_string(), rank, &value)
+    }
+
+    /// `value` is the whole sort value.
+    pub(crate) fn cut(path: String, rank: u8, value: &str) -> Self {
+        let digest = (value.len() > ORDER_KEY_PREFIX_BYTES).then(|| Sha256::digest(value.as_bytes()).into());
+        let value = value[..value.floor_char_boundary(ORDER_KEY_PREFIX_BYTES)].to_string();
+        PageKey { path, rank, value, digest }
+    }
+}
+
+/// [`order_key`] with no text for an array or object, which ties.
+pub(crate) fn sort_value(v: Option<&serde_json::Value>) -> (u8, String) {
+    use serde_json::Value;
+    match v {
+        Some(Value::Array(_)) => (4, String::new()),
+        Some(Value::Object(_)) => (5, String::new()),
+        v => order_key(v),
+    }
+}
+
+/// [`sort_value`] of a value the caller gives up, so a long string is not copied.
+fn take_sort_value(v: Option<serde_json::Value>) -> (u8, String) {
+    match v {
+        Some(serde_json::Value::String(s)) => (1, s),
+        v => sort_value(v.as_ref()),
+    }
 }
 
 impl Cursor {
@@ -1185,7 +1265,7 @@ fn query_path_ordered_resume(
         let cur_path = cur_path.as_str();
         let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
         for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
-            query_deadline_check(q)?;
+            deadline_check(q.deadline)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1207,7 +1287,7 @@ fn query_path_ordered_resume(
             if !path.starts_with(prefix) {
                 break; // sorted, contiguous prefix slice: past it → done
             }
-            query_deadline_check(q)?;
+            deadline_check(q.deadline)?;
             let attrs = get_attrs(path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -1221,6 +1301,22 @@ fn query_path_ordered_resume(
         }
     }
     Ok(finish_query(rows, q))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many passes over a whole prefix this thread has made.
+#[cfg(test)]
+pub(crate) fn prefix_passes() -> usize {
+    PREFIX_PASSES.with(std::cell::Cell::get)
+}
+
+fn note_prefix_pass() {
+    #[cfg(test)]
+    PREFIX_PASSES.with(|c| c.set(c.get() + 1));
 }
 
 /// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
@@ -1239,11 +1335,12 @@ fn query_full_prefix_scan(
     let mut rows: Vec<QueryRow> = Vec::new();
     let mut page = (q.limit > 0).then(|| PageSelector::new(q));
     let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
+    note_prefix_pass();
     for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
         if !path.starts_with(prefix) {
             break; // sorted order: past the prefix's contiguous range → done
         }
-        query_deadline_check(q)?;
+        deadline_check(q.deadline)?;
         let attrs = get_attrs(path)?;
         if let Some(p) = &pred {
             if !p.matches(&attrs) {
@@ -1352,6 +1449,276 @@ fn query_over_index(
     } else {
         query_full_prefix_scan(index, q, get_attrs)
     }
+}
+
+/// [`Store::page_keys`] over a sorted path `index`: path order takes the keys from the index, property order
+/// passes over the prefix.
+fn keys_over_index(
+    index: &BTreeSet<String>,
+    q: &Query,
+    get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+    match q.order_by.as_deref() {
+        None => path_keys(index, q, get_attrs),
+        Some(col) => ordered_keys(index, q, col, get_attrs),
+    }
+}
+
+/// Path order, either way: no record is read unless there is a predicate to judge.
+fn path_keys(
+    index: &BTreeSet<String>,
+    q: &Query,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+    use std::ops::Bound;
+    let prefix = q.prefix.as_str();
+    let after = q.cursor.as_ref().map(|c| c.path.as_str());
+    let paths: Box<dyn Iterator<Item = &String> + '_> = if q.descending {
+        let end = prefix_upper_bound(prefix);
+        let upper = match (after, end.as_deref()) {
+            (Some(a), Some(e)) => Some(a.min(e)),
+            (a, e) => a.or(e),
+        };
+        match upper {
+            // `range` panics on a start past its end, and nothing is below the prefix anyway.
+            Some(u) if u <= prefix => Box::new(std::iter::empty()),
+            Some(u) => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(u))).rev()),
+            None => Box::new(index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)).rev()),
+        }
+    } else {
+        let lower = match after {
+            Some(a) if a >= prefix => Bound::Excluded(a),
+            _ => Bound::Included(prefix),
+        };
+        Box::new(index.range::<str, _>((lower, Bound::Unbounded)))
+    };
+    let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
+    let want = if q.limit == 0 { usize::MAX } else { q.limit.saturating_add(1) };
+    let mut keys: Vec<PageKey> = Vec::new();
+    for path in paths.take_while(|p| p.starts_with(prefix)) {
+        if let Some(p) = &pred {
+            deadline_check(q.deadline)?;
+            if !p.matches(&get_attrs(path)?) {
+                continue;
+            }
+        }
+        keys.push(PageKey::cut(path.clone(), 1, ""));
+        if keys.len() >= want {
+            break;
+        }
+    }
+    let mut next = None;
+    if q.limit > 0 && keys.len() > q.limit {
+        keys.truncate(q.limit);
+        next = keys.last().map(|k| Cursor::new(k.path.clone(), k.path.clone()));
+    }
+    Ok((keys, next))
+}
+
+/// Property order: one pass, keeping the keys of the first rows after the cursor and one record at a time.
+fn ordered_keys(
+    index: &BTreeSet<String>,
+    q: &Query,
+    col: &str,
+    mut get_attrs: impl FnMut(&str) -> io::Result<Attrs>,
+) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+    use std::ops::Bound;
+    let prefix = q.prefix.as_str();
+    let pred = q.predicate.as_ref().map(|(k, v)| PredMatcher::new(k, v));
+    let mut kept = KeyList {
+        q,
+        col,
+        keep: if q.limit == 0 { usize::MAX } else { q.limit.saturating_add(1) },
+        keys: Vec::new(),
+        head: String::new(),
+        more: false,
+    };
+    note_prefix_pass();
+    for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
+        if !path.starts_with(prefix) {
+            break;
+        }
+        deadline_check(q.deadline)?;
+        let mut attrs = get_attrs(path)?;
+        if pred.as_ref().is_some_and(|p| !p.matches(&attrs)) {
+            continue;
+        }
+        let (rank, value) = take_sort_value(attrs.remove(col));
+        drop(attrs);
+        kept.offer(path, rank, value, &mut get_attrs)?;
+    }
+    kept.finish(&mut get_attrs)
+}
+
+/// The keys of the first `keep` rows offered, in the query's order. Two cut strings that share their prefix and
+/// differ are ordered by reading the listed row again.
+struct KeyList<'a> {
+    q: &'a Query,
+    col: &'a str,
+    keep: usize,
+    keys: Vec<PageKey>,
+    /// The whole sort value of `keys[0]`: the first row never has to be read again, so it is never lost.
+    head: String,
+    /// A row was left out past the end.
+    more: bool,
+}
+
+impl KeyList<'_> {
+    fn directed(&self, o: std::cmp::Ordering) -> std::cmp::Ordering {
+        if self.q.descending {
+            o.reverse()
+        } else {
+            o
+        }
+    }
+
+    /// The row read again if its sort value is still the listed one.
+    fn reread(
+        &self,
+        key: &PageKey,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+    ) -> io::Result<Option<String>> {
+        deadline_check(self.q.deadline)?;
+        let (rank, value) = take_sort_value(get_attrs(&key.path)?.remove(self.col));
+        Ok((PageKey::cut(key.path.clone(), rank, &value) == *key).then_some(value))
+    }
+
+    /// The offered row against listed key `i`, in the query's order. `None`: that row changed since it was
+    /// listed and could not be compared, so it has left the list, which is now one shorter for good (every
+    /// row up to some point of the order is still in it).
+    fn compare(
+        &mut self,
+        i: usize,
+        (rank, value, path): (u8, &str, &str),
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+    ) -> io::Result<Option<std::cmp::Ordering>> {
+        let key = &self.keys[i];
+        let listed = if i == 0 { &self.head } else { &key.value };
+        let undecided = i > 0 && key.digest.is_some() && key.rank == rank && value.starts_with(listed.as_str());
+        let order = if !undecided {
+            cmp_parts((rank, value, path), (key.rank, listed, &key.path))
+        } else if value.len() == listed.len() {
+            std::cmp::Ordering::Less
+        } else if key.digest == Some(Sha256::digest(value.as_bytes()).into()) {
+            path.cmp(&key.path)
+        } else {
+            match self.reread(key, get_attrs)? {
+                Some(full) => cmp_parts((rank, value, path), (rank, &full, &key.path)),
+                None => {
+                    self.keys.remove(i);
+                    self.keep -= 1;
+                    return Ok(None);
+                }
+            }
+        };
+        Ok(Some(self.directed(order)))
+    }
+
+    fn offer(
+        &mut self,
+        path: &str,
+        rank: u8,
+        value: String,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+    ) -> io::Result<()> {
+        use std::cmp::Ordering::{Greater, Less};
+        let row = (rank, value.as_str(), path);
+        if let Some(c) = &self.q.cursor {
+            if self.directed(cmp_parts(row, (c.rank, &c.order_value, &c.path))) != Greater {
+                return Ok(());
+            }
+        }
+        let at = 'place: loop {
+            let (mut lo, mut hi) = (0, self.keys.len());
+            // A full list drops a row past its end after one comparison.
+            if hi >= self.keep {
+                match self.compare(hi - 1, row, get_attrs)? {
+                    None => continue,
+                    Some(Less) => hi -= 1,
+                    Some(_) => {
+                        self.more = true;
+                        return Ok(());
+                    }
+                }
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match self.compare(mid, row, get_attrs)? {
+                    None => continue 'place,
+                    Some(Less) => hi = mid,
+                    Some(_) => lo = mid + 1,
+                }
+            }
+            break lo;
+        };
+        self.keys.insert(at, PageKey::cut(path.to_string(), rank, &value));
+        if at == 0 {
+            self.head = value;
+        }
+        if self.keys.len() > self.keep {
+            self.keys.pop();
+            self.more = true;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        get_attrs: &mut impl FnMut(&str) -> io::Result<Attrs>,
+    ) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        let limit = self.q.limit;
+        if limit == 0 || (self.keys.len() <= limit && !self.more) {
+            return Ok((self.keys, None));
+        }
+        self.keys.truncate(limit);
+        // The cursor needs the whole value of the last key. A row that changed since leaves the page's end.
+        while let Some(last) = self.keys.last() {
+            let value = if self.keys.len() == 1 {
+                std::mem::take(&mut self.head)
+            } else if last.digest.is_none() {
+                last.value.clone()
+            } else if let Some(full) = self.reread(last, get_attrs)? {
+                full
+            } else {
+                self.keys.pop();
+                continue;
+            };
+            let next = Cursor::with_rank(value, last.path.clone(), last.rank);
+            return Ok((self.keys, Some(next)));
+        }
+        Ok((self.keys, None))
+    }
+}
+
+/// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
+pub(crate) fn load_by_path(
+    paths: &[String],
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+    mut read: impl FnMut(&str) -> io::Result<Option<Attrs>>,
+) -> io::Result<(Vec<QueryRow>, usize)> {
+    let mut rows = Vec::new();
+    let mut held = 0usize;
+    for (at, path) in paths.iter().enumerate() {
+        deadline_check(deadline)?;
+        let attrs = match read(path) {
+            Ok(Some(attrs)) => attrs,
+            Ok(None) => continue,
+            Err(e) if at == 0 => return Err(e),
+            Err(_) => return Ok((rows, at)),
+        };
+        held = held.saturating_add(row_parsed_size(&attrs));
+        rows.push(QueryRow { path: path.clone(), attrs });
+        if held > max_bytes {
+            return Ok((rows, at + 1));
+        }
+    }
+    Ok((rows, paths.len()))
+}
+
+/// The estimate a load is bounded by: it reads lengths and counts only, so every store agrees on it.
+pub(crate) fn row_parsed_size(attrs: &Attrs) -> usize {
+    crate::strict_json::parsed_map_size(attrs.iter().map(|(k, v)| (k.as_str(), v)))
 }
 
 /// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
@@ -2289,12 +2656,12 @@ pub trait Store: Send + Sync {
 
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
-    /// applied above, in `Executor::query_objects`). The default is a full scan via
+    /// applied above). The replay floor's scan uses it; a listing or query page, and the walk below
+    /// a governing anchor, read [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
     /// path index, and PostgreSQL with a SQL query. Every backend returns
-    /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
-    /// over-fetch above is bounded by `query_objects`'s scan cap.
+    /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared).
     ///
     /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
     /// predicate into SQL. `MemStore` and `FsStore` match that for a path-ordered
@@ -2315,7 +2682,7 @@ pub trait Store: Send + Sync {
             if !path.starts_with(&q.prefix) {
                 continue;
             }
-            query_deadline_check(q)?;
+            deadline_check(q.deadline)?;
             let attrs = self.get_attrs(&path)?;
             if let Some(p) = &pred {
                 if !p.matches(&attrs) {
@@ -2325,6 +2692,27 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// The first `q.limit` rows of `query` as keys, without their records, and the cursor after them when
+    /// more remain. That cursor carries the whole sort value of the last key; an array or object has none. A
+    /// property-ordered call on `MemStore` and `FsStore` passes over the prefix once, holding one record.
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        let index: BTreeSet<String> = self.list_objects()?.into_iter().collect();
+        keys_over_index(&index, q, |p| self.get_attrs(p))
+    }
+
+    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one. A load
+    /// ends after the record that takes the estimated parsed sizes past `max_bytes`, and before a record it
+    /// cannot read; only the first path's read error is the answer. A covered path with no record is left out.
+    /// `TimedOut` once `deadline` has passed.
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
+        load_by_path(paths, max_bytes, deadline, |p| Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty())))
     }
 
     /// True when a property-ordered `query` reads the whole prefix on every call whatever its `limit`
@@ -2564,8 +2952,13 @@ pub trait Store: Send + Sync {
 
     /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
     /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
+    ///
+    /// Boot reads the store here first, so an error says which read failed.
     fn holds_data(&self) -> io::Result<bool> {
-        if !self.deployments()?.is_empty() {
+        let unread = |what: &str, e: io::Error| {
+            io::Error::new(e.kind(), format!("could not read the {what} from the store: {e}"))
+        };
+        if !self.deployments().map_err(|e| unread("deployments", e))?.is_empty() {
             return Ok(true);
         }
         match self.query(&Query { limit: 1, ..Query::default() }) {
@@ -2573,7 +2966,7 @@ pub trait Store: Send + Sync {
             // A row that cannot be decoded is still a row: boot must not turn corruption into "no data".
             Err(e) => match self.list_objects() {
                 Ok(paths) if !paths.is_empty() => Ok(true),
-                _ => Err(e),
+                _ => Err(unread("objects", e)),
             },
         }
     }
@@ -3427,6 +3820,22 @@ impl Store for MemStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        let index = self.index.lock_safe().clone();
+        keys_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
+        load_by_path(paths, max_bytes, deadline, |p| {
+            #[cfg(test)]
+            self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.attrs.lock_safe().get(p).cloned())
+        })
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true
@@ -4491,6 +4900,41 @@ impl FsStore {
         // The record is stored: if this read fails, the stale stamp makes the next one try again.
         let _ = self.catch_up_view(&mut self.index.lock_safe(), generation);
         Ok(())
+    }
+
+    /// The record at `object_path`, or `None` when there is no state file.
+    fn read_state(&self, object_path: &str) -> io::Result<Option<Attrs>> {
+        #[cfg(test)]
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match fs::read(self.state_path(object_path)) {
+            // Propagate a parse failure rather than defaulting to an empty map: a
+            // corrupt/truncated state file is an error, not "no data" — masking
+            // it lets the next write truncate the object (review H2).
+            //
+            // ADR-0100 D10: a `Category::Data`
+            // error (`invalid type`/`invalid value`/`missing field`) Displays the
+            // offending JSON content VERBATIM -- a hand-corrupted (or, on a
+            // rolling-upgrade schema drift, legitimately mismatched) state file
+            // would otherwise quote the STORED value's own bytes into this fn's
+            // `io::Error`, which reaches every caller: `data.rs`'s query/listing
+            // `store_error` line, `wasm_exec.rs`'s two `reload failed`/`DISCARDED`
+            // lines, and (via those) an HTTP response. Substitute a
+            // position-only message here, mirroring `secrets.rs`'s
+            // `FileSecretsBackend::read_map`; `Category::Syntax`/`Category::Eof`
+            // never quote input (`"EOF while parsing a value at line 1 column
+            // 0"`, `"expected value"`, ...), so those keep `serde_json`'s own
+            // `Display` unchanged -- every existing byte pin for an
+            // empty/malformed-syntax state file stays byte-identical.
+            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(|e| {
+                if e.classify() == serde_json::error::Category::Data {
+                    io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
+                } else {
+                    io::Error::other(e)
+                }
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Take the exclusive index lock (`locks/object-index.lock`), held until the guard drops.
@@ -5733,37 +6177,7 @@ impl Store for FsStore {
         "fs"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<Attrs> {
-        #[cfg(test)]
-        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match fs::read(self.state_path(object_path)) {
-            // Propagate a parse failure rather than defaulting to an empty map: a
-            // corrupt/truncated state file is an error, not "no data" — masking
-            // it lets the next write truncate the object (review H2).
-            //
-            // ADR-0100 D10: a `Category::Data`
-            // error (`invalid type`/`invalid value`/`missing field`) Displays the
-            // offending JSON content VERBATIM -- a hand-corrupted (or, on a
-            // rolling-upgrade schema drift, legitimately mismatched) state file
-            // would otherwise quote the STORED value's own bytes into this fn's
-            // `io::Error`, which reaches every caller: `data.rs`'s query/listing
-            // `store_error` line, `wasm_exec.rs`'s two `reload failed`/`DISCARDED`
-            // lines, and (via those) an HTTP response. Substitute a
-            // position-only message here, mirroring `secrets.rs`'s
-            // `FileSecretsBackend::read_map`; `Category::Syntax`/`Category::Eof`
-            // never quote input (`"EOF while parsing a value at line 1 column
-            // 0"`, `"expected value"`, ...), so those keep `serde_json`'s own
-            // `Display` unchanged -- every existing byte pin for an
-            // empty/malformed-syntax state file stays byte-identical.
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| {
-                if e.classify() == serde_json::error::Category::Data {
-                    io::Error::other(format!("invalid stored-object record at line {} column {}", e.line(), e.column()))
-                } else {
-                    io::Error::other(e)
-                }
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(e) => Err(e),
-        }
+        Ok(self.read_state(object_path)?.unwrap_or_default())
     }
     fn put_attrs(&self, object_path: &str, attrs: &Attrs) -> io::Result<()> {
         self.put_row(object_path, attrs, true)
@@ -5867,6 +6281,18 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn page_keys(&self, q: &Query) -> io::Result<(Vec<PageKey>, Option<Cursor>)> {
+        let index = self.index_for_read()?;
+        keys_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn load_rows(
+        &self,
+        paths: &[String],
+        max_bytes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
+        load_by_path(paths, max_bytes, deadline, |p| self.read_state(p))
     }
     fn ordered_query_scans_prefix(&self) -> bool {
         true
@@ -11189,5 +11615,44 @@ mod scan_deadline_tests {
             store_query_deadline_ascending_resume_checks_every_read,
             store_query_deadline_descending_resume_checks_every_read,
         );
+    }
+}
+
+#[cfg(test)]
+mod page_key_tests {
+    use super::*;
+
+    /// A listed row whose record changed before it could be compared leaves the list; the rest keep their order,
+    /// and the page still says that rows follow.
+    #[test]
+    fn a_listed_row_that_changed_mid_scan_is_left_out() {
+        let long = |t: &str| format!("{}{t}", "s".repeat(ORDER_KEY_PREFIX_BYTES));
+        let value = |p: &str| match p {
+            "p/a" => long("1"),
+            "p/b" => long("3"),
+            _ => long("2"),
+        };
+        let index: BTreeSet<String> = ["p/a", "p/b", "p/c"].iter().map(|p| p.to_string()).collect();
+        for (limit, listed, more) in [(3, vec!["p/a", "p/c"], false), (1, vec!["p/a"], true)] {
+            let q = Query {
+                prefix: "p/".into(),
+                order_by: Some("k".into()),
+                descending: false,
+                predicate: None,
+                limit,
+                cursor: None,
+                deadline: None,
+            };
+            let mut b_reads = 0;
+            let (keys, next) = keys_over_index(&index, &q, |p| {
+                b_reads += usize::from(p == "p/b");
+                let v = if p == "p/b" && b_reads > 1 { "z".to_string() } else { value(p) };
+                Ok(Attrs::from([("k".to_string(), v.into())]))
+            })
+            .expect("keys");
+            assert_eq!(b_reads, 2, "read once by the pass and once to compare");
+            assert_eq!(keys.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), listed);
+            assert_eq!(next.map(|c| c.order_value), more.then(|| long("1")));
+        }
     }
 }

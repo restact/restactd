@@ -636,6 +636,12 @@ pub struct DeployOptions {
     pub stamp: crate::store::StampCtx,
 }
 
+/// The draft §Addressing verb name, `lalpha *( ALPHA / DIGIT )`.
+pub(crate) fn is_verb_name(verb: &str) -> bool {
+    let mut chars = verb.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
 /// `("demo", "run")`; `docs/1:wordCount` → `("docs/1", "wordCount")`;
 /// `:bulkImport` → `("", "bulkImport")` (unbound, service root).

@@ -90,7 +90,7 @@ pg_sql() { # one SQL statement against the admin database
   if command -v psql >/dev/null 2>&1; then
     psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   fi
 }
 # pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
@@ -407,6 +407,35 @@ if [ ! -f "$JS_RUNNER" ]; then
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
 fi
 
+# A page holds at most 64 MiB of what the caller may read: rows passing that together come over several pages,
+# each row once through `GET /act?readMask=`, and a verb's query stops at the same limit. Args: label, then curl auth args.
+wide_rows_leg() {
+  local p="$1"; shift
+  local rows=5 i out tok='' seen='' pages=0 doc="$RUN_DIR/wide.json"
+  say "[$p] Rows that pass the page's byte limit together"
+  { printf '{"n":['; awk 'BEGIN{for(i=1;i<500000;i++)printf "0,"; printf "0"}'; printf ']}'; } >"$doc"
+  for i in $(seq 1 "$rows"); do
+    code "[$p] store wide/r$i" 201 "$@" -X PUT -H 'Content-Type: application/json' --data-binary "@$doc" "$B/act/wide/r$i"
+  done
+  # The Rust probe, since a script's heap cannot hold such a page; it asks once, so this is the first page.
+  code "[$p] deploy q:wide" 201 "$@" -X POST --data-binary @"$PROBE" "$B/act/modules?verb=q:wide&exec=public&kind=action&mem_mb=256&fuel=1000000000000&$WALL"
+  out="$(curl -gs "$@" -X POST --data-binary 'qry wide/ - 0 50' "$B/act/q:wide" | awk '{print $1}' | paste -sd, -)"
+  case "$out" in
+    wide/r1|wide/r1,wide/r2|wide/r1,wide/r2,wide/r3|wide/r1,wide/r2,wide/r3,wide/r4) ok "[$p] the verb's first page stops short of all five rows";;
+    *) bad "[$p] the verb's first page: wanted fewer than five rows from r1, got '${out:0:200}'";;
+  esac
+  while :; do
+    out="$(curl -gs "$@" "$B/act?prefix=wide/&readMask=n&pageSize=50${tok:+&pageToken=$tok}" | grep -o '"path":"wide/r[0-9]*"\|"nextPageToken":"[^"]*"')"
+    pages=$((pages + 1))
+    seen="$seen $(printf '%s' "$out" | sed -n 's/^"path":"\(.*\)"$/\1/p' | paste -sd' ' -)"
+    tok="$(printf '%s' "$out" | pagetok_of)"
+    { [ -n "$tok" ] && [ "$pages" -lt 10 ]; } || break
+  done
+  # shellcheck disable=SC2086  # one path per word
+  [ "$(printf '%s\n' $seen | sort | paste -sd, -)" = "wide/r1,wide/r2,wide/r3,wide/r4,wide/r5" ] && ok "[$p] the listing walk returns every row once" || bad "[$p] the listing walk returned:$seen"
+  [ "$pages" -gt 1 ] && ok "[$p] the listing takes $pages pages" || bad "[$p] the listing returned every row in one page"
+}
+
 # The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
 # PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
 # and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
@@ -425,6 +454,7 @@ pg_legs() {
     # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
     start_host RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL" RESTACT_JWT_SECRET="$SECRET" "$@" || exit 1
     order_scope_leg "$label"
+    wide_rows_leg "$label" -H "Authorization: Bearer $(mint alice)"
     row_dependent_leg "$label"
     query_names_leg "$label" -H "Authorization: Bearer $(mint alice)"
   }
@@ -660,6 +690,7 @@ matrix "inproc"
 typed_query_matrix "inproc"
 query_names_leg "inproc"
 cap_leg
+wide_rows_leg "inproc"
 
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
@@ -731,6 +762,7 @@ start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
 typed_query_matrix "isolation"
 query_names_leg "isolation"
+wide_rows_leg "isolation"
 
 say "The isolation worker only LOADS the page-token key (never creates it)"
 KEYFILE="$DATA/store/page-token.key"

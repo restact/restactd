@@ -182,8 +182,8 @@ pub(crate) fn resolve_boot_key(
 ) -> Result<BootKey, String> {
     let want = IdentityMode::of(disclose_real);
     // `holds_data` is read first: a node of this build stores the key before it writes data, so data seen
-    // before the key read implies a key.
-    let data = store.holds_data().map_err(|e| format!("identity key: {e}"))?;
+    // before the key read implies a key. Its failure is the store's, not the key's.
+    let data = store.holds_data().map_err(|e| format!("refusing to boot: {e}"))?;
     let recorded = store.identity_mode().map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidData {
             // The record is there but unreadable as a mode; only the operator knows which mode the data was written under.

@@ -19,8 +19,11 @@ pub(crate) const ANCHOR_CODE: &str = "governing-anchor";
 /// which equals the object query scan's.
 pub(crate) const GOVERNED_DESCENDANT_BOUND: usize = crate::store::FOREIGN_DESCENDANT_BOUND;
 
-/// Rows per store round trip.
+/// Paths per listing of the walk.
 const PAGE: usize = 500;
+
+/// Parsed bytes after which one load of the walk ends, so a page of large records is never held whole.
+const LOAD_BYTES: usize = 4 << 20;
 
 /// What the walk below an anchor found.
 enum Governed {
@@ -188,10 +191,19 @@ impl ExecCtx {
         let mut nearer: HashSet<String> = HashSet::new();
         let mut cursor = None;
         let mut visited = 0usize;
+        // Paths one load asks for: about twice what the last one used when it stopped early, as a listing does.
+        let mut ask = PAGE;
         // A live isolation worker may have stored objects this process's cached index lacks. At commit
         // the anchor's lock means each of those writes has finished; a call-time check holds no lock
         // and the commit repeats it (ADR-0209).
         self.store.note_foreign_write();
+        let fault = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                InvokeError::Timeout
+            } else {
+                super::data::store_fault(anchor, "read", &e)
+            }
+        };
         loop {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err(InvokeError::Timeout);
@@ -205,34 +217,42 @@ impl ExecCtx {
                 cursor,
                 deadline,
             };
-            let (rows, next) = self.store.query(&q).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    InvokeError::Timeout
-                } else {
-                    super::data::store_fault(anchor, "read", &e)
-                }
-            })?;
-            for row in rows {
-                if departing.contains(row.path.trim_matches('/')) {
-                    continue;
-                }
-                if visited >= bound {
-                    return Ok(Governed::Bound);
-                }
-                visited += 1;
-                if row.attrs.contains_key("$policy") {
-                    if stores_governing_anchor(&row.attrs) {
-                        nearer.insert(row.path.trim_matches('/').to_string());
+            let (keys, next) = self.store.page_keys(&q).map_err(fault)?;
+            let paths: Vec<String> = keys.into_iter().map(|k| k.path).collect();
+            let mut rest = paths.as_slice();
+            while !rest.is_empty() {
+                // Each load is judged and dropped before the next.
+                let asked = &rest[..ask.min(rest.len())];
+                let (rows, covered) = self.store.load_rows(asked, LOAD_BYTES, deadline).map_err(fault)?;
+                ask = if covered < asked.len() { covered.saturating_mul(2) } else { ask.saturating_mul(2).min(PAGE) };
+                let (judged, after) = rest.split_at(covered);
+                rest = after;
+                let mut rows = rows.into_iter().peekable();
+                for path in judged {
+                    let row = rows.next_if(|r| r.path == *path);
+                    if departing.contains(path.trim_matches('/')) {
+                        continue;
                     }
-                    continue;
-                }
-                let under_nearer = !nearer.is_empty()
-                    && super::data::ancestor_paths(&row.path)
-                        .iter()
-                        .take_while(|a| a.len() > anchor.len())
-                        .any(|a| nearer.contains(a));
-                if !under_nearer {
-                    return Ok(Governed::Descendant(row.path));
+                    if visited >= bound {
+                        return Ok(Governed::Bound);
+                    }
+                    visited += 1;
+                    // A listed path with no record is judged as one that stores no `$policy`: a filesystem batch
+                    // takes a deleted record away before it commits, and may yet put it back.
+                    if let Some(row) = row.filter(|r| r.attrs.contains_key("$policy")) {
+                        if stores_governing_anchor(&row.attrs) {
+                            nearer.insert(path.trim_matches('/').to_string());
+                        }
+                        continue;
+                    }
+                    let under_nearer = !nearer.is_empty()
+                        && super::data::ancestor_paths(path)
+                            .iter()
+                            .take_while(|a| a.len() > anchor.len())
+                            .any(|a| nearer.contains(a));
+                    if !under_nearer {
+                        return Ok(Governed::Descendant(path.clone()));
+                    }
                 }
             }
             match next {

@@ -177,7 +177,7 @@ For `obj.set_at_if`, `expected` maps the same way, and `None` or leaving it out 
 
 `get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
-`obj.query` returns a page with `.objects` and `.cursor`. Each row has `.path`, `.properties` (a dict of the properties the caller may read) and `.order_value`. `predicate` is a dict `{"key": ..., "value": ...}`. `.cursor` is `None` once the result is exhausted; otherwise pass it straight back as `cursor=` to read the next page:
+`obj.query` returns a page with `.objects` and `.cursor`. Each row has `.path`, `.properties` (a dict of the properties the caller may read) and `.order_value`. `predicate` is a dict `{"key": ..., "value": ...}`. `.cursor` is `None` once the result is exhausted; otherwise pass it straight back as `cursor=` to read the next page. A page may be shorter than `limit`, even empty, and still have a cursor:
 
 ```python
 def invoke(input):

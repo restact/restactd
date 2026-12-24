@@ -1,4 +1,5 @@
-//! The worker's `socket()` filter (ADR-0177): the part of the network Landlock's TCP rules do not reach.
+//! The worker's seccomp filter (ADR-0177): the part of the network Landlock's TCP rules do not reach, and exec, new
+//! processes and `ptrace`, which a worker never uses.
 //!
 //! Landlock handles TCP `connect` only, so a confined worker could still open UDP, MPTCP, SCTP, raw and packet
 //! sockets. This seccomp filter refuses those at creation, and refuses `socketpair` for every family but
@@ -8,6 +9,10 @@
 //!
 //! `io_uring` is refused outright: `IORING_OP_SOCKET` creates a socket without a `socket()` call, so leaving it
 //! open would bypass the rules below.
+//!
+//! Landlock does not path-check a memfd, so refusing `execve` and `execveat` here is what keeps a worker from running
+//! a second program. Threads stay: `clone` passes with `CLONE_THREAD`. `clone3` keeps its flags in memory, which a
+//! filter cannot read, so it answers `ENOSYS` and libc falls back to `clone`.
 
 use super::SocketFilter;
 use seccompiler::{
@@ -16,12 +21,17 @@ use seccompiler::{
 use std::collections::BTreeMap;
 
 const ERRNO: u32 = libc::EACCES as u32;
+/// The answer to `clone3`: the one errno that makes glibc retry with `clone`.
+const NO_SUCH_CALL: u32 = libc::ENOSYS as u32;
 /// The kernel keeps the socket type in the low four bits of `type`; `SOCK_NONBLOCK` and `SOCK_CLOEXEC` sit above them.
 const TYPE_BITS: u64 = 0xf;
 /// On x86_64 the x32 ABI reports the same architecture with this bit set on every syscall number, so a filter that
 /// names only the plain numbers would let an x32 `socket` through on a kernel that has the ABI.
 #[cfg(target_arch = "x86_64")]
 const X32_BIT: i64 = 0x4000_0000;
+/// `execve`, `ptrace` and `execveat` have numbers of their own in the x32 ABI, not the plain ones with the bit set.
+#[cfg(target_arch = "x86_64")]
+const X32_OWN_NUMBERS: [i64; 3] = [X32_BIT | 520, X32_BIT | 521, X32_BIT | 545];
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
@@ -76,12 +86,32 @@ pub(super) fn rule_table(kind: SocketFilter) -> Result<Rules, String> {
     for nr in [libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register] {
         table.insert(nr, Vec::new());
     }
+    for nr in [libc::SYS_execve, libc::SYS_execveat, libc::SYS_ptrace] {
+        table.insert(nr, Vec::new());
+    }
+    // The flags are the first argument on both architectures.
+    let thread = libc::CLONE_THREAD as u64;
+    table.insert(libc::SYS_clone, vec![rule(vec![cond(0, SeccompCmpOp::MaskedEq(thread), 0)?])?]);
+    // aarch64 has neither call.
+    #[cfg(target_arch = "x86_64")]
+    for nr in [libc::SYS_fork, libc::SYS_vfork] {
+        table.insert(nr, Vec::new());
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let plain = table.clone();
         table.extend(plain.into_iter().map(|(nr, rules)| (nr | X32_BIT, rules)));
+        table.extend(X32_OWN_NUMBERS.map(|nr| (nr, Vec::new())));
     }
     Ok(table)
+}
+
+/// The second table: `clone3`, refused with its own errno (a filter has one errno for everything it refuses).
+fn clone3_table() -> Rules {
+    let mut table = Rules::from([(libc::SYS_clone3, Vec::new())]);
+    #[cfg(target_arch = "x86_64")]
+    table.insert(libc::SYS_clone3 | X32_BIT, Vec::new());
+    table
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -98,22 +128,29 @@ fn target_arch() -> Result<TargetArch, String> {
     Err(format!("there is no socket filter for the {} architecture", std::env::consts::ARCH))
 }
 
-/// The compiled program for `kind`: allow everything except what the table names, which fails with `EACCES`.
-pub(super) fn program(kind: SocketFilter) -> Result<BpfProgram, String> {
-    let filter =
-        SeccompFilter::new(rule_table(kind)?, SeccompAction::Allow, SeccompAction::Errno(ERRNO), target_arch()?)
-            .map_err(|e| format!("building the socket filter: {e}"))?;
+/// A compiled program that allows everything except what `table` names, which fails with `errno`.
+fn compile(table: Rules, errno: u32) -> Result<BpfProgram, String> {
+    let filter = SeccompFilter::new(table, SeccompAction::Allow, SeccompAction::Errno(errno), target_arch()?)
+        .map_err(|e| format!("building the socket filter: {e}"))?;
     BpfProgram::try_from(filter).map_err(|e| format!("compiling the socket filter: {e}"))
 }
 
-/// Install the filter on every thread of the process and on every child it creates (TSYNC, so a sibling thread
+/// The programs for `kind`. The kernel runs each on every call, and no call is named by both.
+pub(super) fn programs(kind: SocketFilter) -> Result<[BpfProgram; 2], String> {
+    Ok([compile(rule_table(kind)?, ERRNO)?, compile(clone3_table(), NO_SUCH_CALL)?])
+}
+
+/// Install the programs on every thread of the process and on every child it creates (TSYNC, so a sibling thread
 /// cannot keep its own socket rights), setting `no_new_privs` as the kernel requires of an unprivileged filter.
 pub(super) fn install(kind: SocketFilter) -> Result<(), String> {
     if super::test_seam() == Some(super::TestSeam::Seccomp) {
         return Err("the seccomp socket filter was made unavailable (test seam)".to_string());
     }
-    seccompiler::apply_filter_all_threads(&program(kind)?)
-        .map_err(|e| format!("installing the seccomp socket filter: {e}"))
+    for program in programs(kind)? {
+        seccompiler::apply_filter_all_threads(&program)
+            .map_err(|e| format!("installing the seccomp socket filter: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The filter is evaluated here by a small classic-BPF interpreter, so the rule table is pinned on any host and
@@ -131,6 +168,8 @@ mod tests {
 
     const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
     const REFUSED: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+    const NO_SUCH_CALL: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    const KINDS: [SocketFilter; 2] = [SocketFilter::NoSockets, SocketFilter::Database];
     const NONBLOCK: u64 = 0o4000;
     const CLOEXEC: u64 = 0o2000000;
 
@@ -164,6 +203,84 @@ mod tests {
                 0x35 => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
                 0x06 => return i.k,
                 other => panic!("the interpreter does not know BPF code {other:#x}"),
+            }
+        }
+    }
+
+    /// The first program, which holds every rule but `clone3`'s.
+    fn program(kind: SocketFilter) -> Result<BpfProgram, String> {
+        programs(kind).map(|[main, _]| main)
+    }
+
+    /// What the kernel answers with both programs installed: the one refusal, if either refuses.
+    fn verdict(kind: SocketFilter, nr: i64, args: [u64; 3]) -> u32 {
+        let said = programs(kind).unwrap().map(|p| eval(&p, ARCH, nr, args));
+        assert!(said.contains(&ALLOW), "{kind:?}: both programs name syscall {nr}: {said:x?}");
+        said.into_iter().find(|v| *v != ALLOW).unwrap_or(ALLOW)
+    }
+
+    // The numbers are written out, so a wrong or missing libc constant cannot agree with itself.
+    #[cfg(target_arch = "x86_64")]
+    const X32: i64 = 0x4000_0000;
+    #[cfg(target_arch = "x86_64")]
+    const NEVER: &[(&str, i64)] = &[
+        ("fork", 57),
+        ("vfork", 58),
+        ("execve", 59),
+        ("ptrace", 101),
+        ("execveat", 322),
+        ("x32 fork", X32 | 57),
+        ("x32 vfork", X32 | 58),
+        ("x32 execve", X32 | 520),
+        ("x32 ptrace", X32 | 521),
+        ("x32 execveat", X32 | 545),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const CLONE: &[i64] = &[56, X32 | 56];
+    #[cfg(target_arch = "x86_64")]
+    const CLONE3: &[i64] = &[435, X32 | 435];
+    #[cfg(target_arch = "aarch64")]
+    const NEVER: &[(&str, i64)] = &[("ptrace", 117), ("execve", 221), ("execveat", 281)];
+    #[cfg(target_arch = "aarch64")]
+    const CLONE: &[i64] = &[220];
+    #[cfg(target_arch = "aarch64")]
+    const CLONE3: &[i64] = &[435];
+
+    #[test]
+    fn exec_new_processes_and_ptrace_are_refused_whatever_the_arguments() {
+        for kind in KINDS {
+            for (name, nr) in NEVER {
+                for args in [[0; 3], [u64::MAX; 3], [libc::CLONE_THREAD as u64; 3]] {
+                    assert_eq!(verdict(kind, *nr, args), REFUSED, "{kind:?}: {name} ({nr}) with {args:x?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clone_makes_threads_only() {
+        // What glibc passes for a thread: VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS and the two tid flags.
+        const PTHREAD: u64 = 0x3d_0f00;
+        let (vm, vfork) = (libc::CLONE_VM as u64, libc::CLONE_VFORK as u64);
+        let child = libc::SIGCHLD as u64;
+        for kind in KINDS {
+            for nr in CLONE {
+                assert_eq!(verdict(kind, *nr, [PTHREAD, 0, 0]), ALLOW, "{kind:?}: a thread");
+                let without_thread = PTHREAD & !(libc::CLONE_THREAD as u64);
+                // The kernel reads the low half only, so a thread bit in the high half is no thread.
+                let high = (libc::CLONE_THREAD as u64) << 32 | child;
+                for flags in [0, child, vm | vfork | child, without_thread, high] {
+                    assert_eq!(verdict(kind, *nr, [flags, 0, 0]), REFUSED, "{kind:?}: a process, flags {flags:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clone3_answers_that_it_does_not_exist() {
+        for kind in KINDS {
+            for nr in CLONE3 {
+                assert_eq!(verdict(kind, *nr, [0; 3]), NO_SUCH_CALL, "{kind:?}: any other errno fails the thread");
             }
         }
     }

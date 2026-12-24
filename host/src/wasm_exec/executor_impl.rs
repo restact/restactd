@@ -384,6 +384,18 @@ impl Executor for WasmtimeExecutor {
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         WasmtimeExecutor::query_objects(self, prefix, order_by, descending, predicate, limit, token, principal)
     }
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        self.ctx.list_page(prefix, filter, mask, limit, token, principal, deadline)
+    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,

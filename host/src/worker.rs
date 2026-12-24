@@ -272,6 +272,21 @@ fn print_test_probe() {
     );
     eprintln!("{P} seccomp={}", field("Seccomp:"));
     eprintln!("{P} fds={}", open_fds());
+    // Each attempt names something absent, so one the kernel lets through fails with ENOENT and this process goes on.
+    // The new process fails at its working directory, before an exec whose own refusal would look the same. The failed
+    // `exec` leaves SIGPIPE at its default, which only this debug probe does.
+    #[cfg(target_os = "linux")]
+    {
+        use std::{io::ErrorKind, os::unix::process::CommandExt, process::Command};
+        let class = |e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => "allowed".to_string(),
+            ErrorKind::PermissionDenied => "denied".to_string(),
+            other => format!("{other:?}"),
+        };
+        let started = Command::new("/bin/true").current_dir("/nonexistent").status();
+        eprintln!("{P} new_process={}", started.map_or_else(class, |_| "allowed".into()));
+        eprintln!("{P} exec={}", class(Command::new("/nonexistent/program").exec()));
+    }
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
         let target = if path == "PARENT_ENVIRON" {
             format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))
@@ -281,6 +296,15 @@ fn print_test_probe() {
         let allowed = std::fs::File::open(&target).and_then(|mut f| std::io::Read::read(&mut f, &mut [0u8; 1])).is_ok();
         eprintln!("{P} read {path}: {}", if allowed { "allowed" } else { "denied" });
     }
+}
+
+/// The reply of a worker whose own builder registers site checks: `500 internal`, with nothing run.
+fn refuse_site_checks() -> anyhow::Result<()> {
+    let why = "this server has site checks, which do not run in a worker process";
+    tracing::error!(target: telemetry::facade::TARGET_WORKER, "{why}");
+    let (status, code, detail) = invoke_error_parts(InvokeError::Internal(why.to_string()));
+    let refusal = process_exec::WireResponse::refused(status.as_u16(), code, detail);
+    send_reply(&serde_json::to_vec(&refusal)?)
 }
 
 /// Writes the worker's one reply.
@@ -368,6 +392,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
+    }
+    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0221 D12).
+    if !builder.site_checks.is_empty() {
+        return refuse_site_checks();
     }
     let store_location = worker_store_location()?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
