@@ -6796,7 +6796,8 @@ struct CallEdge {
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
 /// (a `.`/`..` or `@` segment; the empty root path stays valid), `VerbNotDeployed` when no
-/// definition resolves, else the definition, its definition path and its rendered route pattern.
+/// definition resolves (`NotFound` under a reserved name), else the definition, its definition path and its
+/// rendered route pattern.
 pub(crate) fn resolve_route_def(
     registry: &Registry,
     object_path: &str,
@@ -6805,7 +6806,14 @@ pub(crate) fn resolve_route_def(
     if !object_path.is_empty() && !is_addressable_object_path(object_path) {
         return Err(InvokeError::NotFound);
     }
-    registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
+    registry.resolve_def_route(object_path, verb).ok_or_else(|| {
+        // Under a reserved name `not-found` is the answer, so it says nothing of what is stored.
+        if registry.is_reserved(verb) {
+            InvokeError::NotFound
+        } else {
+            InvokeError::VerbNotDeployed
+        }
+    })
 }
 
 /// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single

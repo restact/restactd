@@ -2128,6 +2128,7 @@ pub(crate) fn native_conflict_detail(conflict: NativeConflict) -> &'static str {
     match conflict {
         NativeConflict::Key => NATIVE_KEY_DETAIL,
         NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
+        NativeConflict::Reserved => "the name seal is reserved while a secrets mount is set",
     }
 }
 
@@ -2144,7 +2145,8 @@ fn native_write_kind(prop: &str, method: &Method) -> Option<NativeWrite> {
     match (prop, method) {
         ("code", &Method::PUT) | ("rollback", &Method::POST) => Some(NativeWrite::Define),
         ("policy", &Method::PUT) => Some(NativeWrite::Policy),
-        ("code", &Method::DELETE) | ("props", &Method::PUT) => Some(NativeWrite::Edit),
+        ("code", &Method::DELETE) => Some(NativeWrite::Remove),
+        ("props", &Method::PUT) => Some(NativeWrite::Edit),
         _ => None,
     }
 }
@@ -2871,14 +2873,13 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    // The verb must exist; its policy governs property access. A stored `seal` the mount's pin shadows is removed
-    // under its own policy, not the pin's (ADR-0087).
-    let (object_path, verb) = crate::wasm_exec::split_route(route);
-    let removes_on_mount = matches!((prop, method), ("code", &Method::DELETE))
-        && verb == "seal"
-        && crate::secrets::is_mount_path(state, object_path);
-    // Resolution answers with the pin here, so both the policy and the ETag come from the exact registration.
-    let mut shadowed_etag = None;
+    // The verb must exist; its policy governs property access. Under a reserved name only `?meta` reads the server's
+    // verb, and a stored definition serves nothing yet is removed under its own policy (ADR-0087).
+    let (_, verb) = crate::wasm_exec::split_route(route);
+    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
+    let removes_reserved = reserved && matches!((prop, method), ("code", &Method::DELETE));
+    // So both the policy and the ETag come from the exact registration.
+    let mut stored_etag = None;
     let code_write = match (prop, method) {
         ("code", &Method::PUT) => match code_write_target(state, route) {
             Ok(kind) => Some(kind),
@@ -2886,11 +2887,13 @@ fn property_op_locked(
         },
         _ => None,
     };
-    let found = if removes_on_mount {
+    let found = if removes_reserved {
         state.exec.verb_registration_at(route).map(|r| {
-            shadowed_etag = Some(format!("\"{}\"", r.code_sha));
+            stored_etag = Some(format!("\"{}\"", r.code_sha));
             r.policy
         })
+    } else if reserved && prop != "meta" {
+        None
     } else {
         match &code_write {
             Some(CodeTarget::Override(from)) => Some(from.policy().clone()),
@@ -3120,7 +3123,7 @@ fn property_op_locked(
                 Ok(v) => v,
                 Err(()) => return bad_if_match(route),
             } {
-                let current = shadowed_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
+                let current = stored_etag.map_or_else(|| current_code_etag(state, route), |tag| Ok(Some(tag)));
                 match current {
                     Ok(current) if current.as_deref().is_some_and(|c| if_match_admits(im, c)) => {}
                     Ok(_) => return precondition_failed(route),

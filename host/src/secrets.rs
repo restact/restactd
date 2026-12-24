@@ -806,23 +806,22 @@ pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path:
         && mount_pattern.map(|pattern| mount_matches(pattern, object_path)).unwrap_or(false)
 }
 
-/// The boot log: one warning per stored definition the server's `seal` shadows.
-pub(crate) fn warn_shadowed_seal(shadowed: &[crate::registry::Shadowed]) {
+/// The boot log: one warning per stored definition the reserved name stops the server serving.
+pub(crate) fn warn_shadowed_seal(routes: &[String]) {
     // Stored routes are tenant text and unbounded in number, so the lines are capped.
     const LINES: usize = 20;
-    for s in shadowed.iter().take(LINES) {
-        let rest = if s.wholly { "" } else { " for paths on the mount; it still serves its other paths" };
+    for route in routes.iter().take(LINES) {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: on the secrets mount the server-provided seal answers in place of the verb {}{rest}",
-            crate::egress::escape_field(&s.route)
+            "warning: the name seal is reserved while a secrets mount is set; the stored verb {} is not served",
+            crate::egress::escape_field(route)
         );
     }
-    if shadowed.len() > LINES {
+    if routes.len() > LINES {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: on the secrets mount the server-provided seal answers in place of {} more stored verbs, not listed",
-            shadowed.len() - LINES
+            "warning: the name seal is reserved while a secrets mount is set; {} more stored verbs are not served and not listed",
+            routes.len() - LINES
         );
     }
 }
