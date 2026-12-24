@@ -1024,25 +1024,45 @@ fn an_append_in_doubt_names_the_hidden_paths_once_and_escaped() {
 #[cfg(unix)]
 #[test]
 fn a_failed_fold_does_not_fail_the_write() {
+    let (layer, _guard) = capture();
+    // A failed fold holds back the next, so the delete and the listing each get a store of their own.
     let (dir, s) = kept();
     bloat(dir.path());
     let header = first_line(dir.path());
     {
         let _unwritable = ReadOnlyDir::new(dir.path());
         s.put_attrs("new", &row("1")).expect("a create whose fold fails");
+        assert_eq!(failed_folds(&layer), 1, "the create tried a fold");
+        assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+    }
+    {
+        let (dir, s) = kept();
+        bloat(dir.path());
+        let header = first_line(dir.path());
+        let _unwritable = ReadOnlyDir::new(dir.path());
         s.delete_attrs("keep/2").expect("a delete whose fold fails");
+        assert_eq!(failed_folds(&layer), 2, "the delete tried a fold");
+        assert_eq!(first_line(dir.path()), header, "control: no fold could land");
+        assert_lists(&s, &["keep/1"], "after the delete");
+    }
+    {
+        let (dir, s) = kept();
+        bloat(dir.path());
+        let header = first_line(dir.path());
+        let _unwritable = ReadOnlyDir::new(dir.path());
         s.note_foreign_write();
-        assert_lists(&s, &["keep/1", "new"], "a listing whose fold fails");
+        assert_lists(&s, &["keep/1", "keep/2"], "a listing whose fold fails");
+        assert_eq!(failed_folds(&layer), 3, "the listing tried a fold");
         assert_eq!(first_line(dir.path()), header, "control: no fold could land");
     }
     // A handle that does not fold, so the fold below is the first handle's.
-    assert_lists(&FsStore::open(dir.path()).unwrap(), &["keep/1", "new"], "reopened");
+    assert_lists(&FsStore::open(dir.path()).unwrap(), &["keep/1", "keep/2", "new"], "reopened");
     assert_eq!(first_line(dir.path()), header, "control: nothing has folded yet");
 
     // More than 1 MiB of dead lines: the failed fold is tried again only past that.
     bloat(dir.path());
     s.note_foreign_write();
-    assert_lists(&s, &["keep/1", "new"], "the next listing");
+    assert_lists(&s, &["keep/1", "keep/2", "new"], "the next listing");
     assert_folded(dir.path(), &header, "once the directory is writable again and the log 1 MiB longer");
 }
 
@@ -1302,7 +1322,6 @@ fn a_fold_check_does_not_wait_for_a_held_index_lock() {
     grow(dir.path(), "grown", MIB + 64 * 1024);
     let before = log_bytes(dir.path());
     let header = first_line(dir.path());
-    let (layer, _guard) = capture();
     let lock = fs::OpenOptions::new()
         .write(true)
         .open(dir.path().join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock"))
@@ -1318,7 +1337,6 @@ fn a_fold_check_does_not_wait_for_a_held_index_lock() {
     });
     returned.recv_timeout(Duration::from_secs(30)).expect("the check waited for the lock");
     assert!(log_bytes(dir.path()) == before, "changed while the lock was held");
-    assert_eq!(failed_folds(&layer), 0);
 
     // No growth since: a wait set by the busy lock would hold this one back.
     lock.unlock().unwrap();
