@@ -1588,6 +1588,46 @@ async fn od_implicit_delete_leaves_verbs() {
     }
 }
 
+/// The `@shared/<path>` state goes only in a binding mode that removes the verbs with the object: a verb that stays
+/// deployed keeps its shared state. Both delete routes, at both consistency levels.
+async fn od_shared_state_follows_the_binding_mode() {
+    for b in backends() {
+        for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
+            for (binding, cfg) in [("implicit", cfg), ("strict", cfg.strict())] {
+                for route in ["data plane", "verb"] {
+                    let n = format!("{} {level} {binding} {route}", b.name);
+                    let fx = Fx::new(b.store.clone(), cfg).await;
+                    let o = fx.p("sh");
+                    fx.seed(&o, json!({"a":"1"})).await;
+                    // Under strict binding a verb may not delete an object that has one bound, so that cell has only
+                    // the state an earlier definition left.
+                    let bound = binding == "implicit" || route == "data plane";
+                    if bound {
+                        fx.deploy_verb(&format!("{o}:v"), "alice");
+                    }
+                    let shared = format!("@shared/{o}");
+                    let row = crate::store::Attrs::from([("cnt".to_string(), "5".into())]);
+                    b.store.put_attrs(&shared, &row).expect("seed the shared state");
+                    if route == "verb" {
+                        assert_eq!(fx.run("alice", "run", &fx.home(), &format!("delat {o}")), ["ok"], "[{n}]");
+                    } else {
+                        assert_eq!(fx.delete(&fx.alice, &o).await.status, StatusCode::NO_CONTENT, "[{n}]");
+                    }
+                    assert!(!fx.exists(&o), "[{n}] control: the object is gone");
+                    let kept = b.store.get_attrs(&shared).expect("read the shared state");
+                    if binding == "implicit" {
+                        assert!(fx.deployed(&format!("{o}:v")), "[{n}] control: the verb stays");
+                        assert_eq!(kept, row, "[{n}] and so does its shared state");
+                    } else {
+                        assert!(!fx.deployed(&format!("{o}:v")), "[{n}] control: no verb is left");
+                        assert!(kept.is_empty(), "[{n}] the shared state goes too: {kept:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A verb that returns the refusal as its own error keeps the code (the host minted it in the tree, so it is
 /// attested).
 async fn od_verb_propagated_object_binding_keeps_code() {
@@ -1753,6 +1793,7 @@ fn od_strict_cases() {
         od_strict_refusal_before_governing_anchor,
         od_strict_detail_names_no_verb,
         od_implicit_delete_leaves_verbs,
+        od_shared_state_follows_the_binding_mode,
         od_verb_propagated_object_binding_keeps_code,
         od_forged_object_binding_is_invalid_input,
     );

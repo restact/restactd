@@ -11,8 +11,8 @@
 #   process, implicit, atomic-invocation |
 #   PostgreSQL, in process and isolated (when RESTACT_DATABASE_URL, an admin URL, is set; a fresh database per leg).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
-# consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
-# anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; the
+# shared state of a bound verb per binding mode; governing anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
 # Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
 # invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
 # delete committed and whose shared write then failed.
@@ -178,6 +178,29 @@ delete_matrix() {
   else
     eq "[$p] implicit: delat succeeds with a bound verb" "ok" "$(probe "$A" "$p/home" "delat $p/sx")"
     code "[$p] implicit: the object is gone" 404 "${AH[@]}" "$B/act/$p/sx"
+  fi
+
+  say "[$p] the shared state of a verb bound to the deleted object ($binding)"
+  shared_verb() { # shared_verb: deploy $p/shd:wrun and declare its shared cnt
+    code "[$p] deploy $p/shd:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+      "$B/act/modules?verb=$p/shd:wrun&kind=action&exec=public&object=allow&$WALL"
+    code "[$p] $p/shd:wrun declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+      -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/$p/shd:wrun/props"
+  }
+  put "$A" "$p/shd" '{"a":"1",'"$OPEN"'}' >/dev/null
+  shared_verb
+  eq "[$p] the verb stores its shared cnt" "ok" "$(probe "$A" "$p/shd" "set cnt 5")"
+  eq "[$p] control: and reads it back" "5" "$(probe "$A" "$p/shd" "get cnt")"
+  code "[$p] the data plane deletes $p/shd" 204 "${AH[@]}" -X DELETE "$B/act/$p/shd"
+  code "[$p] $p/shd is created again" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+  if [ "$binding" = strict ]; then
+    shared_verb
+    eq "[$p] strict: the verb went with the object, and so did its shared state" "<none>" "$(probe "$A" "$p/shd" "get cnt")"
+  else
+    eq "[$p] implicit: the verb stayed, and so did its shared state" "5" "$(probe "$A" "$p/shd" "get cnt")"
+    eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
+    code "[$p] $p/shd is created once more" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+    eq "[$p] implicit: the shared state outlives a verb's delete too" "5" "$(probe "$A" "$p/shd" "get cnt")"
   fi
 
   say "[$p] governing anchor"
