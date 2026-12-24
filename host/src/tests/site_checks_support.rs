@@ -289,11 +289,11 @@ pub(super) fn assert_refused(r: &Resp) {
     assert_problem(r, StatusCode::UNPROCESSABLE_ENTITY, "result-refused", REFUSED);
 }
 
-/// Neither `secret` nor the revision is in the answer, header fields included.
+/// Neither `marker` nor the revision is in the answer, header fields included.
 #[track_caller]
-pub(super) fn assert_absent(r: &Resp, secret: &str) {
+pub(super) fn assert_absent(r: &Resp, marker: &str) {
     let whole = format!("{:?}\n{}", r.headers, r.text);
-    for banned in [secret, REV] {
+    for banned in [marker, REV] {
         assert!(!whole.contains(banned), "`{banned}` reached the caller: {whole}");
     }
 }
