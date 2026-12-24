@@ -1396,6 +1396,7 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
         });
     }
     if gate(r, "OPT/LEADSLASH-MCP", "mcp-facet") && gate(r, "OPT/LEADSLASH-MCP", "data-plane") {
+        let has_listing = r.features.contains("object-listing");
         r.run("OPT/LEADSLASH-MCP", Level::Optional("mcp-facet"), |c| {
             let hj = [("content-type", "application/json")];
             for p in ["conflsm/a/1", "conflsm/a/2"] {
@@ -1429,7 +1430,11 @@ fn leading_slash_checks(r: &mut Runner, has_js: bool) {
                 Ok(())
             };
             same("get_object", "path", "conflsm/a/1")?;
-            same("list_objects", "prefix", "conflsm/a/")?;
+            if has_listing {
+                same("list_objects", "prefix", "conflsm/a/")?;
+            } else {
+                mcp_no_listing(&tool("list_objects", serde_json::json!({"prefix": "conflsm/a/"}))?)?;
+            }
             if has_js {
                 let path = "/act/modules?verb=conflsm:hi&kind=function&exec=public&lang=text/javascript&wall_ms=30000";
                 let src = br#"function invoke(i){ return JSON.stringify({ok: true}); }"#;
@@ -15483,6 +15488,17 @@ fn mcp_is_error(v: &serde_json::Value) -> bool {
     v["isError"].as_bool() == Some(true)
 }
 
+/// What `list_objects` answers on a server that does not advertise `object-listing`.
+fn mcp_no_listing(v: &serde_json::Value) -> Result<(), String> {
+    let sc = &v["structuredContent"];
+    if !mcp_is_error(v) || sc["status"] != 501 || sc["restact_code"] != "unsupported-feature" {
+        return Err(format!(
+            "list_objects without object-listing must be a tool error with 501 unsupported-feature: {v}"
+        ));
+    }
+    Ok(())
+}
+
 /// The first text block of a tool result.
 fn mcp_text(v: &serde_json::Value) -> String {
     v["content"].as_array().and_then(|c| c.iter().find_map(|b| b["text"].as_str())).unwrap_or("").to_string()
@@ -15505,6 +15521,7 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
         (feat("mcp-delegated-tokens"), feat("mcp-facet"), feat("path-scoped-tokens"));
     let (has_prov, has_actor, has_hooks, has_ti) =
         (feat("object-provenance"), feat("identity-actor"), feat("lifecycle-hooks"), feat("targeted-invalidation"));
+    let (has_listing, has_listing_prefix) = (feat("object-listing"), feat("object-listing-prefix"));
     let any = |c: &Client| c.anonymous();
     let opt = Level::Optional("mcp-delegated-tokens");
 
@@ -15531,11 +15548,39 @@ fn deleg_mcp_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_j
                     return Err(format!("get_object must return what GET returns for the same token; facet {v}, http {}", truncate(&http.body)));
                 }
                 let prefix = obj.split('/').next().unwrap_or("");
-                let listed = any(c).send("GET", &format!("/act?prefix={prefix}/"), &h, None)?;
-                status(&listed, 200)?;
-                let v = mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", serde_json::json!({"prefix": format!("{prefix}/")}))?)?;
-                if mcp_is_error(&v) || !listed.body.contains(&obj) || v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
-                    return Err(format!("list_objects must list what GET /act?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                let list = |args: &serde_json::Value| mcp_tool_result(&mcp_tool_call(c, &dt, "list_objects", args.clone())?);
+                let mut args = serde_json::json!({"prefix": format!("{prefix}/")});
+                let v = list(&args)?;
+                if has_listing {
+                    // A page may be empty while a token remains, so the object can be on a later one.
+                    const MAX_PAGES: usize = 200;
+                    let (mut page, mut found) = (v.clone(), false);
+                    for _ in 0..MAX_PAGES {
+                        let sc = &page["structuredContent"];
+                        let rows = sc["objects"].as_array().filter(|_| !mcp_is_error(&page));
+                        let rows = rows.ok_or_else(|| format!("list_objects must list {obj}: {page}"))?;
+                        let below = |o: &serde_json::Value| o["path"].as_str().is_some_and(|p| p.starts_with(&format!("{prefix}/")));
+                        if let Some(o) = rows.iter().find(|o| !below(o)) {
+                            return Err(format!("list_objects must list only what is below {prefix}/, not {o}"));
+                        }
+                        found = rows.iter().any(|o| o["path"] == obj.as_str());
+                        let Some(next) = sc["nextPageToken"].as_str().filter(|t| !found && !t.is_empty()) else { break };
+                        args["pageToken"] = next.into();
+                        page = list(&args)?;
+                    }
+                    if !found {
+                        return Err(format!("list_objects must list {obj}; the last page read is {page}"));
+                    }
+                } else {
+                    mcp_no_listing(&v)?;
+                }
+                // The tool takes a prefix wherever there is a listing; the HTTP listing needs its own token for one.
+                if has_listing && has_listing_prefix {
+                    let listed = any(c).send("GET", &format!("/act?prefix={prefix}/"), &h, None)?;
+                    status(&listed, 200)?;
+                    if v["structuredContent"]["objects"] != json_of(&listed)["objects"] {
+                        return Err(format!("list_objects must list what GET /act?prefix= lists ({obj}); facet {v}, http {}", truncate(&listed.body)));
+                    }
                 }
                 let disc = any(c).send("GET", "/.well-known/restact", &h, None)?;
                 status(&disc, 200)?;
