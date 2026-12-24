@@ -414,7 +414,15 @@ pub(crate) trait Executor: Send + Sync {
         props: Vec<PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<Result<(), DeployError>>;
+    ) -> Option<Result<PropsWrite, DeployError>>;
+
+    /// Visits other verbs' declarations that overlap those of `rec`, for its `:verb/history`, one at a
+    /// time and in no order. `visit` runs with no registry or store lock held.
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(DeclarationOverlap),
+    ) -> std::io::Result<()>;
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
@@ -808,6 +816,55 @@ impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.0.readers_can_read(path, principal)
     }
+}
+
+/// How another verb's declaration of a property overlaps this verb's. Ordered as the wire names sort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OverlapKind {
+    /// On a longer pattern under this verb's.
+    Deeper,
+    /// At the same depth, where this declaration is `shared` and the other one `instance`.
+    InstanceOverShared,
+    /// At the same depth otherwise.
+    SameLevel,
+}
+
+impl OverlapKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverlapKind::Deeper => "deeper",
+            OverlapKind::InstanceOverShared => "instance-over-shared",
+            OverlapKind::SameLevel => "same-level",
+        }
+    }
+}
+
+/// Another verb's declaration of a name, on a pattern that overlaps this verb's (ADR-0220).
+#[derive(Clone, Debug)]
+pub struct DeclarationOverlap {
+    pub name: String,
+    pub kind: OverlapKind,
+    /// The other verb's route, and the policy that decides who is told it. Shared by its entries.
+    pub route: std::sync::Arc<str>,
+    pub policy: std::sync::Arc<Policy>,
+}
+
+/// A name a `props` write may not declare, and the declarations that already cover it.
+#[derive(Clone, Debug)]
+pub struct RefusedName {
+    pub name: String,
+    /// The refused declaration is `shared`.
+    pub shared: bool,
+    pub covered_by: Vec<DeclarationOverlap>,
+}
+
+/// What became of a `props` write.
+#[derive(Debug)]
+pub enum PropsWrite {
+    /// Stored, with what the stored declarations overlap at the same depth.
+    Saved(Vec<DeclarationOverlap>),
+    /// Nothing was stored.
+    Refused(Vec<RefusedName>),
 }
 
 /// Which accessor a read-boundary advisory is about.

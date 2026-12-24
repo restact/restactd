@@ -372,6 +372,22 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   body "[$p] one slot left: a swap alone creates the bound object" 'swapped' -X POST -H "$Fr" --data-binary swap-frank "$B/act/objsw/frank:own"
   body "[$p] ... which is stored" '"q":"s"' -H "$Fr" "$B/act/objsw/frank"
 
+  # A composed child's creation beside its caller's pending one: objco/<caller>:go creates its own object
+  # with set(), then calls objco-kid:mk, which creates objco-to/<caller>.
+  local KID='function invoke(i){ try { obj.setAt("objco-to/" + i,"k","v"); return "made"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  local PAR='function invoke(i){ obj.set("k","v"); return compose("objco-kid:mk", i); }'
+  code "[$p] alice deploys objco-kid:mk" 201 -X POST -H "$A" -H "$JSH" --data-binary "$KID" "$B/act/modules?verb=objco-kid:mk&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice deploys objco/{id}:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$PAR" "$B/act/modules?verb=objco/%7Bid%7D:go&kind=action&exec=public&object=allow&calls=objco-kid:mk&lang=text/javascript&$WALL"
+  local He="Authorization: Bearer $(mint heidi)" Iv="Authorization: Bearer $(mint ivan)"
+  held heidi 2
+  body "[$p] one slot left: a composed creation beside the caller's is refused at the call" 'caught:quota' -X POST -H "$He" --data-binary heidi "$B/act/objco/heidi:go"
+  code "[$p] ... it stored nothing" 404 -H "$He" "$B/act/objco-to/heidi"
+  body "[$p] ... and the caller's object is stored" '"k":"v"' -H "$He" "$B/act/objco/heidi"
+  held ivan 1
+  body "[$p] two slots left: the composed creation is admitted" 'made' -X POST -H "$Iv" --data-binary ivan "$B/act/objco/ivan:go"
+  body "[$p] ... and stored" '"k":"v"' -H "$Iv" "$B/act/objco-to/ivan"
+  body "[$p] ... beside the caller's object" '"k":"v"' -H "$Iv" "$B/act/objco/ivan"
+
   code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/act/objs/a1"
   code "[$p] a creation after the delete -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/act/objs/a4"
 

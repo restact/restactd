@@ -28,6 +28,14 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 3, "$owner stamp on create"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
+    ("wasm_exec.rs", "", "filter(|(owner, _)| owner == principal.label())", 1, "ownership comparison"),
+    (
+        "wasm_exec.rs",
+        "",
+        "above.push((principal.label().to_string(), paths))",
+        1,
+        "the owner a pending creation counts for",
+    ),
     (
         "wasm_exec.rs",
         "",
