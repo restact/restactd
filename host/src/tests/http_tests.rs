@@ -3833,6 +3833,16 @@ async fn hook_instance_path_denied_to_write_grantee(st: Arc<AppState>, tag: &str
     );
     let (s, b) = rollback_as(&c.st, &format!("{inst}/rollback"), &c.bob, &c.demo_sha(), None, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's rollback on a hook's instance path must be 403: {b}");
+    // A caller who may read the hook learns why its code cannot be saved here, whatever their `write`.
+    assert_eq!(
+        put_json_as(&c.st, &format!("{}/policy", c.uri), &c.alice, br#"{"read":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_code_as(&c.st, &format!("{inst}/code"), &c.bob, &c.demo).await,
+        StatusCode::CONFLICT,
+        "a reader's PUT :verb/code on a hook's instance path must be 409"
+    );
 }
 
 async fn hook_rollback_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
@@ -13410,7 +13420,7 @@ async fn object_binding_cases() {
             .header(header::CONTENT_TYPE, "application/wasm")
             .body(Body::from(demo.clone()))
             .unwrap();
-        assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+        assert_eq!(send(&st, req).await.0, StatusCode::CREATED, "shadow-create allowed once the object exists");
     }
     crate::tests::test_support::run_async_cases!(
         object_binding_coupled_delete_cascades_to_verbs,
@@ -17684,12 +17694,11 @@ async fn vreq_raw(
     (s, h, String::from_utf8_lossy(&b).to_string())
 }
 
-/// F1 — the property-write lock key is the request's OWN key. A `PUT …/policy`
-/// at a concrete instance of a wildcard definition (it shadow-writes a
+/// F1 — the property-write lock key is the request's OWN key. A `PUT …/code`
+/// at a concrete instance of a wildcard definition (it creates a
 /// registration at the instance key) races a fresh `POST /act/modules` to that
 /// same instance key by another principal. In any serial order exactly one is
-/// refused: PUT-then-POST is 204/403, POST-then-PUT is 201/403. A lost update
-/// shows as 201/204. `upload_spelling` names the instance key by a different
+/// refused with 403 and the other answers 201. A lost update shows as 201/201. `upload_spelling` names the instance key by a different
 /// spelling (empty segment) to pin that the lock key is canonical (M1e).
 async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -17705,11 +17714,11 @@ async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
             tokio::spawn(async move { upload_hdr_as(&st, &q, &bob, &[], &demo).await.0 })
         };
         let put = {
-            let (st, alice) = (st.clone(), alice.clone());
+            let (st, alice, code) = (st.clone(), alice.clone(), comp_a.clone());
             let stagger = (i % 20) as u64;
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(stagger)).await;
-                vreq(&st, "PUT", &format!("/act/pi{i}/7:act/policy"), &alice, &[], br#"{"execute":"owner"}"#).await.0
+                vreq_raw(&st, "PUT", &format!("/act/pi{i}/7:act/code"), &alice, &[], "application/wasm", &code).await.0
             })
         };
         let (us, ps) = (up.await.unwrap(), put.await.unwrap());
@@ -17718,15 +17727,15 @@ async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
     eprintln!("instance PUT-vs-POST pairs: {pairs:?}");
     for ((us, ps), n) in &pairs {
         assert!(
-            matches!((*us, *ps), (201, 403) | (403, 204)),
+            matches!((*us, *ps), (201, 403) | (403, 201)),
             "{n} runs ended upload={us} put={ps}: a write was acknowledged and lost (exactly one must be refused)"
         );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn instance_path_policy_put_cases() {
-    async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_key() {
+async fn instance_path_code_put_cases() {
+    async fn instance_path_code_put_serializes_with_concurrent_post_to_the_same_key() {
         instance_path_put_vs_post(|i| format!("pi{i}/7:act")).await;
     }
     /// The original race named the key with an empty segment. That spelling is
@@ -17743,7 +17752,7 @@ async fn instance_path_policy_put_cases() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     }
     crate::tests::test_support::run_async_cases!(
-        instance_path_policy_put_serializes_with_concurrent_post_to_the_same_key,
+        instance_path_code_put_serializes_with_concurrent_post_to_the_same_key,
         lock_key_is_canonical_across_spellings,
     );
 }

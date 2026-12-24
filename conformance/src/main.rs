@@ -6439,6 +6439,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     write_scope::checks(r, alice.clone(), bob.clone(), disc.body.contains("text/javascript"));
     failure_detail::checks(r, disc, alice.clone(), bob.clone());
     object_access_checks(r, alice.clone(), bob.clone());
+    code_override_checks(r, alice.clone(), bob.clone());
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(
             r,
@@ -9071,6 +9072,136 @@ fn same_refusal_as_get(c: &Client, auth: &str, path: &str, what: &str) -> Result
         ));
     }
     Ok(())
+}
+
+/// `OPT/CODE-OVERRIDE-*`: saving code at a path that only inherits its verb creates the caller's own definition there.
+fn code_override_checks(r: &mut Runner, alice: Option<String>, bob: Option<String>) {
+    const TOK: &str = "code-management";
+    let (Some(alice), Some(bob)) = (alice, bob) else {
+        for id in [
+            "OPT/CODE-OVERRIDE-01",
+            "OPT/CODE-OVERRIDE-02",
+            "OPT/CODE-OVERRIDE-03",
+            "OPT/CODE-OVERRIDE-04",
+            "OPT/CODE-OVERRIDE-05",
+            "OPT/CODE-OVERRIDE-06",
+        ] {
+            r.skip(id, "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
+        }
+        return;
+    };
+    let ah = format!("Bearer {alice}");
+    let bh = format!("Bearer {bob}");
+    let (ah, bh) = (ah.as_str(), bh.as_str());
+
+    // `{o}/{id}:v` owned by alice. A coupled host also needs the caller to own the object saved at.
+    let parent = |c: &Client, extra: &str| -> Result<String, String> {
+        let o = format!("confco-{}", run_uid());
+        if client::coupled() {
+            let open = br#"{"$policy":{"read":["public"],"write":["public"]}}"#;
+            let json = "application/json";
+            stored(&c.send(
+                "PUT",
+                &format!("/act/{o}"),
+                &[("authorization", ah), ("content-type", json)],
+                Some(open),
+            )?)?;
+            for (id, who) in [("1", ah), ("2", bh), ("3", bh), ("4", ah)] {
+                let h = [("authorization", who), ("content-type", json)];
+                stored(&c.send("PUT", &format!("/act/{o}/{id}"), &h, Some(br#"{"k":"v"}"#))?)?;
+            }
+        }
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let h = [("authorization", ah), ("content-type", "application/wasm")];
+        let dep = format!("/act/modules?verb={o}/%7Bid%7D:v&kind=action{extra}");
+        status(&c.send("POST", &dep, &h, Some(&demo))?, 201)?;
+        Ok(o)
+    };
+    let save = |c: &Client, auth: &str, path: &str| -> Result<Resp, String> {
+        let code = fixture("RESTACT_FIX_WC")?;
+        let h = [("authorization", auth), ("content-type", "application/wasm")];
+        c.send("PUT", &format!("/act/{path}/code"), &h, Some(&code))
+    };
+    let code_of = |c: &Client, auth: &str, path: &str| -> Result<Resp, String> {
+        c.send("GET", &format!("/act/{path}/code"), &[("authorization", auth)], None)
+    };
+    let open_read = |c: &Client, o: &str| -> Result<(), String> {
+        let h = [("authorization", ah), ("content-type", "application/json")];
+        let p = format!("/act/{o}/%7Bid%7D:v/policy");
+        let r = c.send("PUT", &p, &h, Some(br#"{"read":["public"]}"#))?;
+        if (200..300).contains(&r.status) {
+            Ok(())
+        } else {
+            Err(format!("{UNAVAILABLE}the owner could not open the code to readers (got {})", r.status))
+        }
+    };
+
+    r.run("OPT/CODE-OVERRIDE-01", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let above = format!("{o}/%7Bid%7D:v");
+        let before = code_of(c, ah, &above)?;
+        status(&before, 200)?;
+        status(&save(c, ah, &format!("{o}/1:v"))?, 201)?;
+        let here = code_of(c, ah, &format!("{o}/1:v"))?;
+        status(&here, 200)?;
+        if here.body == before.body {
+            return Err("the saved code is not served at the path".into());
+        }
+        if code_of(c, ah, &above)?.body != before.body {
+            return Err("saving at a path changed the inherited definition".into());
+        }
+        Ok(())
+    });
+    r.run("OPT/CODE-OVERRIDE-02", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/1:v");
+        status(&save(c, ah, &path)?, 201)?;
+        let again = save(c, ah, &path)?;
+        if !(200..300).contains(&again.status) || again.status == 201 {
+            return Err(format!("a second save edits the definition, got {}", again.status));
+        }
+        Ok(())
+    });
+    r.run("OPT/CODE-OVERRIDE-03", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/1:nothing");
+        let res = save(c, ah, &path)?;
+        status(&res, 404).and_then(|_| contains(&res.body, "not-found"))?;
+        status(&code_of(c, ah, &path)?, 404)
+    });
+    r.run("OPT/CODE-OVERRIDE-04", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        open_read(c, &o)?;
+        let path = format!("{o}/2:v");
+        status(&save(c, bh, &path)?, 201)?;
+        let again = save(c, bh, &path)?;
+        if !(200..300).contains(&again.status) {
+            return Err(format!("the saver owns the new definition, got {} on their next save", again.status));
+        }
+        status(&save(c, ah, &path)?, 403).map_err(|e| format!("the inherited owner must not write it: {e}"))
+    });
+    r.run("OPT/CODE-OVERRIDE-05", Level::Optional(TOK), |c| {
+        let o = parent(c, "")?;
+        let path = format!("{o}/3:v");
+        let read = code_of(c, bh, &path)?;
+        if read.status == 200 {
+            return Err(format!("{UNAVAILABLE}a fresh definition's code is readable by others here"));
+        }
+        status(&save(c, bh, &path)?, read.status)?;
+        let above = code_of(c, ah, &format!("{o}/%7Bid%7D:v"))?;
+        if code_of(c, ah, &path)?.body != above.body {
+            return Err("a refused save defined something at the path".into());
+        }
+        Ok(())
+    });
+    if r.features.contains("runs-as-owner") {
+        r.run("OPT/CODE-OVERRIDE-06", Level::Optional(TOK), |c| {
+            let o = parent(c, "&runs_as=owner")?;
+            status(&save(c, ah, &format!("{o}/4:v"))?, 409)
+        });
+    } else {
+        r.skip("OPT/CODE-OVERRIDE-06", "runs-as-owner is not advertised");
+    }
 }
 
 /// `OPT/OBJACCESS-*`: a caller's own access to an object, answered without the side effect of trying.
