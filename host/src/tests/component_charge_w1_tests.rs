@@ -97,6 +97,20 @@ fn globals(n: usize, export: bool) -> String {
         .collect()
 }
 
+/// `n` entities of one kind, exporting all of them or only the highest index, which sizes the set of exported
+/// indices with the fewest exports.
+fn entities(n: usize, kind: &str, ty: &str, all: bool) -> String {
+    (0..n)
+        .map(|i| {
+            if all || i + 1 == n {
+                format!(r#"({kind} (export "e{i}") {ty})"#)
+            } else {
+                format!("({kind} {ty})")
+            }
+        })
+        .collect()
+}
+
 fn passive_data(n: usize) -> String {
     (0..n).map(|_| r#"(data "x")"#).collect()
 }
@@ -220,6 +234,14 @@ fn hostile_shapes() -> Vec<Shape> {
     v.push(shape(format!("exported-funcs-{n}"), core_module_component(&funcs(n, true))));
     v.push(shape(format!("exported-globals-{n}"), core_module_component(&globals(n, true))));
     v.push(shape(format!("globals-{n}"), core_module_component(&globals(n, false))));
+    // Wasmtime keeps a set of exported indices for globals, tables and memories. 100 is the most memories a
+    // module may declare.
+    for (kind, ty, count) in [("global", "i32 (i32.const 0)", n), ("table", "0 funcref", n), ("memory", "0", 100)] {
+        for (which, all) in [("top", false), ("all", true)] {
+            let name = format!("export-set-{which}-{kind}-{count}");
+            v.push(shape(name, core_module_component(&entities(count, kind, ty, all))));
+        }
+    }
     v.push(shape(format!("passive-data-{n}"), core_module_component(&passive_data(n))));
 
     // Sixteen valtypes a type: accepted when scaled; at full size it is charged over the ceiling, with the largest

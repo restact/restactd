@@ -302,4 +302,17 @@ mod tests {
             );
         }
     }
+
+    /// `map<K, V>` is a component type, which no core module can express.
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn the_engine_refuses_the_component_model_map_type() {
+        let engine = engine().unwrap();
+        let compile = |wat: &str| engine.precompile_component(&wat::parse_str(wat).unwrap());
+        compile("(component (type (list u32)))").expect("the control compiles");
+        assert!(
+            compile("(component (type (map string u32)))").is_err(),
+            "the runner's engine compiled a component that uses the map type"
+        );
+    }
 }

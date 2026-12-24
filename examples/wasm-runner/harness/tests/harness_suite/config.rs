@@ -12,13 +12,18 @@ fn json() -> serde_json::Value {
     serde_json::from_str(&text).expect("wasm-runner.json is JSON")
 }
 
-/// Every `config.wasm_*(true|false)` call in restactd's engine setup.
-fn restactd_proposals() -> BTreeMap<String, bool> {
-    let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
+/// Every `<receiver>.wasm_*(true|false)` call in an engine setup, up to `until` (where variants override it).
+fn engine_proposals(file: &str, receiver: &str, until: Option<&str>) -> BTreeMap<String, bool> {
+    let src = std::fs::read_to_string(repo_root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+    let src = match until {
+        Some(mark) => src.split_once(mark).unwrap_or_else(|| panic!("{file} no longer has '{mark}'")).0,
+        None => &src,
+    };
+    let prefix = format!("{receiver}.wasm_");
     let mut out = BTreeMap::new();
     for line in src.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("config.wasm_") {
+        if let Some(rest) = line.strip_prefix(&prefix) {
             if let Some((name, tail)) = rest.split_once('(') {
                 if let Some(v) = tail.strip_prefix("true);").map(|_| true).or_else(|| tail.strip_prefix("false);").map(|_| false)) {
                     out.insert(format!("wasm_{name}"), v);
@@ -27,6 +32,11 @@ fn restactd_proposals() -> BTreeMap<String, bool> {
         }
     }
     out
+}
+
+/// Every `config.wasm_*(true|false)` call in restactd's engine setup.
+fn restactd_proposals() -> BTreeMap<String, bool> {
+    engine_proposals("host/src/wasm_exec/lifecycle.rs", "config", None)
 }
 
 /// The `POOL_*` constant restactd's serving engine passes to `pool.<name>(..)`.
@@ -56,7 +66,7 @@ fn restactd_default_table_elements() -> u64 {
 fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
     let j = json();
     let e = &j["engine"];
-    assert_eq!(j["wasmtime"], "51.0.2");
+    assert_eq!(j["wasmtime"], "52.0.1");
     assert_eq!(e["target"], "pulley32");
     assert_eq!(e["consume_fuel"], true);
     assert_eq!(e["epoch_interruption"], false);
@@ -79,8 +89,18 @@ fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
     let want = restactd_proposals();
     assert!(want.len() >= 7, "restactd's proposal pins were not found in lifecycle.rs: {want:?}");
     assert_eq!(got, want);
-    for off in ["wasm_gc", "wasm_function_references", "wasm_exceptions", "wasm_wide_arithmetic", "wasm_component_model_async", "wasm_threads"] {
+    for off in ["wasm_gc", "wasm_function_references", "wasm_exceptions", "wasm_wide_arithmetic", "wasm_component_model_async", "wasm_component_model_map", "wasm_threads"] {
         assert_eq!(got.get(off), Some(&false), "{off} must be pinned off");
+    }
+
+    // The harness's own engines, and the runner's table, state the same surface.
+    for (file, until) in [("engine.rs", None), ("pulley.rs", Some("match v {"))] {
+        let file = format!("examples/wasm-runner/harness/src/{file}");
+        assert_eq!(engine_proposals(&file, "c", until), want, "{file}");
+    }
+    let runner = std::fs::read_to_string(repo_root().join("examples/wasm-runner/src/config.rs")).expect("config.rs");
+    for (name, on) in &want {
+        assert!(runner.contains(&format!("(\"{name}\", {on})")), "the runner's PROPOSALS lacks ({name}, {on})");
     }
 
     let l = &j["limits"];

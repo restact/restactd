@@ -101,7 +101,10 @@ fn pinned_off_proposals_are_refused_like_restactd() {
         ("atomics", core_verb("", "(drop (i32.atomic.load (i32.const 0))) i32.const 0")),
         // backpressure is a component-model async builtin; without the proposal it does not validate.
         ("component-model async builtin", fixtures::wat(&format!("(component (core func $bp (canon backpressure.inc)) {INVOKE_FIELDS})"))),
+        ("component-model map type", fixtures::wat(&format!("(component (type (map string u32)) {INVOKE_FIELDS})"))),
     ];
+    // The same shape with a type that is allowed, so the map case cannot pass on a broken fixture.
+    both_accept("a list type", &fixtures::wat(&format!("(component (type (list u32)) {INVOKE_FIELDS})")));
     for (label, wasm) in cases {
         both_refuse(label, &wasm, "invalid-component");
     }

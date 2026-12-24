@@ -113,7 +113,7 @@ pub fn add_to_linker<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> &mut
 mod tests {
     use sha2::{Digest, Sha256};
 
-    /// The vendored WIT is `wasmtime-wasi 51.0.2`'s `src/p2/wit/deps`, byte for byte.
+    /// The vendored WIT is `wasmtime-wasi 52.0.1`'s `src/p2/wit/deps`, byte for byte.
     const PINNED: &[(&str, &str, &str)] = &[
         ("cli", include_str!("../../wit-wasi/deps/cli.wit"), "fb6ac5d23fcaf3d231142a3c2f9bb1e9bc1fe5af6f1f329f6b1a5555ce0d3873"),
         ("clocks", include_str!("../../wit-wasi/deps/clocks.wit"), "6ed8aa65bb8cbe224a0b2cbac9fc1b3bd25bdb17eda5ae0d23c983ed31c447cc"),
@@ -127,7 +127,7 @@ mod tests {
     fn the_vendored_wasi_wit_is_the_pinned_wasmtime_wasi_source() {
         for (name, text, want) in PINNED {
             let got: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(&got, want, "wit-wasi/deps/{name}.wit differs from wasmtime-wasi 51.0.2");
+            assert_eq!(&got, want, "wit-wasi/deps/{name}.wit differs from wasmtime-wasi 52.0.1");
         }
     }
 }
