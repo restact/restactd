@@ -90,7 +90,7 @@ pg_sql() { # one SQL statement against the admin database
   if command -v psql >/dev/null 2>&1; then
     psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
   fi
 }
 # pg_fresh_db: drop the previous leg's database, create an empty one, and set PG_URL to it.
