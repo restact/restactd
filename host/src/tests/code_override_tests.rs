@@ -318,17 +318,17 @@ async fn an_overrides_code_runs_with_its_callers_authority_only() {
         let (_a, at) = person("alice");
         let (_b, bt) = person("bob");
         let (_c, ct) = person("carol");
-        let (o, secret) = (uniq("co"), uniq("cosecret"));
-        w.obj(&at, &secret).await;
+        let (o, hers) = (uniq("co"), uniq("cohers"));
+        w.obj(&at, &hers).await;
         parent(&w, &at, &o, "kind=action", &label("alice-v1")).await;
         let route = format!("{o}/42:view");
-        let writes = format!(r#"function invoke(i){{ obj.setAt("{secret}","k","taken"); return "wrote"; }}"#);
+        let writes = format!(r#"function invoke(i){{ obj.setAt("{hers}","k","taken"); return "wrote"; }}"#);
         created(&save(&w, &bt, &route, &writes).await, "bob overrides");
         for (who, tok) in [("bob", &bt), ("carol", &ct)] {
             let r = w.hit(tok, &route).await;
             status(&r, StatusCode::FORBIDDEN, &format!("{who} runs the override"));
         }
-        let g = w.req("GET", &format!("/act/{secret}"), Some(&at), None).await;
+        let g = w.req("GET", &format!("/act/{hers}"), Some(&at), None).await;
         assert!(g.json.get("k").is_none(), "alice's object was not written: {}", g.text);
     });
 }
@@ -473,7 +473,7 @@ async fn restricted_credentials_are_refused_as_on_an_edit() {
         w.obj(&bt, &own).await;
         w.must_deploy(&bt, &format!("{own}:view"), "kind=action", &label("bob-own")).await;
         let sub = w.req("POST", "/act/tokens/sub", Some(&bt), Some(json!({"prefix": own}))).await;
-        let sub = sub.json["token"].as_str().unwrap_or_else(|| panic!("no sub-token: {}", sub.text)).to_string();
+        let sub = sub.json["token"].as_str().unwrap_or_else(|| panic!("no sub-token: {}", sub.status)).to_string();
         let (_, ro) = w.grant(&bt, &agent, true).await;
         type Case<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, &'a str)]);
         let cases: [Case; 4] = [
