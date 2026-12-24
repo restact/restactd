@@ -21051,7 +21051,7 @@ async fn root_accessor_rollback_onto_cases() {
             }
         }
     }
-    /// A damaged `objects.json` under a running FsStore host: a PUT that would have to
+    /// A damaged `objects.log` under a running FsStore host: a PUT that would have to
     /// rewrite the index fails with a 5xx instead of replacing it with a one-entry
     /// index, the damaged file is left as found, and the objects already stored stay
     /// readable by path.
@@ -21070,7 +21070,7 @@ async fn root_accessor_rollback_onto_cases() {
             let s = put_json_as(&st, p, &alice, br#"{"k":"v"}"#).await;
             assert!(s.is_success(), "seed {p}: {s}");
         }
-        let index = data.path().join("objects.json");
+        let index = data.path().join("objects.log");
         let garbage: &[u8] = b"{ this is not json";
         std::fs::write(&index, garbage).unwrap();
         let s = put_json_as(&st, "/act/idx/c", &alice, br#"{"k":"v"}"#).await;
@@ -21087,20 +21087,20 @@ async fn root_accessor_rollback_onto_cases() {
         let body = String::from_utf8_lossy(&body).to_string();
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert!(body.contains("\"restact_code\":\"unavailable\""), "problem code: {body}");
-        assert!(body.contains("objects.json"), "the detail names the damaged file: {body}");
+        assert!(body.contains("objects.log"), "the detail names the damaged file: {body}");
         for p in ["/act/idx/a", "/act/idx/b"] {
             let (s, b) = get_as(&st, p, &alice).await;
             assert_eq!(s, StatusCode::OK, "{p} must still read: {b}");
         }
     }
-    /// C1. The listing over a damaged `objects.json` is a 503 `unavailable`, never `200` with an
+    /// C1. The listing over a damaged `objects.log` is a 503 `unavailable`, never `200` with an
     /// empty page (an empty first page with no token is indistinguishable from an empty collection).
     async fn listing_over_a_damaged_object_index_is_503_unavailable_not_an_empty_page() {
         let data = tempfile::tempdir().unwrap();
         assert!(idx_seed(data.path(), false).await);
         let st = idx_state_over(data.path(), false).unwrap(); // fresh handle: cold cache
         let alice = tok("alice");
-        let index = data.path().join("objects.json");
+        let index = data.path().join("objects.log");
         let garbage: &[u8] = b"{ this is not json";
         std::fs::write(&index, garbage).unwrap();
         for uri in ["/act", "/act?prefix=idx/", "/act?prefix=idx%2F&pageSize=1"] {
@@ -21120,7 +21120,7 @@ async fn root_accessor_rollback_onto_cases() {
         }
         let st = idx_state_over(data.path(), true).unwrap();
         let alice = tok("alice");
-        std::fs::write(data.path().join("objects.json"), b"{ this is not json").unwrap();
+        std::fs::write(data.path().join("objects.log"), b"{ this is not json").unwrap();
         let (s, b) = post_as(&st, "/act/qidx:q", &alice, b"{}").await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "obj.query over a damaged index must be a 503, got {s}: {b}");
         assert!(b.contains("\"restact_code\":\"unavailable\""), "problem code: {b}");
@@ -21156,7 +21156,7 @@ async fn put_refused_cases() {
         let st = idx_state_over(data.path(), false).unwrap();
         let alice = tok("alice");
         // Warm nothing: the PUT must read the index itself.
-        std::fs::write(data.path().join("objects.json"), b"{ this is not json").unwrap();
+        std::fs::write(data.path().join("objects.log"), b"{ this is not json").unwrap();
         let s = put_json_as(&st, "/act/idx/new", &alice, br#"{"k":"v"}"#).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the PUT is refused");
         let (s, b) = get_as(&st, "/act/idx/new", &alice).await;

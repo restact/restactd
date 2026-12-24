@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0028 — Object collection listing (`GET /v1`)
 
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): the `FsStore` index is the append-only log `objects.log`, and a damaged index is an error, never an empty one.
+
 ## Context
 
 The object data plane ([ADR-0023](0023-object-data-capability.md)) lets a client read and write a

@@ -62,6 +62,9 @@ pub(crate) struct FaultStore {
     fail_count: std::sync::atomic::AtomicBool,
     /// Every `owner_object_count` call, faulted ones included.
     count_reads: AtomicUsize,
+    /// Every `probe_foreign_descendant` call.
+    probes: AtomicUsize,
+    probe_delay: Mutex<Option<std::time::Duration>>,
     timeout_query: std::sync::atomic::AtomicBool,
     empty_query: std::sync::atomic::AtomicBool,
     fail_create_registration: std::sync::atomic::AtomicBool,
@@ -82,6 +85,7 @@ pub(crate) struct FaultStore {
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
+    fail_put_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     corrupt_blob: Mutex<HashSet<String>>,
     replaced_blob: Mutex<std::collections::HashMap<String, Vec<u8>>>,
@@ -136,6 +140,8 @@ impl FaultStore {
             fail_query: std::sync::atomic::AtomicBool::new(false),
             fail_count: std::sync::atomic::AtomicBool::new(false),
             count_reads: AtomicUsize::new(0),
+            probes: AtomicUsize::new(0),
+            probe_delay: Mutex::new(None),
             timeout_query: std::sync::atomic::AtomicBool::new(false),
             empty_query: std::sync::atomic::AtomicBool::new(false),
             fail_create_registration: std::sync::atomic::AtomicBool::new(false),
@@ -155,6 +161,7 @@ impl FaultStore {
             fail_put_attrs: Mutex::new(HashSet::new()),
             force_probe_bound: std::sync::atomic::AtomicBool::new(false),
             fail_blob: Mutex::new(HashSet::new()),
+            fail_put_blob: Mutex::new(HashSet::new()),
             hide_blob: Mutex::new(HashSet::new()),
             corrupt_blob: Mutex::new(HashSet::new()),
             replaced_blob: Mutex::new(Default::default()),
@@ -240,6 +247,10 @@ impl FaultStore {
     pub(crate) fn fail_get_attrs_nth(&self, path: &str, n: usize) {
         *self.fail_nth.lock().unwrap() = Some((path.to_string(), n, 0));
     }
+    /// Arm: `put_data_blob(sha)` now returns `Err`.
+    pub(crate) fn fail_put_data_blob(&self, sha: &str) {
+        self.fail_put_blob.lock().unwrap().insert(sha.to_string());
+    }
     /// Arm (restact#999): `get_blob(sha)` now returns `Err` (a transient read error on the bytes).
     pub(crate) fn fail_get_blob(&self, sha: &str) {
         self.fail_blob.lock().unwrap().insert(sha.to_string());
@@ -305,6 +316,14 @@ impl FaultStore {
     pub(crate) fn force_probe_bound(&self) {
         self.force_probe_bound.store(true, Ordering::SeqCst);
     }
+    /// How many ancestor-guard probes reached the store.
+    pub(crate) fn probes(&self) -> usize {
+        self.probes.load(Ordering::SeqCst)
+    }
+    /// Arm: every `probe_foreign_descendant` waits `by` before it reads.
+    pub(crate) fn delay_probe(&self, by: std::time::Duration) {
+        *self.probe_delay.lock().unwrap() = Some(by);
+    }
     /// Arm: `put_deployment` now returns `Err`.
     pub(crate) fn fail_put_deployment(&self) {
         self.fail_put_deployment.store(true, Ordering::SeqCst);
@@ -361,6 +380,7 @@ impl FaultStore {
         self.fail_deployment_reads.lock().unwrap().clear();
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();
+        self.fail_put_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
         self.corrupt_blob.lock().unwrap().clear();
         self.replaced_blob.lock().unwrap().clear();
@@ -559,6 +579,10 @@ impl Store for FaultStore {
         self.inner.put_blob(a, b)
     }
     fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        if self.fail_put_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_data_blob failure"));
+        }
         self.inner.put_data_blob(a, b, pin)
     }
     fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
@@ -767,6 +791,11 @@ impl Store for FaultStore {
         owner: Option<&str>,
         bound: usize,
     ) -> std::io::Result<crate::store::Probe> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.probe_delay.lock().unwrap();
+        if let Some(by) = delay {
+            std::thread::sleep(by);
+        }
         if self.force_probe_bound.load(Ordering::SeqCst) {
             return Ok(crate::store::Probe::BoundReached);
         }

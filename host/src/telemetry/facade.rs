@@ -1519,7 +1519,7 @@ pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations
 /// guest-text reason documented on it).
 pub(crate) const TARGET_EVENTS: &str = "restact.events";
 /// ADR-0100 B.6 cluster 2: `store.rs`'s `FsStore` diagnostics (the
-/// corrupt/unreadable `objects.json` warnings and the pre-stamp-adoption
+/// corrupt/unreadable `objects.log` warnings and the pre-stamp-adoption
 /// notice) — a `tracing` event target rather than a raw `eprintln!`, so each
 /// is subject to the SAME export-filter admission rule as every other
 /// diagnostic this crate emits (D1). Reachable without the `postgres`

@@ -104,7 +104,11 @@ The worker does not read the deployed components when it rebuilds the registry. 
 
 ##### Stored objects
 
-The filesystem store loads its object path index on every isolated call: about 28 ms of the call at 100,000 objects and about 290 ms at 1,000,000. PostgreSQL does not. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
+A create or a delete appends one line to the filesystem store's object index, so that write does not grow with the number of stored objects. After many deletes, or once creates have outgrown the part last rewritten, one request [rewrites the index](storage.md#the-object-index).
+
+The filesystem store loads that index on every isolated call, so the load grows with the number of stored objects. It was measured on a different, slower machine from the rest of this page (Intel i7-8665U, 4 cores, 8 threads, 23 GiB RAM, btrfs), so compare these figures only with each other. Just before a rewrite that creates alone would trigger, the load took about 31 ms at 100,000 objects and 280 ms at 1,000,000. Just after a rewrite it took about 21 and 222 ms. After many deletes the file can grow larger before a rewrite, which was not measured. The filesystem rows with stored objects in the table above were measured with the earlier index format.
+
+PostgreSQL loads no index. Its figures stay flat from 0 to 1,000,000 objects, at about 19 ms.
 
 ##### The exit wait
 

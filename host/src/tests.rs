@@ -326,6 +326,9 @@ pub(crate) mod accessor_name_warning_tests;
 /// restactd#722: reclaiming data blobs that no object references any more (store level).
 #[cfg(test)]
 pub(crate) mod blob_gc_tests;
+mod creation_admission_cache_tests;
+mod creation_rules_no_subject_tests;
+mod creation_rules_tests;
 #[cfg(test)]
 pub(crate) mod cron_tests;
 /// The parsed size of a verb's declarations is capped when they are written (restactd#2360).
@@ -612,6 +615,12 @@ impl<T: crate::store::Store + ?Sized> BlobUnbounded for T {
         })
     }
 }
+/// The object index log's format (#2357).
+#[cfg(test)]
+pub(crate) mod object_log_tests;
+// `FsStore` on the object index log (#2357).
+#[cfg(test)]
+pub(crate) mod fs_object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;

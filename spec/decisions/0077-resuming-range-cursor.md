@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0077 — A resuming range cursor for `Store::query` (cross-backend cost parity)
 
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): amendment 2's generation stamp stays, but the index is `objects.log`; a stale view reads only the new lines, and writes catch up the same way instead of reading the file whole.
+
 ## Context
 
 `Store::query` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)) is the ordered,
