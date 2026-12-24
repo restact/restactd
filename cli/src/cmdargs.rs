@@ -207,14 +207,15 @@ fn check_target(origin_len: usize, target: &str) -> Result<(), TargetTooLong> {
     if len <= MAX_REQUEST_TARGET {
         return Ok(());
     }
-    // A field is named only when the query is what to shorten, and only a piece with `=` has a name: a bare
-    // one is all value.
+    // A field is named only when the query is what to shorten. A piece with no `=`, or longer before it than
+    // after, may be a bare value (base64 ends in `=`), so it is not shown.
     let sent = target.split_once('#').map_or(target, |(sent, _)| sent);
     let field = sent
         .split_once('?')
         .filter(|(_, q)| q.len() > target.len() - q.len())
         .and_then(|(_, q)| q.split('&').max_by_key(|p| p.len()))
         .and_then(|p| p.split_once('='))
+        .filter(|(name, value)| value.len() > name.len())
         .map(|(name, value)| (shown_name(name), value.len()));
     Err(TargetTooLong { len, field, with_origin: origin_len > 0 })
 }
@@ -278,6 +279,7 @@ mod too_long_tests {
     fn a_field_is_named_only_when_the_query_is_what_is_too_long() {
         let long = "a".repeat(70_000);
         assert_eq!(refused(&format!("http://h/act/demo?{long}")).field, None, "no `=`, so no name");
+        assert_eq!(refused(&format!("http://h/act/demo?{long}==")).field, None, "padding is not a value");
         assert_eq!(refused(&format!("http://h/act/{long}?meta=policy")).field, None, "the path is too long");
         assert_eq!(refused(&format!("http://h/act/demo#{long}")).field, None, "the fragment is counted");
         assert_eq!(refused(&format!("http://h/act/demo?a=b#{long}")).field, None);
@@ -287,7 +289,7 @@ mod too_long_tests {
     fn a_named_field_is_decoded_cleaned_and_cut() {
         let long = "a".repeat(70_000);
         let name = |url: String| refused(&url).field.unwrap().0;
-        assert_eq!(name(format!("http://h/p?{long}=1")), format!("{}…", "a".repeat(64)));
+        assert_eq!(name(format!("http://h/p?{long}={long}a")), format!("{}…", "a".repeat(64)));
         assert_eq!(name(format!("http://h/p?b%20c%0A={long}")), "b c\u{fffd}");
     }
 

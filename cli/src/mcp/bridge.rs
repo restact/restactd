@@ -12441,18 +12441,18 @@ mod long_url_tests {
         }
     }
 
-    /// A query piece with no `=` is all value, a long name is cut, and a fragment counts toward the limit.
+    /// A query piece longer before its `=` than after may be a bare value, and a fragment counts toward the limit.
     #[tokio::test]
     async fn an_over_long_resource_uri_never_echoes_its_query_or_fragment() {
         let long = "a".repeat(70_000);
         for (what, tail) in
-            [("bare", format!("?{long}")), ("name", format!("?{long}=1")), ("fragment", format!("#{long}"))]
+            [("bare", format!("?{long}")), ("padded", format!("?{long}==")), ("fragment", format!("#{long}"))]
         {
             let h = host().await;
             let uri = format!("{}/act/demo{tail}", h.url);
             let err = bounded(server(&h.url).read_resource_impl(&uri, None)).await.expect_err(what);
             assert_message(what, &err.message);
-            assert_eq!(err.message.contains("largest field"), what == "name", "{what}");
+            assert!(!err.message.contains("largest field"), "{what}");
             assert!(sent(&h).is_empty(), "{what}: {} requests sent", sent(&h).len());
         }
     }
