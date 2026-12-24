@@ -1519,7 +1519,7 @@ caller is authenticated, and ignores it on a plain write. The verb management to
 `filter`/`read_mask` need `object-query`. An option whose
 feature the host does not advertise is a **tool error naming the feature and the request is not
 sent** — a conditional write that silently became unconditional would be worse than no option.
-`Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
+The argument is not gated on a feature token: a host that ignores the key simply does not deduplicate. Options ride every
 request a call issues except discovery, so a task that makes several requests per call (D23's
 redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
 arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use

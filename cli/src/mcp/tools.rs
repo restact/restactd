@@ -249,8 +249,9 @@ fn if_match_property(what: &str) -> Value {
     })
 }
 
-/// What to do with a `409` for an `Idempotency-Key`, shared by every tool that takes one.
-const KEY_CONFLICT_ADVICE: &str = "A 409 request-in-flight means the first call is still \
+/// How to use an `Idempotency-Key`, shared by every tool that takes one.
+const KEY_ADVICE: &str = "The arguments are not compared: the same key with other arguments \
+    replays the first result and does nothing new, so use a new key for each new write. A 409 request-in-flight means the first call is still \
     running: wait at least a second, then repeat it with the same key. Do not simply \
     repeat a 409 conflict for a key: find out what happened first.";
 
@@ -262,7 +263,7 @@ fn write_idempotency_property(accessor: &str) -> Value {
             "Sent as Idempotency-Key. The host honours it only when the write runs an accessor \
              action (`{accessor}`) and the caller is authenticated: a repeated call then replays \
              the first result instead of running the verb again. A plain object write ignores it. \
-             {KEY_CONFLICT_ADVICE}"
+             {KEY_ADVICE}"
         )
     })
 }
@@ -1506,7 +1507,7 @@ fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str], verb_ht
                 "type": "string",
                 "description": format!(
                     "Sent as Idempotency-Key, so a retried call is applied once on a host that \
-                     honors it. {KEY_CONFLICT_ADVICE}"
+                     honors it. {KEY_ADVICE}"
                 )
             }),
         );
@@ -1836,8 +1837,8 @@ pub fn parse_call_verb_args(arguments: Option<JsonObject>, tool_name: &str) -> R
     {
         return Err(McpError::invalid_params(
             format!(
-                "invalid {tool_name} arguments: unexpected argument 'idempotency_key' (only \
-                 {CALL_ACTION_TOOL_NAME} takes it); nothing was sent"
+                "invalid {tool_name} arguments: unexpected argument 'idempotency_key' \
+                 ({CALL_FUNCTION_TOOL_NAME} does not take it; {CALL_ACTION_TOOL_NAME} does); nothing was sent"
             ),
             None,
         ));
@@ -3402,14 +3403,20 @@ mod tests {
     }
 
     /// The one retry a `409` allows is the host's in-flight answer, so the guidance for a keyed retry names it.
+    /// The host never compares a repeat's arguments, so it says a new write needs a new key.
     #[test]
     fn idempotency_key_guidance_names_the_retryable_409() {
-        let doc = doc_with_routes(&[]);
-        let open = build_catalog(&[hd(0, "default", &doc)], false, true, true);
-        let t = tool_input(find_tool(&open, CALL_ACTION_TOOL_NAME));
-        let d = t["properties"]["idempotency_key"]["description"].as_str().unwrap();
-        assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{d}");
-        assert!(d.contains("conflict") && d.contains("find out what happened"), "{d}");
+        let doc = doc_with_features(&["data-plane"]);
+        for tool in [CALL_ACTION_TOOL_NAME, "put_object", "delete_object"] {
+            let p = props_of(&doc, tool);
+            let d = p["idempotency_key"]["description"].as_str().unwrap();
+            assert!(d.contains("request-in-flight") && d.contains("wait at least a second"), "{tool}: {d}");
+            assert!(d.contains("conflict") && d.contains("find out what happened"), "{tool}: {d}");
+            assert!(
+                d.contains("arguments are not compared") && d.contains("new key for each new write"),
+                "{tool}: {d}"
+            );
+        }
     }
 
     #[test]
@@ -3814,7 +3821,7 @@ mod tests {
 
     #[test]
     fn object_writes_offer_an_idempotency_key_and_say_when_the_host_honours_it() {
-        // No token advertises the header, so a bare data plane offers it too.
+        // Not gated on a token: a host that ignores the key does not deduplicate, so a bare data plane offers it too.
         let doc = doc_with_features(&["data-plane"]);
         for tool in ["put_object", "delete_object"] {
             let p = props_of(&doc, tool);
