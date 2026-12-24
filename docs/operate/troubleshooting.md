@@ -120,10 +120,10 @@ A `RESTACT_IDENTITY_DISCLOSE_REAL` that is not a boolean, or a `RESTACT_IDENTITY
 ### Refuses to start: could not read the deployments
 
 ```text
-Error: refusing to boot: could not read the deployments from the store: <error>
+fatal: refusing to boot: could not read the deployments from the store: <error>
 ```
 
-The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. Under `RESTACT_ISOLATION=process`, a worker that cannot list them cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
+The host could not list its deployed verbs. Serving from an empty list would apply none of their property declarations, so a property declared private would read as public, and the host exits instead. Fix the store (the PostgreSQL connection, or the data directory's permissions and disk) and start again. When the error is `invalid deployments record`, one row of the PostgreSQL `deployments` table cannot be decoded: restore the table from a backup, or, when the error names the record's `kind`, see the next section. The same line with `objects` in place of `deployments` means that the host could not read the stored objects. Under `RESTACT_ISOLATION=process`, a worker that cannot list the deployed verbs cannot be refused at startup, so it answers every request `503` with `Retry-After: 1` and the detail "the list of deployed verbs could not be read; retry" until the store reads again. `restactd audit` exits 1 for the same reason instead of auditing an empty registry.
 
 ### A stored verb record has an unknown `kind`
 
@@ -131,10 +131,10 @@ The host could not list its deployed verbs. Serving from an empty list would app
 fatal: cannot open RESTACT_DATA_DIR=/data: deployments manifest at /data/store/deployments.json is corrupt (Data error at line 1 column 214: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record); refusing to load — set that record's kind to 'function' or 'action', or restore deployments from a backup
 ```
 
-On PostgreSQL the identity key check is the first to read the records, so it reports the refusal:
+On PostgreSQL:
 
 ```text
-fatal: identity key: invalid deployments record: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record
+fatal: refusing to boot: could not read the deployments from the store: invalid deployments record: a verb record's kind is neither 'function' nor 'action'; the restact.guest.wasm log line names the record; set that record's kind to 'function' or 'action', or restore deployments from a backup
 ```
 
 The server never writes such a record, so the store was changed outside it. The record is refused whole: it is not run, rewritten or removed. The error holds no stored text. A `WARN` line on the log target `restact.guest.wasm` gives the route, the field and the value, escaped and cut short if long:

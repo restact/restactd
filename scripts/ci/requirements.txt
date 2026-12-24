@@ -1,7 +1,8 @@
 # Hashed lock for the CI gate scripts: PyYAML (the pin guards and the plugin tooling) and jsonschema (the
 # x-restact validator), plus their transitive dependencies. Direct pins are in requirements.in.
+# requirements-plugins.txt repeats the PyYAML entry for the plugins job; update both together.
 # Install (Python 3.11 or newer):
-#   python3 -m pip install --require-hashes -r scripts/ci/requirements.txt
+#   python3 -m pip install --require-hashes --only-binary :all: -r scripts/ci/requirements.txt
 # Regenerated with a cooldown date, 2026-12-15 (newer files are excluded):
 #   cd scripts/ci && uv pip compile --universal --generate-hashes --python-version 3.11 --exclude-newer 2026-12-15 requirements.in -o requirements.txt
 attrs==26.1.0 \

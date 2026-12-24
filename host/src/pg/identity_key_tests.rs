@@ -171,6 +171,24 @@ async fn pg_boot_refuses_a_mode_flip_over_data_and_flips_freely_over_an_empty_da
     .await;
 }
 
+/// Boot over objects that cannot be read: the refusal names the objects, not the identity key.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_boot_reports_unreadable_objects_as_the_stores_fault() {
+    with_scratch("pg_boot_reports_unreadable_objects_as_the_stores_fault", |u| {
+        let s = node(&u);
+        let url = u.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let mut c = super::test_support::raw_connect(&url).await.expect("scratch connection");
+                c.execute(sqlx::raw_sql("DROP TABLE object_attrs CASCADE")).await.expect("drop object_attrs");
+            })
+        });
+        let e = resolve_boot_key(s.as_ref(), false, &[0xC3u8; 32]).err().expect("unreadable objects refuse");
+        assert!(e.starts_with("refusing to boot: could not read the objects from the store: "), "{e}");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode() {
     with_scratch("pg_boot_with_data_and_no_recorded_mode_writes_the_configured_mode", |u| {

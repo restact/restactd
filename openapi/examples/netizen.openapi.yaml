@@ -67,12 +67,7 @@ paths:
           - { verb: "netizens/{handle}/avatar:get", kind: function }
           - { verb: "netizens/{handle}/status:get", kind: function }
         consistency: conditional
-        description: Composes child accessors; honors read_mask to prune children.
-      parameters:
-        - name: read_mask
-          in: query
-          required: false
-          schema: { type: string }
+        description: Composes child accessors.
       responses:
         "200":
           description: The assembled profile.
