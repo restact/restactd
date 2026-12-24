@@ -195,6 +195,15 @@ test_host_kill_port() {
   return 0
 }
 
+# test_host_lock_rows [FILE] : the rows of /proc/locks (or FILE), read ten times over. The kernel gives the table out
+# in pieces of at most a page, each a consistent view, so a lock released between two pieces moves the rows after it
+# and one read can miss a lock that is held throughout. A row that is printed is always one the kernel gave, so a
+# caller looks for the row it wants anywhere in the output and must expect repeats.
+test_host_lock_rows() {
+  local f="${1:-/proc/locks}"
+  cat "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f"
+}
+
 # test_host_lock_key_probe LOCKFILE : the /proc/locks key (MAJ:MIN:INODE, hex device) of LOCKFILE, read back from the
 # kernel: take our own flock on a fresh file beside it and copy the device the kernel prints on that row. For when
 # findmnt is missing or says nothing usable. The row is told apart by our pid (flock(1) forks unless -F, so the
@@ -210,7 +219,8 @@ test_host_lock_key_probe() {
   # shellcheck disable=SC2016  # an awk program, not a shell expansion
   prog='$2 == "FLOCK" && $4 == "WRITE" && ($5 == a || $5 == b) && split($6, k, ":") == 3 && k[3] == i { print $6; exit }'
   # shellcheck disable=SC2016  # $$ and $PPID are meant to expand in the inner shell, which is the lock holder
-  row="$(flock -x -w 5 "$probe" sh -c 'awk -v a="$$" -v b="$PPID" -v i="$1" "$2" /proc/locks' sh "$pino" "$prog" 2>/dev/null)"
+  row="$(flock -x -w 5 "$probe" sh -c "$(declare -f test_host_lock_rows)"'
+    test_host_lock_rows | awk -v a="$$" -v b="$PPID" -v i="$1" "$2"' sh "$pino" "$prog" 2>/dev/null)"
   rm -f "$probe"
   [ -n "$row" ] || return 1
   printf '%s:%s\n' "${row%:*}" "$ino"
@@ -238,7 +248,7 @@ test_host_lock_held() {
   local pid="$1" lock="$2" locks="${3:-/proc/locks}" key
   [ -r "$locks" ] || return 1
   key="$(test_host_lock_key "$lock")" || return 2
-  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' "$locks"
+  test_host_lock_rows "$locks" | awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }'
 }
 
 # test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is

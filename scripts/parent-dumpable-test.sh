@@ -207,6 +207,39 @@ else
   bad "no lock key for $SYN: $(command -v findmnt || echo no findmnt), $(command -v flock || echo no flock)"
 fi
 
+say "[lock] a held flock is seen while other processes take and release locks"
+# The kernel gives /proc/locks out in pieces of at most a page, so a lock released between two pieces moves the rows
+# after it, and one read can miss a lock that is held throughout.
+if command -v python3 >/dev/null; then
+  CHURN="$RUN_DIR/churn"; mkdir -p "$CHURN"
+  python3 - "$CHURN" "$$" <<'PY' &
+import fcntl, os, sys
+files = [open(os.path.join(sys.argv[1], "c%d" % i), "w") for i in range(200)]
+open(os.path.join(sys.argv[1], "ready"), "w").close()
+while os.path.exists("/proc/" + sys.argv[2]):
+    for f in files: fcntl.flock(f, fcntl.LOCK_EX)
+    for f in files: fcntl.flock(f, fcntl.LOCK_UN)
+PY
+  CHURNER=$!; MISSED=0; ONE=0; TRIES=0
+  for _ in $(seq 1 50); do [ -e "$CHURN/ready" ] && break; sleep 0.1; done
+  [ -e "$CHURN/ready" ] || bad "the lock churn never started"
+  for n in 1 2 3 4 5 6; do
+    HELD="$CHURN/held$n"; : >"$HELD"; KEY="$(test_host_lock_key "$HELD")"
+    flock -x "$HELD" sleep 60 & HOLDER=$!
+    for _ in $(seq 1 50); do test_host_lock_held "$HOLDER" "$HELD" && break; sleep 0.1; done
+    for _ in $(seq 1 25); do
+      TRIES=$((TRIES+1))
+      awk -v p="$HOLDER" -v k="$KEY" '$5 == p && $6 == k { f = 1 } END { exit !f }' /proc/locks || ONE=$((ONE+1))
+      test_host_lock_held "$HOLDER" "$HELD" || MISSED=$((MISSED+1))
+    done
+    kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+  done
+  kill "$CHURNER" 2>/dev/null; wait "$CHURNER" 2>/dev/null
+  [ "$MISSED" -eq 0 ] && ok "a held flock was seen $TRIES times of $TRIES (a single read missed it $ONE times)" || bad "a held flock was missed $MISSED times of $TRIES (a single read missed it $ONE times)"
+else
+  say "  skipped: needs python3"
+fi
+
 say "[lock] a flock on another device with the same inode number does not count as held"
 # Two tmpfs mounts number inodes independently, so a file can be made on each with the same number. Any two
 # writable tmpfs mounts on different devices will do: /dev/shm, $XDG_RUNTIME_DIR, whatever findmnt lists.
