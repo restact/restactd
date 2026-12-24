@@ -1499,6 +1499,23 @@ fn a_reference_shows_only_the_lists_it_stores(store: &dyn Fn() -> Arc<dyn Store>
             let shown = shape.properties.iter().filter(|p| LISTS.contains(&p.as_str())).count();
             assert_eq!(shown, if mount { 0 } else { 2 }, "shape, under the mount {mount}: {:?}", shape.properties);
 
+            // The collection returns only what a mask names, so its count and its filter are checked by themselves.
+            let mask = BTreeSet::from(["connectors", "verifiers", "label"].map(String::from));
+            let listed = |filter: Option<(&str, &str)>| {
+                let prefix = format!("{}/", r.root);
+                let page = r.exec.ctx.list_page(&prefix, filter, &mask, 10, None, &bob(), None);
+                page.expect("listing").0.into_iter().find(|row| row.path == leaf)
+            };
+            let row = listed(None).expect("listed");
+            let members = r.read(&leaf, &bob()).expect("read").expect("readable").len();
+            assert_eq!(row.members, members, "the count, under the mount {mount}, above {held:?}");
+            for name in ["connectors", "verifiers", "label"] {
+                let want = if mount && LISTS.contains(&name) { None } else { elsewhere.clone() };
+                assert_eq!(row.values.get(name), want.as_ref(), "masked {name}, under the mount {mount}");
+                let found = listed(Some((name, held.unwrap_or("default")))).is_some();
+                assert_eq!(found, want.is_some(), "filter on {name}, under the mount {mount}, above {held:?}");
+            }
+
             // The stored value shows, an empty list included.
             r.put(&leaf, &[("connectors", "[]"), ("verifiers", "own")]);
             for (name, want) in [("connectors", "[]"), ("verifiers", "own")] {
