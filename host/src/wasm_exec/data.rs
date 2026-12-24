@@ -3953,7 +3953,10 @@ impl ExecCtx {
                     // gated by its own per-property ACL. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
                     // grant — the ACL only narrows, so it cannot be a way around a
-                    // read-denied object.
+                    // read-denied object. A secret reference shows no list but its own (ADR-0094 D4.1).
+                    if crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, name) {
+                        return Ok(None);
+                    }
                     if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
                         return Ok(None);
                     }
@@ -4117,6 +4120,12 @@ impl ExecCtx {
                 } else {
                     acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))
                 };
+                // A secret reference shows no list but its own (ADR-0094 D4.1), whatever `def_path` is.
+                if p.scope == PropScope::Shared
+                    && crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+                {
+                    return Ok(None);
+                }
                 if p.scope == PropScope::Shared && p_def_path != def_path {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
@@ -4145,6 +4154,10 @@ impl ExecCtx {
                     return Ok(None);
                 }
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
+                    let pattern = self.secrets_mount_pattern.as_deref();
+                    if crate::secrets::is_mount_list_member(pattern, object_path, name) {
+                        return Ok(None);
+                    }
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
