@@ -52,8 +52,9 @@ so this covers every pair, wildcards in the first segment included. Unrelated tr
 other, for the length of one save.
 
 **D5. Reports.** An accepted save that overlaps answers `204` with the `Restact-Warning` member `property-overlap`, and
-the host logs one line with the routes and names. `GET …:verb/history` lists each overlap in `propertyOverlaps`, deeper
-declarations that replace this verb's included. That property is readable only with `write` on the verb. `meta` cannot
+the host logs one line with the routes and names. `GET …:verb/history` lists the overlaps in `propertyOverlaps`, deeper
+declarations that replace this verb's included, at most 256 of them; `propertyOverlapsTruncated` says that some were
+left out. That property is readable only with `write` on the verb. `meta` cannot
 hold the list, because every reader gets one body there (ADR-0206).
 
 ## Alternatives considered

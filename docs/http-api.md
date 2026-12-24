@@ -1018,11 +1018,11 @@ Two verbs can declare the same data property for the same objects, for example o
 - a `shared` name that any other overlapping rule covers, whoever owns it;
 - a name that another verb on exactly the same pattern declares, whoever owns it.
 
-The detail lists every refused name of the request. It names the other verb only if you may read that verb. A name whose stored declaration you send unchanged is not checked again.
+The detail lists the refused names of the request together, up to 4096 bytes, and then counts the rest. It names the other verb only if you may read that verb. A name whose stored declaration you send unchanged is not checked again.
 
 Other overlaps are accepted with `Restact-Warning: property-overlap`: two `instance` rules of one owner, and a rule of the higher owner over an older one. The more specific pattern's rule then applies alone, as it does for verbs, so a wider rule saved later does not tighten the property where the older rule matches. Declare a rule on the pattern of the objects that carry the property, and treat a missing property in a verb as the restrictive case, since a read list can hide it.
 
-To see which names overlap, read `GET …:verb/history`, which needs `write` on the verb. Its `propertyOverlaps` member, left out when empty, is an array of `{"name", "kind", "route"}`. `route` is the other verb, sent only if you may read it. `kind` is `same-level`; `instance-over-shared` when your rule is `shared` and the other is `instance`; or `deeper` when the other pattern has more segments and replaces your rule for the objects it matches.
+To see which names overlap, read `GET …:verb/history`, which needs `write` on the verb. Its `propertyOverlaps` member, left out when empty, is an array of `{"name", "kind", "route"}`. `route` is the other verb, sent only if you may read it; verbs you may not read share one entry per name and kind. `kind` is `same-level`; `instance-over-shared` when your rule is `shared` and the other is `instance`; or `deeper` when the other pattern has more segments and replaces your rule for the objects it matches. The array holds at most 256 entries, ordered by name, kind and route. When some were left out, the body also has `"propertyOverlapsTruncated": true`.
 
 #### Overriding an inherited verb
 
