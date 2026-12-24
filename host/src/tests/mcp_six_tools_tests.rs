@@ -702,6 +702,17 @@ async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
     assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
 }
 
+/// Such an annotation makes a `2026-07-28` client send an `Mcp-Param-*` field, which no CORS preflight allows.
+#[tokio::test]
+async fn no_listed_tool_asks_for_an_argument_as_a_request_field() {
+    let h = host(false, false);
+    let tools = list_tools(&h.st, None).await;
+    assert!(!tools.is_empty());
+    for t in &tools {
+        assert!(!t["inputSchema"].to_string().contains("x-mcp-header"), "{t}");
+    }
+}
+
 /// `list_verbs` is the one tool whose schema lists no property.
 #[tokio::test]
 async fn a_tool_with_no_property_ignores_random_string() {

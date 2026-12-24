@@ -3176,9 +3176,11 @@ fn persist_atomic(
             }
             return Err(commit_fault("write", &e));
         }
-        // The batch landed, so the shared state of each deleted object goes (its failure only logs).
+        // The batch landed. State this frame wrote with it stays, as it does where the write follows the delete.
         for (path, _) in &checked {
-            ctx.prune_shared(path);
+            if !batch.iter().any(|(k, _)| k.strip_prefix("@shared/") == Some(*path)) {
+                ctx.prune_leftover_shared(delete_mode, path);
+            }
         }
         // A delete that landed took a blob the tree may have landed with it (ADR-0152 D3).
         for (path, _) in &checked {
