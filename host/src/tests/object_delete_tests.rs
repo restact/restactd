@@ -1609,7 +1609,9 @@ async fn od_shared_state_follows_the_binding_mode() {
                     let row = crate::store::Attrs::from([("cnt".to_string(), "5".into())]);
                     b.store.put_attrs(&shared, &row).expect("seed the shared state");
                     if route == "verb" {
-                        assert_eq!(fx.run("alice", "run", &fx.home(), &format!("delat {o}")), ["ok"], "[{n}]");
+                        // The write beside the delete is no reason to keep the state.
+                        let out = fx.run("alice", "run", &fx.home(), &format!("set x 2\ndelat {o}"));
+                        assert_eq!(out, ["ok", "ok"], "[{n}]");
                     } else {
                         assert_eq!(fx.delete(&fx.alice, &o).await.status, StatusCode::NO_CONTENT, "[{n}]");
                     }
