@@ -262,7 +262,7 @@ pub(crate) fn deployment_pin(exec: &WasmtimeExecutor, route: &str) -> Result<Opt
 pub(crate) struct HttpRun {
     pub wire: WireHttpEntry,
     rules: Option<crate::http_verb::frame::FrameRules>,
-    /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
+    /// The pinned record's effective `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
     /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
@@ -307,11 +307,11 @@ impl HttpRun {
             Some(crate::wasm_exec::record_frame_rules(
                 VerbKind::from_str(&p.rec.kind),
                 &p.rec.route,
-                p.rec.produces.as_ref(),
+                p.rec.effective_produces(),
                 h,
             ))
         });
-        let produces = pinned.as_ref().and_then(|p| p.rec.produces.clone());
+        let produces = pinned.as_ref().and_then(|p| p.rec.effective_produces());
         Ok(Self {
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
@@ -482,7 +482,7 @@ pub struct WireResponse {
     /// verb's returned code or any text, so the parent can remember the component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinkable: Vec<(String, String, String)>,
-    /// The `produces` the definition the worker ran declares, or none when it declares none or
+    /// The effective `produces` of the definition the worker ran, or none when it has none or
     /// the worker reached no run (both are served as octet-stream). The parent serves the
     /// response with this type, never a later lookup's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1786,7 +1786,7 @@ impl ProcessExecutor {
         let ok_body: Option<Vec<u8>> = resp.ok.then(|| unb64(resp.output_b64.as_deref().unwrap_or_default()));
         let mut breach: Option<String> = None;
         let mut events_allowed = true;
-        // An HTTP run serves the pinned record's declared type, never the worker's word for it.
+        // An HTTP run serves the pinned record's effective type, never the worker's word for it.
         let http_produces = http.as_ref().map(|r| r.produces.clone());
         if let (Some(run), Some(body)) = (http, ok_body.as_ref()) {
             match run.accept(resp.http.as_ref(), body.len()) {
@@ -1999,7 +1999,7 @@ impl ProcessExecutor {
         for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
             self.inner.replace_pending_replay_floor(path);
         }
-        // The type the response is served with is the one the worker's RAN definition declares.
+        // The type the response is served with is the effective one of the definition the worker RAN.
         if let Some(ctx) = crate::request::current() {
             ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
         }
