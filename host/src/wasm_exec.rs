@@ -506,6 +506,8 @@ pub(crate) struct ExecCtx {
     /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
     /// host that lacks the feature refuses a component importing them.
     object_delete_supported: bool,
+    /// The embedder's frozen site checks (ADR-0220); `None` when none are registered.
+    site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
     verb_cap: Option<u64>,

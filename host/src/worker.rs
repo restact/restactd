@@ -277,6 +277,15 @@ fn print_test_probe() {
     }
 }
 
+/// The reply of a worker whose own builder registers site checks: `500 internal`, with nothing run.
+fn refuse_site_checks() -> anyhow::Result<()> {
+    let why = "this server has site checks, which do not run in a worker process";
+    tracing::error!(target: telemetry::facade::TARGET_WORKER, "{why}");
+    let (status, code, detail) = invoke_error_parts(InvokeError::Internal(why.to_string()));
+    let refusal = process_exec::WireResponse::refused(status.as_u16(), code, detail);
+    send_reply(&serde_json::to_vec(&refusal)?)
+}
+
 /// Writes the worker's one reply.
 fn send_reply(json: &[u8]) -> anyhow::Result<()> {
     frames::write_reply(json).map_err(|e| anyhow::anyhow!("write worker reply: {e}"))
@@ -362,6 +371,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     {
         let _confine = phase_timing::worker("confine");
         confine_worker(&req)?;
+    }
+    // The request carries no list to compare with this build's, so nothing may run unchecked (ADR-0220 D12).
+    if !builder.site_checks.is_empty() {
+        return refuse_site_checks();
     }
     let store_location = worker_store_location()?;
     // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:

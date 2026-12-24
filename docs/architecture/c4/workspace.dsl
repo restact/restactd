@@ -108,6 +108,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     seed = component "seed" "Startup seeding from operator directories." "Rust module" "Component"
                     server = component "server" "The HTTP server: serve loop, router, middleware, /act dispatch, access log." "Rust module" "Component"
+                    site_checks = component "site_checks" "Rules an embedding application registers on HostBuilder for what leaves an address." "Rust module" "Component"
                     strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
@@ -455,6 +456,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_shared_state_failure = restactd.host.shared_state -> restactd.host.failure "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
         r_shared_state_webhook_replay = restactd.host.shared_state -> restactd.host.webhook_replay "uses"
+        r_site_checks_auth = restactd.host.site_checks -> restactd.host.auth "uses" "" "Minor"
+        r_site_checks_registry = restactd.host.site_checks -> restactd.host.registry "uses" "" "Minor"
+        r_site_checks_wasm_exec = restactd.host.site_checks -> restactd.host.wasm_exec "uses" "" "Minor"
         r_sse_lib = restactd.host.sse -> restactd.host.lib "uses" "" "Minor"
         r_store_object_log = restactd.host.store -> restactd.host.object_log "uses" "" "Minor"
         r_store_policy = restactd.host.store -> restactd.host.policy "uses"
@@ -957,6 +961,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets_openbao
             include restactd.host.seed
             include restactd.host.server
+            include restactd.host.site_checks
             include restactd.host.store
             include restactd.host.strict_json
             include restactd.host.sub_tokens
@@ -968,6 +973,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_sync
             exclude r_seed_store
             exclude r_seed_wasm_exec
+            exclude r_site_checks_wasm_exec
             exclude r_store_sync
             exclude r_store_wasm_exec
             exclude r_wasm_exec_process_exec

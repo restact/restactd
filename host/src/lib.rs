@@ -166,6 +166,7 @@ mod webhook_replay_fs;
 
 #[doc(hidden)]
 pub mod cli;
+pub mod site_checks;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
 /// (D1): an embedder that prints its own boot diagnostics before calling
@@ -282,6 +283,8 @@ pub struct HostBuilder {
     reserved_prefixes: Vec<String>,
     // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
     compile_child_exe: Option<std::path::PathBuf>,
+    // In registration order; `serve()` validates and freezes them (ADR-0220).
+    site_checks: Vec<site_checks::Registration>,
 }
 
 impl HostBuilder {
@@ -365,6 +368,43 @@ impl HostBuilder {
             return self;
         }
         self.routes.push(RouteSpec { method: parsed, path, handler });
+        self
+    }
+
+    /// Judge every result the hook can see at the addresses `scope` covers (ADR-0220). All covering checks must accept.
+    ///
+    /// `revision` names this version of the rule and its settings; change it whenever either changes. The host refuses to
+    /// start on an invalid registration, on a kind of result the scope can reach that no hook can see yet and
+    /// `Hook::skip` does not name, and under `RESTACT_ISOLATION=process`.
+    ///
+    /// The hook runs on the call's own thread and may block, but its time counts against the call's limit and nothing
+    /// interrupts it. Do not call this server from a hook.
+    pub fn register_site_check(
+        mut self,
+        scope: site_checks::Scope,
+        revision: impl Into<String>,
+        hook: impl Into<site_checks::Hook>,
+    ) -> Self {
+        self.site_checks.push(site_checks::Registration::check(scope, revision.into(), hook.into()));
+        self
+    }
+
+    /// Prepare each call of the function at `route` (`"club/rules:plan"`) and below, and judge its answer with the
+    /// predicate the preparation returns. One preparation per route.
+    ///
+    /// The target must be an uploaded function that runs as its caller and declares `application/json`; any other call there
+    /// is refused before it runs. `None` refuses the call. If the hook replaces the input, tell callers that theirs is ignored.
+    pub fn register_site_prepare<F, P>(
+        mut self,
+        route: impl Into<String>,
+        revision: impl Into<String>,
+        prepare: F,
+    ) -> Self
+    where
+        F: Fn(&mut site_checks::PrepareCall<'_>) -> P + Send + Sync + 'static,
+        P: site_checks::IntoPreparation,
+    {
+        self.site_checks.push(site_checks::Registration::prepare(route.into(), revision.into(), prepare));
         self
     }
 

@@ -391,6 +391,9 @@ pub(crate) mod sec_principal_tests;
 /// RUSTSEC-2026-0650: nested RawValue members parse without overflowing the stack.
 #[cfg(test)]
 pub(crate) mod serde_json_nesting_tests;
+/// ADR-0220: site-check registration, coverage and order.
+#[cfg(test)]
+pub(crate) mod site_checks_registry_tests;
 #[cfg(test)]
 pub(crate) mod source_validate_budget_tests;
 /// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
