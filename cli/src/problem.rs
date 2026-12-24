@@ -36,6 +36,14 @@ pub fn loggable_location(answered: &reqwest::Url, location: &str) -> Option<Stri
     Some(crate::output::sanitize_line(url.as_str()).chars().take(SYNTHESIZED_DETAIL_LIMIT).collect())
 }
 
+/// The `Location` field as sent, with invalid UTF-8 replaced by U+FFFD. Servers send raw UTF-8 in it, which
+/// `HeaderValue::to_str` refuses, and a value read as missing would report a redirect with no target.
+/// It may hold control and bidi characters, so text built from it is sanitized.
+#[doc(hidden)]
+pub fn sent_location(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+}
+
 // hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
 (restactd: 64 KiB); send large input in the request body";

@@ -490,8 +490,9 @@ impl DeploymentRecord {
     }
 
     /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`; `delegated`
-    /// says the credential carried a delegation (ADR-0196 D3). Only a deployment creates a definition, so a
-    /// code or policy write with no prior record leaves them unset.
+    /// says the credential carried a delegation (ADR-0196 D3). A write that creates a definition is recorded
+    /// as a deployment (an override through `PUT :verb/code` too), so a code or policy write with no prior
+    /// record leaves them unset.
     pub fn apply_writers(
         &mut self,
         prior: Option<&DeploymentRecord>,

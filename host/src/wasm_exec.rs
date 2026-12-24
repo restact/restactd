@@ -65,6 +65,8 @@ mod governor_hold;
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
+pub(crate) use manage::owner_only_reasons;
+pub use manage::{CodeTarget, InheritedDefinition, Overridden, OverrideWrite};
 mod executor_impl;
 // A wasm-runner pair input: unformatted until the pair's next calibration (#1743).
 #[rustfmt::skip]
@@ -2038,6 +2040,11 @@ impl ObjData {
         Held { foreign: &self.foreign, deleted_bound: self.deleted.then_some(self.object_path.as_str()) }
     }
 
+    /// The foreign creations staged and not yet stored, which count against the owner's object cap.
+    fn staged_creations(&self) -> u64 {
+        self.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64
+    }
+
     /// The paths this frame creates and has not stored: the bound object and the foreign ones it leaves with a set.
     fn pending_created(&self) -> std::collections::BTreeSet<String> {
         let bound = (self.pending_create && leaves_set(&self.wrote_instance, &self.instance_attrs))
@@ -3239,8 +3246,7 @@ fn bound_creation_admission(
     let verdict = match &d.ancestry_checked {
         Some(v) => v.clone(),
         None => {
-            let staged =
-                d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+            let staged = d.staged_creations();
             let v = match ctx.admit_creation_pending(
                 &d.object_path,
                 principal,
@@ -3827,7 +3833,7 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
-                Some((&value, &d.wrote_instance, &d.instance_attrs)),
+                Some((&value, d)),
             )
         };
         let d = match self.data.as_mut() {
@@ -4197,7 +4203,7 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        let staged = d.foreign.values().filter(|b| b.pending_create && leaves_set(&b.wrote, &b.attrs)).count() as u64;
+        let staged = d.staged_creations();
         let cs = &self.call_stack;
         let inflight = |o: &str| cs.inflight_of(o, path);
         let own = || {
