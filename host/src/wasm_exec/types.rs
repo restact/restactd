@@ -215,26 +215,29 @@ impl VerbKind {
         }
     }
 
-    // Infallible token parse (anything but `"function"` is an action) — NOT the
-    // fallible `std::str::FromStr` contract, and `VerbKind` is now part of the public
-    // embedding surface (re-exported from the lib crate), so the lint wakes. Keeping
-    // the inherent name avoids churning every call site for a method that can't fail.
-    /// Parse a verb kind token; anything other than `"function"` is an action.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Self {
-        Self::from(s)
+    /// The one reading of a kind token, for the upload, the seed and a stored record; anything else is no kind.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "function" => Some(VerbKind::Function),
+            "action" => Some(VerbKind::Action),
+            _ => None,
+        }
     }
 }
 
-/// Infallible token → `VerbKind` (anything but `"function"` is an action). The idiomatic
-/// conversion; the inherent `from_str` delegates here for its existing call sites.
-impl From<&str> for VerbKind {
-    fn from(s: &str) -> Self {
-        if s == "function" {
-            VerbKind::Function
-        } else {
-            VerbKind::Action
-        }
+/// Why a stored kind is refused. It holds no stored text (ADR-0100 D10).
+pub(crate) const UNKNOWN_KIND: &str = "a verb record's kind is neither 'function' nor 'action'";
+
+impl serde::Serialize for VerbKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for VerbKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let token = String::deserialize(d)?;
+        VerbKind::parse(&token).ok_or_else(|| serde::de::Error::custom(UNKNOWN_KIND))
     }
 }
 
@@ -1352,13 +1355,18 @@ mod tests {
         assert_eq!(VerbKind::Action.method(), "POST");
         assert_eq!(VerbKind::Function.as_str(), "function");
         assert_eq!(VerbKind::Action.as_str(), "action");
-        // Token roundtrips through the persisted-record form.
-        assert_eq!(VerbKind::from_str(VerbKind::Function.as_str()), VerbKind::Function);
-        assert_eq!(VerbKind::from_str(VerbKind::Action.as_str()), VerbKind::Action);
-        // Any non-"function" token (incl. garbage) maps to Action — the
-        // side-effecting default, so an unknown record never becomes cacheable.
-        assert_eq!(VerbKind::from_str("action"), VerbKind::Action);
-        assert_eq!(VerbKind::from_str("whatever"), VerbKind::Action);
+        // The persisted form reads back, and nothing else reads as a kind.
+        for kind in [VerbKind::Function, VerbKind::Action] {
+            assert_eq!(VerbKind::parse(kind.as_str()), Some(kind));
+            let stored = serde_json::to_value(kind).expect("serializes");
+            assert_eq!(stored, serde_json::json!(kind.as_str()));
+            assert_eq!(serde_json::from_value::<VerbKind>(stored).ok(), Some(kind));
+        }
+        for other in ["whatever", "Function", "ACTION", "", " action", "action\n"] {
+            assert_eq!(VerbKind::parse(other), None, "{other:?}");
+            let refused = serde_json::from_value::<VerbKind>(serde_json::json!(other)).expect_err("no kind");
+            assert_eq!(refused.to_string(), UNKNOWN_KIND);
+        }
     }
 
     #[test]

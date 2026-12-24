@@ -834,7 +834,7 @@ impl WasmtimeExecutor {
         recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
-            kind: kind.as_str().to_string(),
+            kind,
             sha256: sha256.clone(),
             fuel: limits.fuel,
             memory_bytes: limits.memory_bytes,
@@ -1248,7 +1248,7 @@ impl WasmtimeExecutor {
         recorded_actions.sort();
         let mut rec = DeploymentRecord {
             route: store_route.clone(),
-            kind: kind.as_str().to_string(),
+            kind,
             sha256: runtime.sha256.clone(),
             source_sha256: Some(source_sha.clone()),
             component: true,

@@ -290,8 +290,8 @@ impl HttpRun {
         let readers = crate::request::RequestScopedReaders(&exec_readers);
         let may_execute = pinned.as_ref().map(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => match may_execute {
-                Some(Decision::Admits) => entry.extracted(decl, VerbKind::from_str(&p.rec.kind)),
+            Some((p, decl)) if required.is_none_or(|k| p.rec.kind == k) => match may_execute {
+                Some(Decision::Admits) => entry.extracted(decl, p.rec.kind),
                 // The worker's own check may admit, and would run without the declared fields.
                 Some(Decision::Unknown) => Err(crate::wasm_exec::undecided_error()),
                 Some(Decision::Refuses) | None => Ok(entry.unextracted()),
@@ -304,12 +304,7 @@ impl HttpRun {
         };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
-            Some(crate::wasm_exec::record_frame_rules(
-                VerbKind::from_str(&p.rec.kind),
-                &p.rec.route,
-                p.rec.effective_produces(),
-                h,
-            ))
+            Some(crate::wasm_exec::record_frame_rules(p.rec.kind, &p.rec.route, p.rec.effective_produces(), h))
         });
         let produces = pinned.as_ref().and_then(|p| p.rec.effective_produces());
         Ok(Self {
