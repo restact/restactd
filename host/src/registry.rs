@@ -1032,20 +1032,19 @@ impl Registry {
         }
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
-            // Among the verbs declaring `name` at this level, the most-specific
-            // object wins (literal over wildcard), so the choice is deterministic.
-            let declarers = r.iter_all().filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
-            if let Some(e) = most_specific(declarers, anc) {
-                let mut level = Level::new();
-                if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
-                    level.add(e.candidate(p));
-                }
-                return level.finish();
+        let mut level = Level::new();
+        for e in r.iter_all() {
+            if level.closed_to(e.path.len())
+                || !e.dv.data_properties.iter().any(|p| p.name == name)
+                || !pattern_could_resolve(&e.path, &concrete)
+            {
+                continue;
+            }
+            for p in e.dv.data_properties.iter().filter(|p| p.name == name) {
+                level.add(e.candidate(p));
             }
         }
-        None
+        level.finish()
     }
 
     /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
@@ -1085,8 +1084,7 @@ impl Registry {
             let r = self.inner.read_safe();
             let mut names: Vec<String> = Vec::new();
             for e in r.iter_all() {
-                let matches_ancestor = (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
-                if matches_ancestor {
+                if pattern_could_resolve(&e.path, &concrete) {
                     for p in &e.dv.data_properties {
                         if !names.contains(&p.name) {
                             names.push(p.name.clone());
@@ -1107,8 +1105,8 @@ impl Registry {
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
     /// walk (ADR-0060 D1: a redeploy over an existing registration is gated on
     /// THAT registration's own policy, never an ancestor's). If an uploaded entry
-    /// and a native coexist at the same key (ADR-0052), the native wins — same
-    /// ranking `most_specific` applies, restricted to this one key.
+    /// and a native coexist at the same key (ADR-0052), the native wins, as in
+    /// [`Self::resolve`].
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
@@ -1494,19 +1492,6 @@ fn precedence_facts(a: &[Seg], b: &[Seg]) -> Option<PrecedenceFacts> {
 
 fn rank(pattern: &[Seg]) -> Vec<bool> {
     pattern.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
-}
-
-/// The most-specific entry whose path matches `concrete`, or `None` if none do.
-/// Picking by rank (not iteration order) makes resolution deterministic even
-/// though the registry is rebuilt from the store's HashMap-ordered manifest on
-/// every process-isolation worker (`FsStore::deployments`).
-fn most_specific<'a>(entries: impl Iterator<Item = &'a Entry>, concrete: &[&str]) -> Option<&'a Entry> {
-    entries
-        .filter(|e| pattern_matches(&e.path, concrete))
-        // Rank by (leftmost-literal order, is-native): the literal prefix decides,
-        // and at the SAME pattern a native outranks an upload (ADR-0052).
-        // Order-independent: it depends only on the entries' properties.
-        .max_by_key(|e| (rank(&e.path), usize::from(e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -2126,7 +2111,7 @@ mod tests {
     /// loosens a property's ACL; the native still wins a same-name tie.
     ///
     /// `resolve_exact_prefers_native_over_coexisting_upload`: When a stored upload and a native coexist at the same key, resolve_exact answers
-    /// with the native (same precedence as `most_specific`/`resolve`); a bare native
+    /// with the native (same precedence as `resolve`); a bare native
     /// still resolves (natives count as registrations).
     ///
     /// A bare native (no upload) still resolves exactly.

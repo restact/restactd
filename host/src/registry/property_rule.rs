@@ -142,6 +142,11 @@ impl<'a> Level<'a> {
         Level { depth: 0, first: None, more: Vec::new() }
     }
 
+    /// A deeper level already declares the name, so nothing at `depth` applies.
+    pub(super) fn closed_to(&self, depth: usize) -> bool {
+        self.first.is_some() && depth < self.depth
+    }
+
     pub(super) fn add(&mut self, c: Candidate<'a>) {
         let depth = c.path.len();
         match &self.first {
@@ -173,5 +178,126 @@ impl<'a> Level<'a> {
             others: rest.iter().map(|c| c.def.clone()).collect(),
             shared,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::PropAcl;
+
+    fn def(scope: PropScope, default: &str, read: &[&str]) -> Arc<PropertyDef> {
+        Arc::new(PropertyDef {
+            name: "p".into(),
+            scope,
+            final_: false,
+            ty: None,
+            default: Some(default.into()),
+            inherit: false,
+            acl: PropAcl {
+                read: read.iter().map(|s| Subject::parse(s)).collect(),
+                write: read.iter().map(|s| Subject::parse(s)).collect(),
+            },
+        })
+    }
+
+    fn at<'a>(def: &'a Arc<PropertyDef>, path: &'a [Seg], verb: &'a str, owner: &'a str) -> Candidate<'a> {
+        Candidate { def, path, verb, owner, is_native: false }
+    }
+
+    fn rule(candidates: Vec<Candidate<'_>>) -> PropertyRule {
+        let mut level = Level::new();
+        candidates.into_iter().for_each(|c| level.add(c));
+        level.finish().expect("declared")
+    }
+
+    fn who(sub: &str) -> Principal {
+        Principal { subject: Some(sub.into()), ..Default::default() }
+    }
+
+    fn lit(s: &str) -> Seg {
+        Seg::Lit(s.into())
+    }
+
+    #[test]
+    fn an_instance_scope_outranks_a_more_specific_shared_one() {
+        let shared = def(PropScope::Shared, "s", &["public"]);
+        let instance = def(PropScope::Instance, "i", &["public"]);
+        let (literal, wild) = ([lit("a"), lit("b")], [lit("a"), Seg::Wild]);
+        let r = rule(vec![at(&shared, &literal, "s", "o"), at(&instance, &wild, "i", "o")]);
+        assert!(!r.is_shared() && r.shared_path().is_none());
+        assert_eq!(r.default_value(), Some(&serde_json::json!("i")));
+    }
+
+    #[test]
+    fn any_final_declaration_makes_the_rule_final() {
+        let plain = def(PropScope::Instance, "a", &["public"]);
+        let fin = Arc::new(PropertyDef { final_: true, ..(*def(PropScope::Shared, "b", &["public"])).clone() });
+        let path = [lit("a")];
+        assert!(rule(vec![at(&plain, &path, "a", "o"), at(&fin, &path, "b", "o")]).is_final());
+        assert!(!rule(vec![at(&plain, &path, "a", "o")]).is_final());
+    }
+
+    #[test]
+    fn each_shared_list_names_its_own_verb_owner() {
+        // `owner` in one list and a named subject in the other: each caller passes only its own.
+        let owners = def(PropScope::Shared, "a", &["owner"]);
+        let named = def(PropScope::Shared, "b", &["sub:alice", "sub:bob"]);
+        let (literal, wild) = ([lit("a"), lit("b")], [lit("a"), Seg::Wild]);
+        // The chosen declaration (the literal one) is offered last, so the swap has to keep owners aligned.
+        let r = rule(vec![at(&named, &wild, "n", "carol"), at(&owners, &literal, "o", "alice")]);
+        let attrs = Attrs::new();
+        assert_eq!(r.shared_path(), Some("a/b"));
+        assert!(r.admits_read(&who("alice"), "bob", &attrs) && r.admits_write(&who("alice"), "bob", &attrs));
+        assert!(!r.admits_read(&who("bob"), "bob", &attrs), "the object's owner is not a shared list's owner");
+        assert!(!r.admits_member_read(&who("alice"), "alice", &attrs), "shared state is no member");
+    }
+
+    #[test]
+    fn every_read_list_names_its_prop_subjects() {
+        let a = def(PropScope::Instance, "a", &["prop:one", "public"]);
+        let b = def(PropScope::Instance, "b", &["prop:two"]);
+        let path = [lit("a")];
+        let r = rule(vec![at(&a, &path, "a", "o"), at(&b, &path, "b", "o")]);
+        assert_eq!(r.read_prop_names().collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_deeper_level_replaces_and_a_shallower_one_is_ignored() {
+        let top = def(PropScope::Instance, "top", &["sub:alice"]);
+        let near = def(PropScope::Instance, "near", &["sub:bob"]);
+        let (root, child) = ([lit("a")], [lit("a"), lit("b")]);
+        for order in [[0, 1], [1, 0]] {
+            let mut level = Level::new();
+            for i in order {
+                level.add([at(&top, &root, "t", "o"), at(&near, &child, "n", "o")].into_iter().nth(i).unwrap());
+            }
+            assert!(level.closed_to(1) && !level.closed_to(2), "{order:?}");
+            let r = level.finish().expect("declared");
+            assert!(r.admits_read(&who("bob"), "o", &Attrs::new()), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_tie_on_one_pattern_goes_to_the_smaller_verb_name_in_either_order() {
+        let a = def(PropScope::Instance, "a", &["public"]);
+        let b = def(PropScope::Instance, "b", &["public"]);
+        let path = [lit("a")];
+        for r in [
+            rule(vec![at(&a, &path, "aa", "o"), at(&b, &path, "bb", "o")]),
+            rule(vec![at(&b, &path, "bb", "o"), at(&a, &path, "aa", "o")]),
+        ] {
+            assert_eq!(r.default_value(), Some(&serde_json::json!("a")));
+        }
+    }
+
+    #[test]
+    fn one_record_declaring_a_name_twice_applies_both_and_the_first_is_chosen() {
+        let first = def(PropScope::Instance, "first", &["public"]);
+        let second = def(PropScope::Instance, "second", &["sub:alice"]);
+        let path = [lit("a")];
+        let r = rule(vec![at(&first, &path, "v", "o"), at(&second, &path, "v", "o")]);
+        assert_eq!(r.default_value(), Some(&serde_json::json!("first")));
+        assert!(!r.admits_read(&who("bob"), "o", &Attrs::new()), "the second list applies too");
     }
 }
