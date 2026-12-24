@@ -25,8 +25,7 @@ use std::path::{Path, PathBuf};
 const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", "created.then(|| principal.label())", 1, "$owner stamp on create"),
     ("wasm_exec.rs", "", ".or_insert_with(|| principal.label().to_string().into())", 2, "$owner stamp on create"),
-    ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 4, "$owner stamp on create"),
-    ("wasm_exec.rs", "", "let stamp = d.pending_create.then(", 1, "$owner stamp on create"),
+    ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 3, "$owner stamp on create"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
     (
@@ -58,6 +57,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "operator log line only (tracing), never returned",
     ),
     ("wasm_exec/ancestry.rs", "", "owner_object_count(principal.label())", 1, "quota lookup key"),
+    (
+        "wasm_exec/creation.rs",
+        "",
+        "let stamp = row.stamps_owner.then(|| c.principal.label());",
+        1,
+        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
+    ),
     ("wasm_exec/lifecycle.rs", "", "self.store.label()", 1, "the store's label in a boot log line, not a principal"),
     (
         "wasm_exec/data.rs",
@@ -131,27 +137,6 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "(pending_create || instance_attrs.is_empty()).then(|| principal.label())",
         1,
         "ACL owner resolution input",
-    ),
-    (
-        "wasm_exec/data.rs",
-        "",
-        "self.storage_over_cap(object_path, principal.label()",
-        1,
-        "storage-cap key; the refusal is a fixed quota hit",
-    ),
-    (
-        "wasm_exec/data.rs",
-        "",
-        "check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()))",
-        1,
-        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
-    ),
-    (
-        "wasm_exec/data.rs",
-        "",
-        "check_object_size_stamped(&created, None, Some(principal.label()))",
-        1,
-        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
     ),
 ];
 

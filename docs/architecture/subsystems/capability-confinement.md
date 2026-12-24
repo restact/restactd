@@ -5,6 +5,7 @@ sources:
   - path: host/src/wasm_exec/data.rs
   - path: host/src/wasm_exec.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/creation.rs
   - path: host/src/wasm_exec/props.rs
   - path: host/src/policy.rs
   - path: host/src/store.rs
@@ -42,6 +43,8 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
+The rules of a write that creates an object are one ordered list (`wasm_exec/creation.rs`): the write calls ask their
+admission rules from it, and the answer for an object the caller may not read walks the whole list over an empty path.
 `HostState::get_at_bound` answers a `get-at` of the bound object's own path (a literal comparison, as `set-at` makes) from the invocation's buffer for the names it wrote or removed, through the bound `get`'s read gate, and from a fresh store read for every other name (ADR-0080 amendment).
 
 `delete` and `delete-at` are not property helpers: both run the data plane's `ExecCtx::object_delete_as` (its `delete_authority` decides `$policy.delete` and the governing anchor). `delete-at` runs it at the call; a bound `delete` is checked against the snapshot at the call and run at commit, before the frame's other bound writes, and it closes only the deleted path, so the verb's `shared` members stay writable. Where a frame's writes commit together (the `atomic-invocation` level, and every HTTP frame) both buffer instead (`ObjData.deleted`, `ForeignBuf.deleted`, counted against `MAX_FOREIGN_PATHS`): `persist_atomic` re-runs the delete's checks under the sorted lock set (`delete_checks_locked`, with the other deleted paths as `departing`, so an anchor can go with the objects below it), then records each `onDelete` boundary and tombstone (`delete_prepare_locked`), and commits the deletions with the puts in one `Store::put_delete_batch`; the hooks fire after the locks are released.

@@ -409,7 +409,7 @@ fn foreign_buf(wrote: &[&str]) -> ForeignBuf {
         stored: BTreeMap::new(),
         wrote: wrote.iter().map(|s| s.to_string()).collect(),
         pending_create: true,
-        ancestry_admitted: false,
+        ancestry_checked: None,
         deleted: false,
     }
 }

@@ -153,8 +153,8 @@ fn reach(rule: Rule, chan: Chan, atomic: bool) -> Result<(), &'static str> {
             }
         },
         Rule::WriteCheck => match chan {
-            Put | BoundSet | SetAt | SetAtIf | SetSubject | SetSubjectAt => Ok(()),
-            BinPut | SetBytes | SetBytesAt | Seal => Err("a binary or sealed value is no declared property"),
+            Put | BoundSet | SetAt | SetAtIf | Seal | SetSubject | SetSubjectAt => Ok(()),
+            BinPut | SetBytes | SetBytesAt => Err("a binary value is no declared property"),
         },
         Rule::SecretsMount => match (chan, chan.held(atomic)) {
             (BoundSet | SetAt | SetSubject | SetSubjectAt, true) => Ok(()),
@@ -222,7 +222,10 @@ fn expected(rule: Rule, chan: Chan, path: &str, root: &str) -> Expect {
             "forbidden",
             format!("writing '$policy' on '{{p}}' requires the owner of governing anchor '{root}'"),
         ),
-        Rule::WriteCheck => is(403, "forbidden", "may not write property 'k'".into()),
+        Rule::WriteCheck => {
+            let property = if chan == Chan::Seal { "version" } else { "k" };
+            is(403, "forbidden", format!("may not write property '{property}'"))
+        }
         Rule::SecretsMount => is(
             403,
             "forbidden",
@@ -399,15 +402,17 @@ async fn world(c: &Capped, setup: Setup, wasm: Option<&[u8]>) -> World {
     );
     let mut target = spec(&r.owner);
     if setup.owned_property {
-        target.data_properties = vec![PropertyDef {
-            name: "k".into(),
+        let owned = |name: &str| PropertyDef {
+            name: name.into(),
             scope: PropScope::Instance,
             final_: false,
             ty: None,
             default: None,
             inherit: false,
             acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Sub("nobody".into())] },
-        }];
+        };
+        // A sealed reference writes `version`.
+        target.data_properties = vec![owned("k"), owned("version")];
     }
     r.exec.register_native_verb(&format!("{base}/{{id}}:nat"), target, writer());
     r.exec.register_native_verb(&format!("{home}/{{id}}:nat"), spec(&r.owner), writer());
@@ -881,12 +886,13 @@ fn guarded(atomic: bool) -> Setup {
     setup
 }
 
-/// Three refused writes of one bound object in one frame cost one guard walk, hidden object or none.
+/// Three refused writes of one object in one frame cost one guard walk, hidden object or none.
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_writes_of_one_object_walk_the_guard_once() {
     let mut failures = Vec::new();
     for c in capped_with(None, None) {
-        for atomic in [false, true] {
+        // A direct write of another object keeps nothing between calls.
+        for (atomic, chan) in [(false, Chan::BoundSet), (true, Chan::BoundSet), (true, Chan::SetAt)] {
             let w = world(&c, guarded(atomic), None).await;
             let (absent, owned, row) = w.pair(HIDING);
             let wrong = Wrong { thrice: true, ..Wrong::default() };
@@ -894,10 +900,10 @@ async fn refused_writes_of_one_object_walk_the_guard_once() {
             let mut answers = Vec::new();
             for path in [&absent, &owned] {
                 let before = w.r.fault.probes();
-                answers.push(w.send(Chan::BoundSet, path, wrong, true).await);
+                answers.push(w.send(chan, path, wrong, true).await);
                 walks.push(w.r.fault.probes() - before);
             }
-            let what = format!("[{} atomic={atomic}]", c.b.name);
+            let what = format!("[{} {chan:?} atomic={atomic}]", c.b.name);
             let want = vec![format!("{CAUGHT}ancestor-claim"); 3].join(",");
             if answers[0].body != want || walks[0] != 1 {
                 failures.push(format!("{what}: empty: {} walks, {}", walks[0], answers[0].brief()));

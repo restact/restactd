@@ -68,7 +68,7 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// counting, and KEEP everything after it. (An earlier version truncated at the
 /// first `#[cfg(test)]`, which hid the ~3,800 production lines after `lib.rs`'s
 /// `mod http_tests;` and the code after `policy.rs`'s test-only resolver.)
-fn production_lines(text: &str) -> Vec<String> {
+pub(crate) fn production_lines(text: &str) -> Vec<String> {
     let mut v = Vec::new();
     let mut lines = text.lines();
     while let Some(l) = lines.next() {

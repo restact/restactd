@@ -363,7 +363,7 @@ fn a_buffered_ancestor_is_judged_on_its_buffer(store: &dyn Fn() -> Arc<dyn Store
                     stored: record(stored),
                     wrote: buffer.iter().map(|(k, _)| k.to_string()).collect(),
                     pending_create: false,
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                 },
             )]);
@@ -414,7 +414,7 @@ fn a_deleted_ancestor_holds_nothing_for_the_frame(store: &dyn Fn() -> Arc<dyn St
         stored: r.exec.ctx.store.get_attrs(&r.at(2)).expect("stored"),
         wrote: Default::default(),
         pending_create: false,
-        ancestry_admitted: false,
+        ancestry_checked: None,
         deleted: true,
     };
     let buffered = ForeignBufs::from([(r.at(2), deleted_buffer)]);
