@@ -17,6 +17,8 @@ which closes H7 and narrows H7b. Chris Byrd approved the fix and the 4-segment f
 
 Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): saving code over an inherited verb creates the shadow, owned by the caller (D9).
 
+Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): declared properties add up instead of the most specific one winning (D8, D9, D10).
+
 Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments and the rulings of the same day, C1 to C9.
 
@@ -52,7 +54,7 @@ path prefix, and all of them are open to whoever creates the prefix first:
 |---|---|
 | Inherited verbs and accessors (ADR-0029, ADR-0031/0037) | Their code runs on the descendant with the caller's authority, including the owner's own requests. |
 | Lifecycle hooks (ADR-0035/0039; `resolve_def`, `wasm_exec.rs` ~458) | They see every write to the descendant and run under the hook owner's authority (the restact#307 metadata leak). |
-| Declared data properties (ADR-0112, ADR-0031 `inherit`) | They can narrow, hide, mark `final` or inject inherited values across the declaration's reach. |
+| Declared data properties (ADR-0112, ADR-0031 `inherit`) | They can narrow, hide, mark `final`, inject inherited values and supply `shared` ones. |
 | Governing anchors (ADR-0062) | `inherit:true` governs policy-less descendants absolutely, and under `governed-creation` a squatter's creating write may carry that anchor. |
 | Typed connectors (`llm`, ADR-0095) | An inherited action runs as the caller, so it may spend from any connector the caller may read. |
 
@@ -416,6 +418,10 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   at the same level by adding literals after a wildcard. Applies to verb, accessor, hook and
   declared-property resolution (`registry.rs` lines 229, 244, 271, 310, 460).
 
+  For declared properties this order selects values only; restrictions add up, and a lower owner's
+  overlapping declaration is refused (ADR-0220). The reasons against refusing overlaps do not apply
+  there: stored pairs add up, and only for a `shared` name can a lower owner stop a higher one.
+
   This holds per verb name. Accessor dispatch first applies the method's name preference
   (ADR-0037), so a preferred-name candidate at any depth precedes it; and a principal who creates
   inside another's subtree (H2) can become the deeper owner. D8 does not depend on D1. D10 depends
@@ -441,7 +447,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     the D8 order.
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
-  definition on their own object without the ancestor definition's authority. Customization is
+  definition on their own object without the ancestor definition's authority. This does not cover a
+  declared property. Customization is
   the class/instance model, and ADR-0060 already rejected the alternative. The ADR records the
   hazard honestly: a visitor who invokes a verb on someone else's object runs code chosen by that
   object's owner, with the visitor's authority. A shadow makes that substitution invisible. ADR-0079
@@ -468,8 +475,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **Cost.** A per-verb-name count of sealed entries keeps today's early-return walk when none
     exist.
   - **Interactions.** Sealing applies to verbs, accessors and hooks: it is how a class owner makes
-    a validator or an audit hook impossible to bypass on its instances. Declared-property
-    resolution is unchanged, since ADR-0112 already allows only narrowing. Sealing lets a class
+    a validator or an audit hook impossible to bypass on its instances. Declared
+    properties need no seal (ADR-0220). Sealing lets a class
     owner withdraw instance customization after the fact; that is the consent given by creating
     under the ancestor.
   - **Order.** It depends on D1, because without the guard a squatter's seal would make the hijack
