@@ -174,12 +174,11 @@ thread_local! {
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
-/// error surfaces with its original code; any other (script-level) raise is a
-/// generic `script-error`.
+/// error surfaces with its original code; any other (script-level) raise, a tag whose
+/// code has no closing U+0001 included, is a generic `script-error`.
 fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
-        if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
-            let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+        if let Some((code, message)) = msg.strip_prefix(HOST_ERR_TAG).and_then(|rest| rest.split_once('\u{1}')) {
             if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
                 return InvocationError { code: code.to_string(), message: message.to_string() };
             }
@@ -1627,6 +1626,19 @@ mod tests {
             assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
             assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
         }
+    }
+
+    /// The tag is `U+0001 restact-host-error U+0001 <code> U+0001 <message>`: without the last U+0001 it is a plain raise.
+    #[test]
+    fn a_host_error_tag_with_no_closing_delimiter_is_a_script_error() {
+        for code in ["conflict", "", "script-error", "memory-limit"] {
+            let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a raise");
+            assert_eq!(e.code, "script-error", "{code:?}: {}", e.message);
+        }
+        let closed = b"def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01conflict\\x01')\n";
+        let e = run(closed, b"").expect_err("a raise");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("conflict", ""), "control: an empty message is a message");
     }
 
     #[test]
@@ -3129,6 +3141,10 @@ mod tests {
         // Mode `0x01` never looks for `handle`.
         let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
         assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
+
+        // Binding the name is what selects `handle` here, unlike JavaScript: a value that cannot be called fails the call.
+        let e = http("handle = 5\ndef invoke(i):\n    return 'invoke'\n").unwrap_err();
+        assert_eq!(e.code, "script-error", "{e:?}");
 
         // Implicit/explicit None applies only prior setter calls.
         for s in [
