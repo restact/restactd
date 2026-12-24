@@ -124,6 +124,9 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   still evaluated against `O`: `O`'s `$owner` (the creator on a creating write) and `O`'s attributes.
   One reader differs: when the host itself reads a connector or a budget for a call, a refused holder
   refuses the call ([ADR-0094] D1, [ADR-0095]). The answer names neither the holder nor the member.
+  Two members have neither an inherited value nor a default in any read: `connectors` and
+  `verifiers` on a secret reference ([ADR-0094] D4.1, [ADR-0161] D22). (Sentence added 2026-12-24,
+  accepted by Christopher Byrd.)
 - **A3: an inherited value is never `O`'s stored state.** It is not a `prop:` source. It does not
   make a `final` member set, does not count toward `O`'s size caps, and is never persisted.
   - A verb's snapshot keeps inherited values apart from `O`'s stored values and its own writes. A
@@ -226,3 +229,4 @@ ADR-0113.
 
 [ADR-0094]: 0094-mediated-outbound-call.md
 [ADR-0095]: 0095-typed-connectors-llm.md
+[ADR-0161]: 0161-http-shaped-verbs-in-the-reference-host.md
