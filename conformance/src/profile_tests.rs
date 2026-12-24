@@ -440,6 +440,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/ADDR-03",
     "CORE/ADDR-04",
     "CORE/ADDR-05",
+    "CORE/ADDR-06",
     "CORE/CALLS-SCHEME-01",
     "CORE/PATH-UTF8-01",
     "CORE/PATH-UTF8-02",
@@ -749,10 +750,12 @@ const LEGACY_IDS: &[&str] = &[
     "REC/IDEM-01",
     "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-DUE-AT",
     "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",
+    "REG/SUBSCRIPTION-STRICT",
 ];
 
 /// RD2 renames exactly these three (the checks that test moving features).
@@ -950,6 +953,7 @@ fn document_and_section_mappings() {
         ("CORE/ADDR-03", Doc::Core, "Grammar"),
         ("CORE/ADDR-04", Doc::Core, "Grammar"),
         ("CORE/ADDR-05", Doc::Core, "Grammar"),
+        ("CORE/ADDR-06", Doc::Core, "Grammar"),
         ("CORE/CONS-01", Doc::Core, "Consistency"),
         ("CORE/ERR-01", Doc::Core, "Errors"),
         ("OPT/OBJLIST-01", Doc::Objects, "Object collection listing"),

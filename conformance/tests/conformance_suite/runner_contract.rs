@@ -1821,10 +1821,10 @@ fn meta_entry_props_leg_matrix() {
         Cell {
             label: "props not exposed, one reader",
             credential: false,
-            want: "SKIP",
             detail: &["props", "two distinct readers"],
             ..absent
         },
+        Cell { label: "exposed, one reader", credential: false, detail: &["two distinct readers"], ..ok },
         Cell {
             label: "props not exposed, bad JavaScript meta",
             js_media_type: "text/plain",

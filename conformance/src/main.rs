@@ -2152,6 +2152,212 @@ fn sorted(s: &HashSet<String>) -> Vec<String> {
     v
 }
 
+/// A request naming a reserved segment is refused; `404` is allowed beside `400 invalid-input`.
+fn reserved_refused(method: &str, path: &str, r: &Resp) -> Result<(), String> {
+    if r.status == 404 {
+        return Ok(());
+    }
+    vnd_problem(r, 400, "invalid-input").map_err(|e| format!("{method} {path} names a reserved `@` segment: {e}"))
+}
+
+/// `CORE/ADDR-06` (draft §Grammar): `@`-prefixed segments, literal or percent-encoded, at any depth. An
+/// absent object answers `404` anyway, so each probe is one a careless server would accept, and it
+/// counts only beside a plain control that succeeds.
+fn reserved_segments(c: &Client, data_plane: bool) -> Result<Option<Note>, String> {
+    let mut ran = false;
+    let mut not_run = Vec::new();
+    // `conf:wc` resolves up the ancestry, so it answers below a reserved segment on a careless server.
+    let control = c.send("GET", &qin("/act/conf/deep/x:wc", "a b"), &[], None)?;
+    if control.status == 200 {
+        ran = true;
+        for path in ["/act/conf/@x:wc", "/act/conf/%40x:wc", "/act/conf/@deep/x:wc"] {
+            reserved_refused("GET", path, &c.send("GET", &qin(path, "a b"), &[], None)?)?;
+        }
+    } else {
+        not_run.push(format!("verb leg not run: the control GET answered {}", control.status));
+    }
+    if data_plane {
+        const PLAIN: &str = "/act/confaddr/plain";
+        let json = [("content-type", "application/json")];
+        let body = br#"{"x":"1"}"#;
+        let control = c.send("PUT", PLAIN, &json, Some(body))?;
+        if stored(&control).is_ok() {
+            ran = true;
+            let probed = (|| -> Result<(), String> {
+                for path in ["/act/@confaddr", "/act/confaddr/@x", "/act/confaddr/%40x", "/act/confaddr/@x/child"] {
+                    let r = c.send("PUT", path, &json, Some(body))?;
+                    if (200..300).contains(&r.status) {
+                        remove_fixtures(c, &[], &[path]);
+                    }
+                    reserved_refused("PUT", path, &r)?;
+                }
+                Ok(())
+            })();
+            remove_fixtures(c, &[], &[PLAIN]);
+            probed?;
+        } else {
+            not_run.push(format!("data-plane leg not run: the control PUT answered {}", control.status));
+        }
+    }
+    if !ran {
+        return Err(format!(
+            "{UNAVAILABLE}a refusal proves nothing without a plain control that succeeds: {}",
+            not_run.join("; ")
+        ));
+    }
+    Ok((!not_run.is_empty()).then(|| Note(not_run.join("; "))))
+}
+
+/// Registers `target` at the shortest interval the server accepts, so a check can observe a firing;
+/// returns the interval and the `201`.
+fn shortest_schedule(c: &Client, target: &str) -> Result<(u64, Resp), String> {
+    let json = [("content-type", "application/json")];
+    for secs in [1u64, 10] {
+        let body = format!(r#"{{"target":"{target}","intervalSeconds":{secs}}}"#);
+        let r = c.send("POST", "/act/schedules", &json, Some(body.as_bytes()))?;
+        if r.status == 201 {
+            return Ok((secs, r));
+        }
+        if r.status == 501 {
+            return Err(format!("{UNAVAILABLE}schedules are not available on this server"));
+        }
+        status(&r, 400)?;
+    }
+    Err(format!("{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"))
+}
+
+/// `REG/SUBSCRIPTION-STRICT` (events draft §Registration resources): a create body outside the request
+/// members is `400 invalid-input` and creates nothing, and an item is immutable.
+fn subscription_strict(c: &Client) -> Result<(), String> {
+    const TARGET: &str = "confsubstrict:onev";
+    const TOPIC: &str = "confsubstrictobj/1";
+    deploy_replaced(&c.send(
+        "POST",
+        &format!("/act/modules?verb={TARGET}&kind=action&lang=text/javascript&wall_ms=30000"),
+        &[("content-type", "text/javascript")],
+        Some(br#"function invoke(i){ return "ok"; }"#),
+    )?)?;
+    let json = [("content-type", "application/json")];
+    stored(&c.send("PUT", &format!("/act/{TOPIC}"), &json, Some(br#"{"x":"0"}"#))?)?;
+    // This caller's subscriptions on the check's own target or topic.
+    let mine = || -> Result<Vec<String>, String> {
+        let list = c.send("GET", "/act/subscriptions", &[], None)?;
+        status(&list, 200)?;
+        let body = json_of(&list);
+        let items = body["subscriptions"].as_array().ok_or("the list has no subscriptions array")?;
+        Ok(items
+            .iter()
+            .filter(|s| s["target"] == TARGET || s["topic"] == TOPIC)
+            .filter_map(|s| s["id"].as_str().map(String::from))
+            .collect())
+    };
+    let bad = [
+        ("an unknown member", serde_json::json!({"target": TARGET, "topic": TOPIC, "bogus": 1})),
+        ("a server-written member (createdAt)", serde_json::json!({"target": TARGET, "topic": TOPIC, "createdAt": 1})),
+        ("a target that is not a string", serde_json::json!({"target": 1, "topic": TOPIC})),
+        ("a topic that is not a string", serde_json::json!({"target": TARGET, "topic": 1})),
+        ("a null member", serde_json::json!({"target": TARGET, "topic": TOPIC, "event": null})),
+        ("no target", serde_json::json!({"topic": TOPIC})),
+        ("no topic", serde_json::json!({"target": TARGET})),
+        ("a body that is not an object", serde_json::json!([TARGET, TOPIC])),
+    ];
+    let before = mine()?;
+    let mut refused = Ok(());
+    for (case, body) in &bad {
+        let r = c.send("POST", "/act/subscriptions", &json, Some(body.to_string().as_bytes()))?;
+        refused = vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("a create with {case}: {e}"));
+        if refused.is_err() {
+            break;
+        }
+    }
+    let created: Vec<String> = mine()?.into_iter().filter(|id| !before.contains(id)).collect();
+    for id in &created {
+        remove_fixtures(c, &[], &[&format!("/act/subscriptions/{id}")]);
+    }
+    refused?;
+    if !created.is_empty() {
+        return Err(format!("{} subscription(s) were still created by the refused bodies", created.len()));
+    }
+
+    let good = serde_json::json!({"target": TARGET, "topic": TOPIC});
+    let reg = c.send("POST", "/act/subscriptions", &json, Some(good.to_string().as_bytes()))?;
+    status(&reg, 201)?;
+    let item = format!("/act/subscriptions/{}", json_of(&reg)["id"].as_str().ok_or("registration must return an id")?);
+    let immutable = (|| -> Result<(), String> {
+        for m in ["PUT", "PATCH"] {
+            let r = c.send(m, &item, &json, Some(br#"{"event":"onChange"}"#))?;
+            vnd_problem(&r, 405, "method-not-allowed").map_err(|e| format!("{m} on a subscription item: {e}"))?;
+            if !allow_names_get_delete_only(r.allow.as_deref()) {
+                let allow = r.allow;
+                return Err(format!(
+                    "{m} on a subscription item must answer an Allow naming GET and DELETE: {allow:?}"
+                ));
+            }
+        }
+        Ok(())
+    })();
+    let deleted = c.send("DELETE", &item, &[], None)?;
+    immutable?;
+    status(&deleted, 204)
+}
+
+/// `REG/SCHEDULE-DUE-AT` (events draft §Schedules): a firing's input names the schedule and target, with
+/// `dueAt` one interval after creation and no later than `firedAt`. The first firing stores its own
+/// input, so no client clock enters.
+fn schedule_due_at(c: &Client) -> Result<(), String> {
+    let uid = run_uid();
+    let target = format!("confdue{uid}:record");
+    let object = format!("/act/confdue{uid}");
+    stored(&c.send("PUT", &object, &[("content-type", "application/json")], Some(b"{}"))?)?;
+    deploy_replaced(&c.send(
+        "POST",
+        &format!("/act/modules?verb={target}&kind=action&lang=text/javascript&wall_ms=30000"),
+        &[("content-type", "text/javascript")],
+        Some(br#"function invoke(i){ if (!obj.get("first")) obj.set("first", String(i)); return "ok"; }"#),
+    )?)?;
+    let (interval, reg) = shortest_schedule(c, &target)?;
+    let reg = json_of(&reg);
+    let id = reg["id"].as_str().ok_or("registration must return an id")?;
+    let checked = (|| -> Result<(), String> {
+        let due = reg["createdAt"].as_u64().ok_or("the 201 must carry an integer createdAt")? + interval;
+        let mut first = serde_json::Value::Null;
+        for _ in 0..600 {
+            let r = c.send("GET", &object, &[], None)?;
+            if r.status == 200 {
+                first = json_of(&r).get("first").cloned().unwrap_or_default();
+                if !first.is_null() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let input: serde_json::Value = match first {
+            serde_json::Value::Null => return Err("no firing recorded its input within 60s".into()),
+            serde_json::Value::String(s) => {
+                serde_json::from_str(&s).map_err(|e| format!("the firing input is not JSON: {e}"))?
+            }
+            value => value,
+        };
+        let due_at = input["dueAt"].as_u64().ok_or_else(|| format!("dueAt must be an integer: {input}"))?;
+        let fired_at = input["firedAt"].as_u64().ok_or_else(|| format!("firedAt must be an integer: {input}"))?;
+        if due_at > fired_at {
+            return Err(format!("dueAt {due_at} is later than firedAt {fired_at}"));
+        }
+        if due_at != due {
+            return Err(format!("the first dueAt must be createdAt + intervalSeconds ({due}), got {due_at}"));
+        }
+        if input["schedule"] != id {
+            return Err(format!("the input's schedule {} is not the schedule's id", input["schedule"]));
+        }
+        if input["target"] != target.as_str() {
+            return Err(format!("the input's target {} is not the schedule's target", input["target"]));
+        }
+        Ok(())
+    })();
+    remove_fixtures(c, &[], &[&format!("/act/schedules/{id}")]);
+    checked
+}
+
 // ---- the checks -----------------------------------------------------------
 
 /// An `Allow` that names GET and DELETE and neither PUT nor PATCH (registrations are immutable).
@@ -2205,6 +2411,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    r.run("CORE/ADDR-06", Must, move |c| reserved_segments(c, has_data_plane));
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", &qin("/act/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
@@ -3409,13 +3616,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 }
             }
         }
-        if !distinct_readers {
-            let props = props_leg_not_run.map(|p| format!("; {p}")).unwrap_or_default();
-            return Err(format!(
-                "{UNAVAILABLE}no two distinct readers (no credential): one-body equality not exercised{props}"
-            ));
-        }
-        Ok(props_leg_not_run.map(Note))
+        // The other legs ran, so a leg that could not is a note on the pass.
+        let one_reader = (!distinct_readers)
+            .then(|| "no two distinct readers (no credential): one-body equality not exercised".to_string());
+        let not_run: Vec<String> = [one_reader, props_leg_not_run].into_iter().flatten().collect();
+        Ok((!not_run.is_empty()).then(|| Note(not_run.join("; "))))
     });
 
     // Every verb property that serves GET serves HEAD under the same authorization, and OPTIONS names it.
@@ -6222,13 +6427,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // (draft §Registration resources, §Firing outcomes). Each check is gated
     // on the token whose contract it exercises, so it skips on a server without it. All of them
     // author their target inline, so a server with no source tier skips (as above).
-    let has_sub_reg = r.features.contains("verb-subscriptions");
+    let has_object_access = r.features.contains("object-data-access");
     let has_schedules = r.features.contains("schedules");
     if has_js_for_regs {
         r.run("REG/SCHEDULE-STRICT", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/act/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/act/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000",
+                    &h,
+                    Some(js),
+                )?,
+                201,
+            )?;
             let hj = [("content-type", "application/json")];
             for bad in [
                 &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
@@ -6243,7 +6456,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&r, 400)?;
                 contains(&r.body, "invalid-input")?;
             }
-            let reg = c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
+            let reg =
+                c.send("POST", "/act/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
             status(&reg, 201)?;
             let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
             let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
@@ -6255,29 +6469,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&r, 405)?;
                 contains(&r.body, "method-not-allowed")?;
                 if !allow_names_get_delete_only(r.allow.as_deref()) {
-                    return Err(format!("{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
+                    return Err(format!(
+                        "{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}",
+                        r.allow
+                    ));
                 }
             }
-            status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)?;
-            // The same item rule holds for a subscription (a host topic, which needs no backing object;
-            // a host that refuses the registration to this caller has nothing to check here).
-            if has_sub_reg {
-                let sub = c.send("POST", "/act/subscriptions", &hj, Some(br#"{"target":"confstrict:run","topic":"@host/confstrict"}"#))?;
-                if sub.status == 201 {
-                    let v: serde_json::Value = serde_json::from_str(&sub.body).map_err(|e| format!("JSON: {e}"))?;
-                    let sid = v["id"].as_str().ok_or("registration must return an id")?.to_string();
-                    for m in ["PUT", "PATCH"] {
-                        let r = c.send(m, &format!("/act/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
-                        status(&r, 405)?;
-                        contains(&r.body, "method-not-allowed")?;
-                        if !allow_names_get_delete_only(r.allow.as_deref()) {
-                            return Err(format!("{m} on a subscription item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
-                        }
-                    }
-                    status(&c.send("DELETE", &format!("/act/subscriptions/{sid}"), &[], None)?, 204)?;
-                }
-            }
-            Ok(())
+            status(&c.send("DELETE", &format!("/act/schedules/{id}"), &[], None)?, 204)
         });
         r.run("REG/OUTCOMES", Level::Optional("registration-outcomes"), move |c| {
             // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
@@ -6296,27 +6494,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 )?,
                 201,
             )?;
-            let hj = [("content-type", "application/json")];
-            // The shortest interval the server accepts: a firing is observed within a check, or the
-            // check is unavailable (a server whose floor is longer than a check can wait).
-            let mut reg = None;
-            for secs in [1u32, 10] {
-                let body = format!(r#"{{"target":"confoutc:run","intervalSeconds":{secs}}}"#);
-                let r = c.send("POST", "/act/schedules", &hj, Some(body.as_bytes()))?;
-                if r.status == 201 {
-                    reg = Some(r);
-                    break;
-                }
-                if r.status == 501 {
-                    return Err(format!("{UNAVAILABLE}schedules are not available on this server"));
-                }
-                status(&r, 400)?;
-            }
-            let Some(reg) = reg else {
-                return Err(format!(
-                    "{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"
-                ));
-            };
+            let (_, reg) = shortest_schedule(c, "confoutc:run")?;
             let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
             if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
                 return Err("nothing is recorded before the first firing".into());
@@ -6348,6 +6526,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let why = "needs a JS source tier to author the target";
         r.skip("REG/SCHEDULE-STRICT", why);
         r.skip("REG/OUTCOMES", why);
+    }
+    if has_js_for_regs && has_data_plane {
+        r.run("REG/SUBSCRIPTION-STRICT", Level::Optional("verb-subscriptions"), subscription_strict);
+    } else {
+        r.skip("REG/SUBSCRIPTION-STRICT", "needs a JS source tier for the target and a data plane for the topic");
+    }
+    if has_js_for_regs && has_data_plane && has_object_access {
+        r.run("REG/SCHEDULE-DUE-AT", Level::Optional("schedules"), schedule_due_at);
+    } else {
+        let why = "needs a JS source tier, a data plane and object-data-access for the target to record its input";
+        r.skip("REG/SCHEDULE-DUE-AT", why);
     }
 
     // The draft's discovery MUSTs on identity (ADR-0173 D1, D7); discovery only, so it needs no tokens.
