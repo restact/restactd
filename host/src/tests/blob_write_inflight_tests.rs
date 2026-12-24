@@ -833,32 +833,31 @@ async fn e_a_conditional_commit_over_a_staged_path_ends_that_paths_credit() {
 /// Which lifecycle hooks a row deploys, all running the probe.
 #[derive(Clone, Copy, PartialEq)]
 enum Hooks {
-    None,
-    /// On \`h/{id}\`, registered by alice.
+    /// On `h/{id}`, registered by alice.
     OnH,
     OnHBob,
     /// On every one-segment object.
     OnA,
 }
 
-/// One scenario on a capped store. Templates name objects as \`{a}\`, \`{h}\`, \`{mk}\`, ... and a value of n
-/// bytes of the letter c as \`<cn>\`.
+/// One scenario on a capped store. Templates name objects as `{a}`, `{h}`, `{mk}`, ... and a value of n
+/// bytes of the letter c as `<cn>`.
 struct Row {
     hooks: Hooks,
-    /// Also deploy \`run\` on \`h/{id}\`.
+    /// Also deploy `run` on `h/{id}`.
     run_h: bool,
-    /// Deploy \`caller\` with this one declared call.
+    /// Deploy `caller` with this one declared call.
     calls: Option<&'static str>,
-    /// Register a native \`{a}:nat\` that does \`set-at {h} hook-ops <this>\`.
+    /// Register a native `{a}:nat` that does `set-at {h} hook-ops <this>`.
     native: Option<&'static str>,
     verb: &'static str,
     by_bob: bool,
-    /// (object, \`hook-ops\`) stored before.
+    /// (object, `hook-ops`) stored before.
     seed: &'static [(&'static str, &'static str)],
     /// (object, value) stored before as binary.
     before: &'static [(&'static str, &'static str)],
     call: &'static str,
-    /// \`ok\`, or the code of a refused line.
+    /// `ok`, or the code of a refused line.
     out: &'static [&'static str],
     /// Every binary object left, with its length; the others hold none.
     stored: &'static [(&'static str, u64)],
@@ -866,7 +865,7 @@ struct Row {
     /// Objects a hook must have left, proving it ran.
     exist: &'static [&'static str],
     marks: &'static [&'static str],
-    /// Objects holding \`k = v\` afterwards.
+    /// Objects holding `k = v` afterwards.
     k: &'static [&'static str],
     /// Refused values, which must never have reached the blob store.
     refused: &'static [&'static str],
@@ -902,7 +901,13 @@ fn obj(fx: &Fx, name: &str) -> String {
     }
 }
 
-/// Expand \`{name}\` to the object's path and \`<cn>\` to n letters c.
+/// The length of the binary value at `name`; the host keeps it as a decimal string.
+fn stored_len(fx: &Fx, name: &str) -> Option<u64> {
+    let (_, _, size) = fx.blob_ref(&obj(fx, name))?;
+    Some(size.as_str().and_then(|n| n.parse().ok()).expect("a decimal $blob-size"))
+}
+
+/// Expand `{name}` to the object's path and `<cn>` to n letters c.
 fn expand(fx: &Fx, template: &str) -> String {
     let mut s = template.to_string();
     for name in ["a", "b", "x", "y", "z", "h", "g", "mk", "h2", "h3", "h4", "h5"] {
@@ -943,7 +948,6 @@ async fn arrange(fx: &T, wasm: &[u8], row: &Row, n: &str) {
         assert_eq!(out, ["ok"], "[{n}] setup: {name} stored");
     }
     match row.hooks {
-        Hooks::None => {}
         Hooks::OnH | Hooks::OnHBob => {
             let token = if row.hooks == Hooks::OnH { &fx.alice } else { &fx.bob };
             for hook in ["onCreate", "onChange"] {
@@ -985,7 +989,7 @@ async fn arrange(fx: &T, wasm: &[u8], row: &Row, n: &str) {
     }
 }
 
-/// Run \`row\` at each level on each backend.
+/// Run `row` at each level on each backend.
 async fn check(levels: &[bool], row: Row) {
     let Some(wasm) = have_probe() else { return };
     for &atomic in levels {
@@ -1000,7 +1004,7 @@ async fn check(levels: &[bool], row: Row) {
                 .collect();
             assert_eq!(out, row.out, "[{n}] what the call saw");
             for name in BINARY {
-                let size = fx.blob_ref(&obj(&fx, name)).and_then(|(_, _, size)| size.as_u64());
+                let size = stored_len(&fx, name);
                 let want = row.stored.iter().find(|(s, _)| *s == name).map(|(_, len)| *len);
                 assert_eq!(size, want, "[{n}] bytes stored at {name}");
             }
@@ -1096,6 +1100,21 @@ async fn a_value_removed_by_a_hook_before_the_path_is_staged_gives_no_credit() {
     let call = "setat {h} hook-ops rmbytesat {a};;setat {mk} ran 1\nsetbytes text/plain <a90>\n\
                 setbytesat {y} text/plain <y50>";
     check(C, removal_after_staging(call)).await;
+}
+
+#[tokio::test]
+async fn a_rewrite_of_a_value_a_hook_removed_is_counted_in_full() {
+    let call = "setat {h} hook-ops rmbytesat {a};;setbytesat {x} text/plain <x50>;;setat {mk} ran 1\n\
+                setbytes text/plain <a60>";
+    let row = Row {
+        before: &[("a", "<p60>")],
+        call,
+        out: &["ok", "quota"],
+        stored: &[("x", 50)],
+        refused: &["<a60>"],
+        ..ROW
+    };
+    check(C, row).await;
 }
 
 #[tokio::test]
@@ -1228,7 +1247,7 @@ async fn an_identical_rewrite_of_the_staged_object_is_admitted_in_the_hook() {
 }
 
 #[tokio::test]
-async fn a_hook_counts_the_other_objects_the_owner_holds() {
+async fn a_hook_may_rewrite_another_stored_object_beside_the_callers_bytes() {
     let call = "setbytes text/plain <a40>\nsetat {h} hook-ops setbytesat {x} text/plain <x35>;;setat {mk} ran 1";
     let row =
         Row { before: &[("x", "<p40>"), ("z", "<q20>")], call, stored: &[("a", 40), ("x", 35), ("z", 20)], ..ROW };
@@ -1258,7 +1277,7 @@ async fn a_hook_fired_by_a_native_write_may_use_the_room_left() {
     check(C, Row { stored: &[("a", 60), ("x", 40)], ..row }).await;
 }
 
-/// The hook's rewrite of \`a\` and its new \`y\` come after a composed commit, inside the caller's staged 80.
+/// The hook's rewrite of `a` and its new `y` come after a composed commit, inside the caller's staged 80.
 fn after_composed_commit(script: &'static [(&'static str, &'static str)]) -> Row {
     Row {
         run_h: true,
@@ -1285,7 +1304,7 @@ async fn a_hooks_smaller_rewrite_gives_no_room_below_the_callers_staged_size() {
 async fn a_hook_may_use_the_room_above_the_callers_staged_size() {
     let row = after_composed_commit(&[(
         "h",
-        "setbytesat {a} text/plain <q30>;;setbytesat {y} text/plain <y20>;;setat {mk} ran 1",
+        "setbytesat {a} text/plain <q50>;;setbytesat {y} text/plain <y20>;;setat {mk} ran 1",
     )]);
     check(A, Row { stored: &[("a", 80), ("y", 20)], ..row }).await;
 }
@@ -1309,8 +1328,7 @@ async fn a_child_commit_of_a_staged_path_is_not_counted_twice_in_its_hook() {
 /// The call of the refused-hook case with the hook not running: only the caller's own write lands.
 fn assert_call_unchanged(fx: &Fx, a: &str, out: &[String], n: &str) {
     assert_eq!(out, ["ok", "ok"], "[{n}]");
-    let size = fx.blob_ref(&obj(fx, "a")).and_then(|(_, _, size)| size.as_u64());
-    assert_eq!(size, Some(60), "[{n}] a");
+    assert_eq!(stored_len(fx, "a"), Some(60), "[{n}] a");
     assert!(fx.blob_ref(&obj(fx, "x")).is_none(), "[{n}] x");
     assert!(!fx.attrs(&obj(fx, "h")).is_empty(), "[{n}] h");
     assert_eq!(held(fx, a), 60, "[{n}]");
@@ -1397,7 +1415,7 @@ async fn a_capped_commit_reads_no_row_back_after_its_hook() {
     }
 }
 
-/// A child's blob lands and its \`@shared\` write then fails: the store holds the bytes, so the tree must
+/// A child's blob lands and its `@shared` write then fails: the store holds the bytes, so the tree must
 /// not count them a second time.
 #[tokio::test]
 async fn a_frame_that_failed_after_storing_its_blob_is_not_counted_twice() {
