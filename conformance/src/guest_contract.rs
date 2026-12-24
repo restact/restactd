@@ -670,7 +670,7 @@ function invoke(i){{ return v[i](); }}"#
 var v = {{
   run: function(){{ var o = {{body: "not run"}}; Promise.resolve().then(function(){{ o.body = "run"; }}); return o; }},
   unhandled: function(){{ Promise.reject(tagged("UNHANDLED")); return {{body: "returned"}}; }},
-  "after-read": function(){{ return {{get body(){{ Promise.reject(tagged("AFTER-READ")); return "returned"; }}}}; }}
+  "after-read": function(){{ return {{get body(){{ Promise.resolve().then(function(){{ throw tagged("AFTER-READ"); }}); return "returned"; }}}}; }}
 }};
 function handle(i){{ return v[i](); }}"#
             );
