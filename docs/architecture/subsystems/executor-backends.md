@@ -259,7 +259,7 @@ Under an object cap the `CallStack` also holds a ledger of pending creations: fo
 call or on a write that can fire a hook, the paths it leaves a set at and their owner, so what runs below counts
 them (`CallStack::pending_creations`). A lifecycle hook's tree shares the ledger of the tree that fired it, on the
 same thread. Each object write and delete marks its path there before its hook runs, so the check reads no record,
-and a host without a cap keeps no ledger.
+and a host without a cap records nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 

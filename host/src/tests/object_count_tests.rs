@@ -1259,8 +1259,9 @@ fn on(event: &'static str, ops: Value, mark: &'static str) -> Hook {
     Hook { by: "alice", at: "h", event, src: HookSrc::Ops(ops, Some(mark)) }
 }
 
-/// Deletes the object it was fired for when that object has no `k`, and records which it did.
-const DELETE_UNLESS_K: &str = r#"function invoke(i){ var seen = "kept"; if (obj.get("k") == null) { obj.delete(); seen = "deleted"; } obj.setAt("$t/mark","r",JSON.stringify(seen)); return "ok"; }"#;
+/// Deletes the object it was fired for when that object has no `k`, and records only that: the caller's commit
+/// stores the object again and fires the hook a second time.
+const DELETE_UNLESS_K: &str = r#"function invoke(i){ if (obj.get("k") == null) { obj.delete(); obj.setAt("$t/mark","r",JSON.stringify("deleted")); } return "ok"; }"#;
 
 struct HookCase {
     what: &'static str,
@@ -1311,7 +1312,7 @@ const HOOK_PATHS: &[&str] = &["a", "b", "c", "x", "y", "z", "p", "m", "h/1", "g/
 
 async fn deploy_run_and_own(st: &Arc<AppState>, t: &str, n: &str) {
     for (at, verb, more) in [("", "run", ""), ("h/", "run", ""), ("g/", "run", ""), ("", "own", "&runs_as=owner")] {
-        let query = format!("verb={t}/{at}{{id}}:{verb}&kind=action&exec=public&object=allow&calls=*:run{more}");
+        let query = format!("verb={t}/{at}{{id}}:{verb}&kind=action&exec=public&object=allow&calls=*:run,*:own{more}");
         let r = deploy_js(st, &who(t, "alice"), &query, OPS).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {at}{verb}: {}", r.text);
     }
@@ -1513,6 +1514,34 @@ fn hook_cases() -> Vec<HookCase> {
                 1,
                 json!([["set"], ["call", "$t/b:run", [["del", "$t/a"]]], ["at", "$t/x"]]),
                 json!(["ok", ["ok"], "quota"]),
+            )
+        },
+        HookCase {
+            levels: &[false, true],
+            root: "c:run",
+            stored: &[("c", "alice"), ("x", "alice")],
+            ..HookCase::new(
+                "control: another verb's commit of the caller's own object frees its slot",
+                2,
+                json!([["set"], ["call", "$t/c:own", [["set"]]], ["at", "$t/x"]]),
+                json!(["ok", ["ok"], "ok"]),
+            )
+        },
+        HookCase {
+            levels: &[true],
+            root: "z:run",
+            seeded: &[("a", "alice")],
+            stored: &[("x", "alice")],
+            ..HookCase::new(
+                "a buffered write that would re-create what a child deleted is counted",
+                1,
+                json!([
+                    ["remove-at", "$t/a", "j"],
+                    ["call", "$t/b:run", [["del", "$t/a"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]],
+                    ["at", "$t/a"]
+                ]),
+                json!(["ok", ["ok"], ["ok"], "quota"]),
             )
         },
         HookCase {
