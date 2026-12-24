@@ -462,8 +462,9 @@ committed write that changes such a property is an authorization change under D1
    parent learns which objects to replace from the worker's reply or, when there is no usable reply, from the
    `mark` frames the worker sent before it stored each mark. The current-epoch mark stays in place when the parent
    stops before it replaces it, when the replacement fails, and on the objects past `MAX_PENDING_MARKS` in one
-   run. The mark withholds for every reader, the owner
-   included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
+   run. It also stays when, on PostgreSQL, a statement the worker had already sent commits after the replacement, and
+   when the parent could not read the worker's last frames within the 250 ms it allows. The mark withholds for every
+   reader, the owner included. On the default bus a restart bounds it to that boot's history; under a durable or PostgreSQL epoch it
    holds until the object's next authorization change. An unparseable mark, which only store corruption produces,
    does the same.
    Whether a verb can force one: the marks exist only for a writer of a property a `prop:` read matcher names, who

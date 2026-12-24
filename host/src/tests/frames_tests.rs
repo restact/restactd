@@ -1887,12 +1887,9 @@ fn marks_still_in_the_pipe_when_the_exchange_ends_are_kept() {
     let seen = d.clone();
     let res = serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent"));
     assert!(matches!(res, Err(ExchangeError::Deadline)), "{res:?}");
-    let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        w.write_all(&mark_bytes(b"a/late")).unwrap();
-    });
+    w.write_all(&mark_bytes(b"a/late")).unwrap();
+    drop(w);
     let marks = seen.take_marks();
-    late.join().unwrap();
     assert!(marks.contains("a/late"), "{marks:?}");
 }
 

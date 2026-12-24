@@ -1291,10 +1291,14 @@ impl ProcessExecutor {
     }
 
     /// Replaces the `pending` marks a worker named before it stored them, for a run with no usable reply to list them
-    /// (ADR-0158 D11). Called once the worker is gone, so it can store no further mark.
+    /// (ADR-0158 D11). Called once the worker is gone. On PostgreSQL a statement it had already sent can still commit
+    /// after this, and its mark then stays. The first fault ends it, since each further name could wait as long on a
+    /// store that is failing.
     fn replace_named_marks(&self, exchange: &crate::frames::ExchangeDeadline) {
         for path in exchange.take_marks() {
-            self.inner.replace_pending_replay_floor(&path);
+            if !self.inner.replace_pending_replay_floor(&path) {
+                break;
+            }
         }
     }
 
@@ -1666,6 +1670,8 @@ impl ProcessExecutor {
                 // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
                 // could observe depends on it.
                 reap.fire();
+                // Read before the marks are waited for, so the charge holds the figures read before the kill (ADR-0180).
+                let forfeited = kill_at.forfeited();
                 self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 if matches!(e, ExchangeError::Deadline) {
@@ -1673,10 +1679,8 @@ impl ProcessExecutor {
                 }
                 return match e {
                     // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
-                    ExchangeError::Deadline => {
-                        (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None)
-                    }
-                    _ if cut_at_deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
                     // read: the registrants of hooks it ran are not charged for them. The root verb is charged
                     // its whole fuel limit (see `charged_fuel`).
@@ -1711,9 +1715,10 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            let forfeited = kill_at.forfeited();
             self.replace_named_marks(&kill_at);
             crate::request::mark_unknown_outcome();
-            return (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None);
+            return (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
@@ -8279,6 +8284,31 @@ mod tests {
             assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
             assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
         }
+    }
+
+    /// A failing store costs a lost worker's clean-up one fault, not one for each name.
+    #[test]
+    fn a_store_fault_ends_the_replacement_of_named_marks() {
+        let fault = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let inner = WasmtimeExecutor::new(fault.clone()).unwrap();
+        let pe = ProcessExecutor::new(inner, None).unwrap();
+        let named = || {
+            let d = crate::frames::ExchangeDeadline::from(Instant::now());
+            for p in ["wk/a", "wk/b", "wk/c"] {
+                d.add_mark(p.to_string());
+            }
+            d
+        };
+        let read = |from: usize| -> Vec<String> {
+            fault.get_attrs_log().split_off(from).into_iter().filter(|p| p.starts_with("wk/")).collect()
+        };
+        let start = fault.get_attrs_log().len();
+        pe.replace_named_marks(&named());
+        assert_eq!(read(start), ["wk/a", "wk/b", "wk/c"], "control: every name is tried on a healthy store");
+        fault.fail_get_attrs("wk/b");
+        let start = fault.get_attrs_log().len();
+        pe.replace_named_marks(&named());
+        assert_eq!(read(start), ["wk/a", "wk/b"]);
     }
 
     /// The names are untrusted: one that is no object path replaces nothing and does not stop the others.

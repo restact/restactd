@@ -489,7 +489,7 @@ impl ExchangeDeadline {
 
     /// Keeps one object a `mark` frame named. The name is untrusted: the replacement checks it and changes only a mark
     /// that is still `pending`.
-    fn add_mark(&self, path: String) {
+    pub(crate) fn add_mark(&self, path: String) {
         let mut st = self.state.lock_safe();
         if st.marks.len() < crate::events::MAX_PENDING_MARKS {
             st.marks.insert(path);

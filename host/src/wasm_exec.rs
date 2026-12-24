@@ -7889,8 +7889,8 @@ impl WasmtimeExecutor {
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
-    pub fn replace_pending_replay_floor(&self, object_path: &str) {
-        self.ctx.replace_pending_replay_floor(object_path);
+    pub fn replace_pending_replay_floor(&self, object_path: &str) -> bool {
+        self.ctx.replace_pending_replay_floor(object_path)
     }
 
     /// Test-only seam (mirrors `set_secrets_mount_pattern`/
