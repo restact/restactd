@@ -4014,7 +4014,7 @@ impl HostState {
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
             .map_err(object_write_error_to_ie)?;
-        self.call_stack.creation_stored(&self.ctx, &self.principal, &path);
+        self.call_stack.creation_stored(&self.ctx, &path);
         self.forget_inherited();
         Ok(())
     }
@@ -4085,7 +4085,7 @@ impl HostState {
             .ctx
             .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(object_write_error_to_ie)?;
-        self.call_stack.creation_stored(&self.ctx, &self.principal, &path);
+        self.call_stack.creation_stored(&self.ctx, &path);
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -4175,7 +4175,7 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
-            cs.creation_stored(&ctx, &self.principal, &target);
+            cs.creation_stored(&ctx, &target);
         }
         Ok(())
     }
@@ -8705,12 +8705,12 @@ struct InflightBytes {
 }
 
 /// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call: the owner its
-/// creations are charged to and the paths it creates. `stored` is the objects the tree stored and who owns them:
-/// the owner's count already has them, so a frame that creates the same path takes no second slot.
+/// creations are charged to and the paths it creates. `stored` is the paths the tree stored: they exist, so a
+/// frame that was to create one takes no slot for it.
 #[derive(Default)]
 struct PendingCreations {
     above: Vec<(String, std::collections::BTreeSet<String>)>,
-    stored: HashSet<(String, String)>,
+    stored: HashSet<String>,
 }
 
 /// Takes a calling frame's entry off [`PendingCreations::above`] when its composed call ends, however it ends.
@@ -8810,12 +8810,7 @@ impl CallStack {
         for (_, held) in l.above.iter().filter(|(owner, _)| owner == principal.label()) {
             paths.extend(held.iter().cloned());
         }
-        let owner = principal.label();
-        for (_, p) in l.stored.iter().filter(|(o, _)| o == owner) {
-            paths.remove(p);
-        }
-        paths.remove(path);
-        paths.len() as u64
+        paths.iter().filter(|p| p.as_str() != path && !l.stored.contains(*p)).count() as u64
     }
 
     /// Count the calling frame's pending creations in the frames below until the guard is dropped.
@@ -8831,17 +8826,17 @@ impl CallStack {
         Some(HeldPending(self.clone()))
     }
 
-    /// `principal` wrote `path` at the call: a frame that also creates it takes no second slot.
-    fn creation_stored(&self, ctx: &ExecCtx, principal: &Principal, path: &str) {
+    /// `path` was written at the call: a frame that was to create it takes no slot for it.
+    fn creation_stored(&self, ctx: &ExecCtx, path: &str) {
         if ctx.store.object_cap().is_some() {
-            self.pending.lock_safe().stored.insert((principal.label().to_string(), path.to_string()));
+            self.pending.lock_safe().stored.insert(path.to_string());
         }
     }
 
     /// `path` was deleted at the call: a calling frame's commit creates it again.
     fn creation_deleted(&self, ctx: &ExecCtx, path: &str) {
         if ctx.store.object_cap().is_some() {
-            self.pending.lock_safe().stored.retain(|(_, p)| p != path);
+            self.pending.lock_safe().stored.remove(path);
         }
     }
 
@@ -8857,9 +8852,10 @@ impl CallStack {
         for path in paths {
             let Ok(row) = ctx.store.get_attrs(&path) else { continue };
             let mut l = self.pending.lock_safe();
-            l.stored.retain(|(_, p)| *p != path);
-            if let Some(owner) = row.str_of("$owner") {
-                l.stored.insert((owner.to_string(), path));
+            if row.is_empty() {
+                l.stored.remove(&path);
+            } else {
+                l.stored.insert(path);
             }
         }
     }

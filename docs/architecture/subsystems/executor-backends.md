@@ -247,7 +247,9 @@ without it refuses to start. A verb's in-flight bytes are tracked per tree on th
 inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
 native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
 Under an object cap the `CallStack` also holds, for each frame waiting on a composed call, the paths it creates and
-their owner, so a frame below counts them (`CallStack::pending_creations`). `settle_blobs` updates that list too.
+their owner, so a frame below counts them (`CallStack::pending_creations`). When a composed frame ends, the
+host reads back the paths it created or deleted, since a commit can drop a write and still succeed; a root frame, and a
+host without a cap, read nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 

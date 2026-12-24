@@ -1119,6 +1119,19 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                 stored: &[("a", "bob"), ("x", "alice")],
             },
             Case {
+                what: "a caller's object that another owner's child stored is no creation any more",
+                cap: 1,
+                by: "bob",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:own", [["at", "$t/a"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "bob")],
+            },
+            Case {
                 what: "a child below a switch counts the switched frame's creation",
                 cap: 1,
                 by: "bob",
