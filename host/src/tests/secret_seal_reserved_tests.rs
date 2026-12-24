@@ -251,7 +251,7 @@ async fn credential_refusals_come_before_the_404() {
 /// Another spelling of the name: percent-encoded is the same name, another case is not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_percent_encoded_seal_is_reserved_and_another_case_is_not() {
-    for mount in [true, false] {
+    for mount in [false, true] {
         let held: &[&str] = if mount { &["a/b:sEal"] } else { &["a/b:sEal", "a/b:seal"] };
         let r = host(mem(), mount, held).await;
         let call = |verb: &str| Req::new("POST", &format!("/act/a/b:{verb}")).by("bob").json("{}");
@@ -290,6 +290,12 @@ async fn writes(r: &Rig, route: &str, i: usize) -> Vec<(&'static str, R)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_write_of_a_seal_is_refused_as_reserved() {
+    // Control: without a mount the deploy is accepted.
+    for (i, route) in EVERYWHERE.into_iter().enumerate() {
+        let r = host(mem(), false, &[]).await;
+        let up = upload(&r, route, "alice", 2300 + i).await;
+        assert_eq!(up.status, StatusCode::CREATED, "{route}: {}", up.text);
+    }
     for stored in [false, true] {
         for (i, route) in EVERYWHERE.into_iter().enumerate() {
             let held: &[&str] = if stored { std::slice::from_ref(&route) } else { &[] };
@@ -304,19 +310,13 @@ async fn every_write_of_a_seal_is_refused_as_reserved() {
             assert_eq!(r.store.deployments().expect("deployments").len(), before, "{route} stored={stored}");
         }
     }
-    // Control: without a mount the deploy is accepted.
-    for (i, route) in EVERYWHERE.into_iter().enumerate() {
-        let r = host(mem(), false, &[]).await;
-        let up = upload(&r, route, "alice", 2300 + i).await;
-        assert_eq!(up.status, StatusCode::CREATED, "{route}: {}", up.text);
-    }
 }
 
 /// A stored definition's other properties are not served.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stored_seal_is_not_readable() {
     for route in EVERYWHERE {
-        for mount in [true, false] {
+        for mount in [false, true] {
             let r = host(mem(), mount, &[route]).await;
             for prop in ["code", "policy", "meta"] {
                 // The mount's own pattern answers for the server's verb under a mount, `?meta` included.
@@ -373,7 +373,7 @@ async fn a_stored_seal_is_removed_by_its_owner_alone_wherever_it_is() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_mounts_own_seal_is_listed() {
-    for mount in [true, false] {
+    for mount in [false, true] {
         let r = host(mem(), mount, &EVERYWHERE).await;
         let doc = send(&r, Req::new("GET", "/.well-known/restact").by("alice")).await;
         let mut routes: Vec<&str> = doc.json["verbs"]
@@ -438,7 +438,7 @@ const TARGETS: [(&str, &str); 2] = [("stored", "c/d:seal"), ("absent", "e/f/g/h:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_composed_call_off_the_mount_is_not_found() {
-    for mount in [true, false] {
+    for mount in [false, true] {
         let hook: Arc<Mutex<Vec<String>>> = Default::default();
         let seen: Arc<Mutex<Vec<String>>> = Default::default();
         let opts = Opts { no_mount: !mount, late_pin: true, ..Default::default() };
@@ -479,7 +479,7 @@ async fn a_composed_call_off_the_mount_is_not_found() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn registrations_on_a_seal_off_the_mount() {
-    for mount in [true, false] {
+    for mount in [false, true] {
         let opts = Opts { no_mount: !mount, late_pin: true, ..Default::default() };
         let r = rig_with(opts, |_| {});
         let up = upload(&r, STORED, "alice", 2500).await;
