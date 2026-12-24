@@ -206,6 +206,7 @@ const CORS_FIELDS: &[(&str, CorsList, Option<&str>)] = &[
     ("prefer", CorsList::Allow, None),
     (crate::write_scope::FIELD, CorsList::Allow, Some("invocation-write-scope")),
     ("last-event-id", CorsList::Allow, Some("event-subscriptions")),
+    ("mcp-protocol-version", CorsList::Allow, Some("mcp-facet")),
     ("etag", CorsList::Expose, None),
     ("location", CorsList::Expose, None),
     ("retry-after", CorsList::Expose, None),
