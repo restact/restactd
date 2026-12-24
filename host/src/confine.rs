@@ -190,8 +190,8 @@ impl ConfinePlan {
         let mut fs: Vec<FsGrant> = Vec::new();
 
         // Read only: `dlopen` (NSS, name resolution) needs `open` and `mmap`, and Landlock does not mediate `mmap`.
-        // No rule carries execute, so no program file can be executed by path. Anything a worker does run keeps
-        // the same domain, seccomp filter and no_new_privs (ADR-0180 D7).
+        // No rule carries execute, so no program file can be executed by path; a memfd escapes that rule, and the
+        // seccomp filter refuses the exec itself (ADR-0180 D7).
         // `/lib` and `/lib64` are symlinks on merged-usr hosts.
         for lib in ["/usr/lib", "/lib", "/usr/lib64", "/lib64"] {
             fs.push(grant(lib, true, false, false, true, "libraries a lazy `dlopen` loads"));

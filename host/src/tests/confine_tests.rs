@@ -699,7 +699,8 @@ fn probe_child() {
         let cmdline = std::fs::read(format!("/proc/{ppid}/cmdline")).is_ok();
         let status = std::fs::read(format!("/proc/{ppid}/status")).is_ok();
         let self_status = std::fs::read("/proc/self/status").is_ok();
-        // A path exec: the child `Command` forks stays in this domain, and a refused `execve` reports back as an error.
+        // Under the full plan the filter refuses the new process first; `landlock_alone_still_refuses_a_program_file`
+        // covers the execute right on its own.
         let exec = match ["/bin/true", "/usr/bin/true"].iter().find(|p| Path::new(p).exists()) {
             None => "missing",
             Some(p) => match std::process::Command::new(p).status() {
@@ -858,10 +859,7 @@ fn confined_probe(store: &str) {
         eprintln!("note: no /bin/true on this host, so the exec cell is skipped");
     } else {
         assert_eq!(r["before:exec"], "allowed", "baseline: the child can run a program before the domain");
-        assert_eq!(
-            r["after:exec"], "denied",
-            "no rule carries execute, so executing a program file by path is refused"
-        );
+        assert_eq!(r["after:exec"], "denied", "a confined child can start no program");
     }
     assert_eq!(r["after:canary"], "denied", "a 0600 file outside the grants is unreadable");
     if abi >= 6 {
@@ -1327,8 +1325,13 @@ mod socket_filter {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         let Ok(spec) = std::env::var(PROC_ENV) else { return };
         let (which, cell) = spec.split_once('|').unwrap();
-        let memfd = rustix::fs::memfd_create("restact-probe", rustix::fs::MemfdFlags::empty()).expect("memfd_create");
-        rustix::io::write(&memfd, &exit_program()).expect("write the program");
+        // Asked for by name, so `vm.memfd_noexec=1` does not make it non-executable; a kernel before 6.3 has no such flag.
+        let memfd = [rustix::fs::MemfdFlags::EXEC, rustix::fs::MemfdFlags::empty()]
+            .into_iter()
+            .find_map(|flags| rustix::fs::memfd_create("restact-probe", flags).ok());
+        if let Some(memfd) = &memfd {
+            rustix::io::write(memfd, &exit_program()).expect("write the program");
+        }
         let plan = ConfinePlan::for_worker(&PlanInputs {
             abi: kernel_abi().expect("the parent only spawns a probe when Landlock is present"),
             store: StoreInputs::Mem,
@@ -1340,12 +1343,14 @@ mod socket_filter {
         plan.apply().expect("apply the plan");
         let got = match cell {
             // Returns only when the kernel refused it; otherwise this process becomes the program.
-            "exec_memfd" => {
-                io_class(&std::process::Command::new(format!("/proc/self/fd/{}", memfd.as_raw_fd())).exec())
-            }
+            "exec_memfd" => match &memfd {
+                None => "no-memfd".into(),
+                Some(m) => io_class(&std::process::Command::new(format!("/proc/self/fd/{}", m.as_raw_fd())).exec()),
+            },
             "exec_path" => io_class(&std::process::Command::new("/bin/true").exec()),
-            // The program does not exist: ENOENT comes from the new process's exec, so it shows the process was made.
-            "new_process" => match std::process::Command::new("/nonexistent/program").status() {
+            // The new process fails at its working directory, before its exec: ENOENT shows that it was made, and the
+            // refusal of its exec cannot stand in for a refusal to make it.
+            "new_process" => match std::process::Command::new("/bin/true").current_dir("/nonexistent").status() {
                 Ok(_) => "ran".into(),
                 Err(e) => io_class(&e),
             },
@@ -1385,9 +1390,9 @@ mod socket_filter {
 
     fn a_confined_worker_cannot_run_a_program_from_a_memfd() {
         let Some(landlock_only) = process_cell("landlock", "exec_memfd") else { return };
-        // A host with vm.memfd_noexec=2 refuses it for everyone, so a refusal here would prove nothing.
-        if landlock_only == "denied" {
-            eprintln!("SKIP: this host refuses to execute a memfd even without the filter");
+        // With vm.memfd_noexec=2 the host refuses it for everyone, so a refusal under the filter would prove nothing.
+        if landlock_only == "denied" || landlock_only == "no-memfd" {
+            eprintln!("SKIP: this host runs no memfd even without the filter ({landlock_only})");
             return;
         }
         assert!(
@@ -1409,7 +1414,7 @@ mod socket_filter {
 
     fn a_confined_worker_cannot_start_a_process() {
         let Some(landlock_only) = process_cell("landlock", "new_process") else { return };
-        assert_eq!(landlock_only, "errno2", "baseline: without the filter the process is made and finds no program");
+        assert_eq!(landlock_only, "errno2", "baseline: without the filter the process is made and finds no directory");
         assert_eq!(process_cell("full", "new_process").unwrap(), "denied");
     }
 

@@ -123,11 +123,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   A worker runs this sequence while it is still single-threaded: `PR_SET_PDEATHSIG`, `oom_score_adj` 1000 (written
   first, since a non-dumpable process cannot write its own), non-dumpable, reading the one request frame (size-bounded, so an oversize header exits it before confinement), a strict check that its
   parent is the pid the request names (`spawner_alive`, which with the parent-death signal keeps a worker from outliving the server), a refusal if more than one thread exists, the Landlock domain, then the seccomp
-  `socket()` filter on every thread. The
+  filter (sockets, exec, `ptrace` and new processes) on every thread. The
   data-directory lock is close-on-exec, like every descriptor the server opens, and startup marks every inherited
   descriptor from 3 up close-on-exec too (`host/cwasm/src/inherited_fds.rs`, ADR-0119 D7), so a worker holds only 0 to 2. The filter refuses every socket for a
   filesystem or in-memory worker; a PostgreSQL worker keeps unix, TCP and UDP sockets. `socketpair` is limited to
-  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`. A syscall from a foreign architecture is
+  `AF_UNIX`, and `io_uring` is refused for all. Refusals return `EACCES`, except that `clone3` returns `ENOSYS`. A syscall from a foreign architecture is
   killed by the filter's architecture check, which no code in the worker reaches. The worker's code spawns no child: the server's compile child gets its own domain from the same decision (see [compile-cache](compile-cache.md)).
 
   **A worker's components** come from the parent, never from the cache or a compile (ADR-0180, `frames.rs`,
