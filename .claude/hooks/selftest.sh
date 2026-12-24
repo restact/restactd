@@ -28,12 +28,18 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi;
 has() { if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1 (missing: $3)"; fi; }
 hasnt() { if printf '%s' "$2" | grep -qF -- "$3"; then bad "$1 (unexpected: $3)"; else ok "$1"; fi; }
 
+# touch_ago SECONDS FILE: BSD touch and date have no "2 hours ago".
+touch_ago() {
+  local t=$(($(date +%s) - $1))
+  TZ=UTC0 touch -t "$(TZ=UTC0 date -d "@$t" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC0 date -r "$t" +%Y%m%d%H%M.%S)" "$2"
+}
+
 # fresh project: shared pointer index (stale), and a program handoff owned by $SID.
 mkproj() {
   D=$(mktemp -d "$TMPROOT/proj.XXXXXX")
   mkdir -p "$D/.claude" "$D/.superpowers/sdd/prog"
   printf '# HANDOFF pointer index\nsee per-program files\n' >"$D/.claude/HANDOFF.md"
-  touch -d '3 hours ago' "$D/.claude/HANDOFF.md"
+  touch_ago 10800 "$D/.claude/HANDOFF.md"
   printf '# HANDOFF prog\nSession %s. Rewritten just now.\nbody-marker-own\n' "${SID:0:8}" \
     >"$D/.superpowers/sdd/prog/HANDOFF.md"
   printf '# HANDOFF other\nsession %s\n\nmentions session %s only below line 3\nbody-marker-other\n' \
@@ -70,20 +76,20 @@ check "snapshot copies the session's OWN handoff" \
 
 P=$(mkproj)
 T=$(mktranscript "$P" 1000)
-touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+touch_ago 7200 "$P/.superpowers/sdd/prog/HANDOFF.md"
 run pre-compact.sh "$P" "$(pc $SID "$T")"
 check "own handoff stale -> blocked" "$RC" 2
 has "block reason names the session's own file" "$ERR" ".superpowers/sdd/prog/HANDOFF.md"
 run pre-compact.sh "$P" "$(pc $SID "$T")"
 check "still blocked on a retry inside the block cap" "$RC" 2
-touch -d '20 minutes ago' "$P/.claude/handoffs/.gate/$SID"
+touch_ago 1200 "$P/.claude/handoffs/.gate/$SID"
 run pre-compact.sh "$P" "$(pc $SID "$T")"
 check "blocked longer than the cap -> fails open" "$RC" 0
 check "fail-open clears the block streak" "$([ -e "$P/.claude/handoffs/.gate/$SID" ] && echo y || echo n)" n
 
 P=$(mkproj)
 T=$(mktranscript "$P" 1000)
-touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+touch_ago 7200 "$P/.superpowers/sdd/prog/HANDOFF.md"
 run pre-compact.sh "$P" "$(pc $SID "$T" ',"agent_id":"a1","agent_type":"Explore"')"
 check "subagent compaction is never gated" "$RC" 0
 
@@ -95,6 +101,31 @@ check "no handoff names the session, shared file stale -> blocked" "$RC" 2
 touch "$P/.claude/HANDOFF.md"
 run pre-compact.sh "$P" "$(pc $NOBODY "$T")"
 check "no handoff names the session, shared file fresh -> proceeds (legacy)" "$RC" 0
+
+# Snapshots: an identical transcript is not copied again, and only the newest ones are kept.
+P=$(mkproj)
+T=$(mktranscript "$P" 1000)
+mkdir -p "$P/.claude/handoffs"
+cp "$T" "$P/.claude/handoffs/transcript-0.jsonl"
+run pre-compact.sh "$P" "$(pc $SID "$T")"
+check "a transcript equal to the newest snapshot is not copied" "$(cd "$P/.claude/handoffs" && echo transcript-*)" transcript-0.jsonl
+P=$(mkproj)
+T=$(mktranscript "$P" 1000)
+mkdir -p "$P/.claude/handoffs"
+for i in 1 2 3 4; do
+  echo "$i" >"$P/.claude/handoffs/transcript-old$i.jsonl"
+  touch_ago $((i * 3600)) "$P/.claude/handoffs/transcript-old$i.jsonl"
+done
+HANDOFF_KEEP_TRANSCRIPTS=2 run pre-compact.sh "$P" "$(pc $SID "$T")"
+check "retention keeps the newest snapshots" \
+  "$(cd "$P/.claude/handoffs" && echo transcript-old*) $(cd "$P/.claude/handoffs" && set -- transcript-* && echo $#)" "transcript-old1.jsonl 2"
+for i in 1 2 3; do
+  echo "$i" >"$P/.claude/handoffs/HANDOFF-old$i.md"
+  touch_ago $((i * 86400)) "$P/.claude/handoffs/HANDOFF-old$i.md"
+done
+HANDOFF_KEEP_HANDOFFS=2 run pre-compact.sh "$P" "$(pc $SID "$T")"
+check "retention keeps the newest handoff copies" \
+  "$(cd "$P/.claude/handoffs" && set -- HANDOFF-* && echo $#) $(find "$P/.claude/handoffs" -name 'HANDOFF-old[23]*' | wc -l | tr -d ' ')" "2 0"
 
 echo "# session-start.sh"
 P=$(mkproj)
@@ -116,7 +147,7 @@ P=$(mkproj)
   printf '# HANDOFF pointer index\n'
   for i in $(seq 1 200); do printf 'index row %d: pointer to program file number %d under .claude\n' "$i" "$i"; done
 } >"$P/.claude/HANDOFF.md"
-touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+touch_ago 10800 "$P/.claude/HANDOFF.md"
 run session-start.sh "$P" "{\"session_id\":\"$SID\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}"
 check "large resume: exits 0" "$RC" 0
 own_at=$(printf '%s' "$OUT" | grep -bo 'YOUR handoff' | head -1 | cut -d: -f1)
@@ -126,6 +157,7 @@ check "large resume: the session's own handoff block is printed before the share
 has "large resume: the Next line is inside the 10,000-char preview" "$(printf '%s' "$OUT" | head -c 10000)" "NEXT-MARKER-resume-here"
 has "large resume: the own handoff's path is inside the preview" "$(printf '%s' "$OUT" | head -c 10000)" ".superpowers/sdd/prog/HANDOFF.md"
 has "large resume: the shared index is still pointed at" "$OUT" ".claude/HANDOFF.md"
+hasnt "large resume: the trim message has no padded number" "$OUT" "of  "
 hasnt "large resume: the index body is trimmed, not dumped whole" "$OUT" "index row 200:"
 # restact#504 (review round 1): the WHOLE output must stay at or under 10,000 chars, since Claude
 # Code replaces anything longer with a path plus a 2,000-char preview. Worst case: a big own
@@ -144,7 +176,7 @@ for i in 1 2 3 4 5 6; do git -C "$P" -c user.email=t@t -c user.name=t commit -q 
   printf '# HANDOFF pointer index\n'
   for i in $(seq 1 30); do printf 'row %d %s\n' "$i" "$(long 300)"; done
 } >"$P/.claude/HANDOFF.md"
-touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+touch_ago 10800 "$P/.claude/HANDOFF.md"
 run session-start.sh "$P" "$SS"
 check "worst case: the whole output is at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 has "worst case: the Next body survives" "$OUT" "NEXT-WORST-CASE-BODY"
@@ -216,7 +248,7 @@ unset HANDOFF_NUDGE_TOKENS # pin the built-in 200000 default: 190K stays silent,
 pt() { printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"Bash","transcript_path":"%s"%s}' "$1" "$2" "${3:-}"; }
 P=$(mkproj)
 T=$(mktranscript "$P" 210000)
-touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+touch_ago 7200 "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "nudge exits 0" "$RC" 0
 check "big context + stale handoff -> additionalContext" \
@@ -226,7 +258,7 @@ run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "nudge is rate-limited" "$OUT" ""
 P=$(mkproj)
 T=$(mktranscript "$P" 190000)
-touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+touch_ago 7200 "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "just under the 200K default -> silent" "$OUT" ""
 P=$(mkproj)
@@ -235,7 +267,7 @@ run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "fresh handoff -> silent" "$OUT" ""
 P=$(mkproj)
 T=$(mktranscript "$P" 210000)
-touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+touch_ago 7200 "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T" ',"agent_id":"a1"')"
 check "subagent -> silent" "$OUT" ""
 P=$(mkproj)
@@ -252,7 +284,7 @@ worst_proj() { # -> P: 300-char index rows, 300-char commit subjects
     printf '# HANDOFF pointer index\n'
     for i in $(seq 1 30); do printf 'row %d %s\n' "$i" "$(long 300)"; done
   } >"$P/.claude/HANDOFF.md"
-  touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+  touch_ago 10800 "$P/.claude/HANDOFF.md"
 }
 worst_proj # (a) just under the whole-print cap, 300-char lines
 {
@@ -302,25 +334,67 @@ has "1000-char Next line is marked as cut" "$OUT" "[…line cut]"
 hasnt "1000-char Next line: its end is gone, not silently kept" "$OUT" "END1000"
 check "1000-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 
-# The same cut under a sed that refuses a repeat count over 255, as the BSD, macOS and musl regex
-# libraries do (RE_DUP_MAX). GNU sed accepts larger counts, so without this shim the selftest passes on
-# Linux while the hook prints an empty handoff on a Mac. Expressions given inline are checked, not -f files.
-SHIM="$TMPROOT/bsd-sed"
-mkdir -p "$SHIM"
-cat >"$SHIM/sed" <<EOF
-#!/bin/bash
-for a in "\$@"; do
-  for n in \$(printf '%s' "\$a" | grep -oE '\\{[0-9]+(,[0-9]*)?\\}' | tr -c '0-9\\n' ' '); do
-    [ "\$n" -le 255 ] || { echo "sed: RE error: invalid repetition count(s)" >&2; exit 1; }
-  done
-done
-exec $(command -v sed) "\$@"
-EOF
-chmod +x "$SHIM/sed"
-PATH="$SHIM:$PATH" run session-start.sh "$P" "$SS"
-has "capped sed: the handoff is printed" "$OUT" "history 1:"
-has "capped sed: a 1000-char Next line is marked as cut" "$OUT" "[…line cut]"
-hasnt "capped sed: its end is gone" "$OUT" "END1000"
+# A handoff with an invalid UTF-8 byte is still printed, without the byte.
+P=$(mkproj)
+printf '# HANDOFF prog\nSession %s.\nbad \377 byte\nNext: AFTER-BAD-BYTE\n' "${SID:0:8}" >"$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "invalid byte: the handoff is printed" "$OUT" "AFTER-BAD-BYTE"
+printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "invalid byte: output is valid UTF-8" || bad "invalid byte: output is not valid UTF-8"
+
+# The same in the shared index and in a commit subject.
+P=$(mkproj)
+printf '# HANDOFF pointer index\nbad \377 byte INDEX-AFTER-BAD\n' >"$P/.claude/HANDOFF.md"
+git -C "$P" init -q
+# git commit would repair the byte, so the commit object is written raw.
+commit=$(printf 'tree %s\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nbad \377 byte SUBJECT-AFTER-BAD\n' "$(git -C "$P" write-tree)" |
+  git -C "$P" hash-object -t commit -w --stdin)
+git -C "$P" update-ref HEAD "$commit"
+run session-start.sh "$P" "$SS"
+has "invalid byte: the index line is printed" "$OUT" "INDEX-AFTER-BAD"
+has "invalid byte: the commit subject is printed" "$OUT" "SUBJECT-AFTER-BAD"
+printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "invalid byte: index and commits are valid UTF-8" || bad "invalid byte: index or commits are not valid UTF-8"
+
+# A Next section of multibyte text is printed to its end, or says that it is not.
+P=$(mkproj)
+{
+  printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"
+  for i in $(seq 1 40); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf '## Next\n'
+  for i in $(seq 1 40); do printf 'step %d ' "$i"; printf '—%.0s' $(seq 1 90); echo; done
+  printf 'MULTIBYTE-END\n'
+} >"$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+case "$OUT" in
+  *MULTIBYTE-END* | *"the rest is in"*) ok "multibyte Next: complete, or marked as trimmed" ;;
+  *) bad "multibyte Next: its end is missing with no notice" ;;
+esac
+
+# A failing sed still leaves a bounded handoff.
+P=$(mkproj)
+{
+  printf '# HANDOFF prog\nSession %s.\n**Next:** %s END1000\n' "${SID:0:8}" "$(long 1000)"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+} >"$P/.superpowers/sdd/prog/HANDOFF.md"
+mkdir -p "$TMPROOT/no-sed"
+printf '#!/bin/bash\nexit 1\n' >"$TMPROOT/no-sed/sed"
+chmod +x "$TMPROOT/no-sed/sed"
+PATH="$TMPROOT/no-sed:$PATH" run session-start.sh "$P" "$SS"
+has "failing sed: the handoff is printed" "$OUT" "history 1:"
+hasnt "failing sed: long lines are cut" "$OUT" "END1000"
+check "failing sed: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+
+# Everything again with tools that refuse what macOS refuses. On a Mac the run above already used the real ones.
+if [ -z "${HOOKS_SELFTEST_BSD:-}" ] && [ "$(uname)" != Darwin ]; then
+  echo "# macOS-like tools"
+  mkdir -p "$TMPROOT/bsd"
+  "$HOOKS/selftest-bsd-tools.sh" "$TMPROOT/bsd" || exit 2
+  if HOOKS_SELFTEST_BSD=1 PATH="$TMPROOT/bsd:$PATH" bash "$HOOKS/selftest.sh" >"$TMPROOT/bsd.out" 2>&1; then
+    ok "the selftest passes with macOS-like tools"
+  else
+    bad "the selftest fails with macOS-like tools:"
+    grep -v '^ok ' "$TMPROOT/bsd.out"
+  fi
+fi
 
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

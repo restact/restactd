@@ -4014,6 +4014,39 @@ impl ExecCtx {
         })
     }
 
+    /// The one read a site preparation makes (ADR-0221 D6): with `caller`'s own permissions, of the value the object
+    /// at `path` itself stores, and only where `owner` owns it. The store is read, not a tree's held writes, and the
+    /// path joins no read set. Every refusal is the same `result-refused`, so none says which condition failed.
+    pub(crate) fn site_read(
+        &self,
+        path: &str,
+        member: &str,
+        owner: &str,
+        caller: &Principal,
+    ) -> std::result::Result<serde_json::Value, InvokeError> {
+        let refused = crate::site_checks::judge::refused;
+        if !is_addressable_object_path(path) || is_reserved_property(member) {
+            return Err(refused());
+        }
+        // Nothing at or below a secrets mount, whatever the member is named.
+        if let Some(mount) = self.secrets_mount_pattern.as_deref() {
+            let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+            if ends.into_iter().any(|end| crate::secrets::mount_matches(mount, &path[..end])) {
+                return Err(refused());
+            }
+        }
+        // Owner, object policy and member access are all decided on this one record.
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        let stored = stored_owner(&attrs);
+        if stored.as_deref() != Some(owner) || !self.object_read_allowed_checked(path, &attrs, caller)? {
+            return Err(refused());
+        }
+        if !self.member_read_permitted(path, &attrs, owner, member, caller) {
+            return Err(refused());
+        }
+        attrs.get(member).cloned().ok_or_else(refused)
+    }
+
     /// The holder-gated inherited value for a bound `get` of `name` when the frame
     /// keeps none: the snapshot did not seed it (a member only ANOTHER verb declares
     /// `inherit`, restact#451, or declared values past the bound) or it did not fit.
