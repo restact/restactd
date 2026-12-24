@@ -805,7 +805,7 @@ impl Store for FaultStore {
         paths: &[String],
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
-    ) -> io::Result<Vec<QueryRow>> {
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         let hook = {
             let mut g = self.before_load.lock().unwrap();
             match g.take() {

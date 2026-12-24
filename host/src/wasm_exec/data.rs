@@ -1917,25 +1917,18 @@ impl ExecCtx {
         })
     }
 
-    /// The records of the first of `paths`, loaded until they pass `bytes`: how many paths that covers, the
-    /// rows, and what they hold.
+    /// One [`Store::load_rows`](crate::store::Store::load_rows): how many of `paths` it covers, the rows, and what
+    /// they hold.
     fn load_prefix(
         &self,
         paths: &[String],
         bytes: usize,
         deadline: Option<std::time::Instant>,
     ) -> std::io::Result<(usize, Vec<crate::store::QueryRow>, HeldBytes)> {
-        let rows = self.store.load_rows(paths, bytes, deadline)?;
+        let (rows, covered) = self.store.load_rows(paths, bytes, deadline)?;
         // A held record or note never judges a row loaded after it.
         ancestor_memo_drop_held();
         let loaded = HeldBytes::of(rows.iter().map(|r| crate::store::row_parsed_size(&r.attrs)).sum());
-        // A load past its bytes stopped at its last row; the paths after that one are loaded next.
-        let covered = match rows.last() {
-            Some(last) if loaded.bytes() > bytes => {
-                paths.iter().position(|p| *p == last.path).map_or(paths.len(), |at| at + 1)
-            }
-            _ => paths.len(),
-        };
         Ok((covered, rows, loaded))
     }
 

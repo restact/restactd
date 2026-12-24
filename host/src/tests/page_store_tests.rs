@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::store::{Attrs, Cursor, Query, QueryRow, Store};
-use crate::tests::grants_tests::{backends, uniq};
+use crate::store::{sha256_hex, Attrs, Cursor, FsStore, MemStore, Query, QueryRow, Store};
+use crate::tests::fault_store_tests::FaultStore;
+#[cfg(feature = "postgres")]
+use crate::tests::grants_tests::backends_exclusive_with_spare;
+use crate::tests::grants_tests::{backends, uniq, Backend, Scratch};
 
 fn root() -> String {
     let u: String = uniq("ps").chars().filter(char::is_ascii_alphanumeric).collect();
@@ -38,6 +41,93 @@ fn after(order: Option<&str>, row: &QueryRow) -> Cursor {
     Cursor { order_value, path, rank }
 }
 
+type Repair = Box<dyn FnOnce()>;
+
+/// A store with a way to make one record unreadable.
+pub(crate) struct Breakable {
+    pub(crate) name: &'static str,
+    pub(crate) store: Arc<dyn Store>,
+    spoil: Box<dyn Fn(&str) -> Repair>,
+    /// Dropped last, in this order: the rows under the tag, then the database they are in.
+    _held: Option<(Scratch, Backend)>,
+}
+
+impl Breakable {
+    /// Makes the record at `path` unreadable; calling what comes back restores it.
+    pub(crate) fn spoil(&self, path: &str) -> Repair {
+        (self.spoil)(path)
+    }
+}
+
+/// Every store, for rows under `tag`: an injected read fault in memory, a damaged record elsewhere.
+pub(crate) fn breakable(tag: &str) -> Vec<Breakable> {
+    let fault = FaultStore::new(Arc::new(MemStore::new()));
+    let injected = fault.clone();
+    let mem = Breakable {
+        name: "mem",
+        store: fault,
+        spoil: Box::new(move |path| {
+            injected.fail_get_attrs(path);
+            let injected = injected.clone();
+            Box::new(move || injected.heal())
+        }),
+        _held: None,
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FsStore::open(dir.path()).expect("open FsStore"));
+    let fs = Breakable {
+        name: "fs",
+        store,
+        spoil: Box::new(move |path| {
+            let file = dir.path().join("state").join(format!("{}.json", sha256_hex(path.as_bytes())));
+            let was = std::fs::read(&file).expect("the record's file");
+            std::fs::write(&file, b"{").expect("damage");
+            Box::new(move || std::fs::write(file, was).expect("restore"))
+        }),
+        _held: None,
+    };
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut all = vec![mem, fs];
+    #[cfg(feature = "postgres")]
+    all.extend(breakable_pg(tag));
+    let _ = tag;
+    all
+}
+
+/// The shared database is held exclusively: a listing of all of it would meet the damaged record.
+#[cfg(feature = "postgres")]
+fn breakable_pg(tag: &str) -> Option<Breakable> {
+    use crate::pg::test_support::{connect_in, node_of};
+
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty())?;
+    let (all, spare) = backends_exclusive_with_spare(1);
+    let backend = all.into_iter().find(|b| b.name == "postgres")?;
+    let node = node_of(&connect_in(spare.expect("units for a node"), &url).expect("connect"));
+    let set = move |node: &crate::pg::PgBackend, path: String, attrs: String| {
+        let pool = node.pool();
+        node.block(async move {
+            let q = sqlx::query_scalar::<_, String>(
+                "UPDATE object_attrs a SET attrs = $2::jsonb FROM object_attrs was \
+                 WHERE a.object_path = $1 AND was.object_path = $1 RETURNING was.attrs::text",
+            );
+            q.bind(path).bind(attrs).fetch_one(&pool).await.map_err(std::io::Error::other)
+        })
+        .expect("rewrite the record")
+    };
+    Some(Breakable {
+        name: "postgres",
+        store: backend.store.clone(),
+        spoil: Box::new(move |path| {
+            let was = set(&node, path.to_string(), "\"not an object\"".to_string());
+            let (node, path) = (node.clone(), path.to_string());
+            Box::new(move || {
+                set(&node, path, was);
+            })
+        }),
+        _held: Some((backend.scratch(tag), backend)),
+    })
+}
+
 /// The rows of one order, `n` keys at a time, their records loaded by path.
 fn walk(store: &Arc<dyn Store>, q: &Query, n: usize) -> Vec<QueryRow> {
     let mut cursor = q.cursor.clone();
@@ -46,7 +136,7 @@ fn walk(store: &Arc<dyn Store>, q: &Query, n: usize) -> Vec<QueryRow> {
         let q = Query { cursor, limit: n, ..q.clone() };
         let (keys, next) = store.page_keys(&q).expect("keys");
         let paths: Vec<String> = keys.iter().map(|k| k.path.clone()).collect();
-        let loaded = store.load_rows(&paths, usize::MAX, None).expect("load");
+        let loaded = store.load_rows(&paths, usize::MAX, None).expect("load").0;
         assert_eq!(loaded.len(), paths.len(), "no limit, every row");
         rows.extend(loaded);
         cursor = next;
@@ -117,7 +207,7 @@ fn a_load_stops_after_the_record_that_crosses_its_limit() {
             put(&b.store, path, &[("body", json!("b".repeat(100 * 1024)))]);
         }
         let load = |paths: &[String], max: usize| -> Vec<String> {
-            b.store.load_rows(paths, max, None).expect("load").into_iter().map(|r| r.path).collect()
+            b.store.load_rows(paths, max, None).expect("load").0.into_iter().map(|r| r.path).collect()
         };
         assert_eq!(load(&paths, 0), paths[..1], "{}: at least one record", b.name);
         assert_eq!(load(&paths, 1), paths[..1], "{}: at least one record", b.name);
@@ -125,6 +215,34 @@ fn a_load_stops_after_the_record_that_crosses_its_limit() {
         assert_eq!(load(&paths[3..], 250 * 1024), paths[3..6], "{}: the next load goes on", b.name);
         let backwards: Vec<String> = paths.iter().rev().cloned().collect();
         assert_eq!(load(&backwards, usize::MAX), backwards, "{}: in the order asked", b.name);
+    }
+}
+
+#[test]
+fn a_load_ends_before_a_record_it_cannot_read() {
+    let tag = root();
+    for b in breakable(&tag) {
+        // Past one PostgreSQL statement, and on its second statement's first path.
+        let paths: Vec<String> = (0..70).map(|i| format!("{tag}r{i:02}")).collect();
+        for path in &paths {
+            put(&b.store, path, &[("body", json!("b"))]);
+        }
+        let load = |paths: &[String]| {
+            let (rows, covered) = b.store.load_rows(paths, usize::MAX, None)?;
+            Ok::<_, std::io::Error>((rows.into_iter().map(|r| r.path).collect::<Vec<_>>(), covered))
+        };
+        for bad in [2, 64, 66] {
+            let repair = b.spoil(&paths[bad]);
+            let at = format!("{} bad={bad}", b.name);
+            assert_eq!(load(&paths).expect("load"), (paths[..bad].to_vec(), bad), "{at}");
+            assert!(load(&paths[bad..]).is_err(), "{at}: met first");
+            let after_none = [format!("{tag}none"), paths[bad].clone()];
+            assert_eq!(load(&after_none).expect("load"), (vec![], 1), "{at}: a path with no record counts");
+            let past = b.store.load_rows(&paths, usize::MAX, Some(std::time::Instant::now()));
+            assert_eq!(past.expect_err("past the deadline").kind(), std::io::ErrorKind::TimedOut, "{at}");
+            repair();
+            assert_eq!(load(&paths).expect("load"), (paths.clone(), 70), "{at}: repaired");
+        }
     }
 }
 
@@ -179,10 +297,10 @@ fn the_pool_is_usable_after_a_load_that_stopped_early() {
         put(&store, path, &[("body", json!("b".repeat(4096)))]);
     }
     for max in [1, 40_000, 600_000] {
-        let first = store.load_rows(&paths, max, None).expect("load");
+        let first = store.load_rows(&paths, max, None).expect("load").0;
         assert!(!first.is_empty() && first.len() < paths.len(), "the load stopped early");
         let started = std::time::Instant::now();
-        let rest = store.load_rows(&paths[first.len()..], usize::MAX, None).expect("the next load");
+        let rest = store.load_rows(&paths[first.len()..], usize::MAX, None).expect("the next load").0;
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "the next statement waited");
         let got: Vec<&String> = first.iter().chain(&rest).map(|r| &r.path).collect();
         assert_eq!(got, paths.iter().collect::<Vec<_>>(), "no row left over and none lost");
@@ -206,7 +324,7 @@ fn a_load_statement_is_sized_by_what_the_last_load_used() {
         put(&store, path, &[("body", json!("b".repeat(4096)))]);
     }
     let load = |max: usize| {
-        let n = store.load_rows(&paths, max, None).expect("load").len();
+        let n = store.load_rows(&paths, max, None).expect("load").0.len();
         (n, take_statement_sizes())
     };
     assert_eq!(load(usize::MAX), (300, vec![64, 128, 108]));

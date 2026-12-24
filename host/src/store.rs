@@ -1665,19 +1665,24 @@ pub(crate) fn load_by_path(
     max_bytes: usize,
     deadline: Option<std::time::Instant>,
     mut read: impl FnMut(&str) -> io::Result<Option<Attrs>>,
-) -> io::Result<Vec<QueryRow>> {
+) -> io::Result<(Vec<QueryRow>, usize)> {
     let mut rows = Vec::new();
     let mut held = 0usize;
-    for path in paths {
+    for (at, path) in paths.iter().enumerate() {
         deadline_check(deadline)?;
-        let Some(attrs) = read(path)? else { continue };
+        let attrs = match read(path) {
+            Ok(Some(attrs)) => attrs,
+            Ok(None) => continue,
+            Err(e) if at == 0 => return Err(e),
+            Err(_) => return Ok((rows, at)),
+        };
         held = held.saturating_add(row_parsed_size(&attrs));
         rows.push(QueryRow { path: path.clone(), attrs });
         if held > max_bytes {
-            break;
+            return Ok((rows, at + 1));
         }
     }
-    Ok(rows)
+    Ok((rows, paths.len()))
 }
 
 /// The estimate a load is bounded by: it reads lengths and counts only, so every store agrees on it.
@@ -2632,15 +2637,16 @@ pub trait Store: Send + Sync {
         keys_over_index(&index, q, |p| self.get_attrs(p))
     }
 
-    /// The records at `paths`, in that order, until their estimated parsed sizes pass `max_bytes`: the record
-    /// that crosses it is the last, so at least one comes. A path with no record is left out. `TimedOut` once
-    /// `deadline` has passed.
+    /// The records of the first of `paths`, in that order, and how many paths that covers, at least one. A load
+    /// ends after the record that takes the estimated parsed sizes past `max_bytes`, and before a record it
+    /// cannot read; only the first path's read error is the answer. A covered path with no record is left out.
+    /// `TimedOut` once `deadline` has passed.
     fn load_rows(
         &self,
         paths: &[String],
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
-    ) -> io::Result<Vec<QueryRow>> {
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         load_by_path(paths, max_bytes, deadline, |p| Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty())))
     }
 
@@ -3749,7 +3755,7 @@ impl Store for MemStore {
         paths: &[String],
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
-    ) -> io::Result<Vec<QueryRow>> {
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         load_by_path(paths, max_bytes, deadline, |p| {
             #[cfg(test)]
             self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6051,7 +6057,7 @@ impl Store for FsStore {
         paths: &[String],
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
-    ) -> io::Result<Vec<QueryRow>> {
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
         load_by_path(paths, max_bytes, deadline, |p| self.read_state(p))
     }
     fn ordered_query_scans_prefix(&self) -> bool {

@@ -12,6 +12,7 @@ use crate::policy::{PropAcl, Subject};
 use crate::store::{Attrs, MemStore, QueryObject, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, uniq};
+use crate::tests::page_store_tests::breakable;
 
 const KIB: usize = 1024;
 const OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
@@ -556,6 +557,56 @@ fn a_chain_of_stored_ancestors_is_held_within_the_memo_limit() {
         held(&at, bound);
         assert_eq!(got.1.len(), 12, "{at}");
         assert_eq!(got, shape(&wide), "{at}");
+    }
+}
+
+/// A load ends before a row it cannot read: only a page that needs the row fails, and no row is passed over.
+#[test]
+fn a_load_ends_before_a_row_it_cannot_read() {
+    let tag = root('u');
+    for b in breakable(&tag) {
+        let exec = executor(b.store.clone());
+        for (case, size) in [('s', 1), ('l', 40 * KIB)] {
+            let r = format!("{tag}{case}");
+            let v = "v".repeat(size);
+            for i in 0..5 {
+                put(&exec, &format!("{r}/r{i}"), "bob", &[("v", &v)]);
+            }
+            let repair = b.spoil(&format!("{r}/r2"));
+            let l = limits(1 << 30, 16 * KIB, 1 << 30);
+            let at = format!("{} case {case}", b.name);
+            let ask = Ask { limit: 1, ..ASK };
+            let (rows, token) = page(&exec, &r, ask, &l, None);
+            assert_eq!(rows.iter().map(|o| &o.path[r.len()..]).collect::<Vec<_>>(), ["/r0"], "{at}");
+            for limit in [1, 10] {
+                let got = exec.ctx.query_objects_until(
+                    TokenPlane::Query,
+                    &format!("{r}/"),
+                    None,
+                    false,
+                    None,
+                    limit,
+                    token.as_deref().filter(|_| limit == 1),
+                    &bob(),
+                    10_000,
+                    20_000,
+                    None,
+                );
+                assert!(
+                    matches!(got, Err(PageTokenError::StoreUnavailable)),
+                    "{at} limit={limit}: the page needs the row"
+                );
+            }
+            assert!(exec.ctx.object_shape_checked(&r, &bob()).is_err(), "{at}: no shape without the child");
+            repair();
+            let (mut token, mut got) = (token, Vec::new());
+            while let Some(t) = token {
+                let (rows, next) = page(&exec, &r, ask, &l, Some(&t));
+                got.extend(rows.iter().map(|o| o.path[r.len()..].to_string()));
+                token = next;
+            }
+            assert_eq!(got, ["/r1", "/r2", "/r3", "/r4"], "{at}: the token passes over no row");
+        }
     }
 }
 

@@ -1530,12 +1530,12 @@ impl Store for PgStore {
         paths: &[String],
         max_bytes: usize,
         deadline: Option<std::time::Instant>,
-    ) -> io::Result<Vec<QueryRow>> {
-        let paths: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
+    ) -> io::Result<(Vec<QueryRow>, usize)> {
+        let asked: Vec<String> = paths.iter().filter(|p| !has_nul(p)).cloned().collect();
         let mut rows: Vec<QueryRow> = Vec::new();
         let mut held = 0usize;
         let mut size = FIRST_STATEMENT;
-        let mut rest = paths.as_slice();
+        let mut rest = asked.as_slice();
         while !rest.is_empty() && held <= max_bytes {
             deadline_check(deadline)?;
             let (ask, after) = rest.split_at(size.min(rest.len()));
@@ -1544,7 +1544,7 @@ impl Store for PgStore {
             STATEMENT_SIZES.with_borrow_mut(|s| s.push(ask.len()));
             let ask = ask.to_vec();
             let pool = self.backend.pool();
-            let (got, total) = self.backend.block(async move {
+            let (got, total, failed) = self.backend.block(async move {
                 let mut stream = sqlx::query(LOAD_SQL).bind(ask).fetch(&pool);
                 let (mut got, mut held, mut failed) = (Vec::new(), held, None);
                 // The statement is read to its end, so the connection goes back clean; a row past the
@@ -1553,25 +1553,38 @@ impl Store for PgStore {
                     if held > max_bytes || failed.is_some() {
                         continue;
                     }
-                    let decoded = row.try_get(0).and_then(|path: String| Ok((path, row.try_get(1)?)));
-                    match decoded.map_err(to_io).and_then(|(path, v)| {
-                        let attrs = serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object"))?;
-                        Ok(QueryRow { path, attrs })
-                    }) {
-                        Ok(row) => {
-                            held = held.saturating_add(row_parsed_size(&row.attrs));
-                            got.push(row);
+                    let path: String = row.try_get(0).map_err(to_io)?;
+                    let attrs = row
+                        .try_get(1)
+                        .map_err(to_io)
+                        .and_then(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")));
+                    match attrs {
+                        Ok(attrs) => {
+                            held = held.saturating_add(row_parsed_size(&attrs));
+                            got.push(QueryRow { path, attrs });
                         }
-                        Err(e) => failed = Some(e),
+                        Err(e) => failed = Some((path, e)),
                     }
                 }
-                failed.map_or(Ok((got, held)), Err)
+                Ok((got, held, failed))
             })?;
             rows.extend(got);
             held = total;
             size = size.saturating_mul(2);
+            if let Some((path, e)) = failed {
+                return match paths.iter().position(|p| *p == path) {
+                    Some(at) if at > 0 => Ok((rows, at)),
+                    _ => Err(e),
+                };
+            }
         }
-        Ok(rows)
+        let covered = match rows.last() {
+            Some(last) if held > max_bytes => {
+                paths.iter().position(|p| *p == last.path).map_or(paths.len(), |at| at + 1)
+            }
+            _ => paths.len(),
+        };
+        Ok((rows, covered))
     }
 
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
