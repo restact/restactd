@@ -770,14 +770,13 @@ fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
 }
 
 /// Recover `(code, message)` from an uncaught exception carrying the host tag;
-/// `None` for a genuine script-level throw.
+/// `None` for a genuine script-level throw, a tag whose code has no closing U+0001 included.
 fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     let msg = match caught {
         CaughtError::Exception(e) => e.message()?,
         _ => return None,
     };
-    let rest = msg.strip_prefix(HOST_ERR_TAG)?;
-    let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+    let (code, message) = msg.strip_prefix(HOST_ERR_TAG)?.split_once('\u{1}')?;
     if RUNNER_CODES.contains(&code) && !MINTED.with(|m| m.borrow().contains(msg.as_str())) {
         return Some(("invalid-input".to_string(), forged_sentence(code, message)));
     }
@@ -1729,12 +1728,9 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
             if drains_queue() {
                 quiesce(&ctx, &unhandled)?;
             }
-            // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+            // Mode 0x01 never looks for `handle`; in mode 0x03 a `handle` that is not a function counts as none.
             let handle: Option<Function> = if http {
-                match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
-                    v if v.is_undefined() => None,
-                    v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
-                }
+                ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))?.into_function()
             } else {
                 None
             };

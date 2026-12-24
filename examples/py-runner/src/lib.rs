@@ -174,12 +174,11 @@ thread_local! {
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
-/// error surfaces with its original code; any other (script-level) raise is a
-/// generic `script-error`.
+/// error surfaces with its original code; any other (script-level) raise, a tag whose
+/// code has no closing U+0001 included, is a generic `script-error`.
 fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
-        if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
-            let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+        if let Some((code, message)) = msg.strip_prefix(HOST_ERR_TAG).and_then(|rest| rest.split_once('\u{1}')) {
             if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
                 return InvocationError { code: code.to_string(), message: message.to_string() };
             }
