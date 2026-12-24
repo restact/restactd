@@ -414,8 +414,13 @@ pub(crate) trait Executor: Send + Sync {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<PropsWrite, DeployError>>;
 
-    /// Other verbs' declarations that overlap those of `rec`, for its `:verb/history`.
-    fn property_overlaps(&self, rec: &crate::store::DeploymentRecord) -> std::io::Result<Vec<DeclarationOverlap>>;
+    /// Visits other verbs' declarations that overlap those of `rec`, for its `:verb/history`, one at a
+    /// time and in no order. `visit` runs with no registry or store lock held.
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(DeclarationOverlap),
+    ) -> std::io::Result<()>;
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
@@ -829,9 +834,9 @@ impl OverlapKind {
 pub struct DeclarationOverlap {
     pub name: String,
     pub kind: OverlapKind,
-    /// The other verb's route, and the policy that decides who is told it.
-    pub route: String,
-    pub policy: Policy,
+    /// The other verb's route, and the policy that decides who is told it. Shared by its entries.
+    pub route: std::sync::Arc<str>,
+    pub policy: std::sync::Arc<Policy>,
 }
 
 /// A name a `props` write may not declare, and the declarations that already cover it.

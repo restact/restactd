@@ -2405,10 +2405,20 @@ fn property_op_inner(
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
-        Ok(r) => r,
+        Ok(mut r) => match r.extensions_mut().remove::<Refusal>() {
+            Some(Refusal(refused)) => {
+                let detail = props_refusal_detail(state, principal, &refused);
+                problem(StatusCode::CONFLICT, "conflict", detail, route)
+            }
+            None => r,
+        },
         Err(e) => invoke_error_to_problem(route, e),
     }
 }
+
+/// A refused `props` write, carried out of the locked section to be described.
+#[derive(Clone)]
+struct Refusal(Arc<Vec<RefusedName>>);
 
 /// The executor's [`CodeTarget`], refusing what it cannot decide: resolving past a record that did not load
 /// would authorize overwriting it.
@@ -3257,10 +3267,11 @@ fn property_op_locked(
                     resp
                 }
                 Some(Ok(PropsWrite::Refused(refused))) => {
-                    let detail = props_refusal_detail(state, principal, deleg, &refused);
-                    problem(StatusCode::CONFLICT, "conflict", detail, route)
+                    // Described by `property_op_inner` once the locks are released: it reads policies.
+                    let mut resp = StatusCode::CONFLICT.into_response();
+                    resp.extensions_mut().insert(Refusal(Arc::new(refused)));
+                    resp
                 }
-                Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
                 Some(Err(DeployError::Io(e, retry))) => store_error_problem("update the properties", &e, retry, route),
                 // Any other refusal is of the stored record itself, which a retry does not change.
@@ -3279,11 +3290,14 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.try_verb_history(route) {
-                Ok(Some(rec)) => match state.exec.property_overlaps(&rec) {
-                    Ok(overlaps) => {
+                Ok(Some(rec)) => match listed_property_overlaps(state, principal, &rec) {
+                    Ok((overlaps, truncated)) => {
                         let mut body = deployment_history_json(&rec);
                         if !overlaps.is_empty() {
-                            body["propertyOverlaps"] = property_overlaps_json(state, principal, deleg, &overlaps);
+                            body["propertyOverlaps"] = overlaps.into();
+                        }
+                        if truncated {
+                            body["propertyOverlapsTruncated"] = true.into();
                         }
                         json_response(StatusCode::OK, body)
                     }
@@ -3826,50 +3840,45 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
 }
 
 /// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
-/// the route named to them (ADR-0220).
-fn may_read_verb(
-    state: &AppState,
-    principal: &Principal,
-    deleg: &Option<crate::delegation::Delegation>,
-    policy: &Policy,
-    route: &str,
-) -> bool {
+/// the route named to them (ADR-0220). A delegation never narrows a `GET`.
+fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route: &str) -> bool {
     crate::sub_tokens::deny_unscoped(principal, route)
-        .or_else(|| crate::delegation::deny_change(deleg, &Method::GET, route))
         .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
         .is_none()
 }
 
-/// The `propertyOverlaps` member of `:verb/history`, ordered by name, kind and route. The entries whose
-/// route the caller is not told come last in their name and kind, as one.
-fn property_overlaps_json(
+/// The most entries `propertyOverlaps` holds.
+const MAX_LISTED_OVERLAPS: usize = 256;
+
+/// The `propertyOverlaps` member of `:verb/history`: the first [`MAX_LISTED_OVERLAPS`] entries by name,
+/// kind and route, and whether any were left out. The entries whose route the caller is not told come
+/// last in their name and kind, as one.
+fn listed_property_overlaps(
     state: &AppState,
     principal: &Principal,
-    deleg: &Option<crate::delegation::Delegation>,
-    overlaps: &[DeclarationOverlap],
-) -> serde_json::Value {
+    rec: &store::DeploymentRecord,
+) -> std::io::Result<(Vec<serde_json::Value>, bool)> {
     let mut readable = std::collections::HashMap::new();
-    let mut entries: Vec<_> = overlaps
-        .iter()
-        .map(|o| {
-            let shown = *readable
-                .entry(o.route.as_str())
-                .or_insert_with(|| may_read_verb(state, principal, deleg, &o.policy, &o.route));
-            (o.name.as_str(), o.kind, !shown, shown.then_some(o.route.as_str()))
-        })
-        .collect();
-    entries.sort_unstable();
-    entries.dedup();
-    entries
-        .into_iter()
-        .map(|(name, kind, _, route)| {
-            let mut v = serde_json::json!({ "name": name, "kind": kind.as_str() });
-            if let Some(route) = route {
-                v["route"] = route.into();
-            }
-            v
-        })
-        .collect()
+    // Ordered, and cut back to the cap as it grows, so it never holds more than one entry past it.
+    let mut first = std::collections::BTreeSet::new();
+    let mut truncated = false;
+    state.exec.visit_property_overlaps(rec, &mut |o| {
+        let shown =
+            *readable.entry(o.route.clone()).or_insert_with(|| may_read_verb(state, principal, &o.policy, &o.route));
+        first.insert((o.name, o.kind, !shown, shown.then_some(o.route)));
+        if first.len() > MAX_LISTED_OVERLAPS {
+            first.pop_last();
+            truncated = true;
+        }
+    })?;
+    let entries = first.into_iter().map(|(name, kind, _, route)| {
+        let mut v = serde_json::json!({ "name": name, "kind": kind.as_str() });
+        if let Some(route) = route {
+            v["route"] = (*route).into();
+        }
+        v
+    });
+    Ok((entries.collect(), truncated))
 }
 
 /// The most bytes of names and of routes a refused `props` write's `detail` lists before counting the rest.
@@ -3896,12 +3905,7 @@ fn bounded_list(items: impl Iterator<Item = String>, budget: usize) -> String {
 }
 
 /// Why a `props` write was refused: every refused name, and the other verbs the caller may read.
-fn props_refusal_detail(
-    state: &AppState,
-    principal: &Principal,
-    deleg: &Option<crate::delegation::Delegation>,
-    refused: &[RefusedName],
-) -> String {
+fn props_refusal_detail(state: &AppState, principal: &Principal, refused: &[RefusedName]) -> String {
     let names = refused.iter().map(|r| {
         let shared = if r.shared { " (declared `shared`)" } else { "" };
         format!("'{}'{shared}", r.name)
@@ -3912,10 +3916,10 @@ fn props_refusal_detail(
         bounded_list(names, REFUSAL_NAMES_BYTES)
     );
     let others: std::collections::BTreeMap<&str, &Policy> =
-        refused.iter().flat_map(|r| &r.covered_by).map(|o| (o.route.as_str(), &o.policy)).collect();
+        refused.iter().flat_map(|r| &r.covered_by).map(|o| (&*o.route, &*o.policy)).collect();
     let readable = others
         .into_iter()
-        .filter(|(route, policy)| may_read_verb(state, principal, deleg, policy, route))
+        .filter(|(route, policy)| may_read_verb(state, principal, policy, route))
         .map(|(route, _)| route.to_string());
     let routes = bounded_list(readable, REFUSAL_ROUTES_BYTES);
     if !routes.is_empty() {
@@ -3938,7 +3942,7 @@ fn log_property_overlap(route: &str, overlaps: &[DeclarationOverlap]) {
         }
         line
     };
-    let others = first(overlaps.iter().map(|o| o.route.as_str()).collect(), LOGGED_OVERLAP_ROUTES);
+    let others = first(overlaps.iter().map(|o| &*o.route).collect(), LOGGED_OVERLAP_ROUTES);
     let names = first(overlaps.iter().map(|o| o.name.as_str()).collect(), LOGGED_OVERLAP_NAMES);
     let route_esc = crate::egress::escape_field(&crate::registry::canonical_route(route)).into_owned();
     let others_esc = crate::egress::escape_field(&others);

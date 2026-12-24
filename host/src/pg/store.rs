@@ -14,10 +14,13 @@ use std::sync::Arc;
 
 use crate::store::{
     page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Probe, Query, QueryRow,
-    RegistrationRecord, Store,
+    RegistrationRecord, Store, StoredDeclarations,
 };
 
 use super::{to_io, PgBackend};
+
+/// The most deployment records one declaration read holds at once.
+const DECLARATION_BATCH: usize = 64;
 
 /// ADR-0100 D10: `deployments()`/
 /// `deployment()` deserialize a stored `jsonb` row via `serde_json::from_value`.
@@ -1089,6 +1092,49 @@ impl Store for PgStore {
             };
             rows.map_err(to_io)
         })
+    }
+
+    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            // Every route, from the index alone: no record is read to narrow the list.
+            let pool = self.backend.pool();
+            routes = self.backend.block(async move {
+                sqlx::query_scalar::<_, String>("SELECT route FROM deployments ORDER BY route USING ~<~")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)
+            })?;
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        Ok(routes)
+    }
+
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(StoredDeclarations),
+    ) -> io::Result<()> {
+        for batch in self.routes_to_visit(prefixes, keep)?.chunks(DECLARATION_BATCH) {
+            let pool = self.backend.pool();
+            let batch = batch.to_vec();
+            let rows = self.backend.block(async move {
+                sqlx::query_scalar::<_, serde_json::Value>("SELECT record FROM deployments WHERE route = ANY($1)")
+                    .bind(&batch)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)
+            })?;
+            for row in rows {
+                let rec: DeploymentRecord = serde_json::from_value(row).map_err(map_deployment_row_err)?;
+                visit(rec.into());
+            }
+        }
+        Ok(())
     }
 
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {

@@ -394,6 +394,20 @@ pub struct DeploymentHistoryEntry {
     pub delegation: VersionProvenance,
 }
 
+/// What a stored record declares, and the policy a read of it is checked against.
+pub struct StoredDeclarations {
+    pub route: String,
+    pub policy: crate::policy::Policy,
+    pub data_properties: Vec<PropertyDefRecord>,
+}
+
+impl From<DeploymentRecord> for StoredDeclarations {
+    fn from(rec: DeploymentRecord) -> Self {
+        let policy = rec.policy();
+        Self { policy, route: rec.route, data_properties: rec.data_properties }
+    }
+}
+
 impl DeploymentRecord {
     /// The output media type a response of this version carries when the verb sets none.
     pub(crate) fn effective_produces(&self) -> Option<String> {
@@ -2103,6 +2117,39 @@ pub trait Store: Send + Sync {
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
     }
+
+    /// Visits what each stored record declares, for the records whose route begins with one of
+    /// `prefixes` (any route when there are none) and satisfies `keep`, in no particular order.
+    /// Records are read one at a time, or in small batches, never all at once. A record that cannot
+    /// be read or parsed is an error.
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(StoredDeclarations),
+    ) -> io::Result<()> {
+        for route in self.routes_to_visit(prefixes, keep)? {
+            if let Some(rec) = self.deployment(&route)? {
+                visit(rec.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The routes [`Store::visit_declarations`] reads. The in-memory, filesystem and PostgreSQL stores
+    /// list them without reading a record.
+    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        if prefixes.is_empty() {
+            return Ok(self.deployments_where(keep)?.into_iter().map(|r| r.route).collect());
+        }
+        let mut routes = Vec::new();
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        Ok(routes)
+    }
+
     /// Remove a deployment record by route (the content-addressed blob is left
     /// in place — it may be shared by other verbs).
     fn delete_deployment(&self, route: &str) -> io::Result<()>;
@@ -2882,6 +2929,16 @@ impl GrantRecord {
     }
 }
 
+/// [`Store::routes_to_visit`] over the routes of a map held in memory.
+fn listed_routes<'a>(
+    routes: impl Iterator<Item = &'a String>,
+    prefixes: &[String],
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let listed = |r: &str| prefixes.is_empty() || prefixes.iter().any(|p| r.starts_with(p.as_str()));
+    routes.filter(|r| listed(r) && keep(r)).cloned().collect()
+}
+
 /// In-memory, ephemeral store (default). Nothing survives a restart.
 #[derive(Default)]
 pub struct MemStore {
@@ -3181,6 +3238,12 @@ impl Store for MemStore {
         let mut v: Vec<DeploymentRecord> = self.deployments.lock_safe().values().cloned().collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        Ok(self.deployments.lock_safe().get(route).cloned())
+    }
+    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        Ok(listed_routes(self.deployments.lock_safe().keys(), prefixes, keep))
     }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =
@@ -5299,6 +5362,12 @@ impl Store for FsStore {
         let mut v: Vec<DeploymentRecord> = self.manifest.lock_safe().values().cloned().collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        Ok(self.manifest.lock_safe().get(route).cloned())
+    }
+    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        Ok(listed_routes(self.manifest.lock_safe().keys(), prefixes, keep))
     }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =

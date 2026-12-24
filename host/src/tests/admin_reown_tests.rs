@@ -2132,11 +2132,12 @@ impl Executor for ConflictExec {
     ) -> Option<Result<crate::executors::PropsWrite, DeployError>> {
         self.inner.set_properties(route, props, writer, via)
     }
-    fn property_overlaps(
+    fn visit_property_overlaps(
         &self,
         rec: &crate::store::DeploymentRecord,
-    ) -> std::io::Result<Vec<crate::executors::DeclarationOverlap>> {
-        self.inner.property_overlaps(rec)
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        self.inner.visit_property_overlaps(rec, visit)
     }
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
         self.inner.reown(route, from, to)

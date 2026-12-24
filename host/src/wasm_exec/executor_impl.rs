@@ -266,11 +266,12 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<std::result::Result<crate::executors::PropsWrite, DeployError>> {
         WasmtimeExecutor::set_properties(self, route, props, writer, via)
     }
-    fn property_overlaps(
+    fn visit_property_overlaps(
         &self,
         rec: &crate::store::DeploymentRecord,
-    ) -> std::io::Result<Vec<crate::executors::DeclarationOverlap>> {
-        WasmtimeExecutor::property_overlaps(self, rec)
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        WasmtimeExecutor::visit_property_overlaps(self, rec, visit)
     }
     fn reown(
         &self,

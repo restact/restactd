@@ -541,7 +541,41 @@ async fn overlapping_rule_refusal_cases() {
         a_same_pattern_refusal_does_not_name_a_verb_the_caller_may_not_read,
         rules_that_do_not_overlap_are_accepted_without_the_warning,
         a_store_fault_reading_the_object_owners_is_503_and_stores_nothing,
+        a_long_refusal_lists_names_and_routes_up_to_their_bounds,
     );
+}
+
+/// The `a, b and N more` list after `lead`, as the items shown and N.
+fn counted(detail: &str, lead: &str) -> (usize, usize, usize) {
+    let tail = detail.split_once(lead).map(|(_, t)| t).unwrap_or_default();
+    let list = tail.split(';').next().unwrap_or_default();
+    let (shown, more) = list.rsplit_once(" and ").expect("a counted list");
+    let more = more.strip_suffix(" more").and_then(|m| m.parse().ok()).expect("a count");
+    (shown.split(", ").count(), more, shown.len())
+}
+
+async fn a_long_refusal_lists_names_and_routes_up_to_their_bounds() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let (hi, lo) = w.tree().await;
+        let names: Vec<String> = (0..200).map(|i| format!("p{i:03}{}", "x".repeat(36))).collect();
+        let (bulk, rest) = names.split_at(191);
+        w.saved(HI, &hi, rules(bulk)).await;
+        for (i, n) in rest.iter().enumerate() {
+            let route = format!("{}/{{id}}:v{i}{}", w.ns, "a".repeat(100));
+            w.deploy(HI, &route).await;
+            w.policy(HI, &route, json!({"read": ["public"]})).await;
+            w.saved(HI, &route, vec![rule(n)]).await;
+        }
+        let r = w.props(LO, &lo, rules(&names)).await;
+        w.refused(&r, "names covered above");
+        let detail = r.json["detail"].as_str().unwrap_or_default();
+        let (shown, more, bytes) = counted(detail, "already covers ");
+        assert_eq!(shown + more, names.len(), "[{}] names", w.ctx);
+        assert!(bytes <= 4096, "[{}] {bytes} bytes of names", w.ctx);
+        let (shown, more, bytes) = counted(detail, "declared by ");
+        assert_eq!(shown + more, rest.len() + 1, "[{}] routes", w.ctx);
+        assert!(bytes <= 1024, "[{}] {bytes} bytes of routes", w.ctx);
+    }
 }
 
 // ---- the operator's line ----------------------------------------------------------------------------------
@@ -616,6 +650,34 @@ async fn a_save_without_overlap_logs_no_line() {
     }
 }
 
+async fn a_long_log_line_counts_the_routes_and_names_left_out() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let ns = w.ns.clone();
+        w.object(HI, &ns, &[LO]).await;
+        let hi = format!("{ns}/{{id}}:hi");
+        w.deploy(HI, &hi).await;
+        let tag = name("first");
+        let names: Vec<String> = (0..20).map(|i| format!("{tag}{i:02}")).collect();
+        let (bulk, rest) = names.split_at(11);
+        for (i, decls) in std::iter::once(bulk).chain(rest.iter().map(std::slice::from_ref)).enumerate() {
+            let route = format!("{ns}/s{i}:lo");
+            w.deploy(LO, &route).await;
+            w.saved(LO, &route, rules(decls)).await;
+        }
+        let (layer, guard) = capture();
+        w.saved(HI, &hi, rules(&names)).await;
+        drop(guard);
+        let got = lines(&layer, &tag);
+        assert_eq!(got.len(), 1, "[{}] one operator line for the save: {got:?}", w.ctx);
+        let listed =
+            |field: &str| got[0].split_once(field).map(|(_, t)| t.split(' ').next().unwrap_or_default().to_string());
+        for (field, more) in [("others=", ",+2"), ("properties=", ",+4")] {
+            let list = listed(field).unwrap_or_default();
+            assert!(list.ends_with(more), "[{}] {field}{list} must end {more}", w.ctx);
+        }
+    }
+}
+
 #[test]
 fn overlapping_rule_log_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
@@ -623,6 +685,7 @@ fn overlapping_rule_log_cases() {
         an_accepted_overlapping_save_logs_one_line_with_routes_and_names_only,
         saving_an_unchanged_overlapping_entry_again_warns_and_logs,
         a_save_without_overlap_logs_no_line,
+        a_long_log_line_counts_the_routes_and_names_left_out,
     );
 }
 
@@ -813,5 +876,179 @@ async fn overlapping_rule_list_cases() {
         the_list_is_ordered_by_name_then_kind_then_route,
         the_list_is_for_writers_and_a_route_for_a_writer_who_reads_the_other_verb,
         the_member_is_left_out_of_an_empty_history_and_of_meta_and_props,
+    );
+}
+
+// ---- the bound on the list --------------------------------------------------------------------------------
+
+/// The most entries the list holds.
+const LIST_BOUND: usize = 256;
+
+fn full_names() -> Vec<String> {
+    (0..LIST_BOUND).map(|i| format!("n{i:03}")).collect()
+}
+
+fn rules(names: &[String]) -> Vec<Value> {
+    names.iter().map(|n| rule(n)).collect()
+}
+
+impl W {
+    async fn history(&self, who: &str, route: &str) -> Value {
+        let r = self.get(who, &format!("/act/{route}/history")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{}] history of {route}: {}", self.ctx, r.text);
+        r.json
+    }
+
+    /// On HI's `ns`: HI saves every name on `ns/{id}:own`, then `peer_names` on `ns/aaa:peer`.
+    async fn own_and_peer(&self, names: &[String], peer_names: &[String]) -> (String, String) {
+        let ns = &self.ns;
+        let (own, peer) = (format!("{ns}/{{id}}:own"), format!("{ns}/aaa:peer"));
+        for route in [&own, &peer] {
+            self.deploy(HI, route).await;
+            self.policy(HI, route, json!({"read": ["public"]})).await;
+        }
+        self.saved(HI, &own, rules(names)).await;
+        self.saved(HI, &peer, rules(peer_names)).await;
+        (own, peer)
+    }
+
+    fn assert_list(&self, body: &Value, want: &[Value], truncated: bool) {
+        let got = body["propertyOverlaps"].as_array().cloned().unwrap_or_default();
+        let differs = got.iter().zip(want).position(|(g, w)| g != w);
+        assert!(
+            got == want,
+            "[{}] {} entries, {} wanted, first difference at {differs:?}, last {:?}",
+            self.ctx,
+            got.len(),
+            want.len(),
+            got.last()
+        );
+        let marker = body.get("propertyOverlapsTruncated");
+        assert_eq!(marker, truncated.then_some(&Value::Bool(true)), "[{}] the marker", self.ctx);
+    }
+}
+
+async fn a_history_of_256_entries_lists_them_all_with_no_truncated_member() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let names = full_names();
+        w.object(HI, &w.ns, &[]).await;
+        let (own, peer) = w.own_and_peer(&names, &names).await;
+        let want: Vec<Value> = names.iter().map(|n| entry(n, "same-level", Some(&peer))).collect();
+        w.assert_list(&w.history(HI, &own).await, &want, false);
+    }
+}
+
+async fn a_history_of_257_entries_lists_the_first_256_and_says_truncated() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let names = full_names();
+        w.object(HI, &w.ns, &[]).await;
+        let (own, peer) = w.own_and_peer(&names, &names).await;
+        // The extra entry sorts second, so the entry left out is the last name's.
+        let extra = format!("{}/bbb:extra", w.ns);
+        w.deploy(HI, &extra).await;
+        w.policy(HI, &extra, json!({"read": ["public"]})).await;
+        w.saved(HI, &extra, vec![rule(&names[0])]).await;
+        let mut want: Vec<Value> = names.iter().map(|n| entry(n, "same-level", Some(&peer))).collect();
+        want.insert(1, entry(&names[0], "same-level", Some(&extra)));
+        want.truncate(LIST_BOUND);
+        w.assert_list(&w.history(HI, &own).await, &want, true);
+    }
+}
+
+async fn entries_of_unreadable_verbs_collapse_before_the_bound() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let ns = w.ns.clone();
+        let names = full_names();
+        let (last, open) = names.split_last().expect("names");
+        w.object(HI, &ns, &[LO]).await;
+        for path in ["s1", "s2"] {
+            w.object(LO, &format!("{ns}/{path}"), &[]).await;
+            let route = format!("{ns}/{path}:hidden");
+            w.deploy(LO, &route).await;
+            w.policy(LO, &route, json!({"read": ["owner"]})).await;
+            w.saved(LO, &route, vec![rule(last)]).await;
+        }
+        let (own, peer) = w.own_and_peer(&names, open).await;
+        let mut want: Vec<Value> = open.iter().map(|n| entry(n, "same-level", Some(&peer))).collect();
+        want.push(entry(last, "same-level", None));
+        w.assert_list(&w.history(HI, &own).await, &want, false);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_rule_list_bound_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_history_of_256_entries_lists_them_all_with_no_truncated_member,
+        a_history_of_257_entries_lists_the_first_256_and_says_truncated,
+        entries_of_unreadable_verbs_collapse_before_the_bound,
+    );
+}
+
+// ---- against a native's rule ------------------------------------------------------------------------------
+
+/// Hosts with a native at `ns/{id}:nat` declaring `n`. A native's owner owns no object.
+fn worlds_with_native(n: &str) -> Vec<W> {
+    backends()
+        .into_iter()
+        .map(|be| {
+            let ns = uniq("po").replace('-', "");
+            let exec = Arc::new(WasmtimeExecutor::new(be.store.clone()).expect("executor"));
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy::default_for("anonymous"),
+            );
+            spec.data_properties = vec![crate::policy::PropertyDef {
+                name: n.to_string(),
+                scope: crate::policy::PropScope::Instance,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: crate::policy::PropAcl::default_acl(),
+            }];
+            exec.register_native_verb(&format!("{ns}/{{id}}:nat"), spec, Arc::new(|_| Ok(Vec::new())));
+            let st = crate::tests::http_tests::mk_state_bound(
+                exec,
+                Some(SECRET.to_vec()),
+                Default::default(),
+                ObjectBinding::Implicit,
+            );
+            let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+            st.store = be.store.clone();
+            W { st: Arc::new(st), ns, ctx: format!("{}/native", be.name), _backend: Some(be) }
+        })
+        .collect()
+}
+
+async fn the_owner_of_an_object_above_saves_over_a_natives_rule_with_the_warning() {
+    let n = name("r");
+    for w in worlds_with_native(&n) {
+        let ns = w.ns.clone();
+        w.object(HI, &ns, &[]).await;
+        let up = format!("{ns}/sub:up");
+        w.deploy(HI, &up).await;
+        w.accepted_with_warning(&w.props(HI, &up, vec![rule(&n)]).await, "the object owner's rule");
+    }
+}
+
+async fn a_later_rule_over_a_natives_is_409_without_an_object_above_of_the_savers() {
+    let n = name("r");
+    for w in worlds_with_native(&n) {
+        let up = format!("{}/sub:up", w.ns);
+        w.deploy(HI, &up).await;
+        w.refused(&w.props(HI, &up, vec![rule(&n)]).await, "a tie with a native");
+        assert!(w.stored(&up).is_empty(), "[{}] a refused save stores nothing", w.ctx);
+        let other = format!("{}/own:up", w.ns);
+        w.object(HI, &w.ns, &[LO]).await;
+        w.deploy(LO, &other).await;
+        w.refused(&w.props(LO, &other, vec![rule(&n)]).await, "another owner of the object above");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_native_rule_cases() {
+    crate::tests::test_support::run_async_cases!(
+        the_owner_of_an_object_above_saves_over_a_natives_rule_with_the_warning,
+        a_later_rule_over_a_natives_is_409_without_an_object_above_of_the_savers,
     );
 }

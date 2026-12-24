@@ -446,6 +446,109 @@ async fn pg_vcr_props_conflict_across_nodes() {
     }
 }
 
+/// A declaration overlapping one only the database holds is judged against it: a `shared` one is
+/// refused, the same owner's instance one is stored with the warning, and the history lists the other.
+async fn pg_vcr_overlapping_declaration_is_decided_from_the_database() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (alice, o) = (token("alice"), obj());
+    let (literal, wild) = (format!("{o}/x:a"), format!("{o}/%7Bid%7D:b"));
+    let (stored_literal, stored_wild) = (literal.clone(), format!("{o}/{{id}}:b"));
+    for route in [&literal, &wild] {
+        assert_eq!(deploy(&a, route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    }
+    b.st.exec.reload_route(&stored_literal);
+    b.st.exec.reload_route(&stored_wild);
+    let (s, body) = props_put(&a, &literal, &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+
+    let shared = br#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#.to_vec();
+    let uri = format!("/act/{wild}/props");
+    let (s, _, body) = send(&b, "PUT", &uri, &alice, Some("application/json"), &[], shared).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(stored(&a, &stored_wild).data_properties.is_empty(), "the refused declaration stores nothing");
+
+    let instance = br#"{"dataProperties":[{"name":"count"}]}"#.to_vec();
+    let (s, headers, body) = send(&b, "PUT", &uri, &alice, Some("application/json"), &[], instance).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let warnings: Vec<_> = headers.get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()).collect();
+    assert_eq!(warnings, ["property-overlap"]);
+    assert_eq!(stored(&a, &stored_wild).data_properties.len(), 1);
+
+    let (s, _, body) = send(&b, "GET", &format!("/act/{wild}/history"), &alice, None, &[], Vec::new()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let got: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        got["propertyOverlaps"],
+        json!([{"name": "count", "kind": "same-level", "route": stored_literal}]),
+        "{body}"
+    );
+}
+
+/// The declaration read yields the listed, kept records and no other, past one batch of them, and
+/// fails on one of those it cannot parse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_declarations_are_read_for_the_matching_routes_only() {
+    crate::pg::identity_key_tests::with_scratch("pg_vcr_declarations", |url| {
+        let store = crate::pg::identity_key_tests::node(&url);
+        // A record is stored only over code the store holds.
+        let code = b"code";
+        let sha = crate::store::sha256_hex(code);
+        store.put_blob(&sha, code).expect("blob");
+        let put = |route: &str| {
+            let rec = serde_json::from_value(json!({
+                "route": route, "kind": "action", "sha256": sha, "fuel": 1, "memory_bytes": 1,
+                "wall_clock_ms": 1, "owner": "alice", "data_properties": [{"name": "count"}],
+            }));
+            store.put_deployment(&rec.expect("record")).expect("store");
+        };
+        // Spoils one row's record, leaving its route listed.
+        let spoil = |route: &str| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let mut c = crate::pg::test_support::raw_connect(&url).await.expect("scratch connection");
+                    sqlx::query("UPDATE deployments SET record = jsonb_build_object('route', route) WHERE route = $1")
+                        .bind(route)
+                        .execute(&mut c)
+                        .await
+                        .expect("spoil the record");
+                });
+            });
+        };
+        let read = |prefixes: &[&str], keep: &dyn Fn(&str) -> bool| -> std::io::Result<Vec<String>> {
+            let prefixes: Vec<String> = prefixes.iter().map(|p| (*p).to_string()).collect();
+            let mut routes = Vec::new();
+            store.visit_declarations(&prefixes, keep, &mut |d| {
+                assert_eq!((d.policy.owner.as_str(), d.data_properties.len()), ("alice", 1), "{}", d.route);
+                routes.push(d.route);
+            })?;
+            routes.sort();
+            Ok(routes)
+        };
+
+        let many: Vec<String> = (0..150).map(|i| format!("t/{{id}}:m{i:03}")).collect();
+        for route in many.iter().map(String::as_str).chain(["{id}/{id}:w", "t/y:skip", "t:short", "u/x:n"]) {
+            put(route);
+        }
+        let mut want = many.clone();
+        want.push("{id}/{id}:w".to_string());
+        want.sort();
+        let keep = |r: &str| !r.ends_with(":skip");
+        assert_eq!(read(&["t/", "{id}/"], &keep).expect("read"), want);
+        let ends = |r: &str| r.ends_with(":w") || r.ends_with(":short");
+        assert_eq!(read(&[], &ends).expect("read with no prefix"), ["t:short", "{id}/{id}:w"]);
+
+        spoil("u/x:n");
+        spoil("t/y:skip");
+        assert_eq!(read(&["t/", "{id}/"], &keep).expect("a record not asked for is not read"), want);
+        spoil("t/{id}:m140");
+        for prefixes in [&["t/", "{id}/"][..], &[]] {
+            let e = read(prefixes, &|r| r.starts_with("t/{id}")).expect_err("an unparsable record");
+            assert_eq!(e.to_string(), "invalid deployments record (schema mismatch)");
+        }
+    })
+    .await;
+}
+
 // ---- restact#204: a stale peer's management write is decided on the stored row, and the verb's
 // cluster lock is a real advisory lock other sessions contend on ----
 
@@ -904,6 +1007,7 @@ async fn pg_vcr_refresh_strict_keys_and_reown_cases() {
         pg_vcr_reown_waits_for_the_anchor_lock,
         pg_vcr_instance_write_sees_peer_specific_definition,
         pg_vcr_props_conflict_across_nodes,
+        pg_vcr_overlapping_declaration_is_decided_from_the_database,
     );
 }
 
