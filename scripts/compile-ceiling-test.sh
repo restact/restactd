@@ -837,7 +837,7 @@ slot_holder_pids() { # the pids /proc/locks names as holding a slot file under $
   local f ino
   for f in "$CACHE"/slots/*/compile-*.lock; do
     [ -e "$f" ] || continue
-    ino=$(stat -c %i "$f"); awk -v i=":$ino " 'index($0, i) { print $5 }' /proc/locks
+    ino=$(stat -c %i "$f"); test_host_lock_rows | awk -v i=":$ino " 'index($0, i) { print $5 }'
   done
 }
 grandchildren() { # the children of the host's children: always none, since the parent compiles
