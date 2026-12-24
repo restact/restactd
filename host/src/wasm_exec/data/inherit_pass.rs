@@ -46,15 +46,55 @@ impl From<PassError> for InvokeError {
     }
 }
 
-/// What a pass does with the values it finds.
+/// Whether a pass bounds the values it returns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Keep {
     /// Returns them, refusing past [`MAX_INHERITED_PARSED_BYTES`].
     Bounded,
-    /// Returns them all: a listing or query row, or the one value a bound verb asks for.
+    /// Returns them all, and counts none: a listing or query row, the one value a bound verb asks for, or
+    /// names alone.
     Unbounded,
-    /// Reports which names have one: every value is `null`, and nothing is counted or refused.
+}
+
+/// What a read keeps of the members it admits. It never changes which members are admitted.
+#[derive(Clone, Copy)]
+pub(super) enum Projection<'a> {
+    All,
+    /// Every name, each value `null`.
     Names,
+    /// The `returned` members, and `filter`'s until the filter has been applied.
+    Only {
+        returned: &'a std::collections::BTreeSet<String>,
+        filter: Option<&'a str>,
+    },
+}
+
+impl Projection<'_> {
+    /// Whether an admitted member of this name is in the answer.
+    pub(super) fn lists(&self, name: &str) -> bool {
+        match self {
+            Self::All | Self::Names => true,
+            Self::Only { returned, filter } => returned.contains(name) || *filter == Some(name),
+        }
+    }
+
+    /// What is kept of a listed member's value.
+    pub(super) fn keep_value(&self, value: &Value) -> Value {
+        if matches!(self, Self::Names) {
+            Value::Null
+        } else {
+            value.clone()
+        }
+    }
+
+    /// Drops the member kept for the filter alone.
+    pub(super) fn after_filter(&self, members: &mut crate::store::Attrs) {
+        if let Self::Only { returned, filter: Some(key) } = self {
+            if !returned.contains(*key) {
+                members.remove(*key);
+            }
+        }
+    }
 }
 
 /// Inherited values by name, each with the path of its holder.
@@ -66,6 +106,7 @@ pub(super) struct Ask<'a> {
     pub(super) principal: &'a Principal,
     pub(super) held: Held<'a>,
     pub(super) keep: Keep,
+    pub(super) project: Projection<'a>,
     /// The object's attributes, when the read is also gated by its `$policy.read`.
     pub(super) gate: Option<&'a crate::store::Attrs>,
     /// The object's attributes and the owner its declarations see, when a property no holder supplies takes its
@@ -197,7 +238,7 @@ impl ExecCtx {
         ask: Ask<'_>,
         wanted: &[Arc<PropertyDef>],
     ) -> std::result::Result<Pass, PassError> {
-        let Ask { path, principal, held, keep, mut gate, defaults } = ask;
+        let Ask { path, principal, held, keep, project, mut gate, defaults } = ask;
         // An object's own `$policy`, or inheritance off, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| !self.policy_inheritance || a.contains_key("$policy")) {
             let (allowed, effective) = self.object_read_gate(path, attrs, principal)?;
@@ -208,7 +249,8 @@ impl ExecCtx {
         }
         let bound = if keep == Keep::Bounded { value_bound() } else { usize::MAX };
         let size_of = |v: &Value| if keep == Keep::Bounded { crate::strict_json::parsed_size(v) } else { 0 };
-        let kept = |v: &Value| if keep == Keep::Names { Value::Null } else { v.clone() };
+        // A member the answer does not list keeps its name and holder, never its value.
+        let kept = |name: &str, v: &Value| if project.lists(name) { project.keep_value(v) } else { Value::Null };
         let mut slots: Vec<Slot> = wanted.iter().map(|_| Slot::default()).collect();
         let mut totals = Totals::default();
         let mut floor = ancestor_memo_floor(path);
@@ -300,7 +342,7 @@ impl ExecCtx {
                     None if slot.undecided.is_some() => continue,
                     None => (totals.admitted.add(size_of(value), bound), &mut slot.undecided),
                 };
-                *place = Some(Found { holder: ancestor.clone(), value: fits.then(|| kept(value)) });
+                *place = Some(Found { holder: ancestor.clone(), value: fits.then(|| kept(&decl.name, value)) });
             }
             // Both outcomes are past the bound, so no verdict can change the answer. While the object's own gate
             // is open the walk goes on: a refused caller is answered as for an absent object.
@@ -326,7 +368,8 @@ impl ExecCtx {
                 }
             } else if let (Some((attrs, owner)), Some(default)) = (defaults, &decl.default) {
                 if decl.acl.allows_read_ctx(principal, owner, Some(attrs)) && total.add(size_of(default), bound) {
-                    members.push(Member { name, value: kept(default), holder: None });
+                    let value = kept(&name, default);
+                    members.push(Member { name, value, holder: None });
                 }
             }
         }
@@ -391,7 +434,15 @@ impl ExecCtx {
         decl: &Arc<PropertyDef>,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        let ask = Ask { path, principal, held: Held::NOTHING, keep: Keep::Names, gate: None, defaults: None };
+        let ask = Ask {
+            path,
+            principal,
+            held: Held::NOTHING,
+            keep: Keep::Unbounded,
+            project: Projection::Names,
+            gate: None,
+            defaults: None,
+        };
         Ok(matches!(self.inherit_pass(ask, std::slice::from_ref(decl))?, Pass::Admitted(m) if !m.is_empty()))
     }
 
@@ -404,7 +455,7 @@ impl ExecCtx {
         held: Held<'_>,
         keep: Keep,
     ) -> std::result::Result<ByName, PassError> {
-        let ask = Ask { path, principal, held, keep, gate: None, defaults: None };
+        let ask = Ask { path, principal, held, keep, project: Projection::All, gate: None, defaults: None };
         Ok(match self.inherit_pass(ask, wanted)? {
             Pass::Admitted(members) => {
                 members.into_iter().filter_map(|m| m.holder.map(|h| (m.name, (h, m.value)))).collect()

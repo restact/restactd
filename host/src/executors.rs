@@ -554,6 +554,32 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError>;
 
+    /// [`Self::query_objects`] for a listing in path order: each row's member count and only the values `mask`
+    /// names. `filter` is an equality on a readable member. Past `deadline` the scan stops with
+    /// `DeadlinePassed`; this default has no scan of its own to stop.
+    #[allow(clippy::too_many_arguments)]
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        _deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        let (rows, next) = self.query_objects(prefix, None, false, filter, limit, token, principal)?;
+        let listed = rows
+            .into_iter()
+            .map(|o| {
+                let members = o.readable.len();
+                let values = o.readable.into_iter().filter(|(name, _)| mask.contains(name)).collect();
+                crate::store::ListedObject { path: o.path, members, values }
+            })
+            .collect();
+        Ok((listed, next))
+    }
+
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation —
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
     /// reference (ADR-0053). Gated by the object-level write policy. Returns

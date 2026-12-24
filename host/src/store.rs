@@ -961,6 +961,14 @@ pub struct QueryObject {
     pub order_rank: u8,
 }
 
+/// One row of a listing: how many members the caller reads on the object, and the values it asked for.
+#[derive(Clone, Debug)]
+pub(crate) struct ListedObject {
+    pub(crate) path: String,
+    pub(crate) members: usize,
+    pub(crate) values: Attrs,
+}
+
 /// An opaque keyset cursor: the `(rank, order_value, path)` of the last row returned (ADR-0136 D4).
 /// `order_value` is the row's `order_by` property value (or its path when
 /// `order_by` is `None`); `path` is the stable tiebreaker. `#[non_exhaustive]` (it's
@@ -1015,7 +1023,7 @@ pub(crate) fn cmp_keys(a: &(u8, String, String), b: &(u8, String, String)) -> st
     cmp_parts((a.0, &a.1, &a.2), (b.0, &b.1, &b.2))
 }
 
-fn cmp_parts(a: (u8, &str, &str), b: (u8, &str, &str)) -> std::cmp::Ordering {
+pub(crate) fn cmp_parts(a: (u8, &str, &str), b: (u8, &str, &str)) -> std::cmp::Ordering {
     a.0.cmp(&b.0)
         .then_with(|| match a.0 {
             2 => {
@@ -1647,7 +1655,7 @@ impl KeyList<'_> {
 }
 
 /// [`Store::load_rows`] over `read`, which answers `None` for a path with no record.
-fn load_by_path(
+pub(crate) fn load_by_path(
     paths: &[String],
     max_bytes: usize,
     deadline: Option<std::time::Instant>,

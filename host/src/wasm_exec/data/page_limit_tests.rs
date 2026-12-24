@@ -42,12 +42,16 @@ fn put(exec: &WasmtimeExecutor, path: &str, owner: &str, members: &[(&str, &str)
 }
 
 fn declare_column(exec: &WasmtimeExecutor, root: &str, name: &str, read: Subject) {
+    declare(exec, root, "decl", name, read, false);
+}
+
+fn declare(exec: &WasmtimeExecutor, root: &str, verb: &str, name: &str, read: Subject, inherit: bool) {
     let prop = PropertyDef {
         name: name.to_string(),
         scope: PropScope::Instance,
         final_: false,
         ty: None,
-        inherit: false,
+        inherit,
         default: None,
         acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
     };
@@ -82,7 +86,7 @@ fn declare_column(exec: &WasmtimeExecutor, root: &str, name: &str, read: Subject
         code_fault: None,
         native: None,
     };
-    exec.ctx.registry.insert(&format!("{root}/"), "decl", dv);
+    exec.ctx.registry.insert(&format!("{root}/"), verb, dv);
 }
 
 /// Every byte limit, small; the others stay at their real values.
@@ -297,6 +301,37 @@ fn a_placed_window_stays_within_its_limit() {
     }
 }
 
+/// A row left for the next page is not passed over by a later, smaller row that would still fit, whichever of
+/// them is found first.
+#[test]
+fn a_placed_page_passes_over_no_row() {
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let big = "x".repeat(200 * KIB);
+        for (tail, values) in [('u', ["a", "b", "c"]), ('d', ["c", "b", "a"])] {
+            let (plain, placed) = (root(tail), root(tail));
+            declare_column(&exec, &plain, "k", Subject::Public);
+            declare_column(&exec, &placed, "k", Subject::Owner);
+            for r in [&plain, &placed] {
+                for (i, k) in values.iter().enumerate() {
+                    let filler = if i == 1 { big.as_str() } else { "" };
+                    put(&exec, &format!("{r}/r{i:02}"), "bob", &[("k", k), ("filler", filler)]);
+                }
+            }
+            let mut want = vec![vec!["/r00".to_string()], vec!["/r01".into()], vec!["/r02".into()]];
+            if values[0] > values[2] {
+                want.reverse();
+            }
+            let ask = Ask { order: Some("k"), ..ASK };
+            let l = limits(100 * KIB, 1 << 30, 64 * KIB);
+            for r in [&plain, &placed] {
+                let got: Vec<Vec<String>> = walk(&exec, r, ask, &l).into_iter().map(|p| p.0).collect();
+                assert_eq!(got, want, "{} {values:?}", b.name);
+            }
+        }
+    }
+}
+
 #[test]
 fn shape_is_the_same_at_any_chunk_size() {
     for b in backends() {
@@ -319,6 +354,51 @@ fn shape_is_the_same_at_any_chunk_size() {
             let bound = chunk + 2 * 101 * KIB;
             assert!(peak > 0 && peak <= bound, "{}: {peak} held, bound {bound}", b.name);
         }
+    }
+}
+
+/// A listing counts every member the caller reads and returns only the ones asked for. It holds no other value
+/// of a row, the filter's member included.
+#[test]
+fn a_listing_keeps_only_what_it_returns() {
+    const ROWS: usize = 24;
+    const BIG: usize = 1024 * KIB;
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let r = root('m');
+        declare(&exec, &r, "hidden", "k", Subject::Owner, false);
+        declare(&exec, &r, "shared-down", "up", Subject::Public, true);
+        let big = "x".repeat(BIG);
+        put(&exec, &r, "alice", &[("up", &big)]);
+        for i in 0..ROWS {
+            let tag = if i % 2 == 0 { "a" } else { "b" };
+            let members = [("big", big.as_str()), ("tag", tag), ("note", "n"), ("k", "not bob's")];
+            put(&exec, &format!("{r}/r{i:02}"), "alice", &members);
+        }
+        let prefix = format!("{r}/");
+        let list = |filter: Option<(&str, &str)>, mask: &[&str]| {
+            let mask = mask.iter().map(|m| (*m).to_string()).collect();
+            super::reset_held_bytes_peak();
+            let (rows, next) =
+                crate::executors::Executor::list_page(&exec, &prefix, filter, &mask, 1000, None, &bob(), None)
+                    .expect("list");
+            let peak = super::held_bytes_peak();
+            assert_eq!(next, None, "{}", b.name);
+            // One load of records and the one ancestor record.
+            let bound = ReadLimits::default().path_batch + 3 * BIG;
+            assert!(peak > 0 && peak <= bound, "{} mask={mask:?}: {peak} held, bound {bound}", b.name);
+            rows.into_iter()
+                .map(|o| (o.path, o.members, Value::Object(o.values.into_iter().collect())))
+                .collect::<Vec<_>>()
+        };
+        let want = |step: usize, values: &Value| {
+            (0..ROWS).step_by(step).map(|i| (format!("{r}/r{i:02}"), 4, values.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(list(None, &[]), want(1, &json!({})), "{}", b.name);
+        assert_eq!(list(None, &["note", "k", "absent"]), want(1, &json!({"note": "n"})), "{}", b.name);
+        assert_eq!(list(Some(("tag", "a")), &["note"]), want(2, &json!({"note": "n"})), "{}", b.name);
+        assert_eq!(list(Some(("tag", "a")), &["tag"]), want(2, &json!({"tag": "a"})), "{}", b.name);
+        assert_eq!(list(Some(("k", "not bob's")), &[]), vec![], "{}: a hidden member never matches", b.name);
     }
 }
 
