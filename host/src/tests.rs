@@ -346,6 +346,10 @@ pub(crate) mod json_ceiling_tests;
 /// The parsed size of an /mcp body is charged to the request's body budget.
 #[cfg(test)]
 pub(crate) mod json_parse_charge_tests;
+/// The owner every spawned test process goes through, shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;
 /// One leading '/' in a route or object path is read as the name without it.

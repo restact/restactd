@@ -4,10 +4,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::grant_support::*;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ async fn bridge_host(expires_in: u64) -> GrantHost {
 
 /// A running bridge process on stdio, killed on drop.
 struct Bridge {
-    child: Child,
+    child: KillOnDrop,
     stdin: Option<ChildStdin>,
     out: Receiver<String>,
     err: Arc<Mutex<String>>,
@@ -41,13 +42,6 @@ struct Bridge {
     stray: Vec<String>,
     /// Responses read while waiting for another id.
     parked: Vec<Value>,
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 fn spawn(d: &Dir, args: &[&str], env: &[(&str, &str)]) -> Bridge {
@@ -64,7 +58,7 @@ fn spawn(d: &Dir, args: &[&str], env: &[(&str, &str)]) -> Bridge {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn restact mcp");
+    let mut child = cmd.spawn_owned().expect("spawn restact mcp");
     let stdin = child.stdin.take();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let (tx, out) = mpsc::channel::<String>();

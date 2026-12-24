@@ -2,6 +2,7 @@
 //! config trust, plaintext rules, URL validation, configuration errors, and log sanitization.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::SpawnOwned as _;
 use restact::testing::{bounded, json_reply, mock_router, MockHost};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -38,25 +39,6 @@ impl Drop for Work {
     }
 }
 
-struct KillOnDrop(std::process::Child);
-impl std::ops::Deref for KillOnDrop {
-    type Target = std::process::Child;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for KillOnDrop {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn base_cmd(args: &[&str], config: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
     cmd.args(args)
@@ -78,7 +60,7 @@ fn add_context_with(work: &Work, url: &str, extra: &[&str]) {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{STORED}").unwrap();
     let out = child.wait_with_output().unwrap();
@@ -100,7 +82,7 @@ fn run_stdio(work: &Work, envs: &[(&str, &str)]) -> (Option<i32>, String, String
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
@@ -178,13 +160,12 @@ async fn listen_run(
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let mut child = KillOnDrop(
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(std::fs::File::create(&err_path).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&err_path).unwrap())
+            .spawn_owned()
+            .unwrap();
         let stderr_of = || std::fs::read_to_string(&err_path).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut exited = None;
@@ -243,7 +224,7 @@ fn run_listening(work: &Work) -> (Option<i32>, String) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_owned()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut code = None;
@@ -277,8 +258,7 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let mut child =
-            KillOnDrop(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut code = None;
         while Instant::now() < deadline {
@@ -417,15 +397,13 @@ fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
     for attempt in 1..=BIND_ATTEMPTS {
         let port = free_port();
         let err_path = work.0.join(format!("adhoc-{attempt}.stderr"));
-        let mut child = KillOnDrop(
-            base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
-                .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(std::fs::File::create(&err_path).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        let mut child = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
+            .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&err_path).unwrap())
+            .spawn_owned()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         let exited = loop {
             if let Some(st) = child.try_wait().unwrap() {

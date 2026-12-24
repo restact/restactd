@@ -3,8 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -12,20 +13,13 @@ use restact::testing::{json_reply, mock_router, problem_reply, CapturedRequest, 
 use serde_json::{json, Value};
 
 pub(crate) struct Bridge {
-    child: Child,
+    child: KillOnDrop,
     stdin: std::process::ChildStdin,
     rx: Receiver<Value>,
     next: u64,
     pub(crate) instructions: String,
     /// The methods of the server's notifications seen while waiting for an answer.
     notified: Vec<String>,
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Bridge {
@@ -49,7 +43,7 @@ impl Bridge {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_owned()
             .expect("spawn restact mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());

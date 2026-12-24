@@ -26,6 +26,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::confine::{kernel_abi, ConfinePlan, ConfinementMode, PlanError, PlanInputs, StoreInputs};
+use crate::tests::kill_on_drop::SpawnOwned as _;
 use std::path::{Path, PathBuf};
 
 fn inputs(abi: u32, store: StoreInputs, withheld: Vec<PathBuf>) -> PlanInputs {
@@ -751,26 +752,15 @@ fn probe_child() {
     println!("PROBE-DONE abi={abi}");
 }
 
-/// Kills and reaps its child on drop, so a failed assertion or a hang leaves no process behind.
-struct Reaped(std::process::Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Runs `cmd` to completion within 30 s, killing and reaping it past that; returns its stdout and stderr.
 fn output_within_deadline(mut cmd: std::process::Command) -> (String, String) {
     use std::io::Read;
-    let mut child = Reaped(
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn the probe child"),
-    );
-    let (out, err) = (child.0.stdout.take().unwrap(), child.0.stderr.take().unwrap());
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_owned()
+        .expect("spawn the probe child");
+    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (otx, orx) = std::sync::mpsc::channel::<String>();
     let (etx, erx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -784,7 +774,7 @@ fn output_within_deadline(mut cmd: std::process::Command) -> (String, String) {
         let _ = etx.send(s);
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while child.0.try_wait().unwrap().is_none() {
+    while child.try_wait().unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline, "the probe child did not finish within 30 s");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -965,17 +955,15 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let mut holder = Reaped(
-        std::process::Command::new(&exe)
-            .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
-            .env(HOLD_ENV, "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn the holder"),
-    );
+    let mut holder = std::process::Command::new(&exe)
+        .args(["--exact", "tests::confine_tests::holder_child", "--nocapture", "--test-threads=1"])
+        .env(HOLD_ENV, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn_owned()
+        .expect("spawn the holder");
     // The holder's stdout is read on a thread so a holder that never announces itself times out instead of hanging.
-    let out = holder.0.stdout.take().unwrap();
+    let out = holder.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -987,17 +975,15 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
         }
     });
     let pid = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("the holder announced its pid within 15 s");
-    let mut peer = Reaped(
-        std::process::Command::new(&exe)
-            .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
-            .env(PEER_ENV, &pid)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("run the peer"),
-    );
-    let peer_out = peer.0.stdout.take().unwrap();
-    let peer_err = peer.0.stderr.take().unwrap();
+    let mut peer = std::process::Command::new(&exe)
+        .args(["--exact", "tests::confine_tests::peer_child", "--nocapture", "--test-threads=1"])
+        .env(PEER_ENV, &pid)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_owned()
+        .expect("run the peer");
+    let peer_out = peer.stdout.take().unwrap();
+    let peer_err = peer.stderr.take().unwrap();
     let (otx, orx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         let mut s = String::new();
@@ -1011,7 +997,7 @@ fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
         let _ = etx.send(s);
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while peer.0.try_wait().unwrap().is_none() {
+    while peer.try_wait().unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline, "the peer did not finish within 30 s");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

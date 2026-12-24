@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::slots::SlotFiles;
+use crate::tests::kill_on_drop::SpawnOwned as _;
 
 use crate::tests::compile_iso_tests::locked;
 
@@ -74,7 +75,7 @@ fn a_killed_holder_frees_its_slot() {
         .args(["sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("util-linux flock");
     let end = Instant::now() + Duration::from_secs(5);
     while !locked(&file) {

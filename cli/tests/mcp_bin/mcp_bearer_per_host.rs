@@ -4,9 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned as _};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -91,15 +92,8 @@ fn serve_one(mut stream: TcpStream, seen: &Seen) {
 
 /// A running bridge process, killed on drop.
 struct Bridge {
-    child: Child,
+    child: KillOnDrop,
     stderr: Arc<Mutex<Vec<String>>>,
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Bridge {
@@ -112,7 +106,7 @@ impl Bridge {
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn restact mcp");
+        let mut child = cmd.spawn_owned().expect("spawn restact mcp");
         let mut err = child.stderr.take().unwrap();
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = lines.clone();
