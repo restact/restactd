@@ -501,7 +501,8 @@ A retry that answers `412` means the reference has moved on, so read its `versio
 
 A `PUT` with a `value` member on a mount path is `400` `invalid-input` naming `seal`. The
 reference's other members (`connectors`, `verifiers`, `$policy`, labels) are written with an ordinary `PUT`, and
-`version` is never writable.
+`version` is never writable. `connectors` and `verifiers` are never inherited and take no declared default: a `GET` shows
+only the lists stored on the reference, and only those count.
 
 **Nothing else reaches it.** A composed call, a lifecycle hook, a schedule, a subscription and an HTTP or webhook verb
 cannot run the server's `seal`, and registering a schedule or subscription that targets it is `403`. A deployment at the
