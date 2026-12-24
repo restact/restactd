@@ -2266,8 +2266,7 @@ mod tests {
         }
     }
 
-    /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has
-    /// `Atomics`, compiled out under `__wasi__`); the authoritative pin runs through the real runner
+    /// NOTE: this runs the native QuickJS build; the authoritative pin runs through the real runner
     /// in `host/src/tests/http_tests.rs` (`js_runner_verb_globals_are_exactly_the_pinned_allowlist`).
     /// restact#198: pin EXACTLY which globals an untrusted JS verb can see. The runner uses
     /// `Context::full` plus `install_globals`; an rquickjs bump (or a feature change) that adds
