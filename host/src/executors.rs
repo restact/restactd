@@ -9,7 +9,7 @@
 //! layer. See [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
-use crate::policy::Policy;
+use crate::policy::{Decision, Policy};
 use crate::quota::QuotaHit;
 use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
@@ -238,9 +238,10 @@ pub(crate) trait Executor: Send + Sync {
     fn resolve_defining_route(&self, route: &str) -> Option<String>;
 
     /// The refusal of the query `q` for a `required` call of the verb `route` resolves to (restactd#2206), or
-    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy does not
-    /// admit, a differing kind, or `account` over its quota. Required of every executor so a wrapper cannot skip
-    /// it. Reads the policy, so call it off the reactor.
+    /// `None` when the call goes on to its ordinary answer: no definition, a caller the execute policy refuses, a
+    /// differing kind, or `account` over its quota. A policy that could not be decided is a refusal here, the `503`
+    /// (ADR-0108 D7). Required of every executor so a wrapper cannot skip it. Reads the policy, so call it off the
+    /// reactor.
     fn query_refusal(
         &self,
         route: &str,
@@ -601,11 +602,11 @@ pub(crate) trait Executor: Send + Sync {
     }
 
     /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
-    /// `object_path` right now? Live, fail closed on any store error (with a
+    /// `object_path` right now? Live, `Unknown` on a store error (with a
     /// `warn`), and confined by the principal's path-scoped sub-token if it has
     /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
     /// that one is a disclosure filter whose anchor walk skips store errors.
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> Decision;
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
@@ -768,12 +769,12 @@ pub(crate) trait Executor: Send + Sync {
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
 /// to [`Executor::readers_can_read`], which reads the live store on
-/// every call (no cache) and answers `false` for an absent object or a store
-/// error, for exactly the principal passed.
+/// every call (no cache) and refuses for an absent object, `Unknown` for a
+/// store error, for exactly the principal passed.
 pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.0.readers_can_read(path, principal)
     }
 }

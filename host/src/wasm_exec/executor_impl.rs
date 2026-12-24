@@ -392,7 +392,7 @@ impl Executor for WasmtimeExecutor {
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         self.ctx.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {

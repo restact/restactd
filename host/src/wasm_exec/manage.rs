@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::http_verb::webhook::account::CostAccount;
+use crate::policy::Decision;
 
 /// The bytes and options a rollback deploys.
 struct RollbackPlan {
@@ -849,10 +850,11 @@ impl WasmtimeExecutor {
     }
 
     /// The refusal of `q` for a `required` call of the verb `route` resolves to, or `None` when the call is to
-    /// go on and get its ordinary answer: no definition, a caller its execute policy does not admit, a kind that
+    /// go on and get its ordinary answer: no definition, a caller its execute policy refuses, a kind that
     /// differs, a held verb (it requires a feature no longer advertised), or an `account` over its quota. So a
-    /// caller who may not run the verb gets the answer it would get without the parameter (restactd#2206). It
-    /// reads the policy, so call it off the reactor.
+    /// caller who may not run the verb gets the answer it would get without the parameter (restactd#2206). A
+    /// policy that could not be decided is answered here: under isolation the worker's own check may admit, and
+    /// would run the call with `q` unchecked. It reads the policy, so call it off the reactor.
     pub fn query_refusal(
         &self,
         route: &str,
@@ -868,16 +870,18 @@ impl WasmtimeExecutor {
         let resolved = resolve_route_def(&self.ctx.registry, object_path, verb).ok()?;
         let dv = &resolved.0;
         let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
-        if self.ctx.unadvertised_required(&dv.requires).is_some()
-            || dv.kind != required
-            || !dv.policy.allows(Action::Execute, principal, &readers_resolver)
-            || self.ctx.quotas.exceeded_account(account).is_some()
-        {
+        if self.ctx.unadvertised_required(&dv.requires).is_some() || dv.kind != required {
             return None;
         }
-        crate::query_params::admit(dv.kind, dv.http.as_ref(), q)
-            .err()
-            .map(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail })
+        match dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            Decision::Refuses => None,
+            // After the policy, so a refused caller costs no quota read.
+            _ if self.ctx.quotas.exceeded_account(account).is_some() => None,
+            Decision::Unknown => Some(undecided_error()),
+            Decision::Admits => crate::query_params::admit(dv.kind, dv.http.as_ref(), q)
+                .err()
+                .map(|r| InvokeError::BadParameter { parameter: r.parameter, detail: r.detail }),
+        }
     }
 
     /// The route the verb is actually DEFINED on after ancestry resolution — it

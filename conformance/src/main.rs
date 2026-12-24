@@ -12333,7 +12333,7 @@ fn authz_checks(
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     secrets_birth_checks(r, &ah, &bh);
-    secrets_seal_checks(r, &ah, has_js);
+    secrets_seal_checks(r, &ah, &bh, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -13986,6 +13986,47 @@ fn names_seal_tool(name: &str, path: &str) -> bool {
         && (tokens.len() == 1 || tokens.iter().any(|t| *t == collection || *t == collection.trim_end_matches('s')))
 }
 
+/// What a caller sees of an answer, by part: the status, each header field but `Date`, and each member of the body.
+type AnswerParts = std::collections::BTreeMap<String, String>;
+
+/// `path` is masked, so answers at two paths can be compared.
+fn answer_parts(r: &Resp, path: &str) -> AnswerParts {
+    let mut parts = AnswerParts::from([("status".to_string(), r.status.to_string())]);
+    for (name, value) in r.headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("date")) {
+        let part = parts.entry(format!("header {}", name.to_ascii_lowercase())).or_default();
+        part.push_str(&value.replace(path, "<path>"));
+        part.push('\n');
+    }
+    match serde_json::from_str::<serde_json::Value>(&r.body) {
+        Ok(serde_json::Value::Object(members)) => {
+            parts.extend(members.iter().map(|(k, v)| (format!("body {k}"), v.to_string().replace(path, "<path>"))));
+        }
+        _ => {
+            parts.insert("body".into(), r.body.replace(path, "<path>"));
+        }
+    }
+    parts
+}
+
+/// A part that tells the answers at existing references from those at free paths: one side always gives one value (or
+/// always lacks the part), and the other never does. A part that varies within both sides, such as a request id, a
+/// timing or a hash of the body, tells nothing.
+fn telling_part(existing: &[AnswerParts], free: &[AnswerParts]) -> Option<String> {
+    let values = |side: &[AnswerParts], part: &str| -> Vec<Option<String>> {
+        let mut seen: Vec<_> = side.iter().map(|a| a.get(part).cloned()).collect();
+        seen.sort();
+        seen.dedup();
+        seen
+    };
+    let parts: std::collections::BTreeSet<&String> = existing.iter().chain(free).flat_map(|a| a.keys()).collect();
+    parts.into_iter().find_map(|part| {
+        let (held, open) = (values(existing, part), values(free, part));
+        let marks = |one: &[Option<String>], other: &[Option<String>]| one.len() == 1 && !other.contains(&one[0]);
+        let tells = marks(&held, &open) || marks(&open, &held);
+        tells.then(|| format!("{part}: {held:?} where a reference exists, {open:?} at a free path"))
+    })
+}
+
 /// Runs `check` with a fresh name under the mount, then deletes every reference it named.
 fn with_references<T>(c: &Client, ah: &str, check: impl FnOnce(&mut dyn FnMut(&str) -> String) -> T) -> T {
     let mut made: Vec<String> = Vec::new();
@@ -14043,8 +14084,11 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
             let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
             for tool in ["call_function", "call_action"] {
                 let got = mcp_tool_result(&mcp_tool_call(c, ah, tool, args.clone())?)?;
-                if !mcp_is_error(&got) {
-                    return Err(format!("{tool} of the mount's `seal` is not refused: {got}"));
+                let problem = &got["structuredContent"];
+                if !mcp_is_error(&got) || problem["status"] != 403 || problem["restact_code"] != "forbidden" {
+                    return Err(format!(
+                        "{tool} of the mount's `seal` is not a tool error with a 403 forbidden problem: {got}"
+                    ));
                 }
                 status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
                     .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
@@ -14053,6 +14097,114 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
             seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
                 .map(|_| ())
                 .map_err(|e| format!("control: seal over HTTP: {e}"))
+        })
+    });
+}
+
+/// A verb that declares `seal` and calls it is refused, for a caller who may seal the same path over HTTP.
+fn secrets_seal_compose_check(r: &mut Runner, ah: &str, has_js: bool) {
+    if !js_gate(r, has_js, "OPT/SECRETS-SEAL-COMPOSE", "composition") {
+        return;
+    }
+    r.run("OPT/SECRETS-SEAL-COMPOSE", Level::Optional("secrets-management"), |c| {
+        with_references(c, ah, |fresh| {
+            let p = fresh("cmp");
+            let space = httpv_fresh_key("sealcmp");
+            let (plain, run, seal_route) = (format!("{space}:plain"), format!("{space}:run"), format!("{p}:seal"));
+            let res = (|| {
+                status(&deploy_kind(c, ah, &plain, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+                // A body `seal` takes, so a server that ran it would store the value.
+                let input = format!(r#"'{{"value":"{SEAL_VALUE}"}}'"#);
+                let src = VND_JS_COMPOSER.replace(r#""p""#, &input);
+                let calls = format!("&exec=public&calls={plain},{seal_route}");
+                status(&deploy_kind(c, ah, &run, "action", &calls, src.as_bytes())?, 201)
+                    .map_err(|e| format!("deploying a verb that calls `seal`: {e}"))?;
+                let call = |target: &str| {
+                    let got =
+                        c.send("POST", &format!("/act/{run}"), &[("authorization", ah)], Some(target.as_bytes()))?;
+                    status(&got, 200)?;
+                    Ok::<_, String>(got.body)
+                };
+                let ran = call(&plain)?;
+                if !ran.starts_with("ok:") {
+                    return Err(format!("control: a composed call of a plain verb: {}", truncate(&ran)));
+                }
+                let got = call(&seal_route)?;
+                if !got.starts_with("caught:forbidden:") {
+                    return Err(format!("a composed call of `seal` is not refused as forbidden: {}", truncate(&got)));
+                }
+                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("the refused call stored something: {e}"))?;
+                // Control: the same caller may seal this path over HTTP, so the refusal is the composition's.
+                seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+                    .map(|_| ())
+                    .map_err(|e| format!("control: seal over HTTP: {e}"))
+            })();
+            let made = [format!("/act/{run}/code"), format!("/act/{plain}/code"), format!("/act/{space}")];
+            remove_fixtures(c, &[("authorization", ah)], &made.each_ref().map(String::as_str));
+            res
+        })
+    });
+}
+
+/// A query parameter on `seal` is refused without looking at the reference, so a caller who may not read it (`bh`)
+/// gets one answer whether or not it exists.
+fn secrets_seal_query_check(r: &mut Runner, ah: &str, bh: &str) {
+    r.run("OPT/SECRETS-SEAL-QUERY", Level::Optional("secrets-management"), |c| {
+        with_references(c, ah, |fresh| {
+            // Tags of one length, so no two paths differ in a `Content-Length`.
+            let held = [fresh("qh1"), fresh("qh2")];
+            let free = [fresh("qf1"), fresh("qf2")];
+            let mut versions = Vec::new();
+            for path in &held {
+                versions.push(seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE}), &[])?)?);
+            }
+            for path in held.iter().chain(&free) {
+                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", bh)], None)?, 404)
+                    .map_err(|e| format!("control: the second caller must not read {path}: {e}"))?;
+            }
+            for query in ["conformance=1", "input=1"] {
+                let ask = |auth: &str, path: &str| -> Result<Resp, String> {
+                    let h = [("authorization", auth), ("content-type", "application/json")];
+                    let body = serde_json::json!({"value": SEAL_VALUE_2}).to_string();
+                    let got = c.send("POST", &format!("/act/{path}:seal?{query}"), &h, Some(body.as_bytes()))?;
+                    if got.status != 400 || problem_code(&got) != "invalid-input" {
+                        return Err(format!(
+                            "a seal with ?{query} is not 400 invalid-input: {} {}",
+                            got.status,
+                            truncate(&got.body)
+                        ));
+                    }
+                    Ok(got)
+                };
+                ask(ah, &held[0]).map_err(|e| format!("the owner, an existing reference: {e}"))?;
+                ask(ah, &free[0]).map_err(|e| format!("the owner, a free path: {e}"))?;
+                let (mut at_held, mut at_free) = (Vec::new(), Vec::new());
+                // Each round turns the order, so a value that moves with time or with the replica sits on both sides.
+                for round in 0..4 {
+                    for existing in [round % 2 == 0, round % 2 != 0] {
+                        let (path, side, what) = if existing {
+                            (&held[round / 2], &mut at_held, "an existing reference")
+                        } else {
+                            (&free[round / 2], &mut at_free, "a free path")
+                        };
+                        let got = ask(bh, path).map_err(|e| format!("a caller who may not read it, {what}: {e}"))?;
+                        side.push(answer_parts(&got, path));
+                    }
+                }
+                if let Some(part) = telling_part(&at_held, &at_free) {
+                    return Err(format!("the refusal of ?{query} tells a caller whether the reference exists: {part}"));
+                }
+            }
+            for path in &free {
+                status(&c.send("GET", &format!("/act/{path}"), &[("authorization", ah)], None)?, 404)
+                    .map_err(|e| format!("a refused seal created the reference: {e}"))?;
+            }
+            for (path, version) in held.iter().zip(versions) {
+                seal_version(&seal(c, ah, path, &serde_json::json!({"value": SEAL_VALUE, "ifVersion": version}), &[])?)
+                    .map_err(|e| format!("a refused seal changed the version: {e}"))?;
+            }
+            Ok(())
         })
     });
 }
@@ -14098,9 +14250,11 @@ fn secrets_seal_registration_check(r: &mut Runner, ah: &str, has_js: bool) {
     });
 }
 
-fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
-    const IDS: [&str; 9] = [
+fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const IDS: [&str; 11] = [
         "OPT/SECRETS-SEAL-FACET",
+        "OPT/SECRETS-SEAL-COMPOSE",
+        "OPT/SECRETS-SEAL-QUERY",
         "OPT/SECRETS-SEAL-REGISTRATION",
         "OPT/SECRETS-SEAL",
         "OPT/SECRETS-SEAL-IFVERSION",
@@ -14117,6 +14271,8 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, has_js: bool) {
         return;
     };
     secrets_seal_facet_check(r, ah, &path);
+    secrets_seal_compose_check(r, ah, has_js);
+    secrets_seal_query_check(r, ah, bh);
     let opt = Level::Optional("secrets-management");
     secrets_seal_registration_check(r, ah, has_js);
     let value = serde_json::json!({"value": SEAL_VALUE});
@@ -16076,6 +16232,68 @@ mod tests {
         detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, record_line,
         repeated_field_outcome, Outcome, Record, Resp,
     };
+
+    fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Resp {
+        Resp { status, headers: headers.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..problem(body) }
+    }
+
+    #[test]
+    fn telling_part_finds_what_marks_one_side_and_nothing_that_varies_within_it() {
+        let body = |path: &str, detail: &str| {
+            format!(
+                r#"{{"status":400,"restact_code":"invalid-input","detail":"{detail}","instance":"/act/{path}:seal"}}"#
+            )
+        };
+        // Four answers at two paths of one side, the n-th made by `at(n, path)`.
+        let side = |s: &str, at: &dyn Fn(usize, &str) -> Resp| -> Vec<super::AnswerParts> {
+            (0..4)
+                .map(|n| {
+                    let path = format!("m/{s}{}", n / 2);
+                    super::answer_parts(&at(n, &path), &path)
+                })
+                .collect()
+        };
+        let plain = |_: usize, p: &str| answer(400, &[("vary", "origin")], &body(p, "no"));
+        let held = side("a", &plain);
+        assert_eq!(super::telling_part(&held, &side("b", &plain)), None);
+
+        // Tags the mask leaves alone, so these values differ between the sides too: the date, a request id, a hash
+        // over a body that names the path, a coarse clock.
+        let noisy = |ticks: [&'static str; 4]| {
+            move |n: usize, p: &str| {
+                let tag = p.replace('/', "-");
+                let (id, hash) = (format!("{tag}-{n}"), format!("\"{tag}\""));
+                let h = [("date", id.as_str()), ("x-request-id", &id), ("etag", &hash), ("x-service-time", ticks[n])];
+                answer(400, &h, &body(p, "no"))
+            }
+        };
+        let (a, b) = (side("a", &noisy(["1", "1", "1", "1"])), side("b", &noisy(["1", "1", "2", "2"])));
+        assert_eq!(super::telling_part(&a, &b), None);
+
+        let told = |part: &str, got: Option<String>| {
+            let got = got.unwrap_or_else(|| panic!("{part}: the difference was missed"));
+            assert!(got.starts_with(&format!("{part}:")), "{part}: {got}");
+        };
+        let h = [("vary", "origin")];
+        type At<'a> = &'a dyn Fn(usize, &str) -> Resp;
+        let cases: [(&str, At); 8] = [
+            ("status", &|_, p| answer(404, &h, &body(p, "no"))),
+            ("header vary", &|_, p| answer(400, &[], &body(p, "no"))),
+            ("header etag", &|_, p| answer(400, &[h[0], ("etag", "\"1\"")], &body(p, "no"))),
+            ("body detail", &|_, p| answer(400, &h, &body(p, "yes"))),
+            ("body extra", &|_, p| answer(400, &h, &body(p, "no").replace("{\"status\"", "{\"extra\":1,\"status\""))),
+            ("body", &|_, _| answer(400, &h, "not JSON")),
+            // A value of its own for each reference, where a free path always gives the same.
+            ("body detail", &|n, p| answer(400, &h, &body(p, &format!("version {}", n / 2)))),
+            // A new value each time, on one side only.
+            ("header x-backend-id", &|n, p| answer(400, &[h[0], ("x-backend-id", &n.to_string())], &body(p, "no"))),
+        ];
+        for (part, at) in cases {
+            let other = side("b", at);
+            told(part, super::telling_part(&held, &other));
+            told(part, super::telling_part(&other, &held));
+        }
+    }
 
     #[test]
     fn runner_helpers_formatting_leak_scan_and_identity() {

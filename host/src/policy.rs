@@ -200,11 +200,20 @@ impl Policy {
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
     /// against the live object store; a request-scoped resolver may answer a repeat from the same request.
-    pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
-        match action {
-            Action::Manage => Subject::Owner.matches(p, &self.owner),
-            _ => self.list(action).iter().any(|s| s.matches_verb(p, &self.owner, readers)),
+    pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> Decision {
+        if matches!(action, Action::Manage) {
+            return Subject::Owner.matches(p, &self.owner).into();
         }
+        // An admit wins wherever it stands, so a matcher that could not tell does not end the walk.
+        let mut answer = Decision::Refuses;
+        for s in self.list(action) {
+            match s.matches_verb(p, &self.owner, readers) {
+                Decision::Admits => return Decision::Admits,
+                Decision::Unknown => answer = Decision::Unknown,
+                Decision::Refuses => {}
+            }
+        }
+        answer
     }
 
     /// ADR-0139 D1: whether discovery lists this verb to `p` -- the policy admits `p` for read or
@@ -213,9 +222,9 @@ impl Policy {
         if p.sub_scope.is_some() {
             return false;
         }
-        self.allows(Action::Read, p, readers)
-            || self.allows(Action::Execute, p, readers)
-            || self.allows(Action::Manage, p, readers)
+        self.allows(Action::Read, p, readers).admits()
+            || self.allows(Action::Execute, p, readers).admits()
+            || self.allows(Action::Manage, p, readers).admits()
     }
 }
 
@@ -264,14 +273,42 @@ pub enum Subject {
     Never,
 }
 
+/// What a matcher or a verb-policy check answered (ADR-0108 D7). Only `Admits` grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Decision {
+    Admits,
+    Refuses,
+    /// Nothing admitted and a store read the answer depends on failed. A site that answers the caller says
+    /// `503`; any other treats it as a refusal.
+    Unknown,
+}
+
+impl Decision {
+    /// The yes or no of a site for which `Unknown` is a refusal.
+    pub(crate) fn admits(self) -> bool {
+        self == Decision::Admits
+    }
+}
+
+impl From<bool> for Decision {
+    fn from(admits: bool) -> Self {
+        if admits {
+            Decision::Admits
+        } else {
+            Decision::Refuses
+        }
+    }
+}
+
 /// Answers "can THIS principal read the object at `path` right now?" for the
 /// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
-/// the live store per request, or per call where no request is live, and fail closed: an absent object,
-/// a store error or a read the principal does not hold all answer `false`.
+/// the live store per request, or per call where no request is live, and fail closed: an absent object
+/// or a read the principal does not hold answers `Refuses`, a store error `Unknown`.
 /// The principal is passed exactly as being checked (sub-token confinement and
 /// registrant attenuation included), never widened.
 pub trait ReadersResolver {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool;
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision;
 }
 
 /// A resolver with no store behind it: every `readers:` matcher is a non-match.
@@ -281,8 +318,8 @@ pub struct NoReadersResolver;
 
 #[cfg(test)]
 impl ReadersResolver for NoReadersResolver {
-    fn principal_can_read(&self, _path: &str, _principal: &Principal) -> bool {
-        false
+    fn principal_can_read(&self, _path: &str, _principal: &Principal) -> Decision {
+        Decision::Refuses
     }
 }
 
@@ -382,10 +419,10 @@ impl Subject {
     /// `readers:<path>` matcher, which admits `p` exactly when `readers` says
     /// `p` can read that object right now. The ONLY evaluation path for
     /// `Subject::Readers`; object `$policy` and property ACLs never reach it.
-    pub(crate) fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> Decision {
         match self {
             Subject::Readers(path) => readers.principal_can_read(path, p),
-            other => other.matches(p, owner),
+            other => other.matches(p, owner).into(),
         }
     }
 
@@ -956,12 +993,12 @@ mod tests {
     fn policy_allows_owner_execute_and_anonymous_owner() {
         // Default policy: write=[owner], read/execute=public.
         let pol = Policy::default_for("alice");
-        assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!pol.allows(Action::Write, &anon(), &NoReadersResolver));
+        assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver).admits());
+        assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver).admits());
+        assert!(!pol.allows(Action::Write, &anon(), &NoReadersResolver).admits());
         // read/execute are public
-        assert!(pol.allows(Action::Read, &anon(), &NoReadersResolver));
-        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
+        assert!(pol.allows(Action::Read, &anon(), &NoReadersResolver).admits());
+        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver).admits());
 
         // Execute OR list, group write, and empty default-deny.
         let role_pol = Policy {
@@ -970,22 +1007,30 @@ mod tests {
             execute: vec![Subject::parse("role:editor"), Subject::parse("role:admin")],
             write: vec![Subject::parse("group:platform")],
         };
-        assert!(role_pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver));
-        assert!(role_pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver));
-        assert!(!role_pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        assert!(role_pol.allows(
-            Action::Write,
-            &principal_with_groups(Some("dave"), &["platform"]),
-            &NoReadersResolver
-        ));
-        assert!(!role_pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver));
+        assert!(role_pol
+            .allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver)
+            .admits());
+        assert!(role_pol
+            .allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver)
+            .admits());
+        assert!(!role_pol
+            .allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver)
+            .admits());
+        assert!(role_pol
+            .allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"]), &NoReadersResolver)
+            .admits());
+        assert!(!role_pol
+            .allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver)
+            .admits());
         let denied = Policy { owner: "alice".to_string(), read: vec![], execute: vec![], write: vec![] };
-        assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver).admits());
 
         // An "anonymous"-owned verb treats anonymous callers as the owner (the open default).
         let anon_owned = Policy::default_for("anonymous");
-        assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver));
-        assert!(!anon_owned.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver).admits());
+        assert!(!anon_owned
+            .allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver)
+            .admits());
     }
 
     #[test]
@@ -999,13 +1044,13 @@ mod tests {
             execute: vec![Subject::Public],
             write: vec![Subject::Public],
         };
-        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!pol.allows(Action::Manage, &anon(), &NoReadersResolver));
+        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver).admits());
+        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver).admits());
+        assert!(!pol.allows(Action::Manage, &anon(), &NoReadersResolver).admits());
         // An anonymous-owned verb still admits an anonymous caller to Manage
         // (mirrors the `Owner` matcher's anonymous-owner special case).
         let anon_owned = Policy::default_for("anonymous");
-        assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver));
+        assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver).admits());
     }
 
     #[test]
@@ -1122,9 +1167,9 @@ mod tests {
         assert!(!s.matches(&alice, "alice"), "even the owner: no resolver, no match");
         assert!(!s.matches_ctx(&alice, "alice", None));
         assert!(!s.matches(&anon(), "alice"));
-        assert!(!s.matches_verb(&alice, "alice", &NoReadersResolver));
+        assert!(!s.matches_verb(&alice, "alice", &NoReadersResolver).admits());
         let pol = Policy { owner: "alice".into(), read: vec![s.clone()], execute: vec![s.clone()], write: vec![s] };
-        assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver));
+        assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver).admits());
 
         assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
         assert_eq!(Subject::try_parse("readers:ws/a"), None);
