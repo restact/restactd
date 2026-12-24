@@ -36,9 +36,7 @@ use super::{to_io, PgBackend};
 /// only, and never touches an actual `sqlx` query-execution error (the
 /// `.map_err(to_io)` calls around the `SELECT`s above are untouched).
 ///
-/// Kept as the two `deployments()`/`deployment()` call sites' OWN mapper,
-/// UNCHANGED (R2-m2 keeps its fixed "invalid deployments record" text
-/// exactly as is -- deployments really is the right noun there). See
+/// The deployment reads call it through [`map_deployment_row_err_naming`]. See
 /// [`map_stored_row_err`] for the sibling used by every OTHER
 /// `serde_json::from_value` call site in this file.
 fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
@@ -49,13 +47,16 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     }
 }
 
-/// [`map_deployment_row_err`], naming the record on the guest log when its kind is what was refused. Call it outside
-/// the store's future, so the line is logged on the caller's thread.
+/// [`map_deployment_row_err`] with the operator's next step, naming the record on the guest log when its kind is what
+/// was refused. Call it outside the store's future, so the line is logged on the caller's thread.
 fn map_deployment_row_err_naming(e: serde_json::Error, found: Option<UnknownKind>) -> io::Error {
-    match UnknownKind::refusal(&e, || found) {
-        Some(detail) => io::Error::other(format!("invalid deployments record: {detail}")),
-        None => map_deployment_row_err(e),
-    }
+    io::Error::other(match UnknownKind::refusal(&e, || found) {
+        Some(detail) => format!(
+            "invalid deployments record: {detail}; set that record's kind to 'function' or 'action', or restore \
+             deployments from a backup"
+        ),
+        None => format!("{}; restore deployments from a backup", map_deployment_row_err(e)),
+    })
 }
 
 /// A database whose last migration predates `identity_mode` says to run a node once, not "relation does not exist".
@@ -2129,7 +2130,31 @@ impl Store for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_deployment_row_err, map_stored_row_err};
+    use super::{map_deployment_row_err, map_deployment_row_err_naming, map_stored_row_err, UnknownKind};
+
+    /// The deployment reads add the next step, and still echo nothing that is stored.
+    #[test]
+    fn map_deployment_row_err_naming_says_what_to_do() {
+        let parse = |field: &str, v: serde_json::Value| {
+            let mut rec = serde_json::json!({"route": "SENTINEL:go", "kind": "action", "sha256": "z", "fuel": 1,
+                "memory_bytes": 1, "wall_clock_ms": 1});
+            rec[field] = v;
+            let found = UnknownKind::in_record(&rec);
+            let e = serde_json::from_value::<crate::store::DeploymentRecord>(rec).map(drop).expect_err("malformed");
+            map_deployment_row_err_naming(e, found).to_string()
+        };
+        assert_eq!(
+            parse("fuel", serde_json::json!("SENTINEL")),
+            "invalid deployments record (schema mismatch); restore deployments from a backup"
+        );
+        let kind = parse("kind", serde_json::json!("SENTINEL"));
+        assert!(kind.starts_with("invalid deployments record: "), "{kind}");
+        assert!(
+            kind.ends_with("; set that record's kind to 'function' or 'action', or restore deployments from a backup"),
+            "{kind}"
+        );
+        assert!(!kind.contains("SENTINEL"), "{kind}");
+    }
 
     /// ADR-0100 D10: a `Category::Data`
     /// error never echoes the offending scalar. Exercised directly against the
