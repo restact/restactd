@@ -667,7 +667,9 @@ pub(crate) fn die_with_parent() {
     }
 }
 
-/// This process's parent, `None` where the platform gives none (non-Linux) or it cannot be read.
+/// This process's parent, `None` where the platform gives none (non-Linux) or it cannot be read. Off Linux only the
+/// debug build's test probe asks.
+#[cfg(any(target_os = "linux", debug_assertions))]
 pub(crate) fn parent_pid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -682,6 +684,7 @@ pub(crate) fn parent_pid() -> Option<u32> {
 /// Whether `pid`, the server that wrote the request, is still this worker's parent. Once the server dies the worker
 /// is reparented, so only an exact match proves the server is alive: a liveness probe of the recorded pid would
 /// accept a zombie or a reused pid, and the worker would outlive the server it must not outlive.
+#[cfg(target_os = "linux")]
 pub(crate) fn spawner_alive(pid: u32) -> bool {
     parent_pid() == Some(pid)
 }
