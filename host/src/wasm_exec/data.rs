@@ -1971,7 +1971,7 @@ impl ExecCtx {
     fn resume_point(
         &self,
         plane: TokenPlane,
-        plane_label: &str,
+        plane_label: &'static str,
         identity: &QueryIdentity<'_>,
         token: &str,
         deadline: Option<std::time::Instant>,
