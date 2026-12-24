@@ -8495,15 +8495,13 @@ async fn object_capability_shape_read_cases() {
 }
 
 // restact#198: the AUTHORITATIVE pin of what an untrusted JS verb can see, through the REAL
-// wasm32-wasip2 js-runner (the runner crate's native test is a superset: the native QuickJS
-// build also has `Atomics`, which `CONFIG_ATOMICS` compiles out under `__wasi__`). Fails on any
-// addition or removal, so an rquickjs bump that widens the globals is reviewed.
+// wasm32-wasip2 js-runner. Fails on any addition or removal, so an rquickjs bump that widens the
+// globals is reviewed.
 #[tokio::test]
 async fn js_runner_verb_globals_cases() {
     // restact#198: the AUTHORITATIVE pin of what an untrusted JS verb can see, through the REAL
-    // wasm32-wasip2 js-runner (the runner crate's native test is a superset: the native QuickJS
-    // build also has `Atomics`, which `CONFIG_ATOMICS` compiles out under `__wasi__`). Fails on any
-    // addition or removal, so an rquickjs bump that widens the globals is reviewed.
+    // wasm32-wasip2 js-runner. Fails on any addition or removal, so an rquickjs bump that widens the
+    // globals is reviewed.
     async fn js_runner_verb_globals_are_exactly_the_pinned_allowlist() {
         let st = match js_auth_state() {
             Some(s) => s,
@@ -8528,6 +8526,7 @@ async fn js_runner_verb_globals_cases() {
             "ArrayBuffer",
             "AsyncDisposableStack",
             "atob",
+            "Atomics",
             "BigInt",
             "BigInt64Array",
             "BigUint64Array",
