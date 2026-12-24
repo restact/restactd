@@ -1899,15 +1899,19 @@ mod tests {
         let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
         let body = body.split("\n}\n").next().expect("dispatch body");
         // Every string-literal pattern of every arm: `"a" if ..`, `"a" | "b" if ..` and unguarded
-        // `"a" => ..` alike. An arm starts with a quote at the start of its line and its pattern
-        // ends at `=>`. A pattern that rustfmt splits across lines would hide its first names, so
-        // every line that starts like a pattern must also end its pattern.
-        for l in body.lines().map(str::trim_start).filter(|l| l.starts_with('"') || l.starts_with('|')) {
+        // `"a" => ..` alike. An arm starts with a quote at the arm indent (rustfmt's; a deeper line is
+        // an arm's body) and its pattern ends at `=>`. A pattern that rustfmt splits across lines would
+        // hide its first names, so every line that starts like a pattern must also end its pattern.
+        let arms: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("        "))
+            .filter(|l| l.starts_with('"') || l.starts_with('|'))
+            .collect();
+        for l in &arms {
             assert!(l.contains("=>"), "split dispatch arm pattern, keep it on one line: {l}");
         }
-        let mut names: Vec<String> = body
-            .lines()
-            .filter(|l| l.trim_start().starts_with('"'))
+        let mut names: Vec<String> = arms
+            .iter()
             .filter_map(|l| l.split_once("=>").map(|(pat, _)| pat))
             .flat_map(|pat| {
                 pat.split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, t)| t.to_string()).collect::<Vec<_>>()
@@ -1963,10 +1967,8 @@ mod tests {
             "the dispatch arm set changed: review the new name's authority, then update this pin"
         );
 
-        let mut pairs: Vec<(String, String)> = body
-            .lines()
-            .map(str::trim_start)
-            .filter(|l| l.starts_with('"'))
+        let mut pairs: Vec<(String, String)> = arms
+            .iter()
             .filter_map(|l| l.split_once("=>").map(|(pat, _)| pat.trim()))
             .map(|pat| {
                 let (name, guard) = pat.split_once(" if ").expect("every arm has a guard");

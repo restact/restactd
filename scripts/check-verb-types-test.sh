@@ -148,15 +148,15 @@ pub(crate) fn install(ctx: &Ctx<'_>) -> Result<()> {
 R
   cat > "$t/examples/py-runner/src/lib.rs" <<'R'
 const EXTERNALS: &[&str] = &["log"];
-fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
+fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -> ExtFunctionResult {
     match function_name {
-        "log" if !method_call => {}
-        "get" if method_call => X,
-        "set" if method_call => X,
-        "get_at" if method_call => {
+        "log" if bare => {}
+        "get" if on(OBJ_INSTANCE) => X,
+        "set" if on(OBJ_INSTANCE) => X,
+        "get_at" if on(OBJ_INSTANCE) => {
         }
-        "subject" if method_call => X,
-        "is_anonymous" if method_call => X,
+        "subject" if on(CALLER_INSTANCE) => X,
+        "is_anonymous" if on(CALLER_INSTANCE) => X,
         _ => Y,
     }
 }
@@ -266,32 +266,63 @@ mkfix pyr-ext; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&["log", "com
 bad "an EXTERNALS entry the table lacks" "py-runner EXTERNALS has compose"
 mkfix pyr-ext-missing; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&[]'
 bad "an EXTERNALS entry missing" "py-runner EXTERNALS lacks log"
-mkfix pyr-arm-missing; edit "$t/examples/py-runner/src/lib.rs" '"get_at" if method_call' '"get_at_x" if method_call'
-bad "a method arm missing" "py-runner dispatch has no method arm for get_at"
-mkfix pyr-arm-extra; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" if method_call => X,
-        "subject" if method_call'
-bad "a method arm the table exempts" "py-runner dispatch has an arm set_at_if"
+mkfix pyr-arm-missing; edit "$t/examples/py-runner/src/lib.rs" '"get_at" if on(OBJ_INSTANCE)' '"get_at_x" if on(OBJ_INSTANCE)'
+bad "a method arm missing" "py-runner dispatch has no arm for obj.get_at"
+mkfix pyr-arm-extra; edit "$t/examples/py-runner/src/lib.rs" '"subject" if on(CALLER_INSTANCE)' '"set_at_if" if on(OBJ_INSTANCE) => X,
+        "subject" if on(CALLER_INSTANCE)'
+bad "a method arm the table exempts" "py-runner dispatch has an arm for obj.set_at_if"
 mkfix pyr-ns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller"' 'lookup.name == "callr"'
 bad "an unbound namespace global" "py-runner does not bind the caller global"
 
 # runner parsing: forms the checker must not miss
-mkfix pyr-or; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" | "query" if method_call => X,
-        "subject" if method_call'
-bad "an or-pattern dispatch arm" "py-runner dispatch has an arm query"
+mkfix pyr-or; edit "$t/examples/py-runner/src/lib.rs" '"subject" if on(CALLER_INSTANCE)' '"set_at_if" | "query" if on(OBJ_INSTANCE) => X,
+        "subject" if on(CALLER_INSTANCE)'
+bad "an or-pattern dispatch arm" "py-runner dispatch has an arm for obj.query"
 mkfix pyr-plain; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" => X,
         _ => Y,'
-bad "an unguarded dispatch arm" "py-runner dispatch has an arm fetch"
-mkfix pyr-split; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if"
-        | "query" if method_call => X,
-        "subject" if method_call'
+bad "an unguarded dispatch arm" "dispatch arm for fetch has no receiver guard"
+mkfix pyr-split; edit "$t/examples/py-runner/src/lib.rs" '"subject" if on(CALLER_INSTANCE)' '"set_at_if"
+        | "query" if on(OBJ_INSTANCE) => X,
+        "subject" if on(CALLER_INSTANCE)'
 bad "a dispatch pattern split across lines" "split across lines"
-mkfix pyr-fnarm; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" if !method_call => X,
+mkfix pyr-fnarm; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" if bare => X,
         _ => Y,'
-bad "a function arm the table lacks" "py-runner dispatch has a function arm fetch"
+bad "a function arm the table lacks" "py-runner dispatch has an arm for fetch"
 mkfix pyr-newns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller" {}' 'lookup.name == "caller" {} else if lookup.name == "llm" {}'
 bad "a new namespace global in the py-runner" "py-runner binds the llm global"
-mkfix pyr-orok; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"subject" | "subject" if method_call'
+mkfix pyr-orok; edit "$t/examples/py-runner/src/lib.rs" '"subject" if on(CALLER_INSTANCE)' '"subject" | "subject" if on(CALLER_INSTANCE)'
 ok "an or-pattern of listed names"
+mkfix pyr-fn-unguarded; edit "$t/examples/py-runner/src/lib.rs" '"log" if bare' '"log"'
+bad "a function arm with no guard, so obj.log() resolves" "dispatch arm for log has no receiver guard"
+mkfix pyr-meth-unguarded; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE)' '"get"'
+bad "a method arm with no guard" "dispatch arm for get has no receiver guard"
+mkfix pyr-wrong-recv; edit "$t/examples/py-runner/src/lib.rs" '"subject" if on(CALLER_INSTANCE)' '"subject" if on(OBJ_INSTANCE)'
+bad "a method on another object (missing side)" "py-runner dispatch has no arm for caller.subject"
+bad "a method on another object (extra side)" "py-runner dispatch has an arm for obj.subject"
+mkfix pyr-fn-as-method; edit "$t/examples/py-runner/src/lib.rs" '"log" if bare' '"log" if on(OBJ_INSTANCE)'
+bad "a function that only answers as a method" "py-runner dispatch has no arm for log"
+mkfix pyr-guard-unknown; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE)' '"get" if bare || on(OBJ_INSTANCE)'
+bad "a guard the gate cannot read" "dispatch arm for get has a guard the gate cannot read"
+mkfix pyr-no-match; edit "$t/examples/py-runner/src/lib.rs" 'match function_name {' 'match renamed {'
+rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "selftest: a dispatch without its match must exit 2 (got $rc)" >&2; exit 1; }
+
+# lines inside an arm's body are not arms
+mkfix pyr-body-str; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE) => X,' '"get" if on(OBJ_INSTANCE) => with_strs(
+            "a string on its own line",
+            args,
+        ),'
+ok "a multi-line call with a string on its own line"
+mkfix pyr-body-match; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE) => X,' '"get" if on(OBJ_INSTANCE) => match kind {
+            "left" | "right" => X,
+            _ => Y,
+        },'
+ok "a nested match with string arms"
+mkfix pyr-body-closure; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE) => X,' '"get" if on(OBJ_INSTANCE) => with_strs(
+            args,
+            |[n]| X,
+        ),'
+ok "a closure on its own line"
 
 mkfix jsr-prop; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.prop("extra", f)?;'
 bad "a member defined with .prop(" "install_globals uses \`obj.prop\`"
@@ -459,6 +490,8 @@ mkfix no-dispatch; edit "$t/examples/py-runner/src/lib.rs" "fn dispatch" "fn oth
 cant "a py runner without dispatch"
 mkfix ver2; edit "$t/sdk/bindings.json" '"version": 1' '"version": 2'
 cant "a bindings.json version other than 1"
+mkfix ver-float; edit "$t/sdk/bindings.json" '"version": 1' '"version": 1.0'
+cant "a bindings.json version that is a float"
 mkfix no-valuetypes; edit "$t/sdk/bindings.json" '"value_types": {"js": "RestactValue", "py": "PropertyValue"},' ''
 cant "a bindings.json without value_types"
 mkfix ver-missing; edit "$t/sdk/bindings.json" '"version": 1,' ''
