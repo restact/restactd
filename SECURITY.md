@@ -58,7 +58,7 @@ These are accepted or low-impact, and need no report:
 
 ## Supported versions
 
-restactd is pre-1.0. Only the latest release receives security fixes; until the first release is tagged, that means the `main` branch.
+restactd is pre-1.0. Only the latest release receives security fixes.
 
 ## Further reading
 

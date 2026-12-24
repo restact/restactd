@@ -21,6 +21,8 @@ scripts/release/bump-version.sh 0.1.0-rc.1             # a release candidate
 scripts/release/bump-version.sh 0.2.0 --sdk 0.2.0      # also bump the SDK
 ```
 
+Pass `--sdk` whenever `sdk/rust` changed since the last release tag, its `wit/` copy included (`git diff --stat <last-tag> -- sdk/rust`), for a candidate too: `scripts/release/bump-version.sh 0.1.0-rc.2 --sdk 0.1.0-rc.2`. Without it the changed SDK carries a version that is already released, and neither the script nor `--check` reports that.
+
 A version is `MAJOR.MINOR.PATCH` with an optional `-prerelease`, no leading `v` and no build metadata, and it must be greater than the current one in semver order (`rc.2` is below `rc.10`, and `rc.1` is below the final). `--sdk` follows the same rule against the SDK's current version.
 
 The script checks everything before it edits anything, so a refused bump leaves the tree as it was. It edits text only: no cargo, no network. A final version renames `## [Unreleased]` to `## [X.Y.Z] - DATE` and puts a fresh empty `## [Unreleased]` above it, and it refuses an empty Unreleased section. A release candidate leaves the changelog alone. It never commits, tags or pushes.
@@ -110,7 +112,7 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `ve
 2. The runner components and the binaries are built (each build leg runs `make notices-graph-check`, and the `runners` job runs `make notices-verify`): Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org`, `DOCS_BASE=/docs` and `DOCS_REF=v<version>` (the tag that the pages' source-file links point at; empty means `main`), and packs it with `scripts/release/docs-tarball.sh`. A run in a private repository, and a nightly, skips that job and the aarch64 and macOS legs.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
 4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
-5. `publish` runs only for a `v*` tag pushed to restact/restactd, a public repository, and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/restact/restactd`.
+5. `publish` runs only for a `v*` tag pushed to restact/restactd, a public repository, and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/restact/restactd`. It pushes images only while the repository variable `PUBLISH_APPROVED` is `true`.
 
 The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and `restactd-docs-vVERSION.tar.gz.sha256`. The tarball unpacks to one directory, `restactd-docs-vVERSION/`, holding the built site. The restact.org site repository vendors it: `pnpm sync:docs vVERSION` downloads both files from the release, checks the hash and unpacks the site under `/docs`.
 
@@ -155,12 +157,11 @@ A prerelease (`X.Y.Z-rc.N`) is published the same way. Cargo selects a prereleas
 1. Run the bump script on a branch and review `git diff`.
 2. Set `release/protocol-revision` to the specification commit the release ships against (see [the compatibility baseline](#the-compatibility-baseline)), run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
 3. Merge it when CI is green.
-4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images.
-5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
+4. Rehearse on the merge commit before anything else lands: `gh workflow run release.yml -R restact/restactd -f channel=dry-run -f version=X.Y.Z[-rc.N]`. A [dry run](#the-release-workflow) stops before `publish`. Go on when it is green, and tag the commit it ran on, even if `main` has moved since.
+5. Tag that commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
-7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Publish the crates (see [Publishing the crates](#publishing-the-crates)).
-9. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one. Either needs an organization admin, since the tag ruleset blocks moving and deleting `v*` tags. Only a tag whose release was never published can be handled this way, since a published release's tag name cannot be reused; see [Published releases are immutable](#published-releases-are-immutable).
+7. Publish the crates (see [Publishing the crates](#publishing-the-crates)).
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, raise the plugin versions, and commit both (see the [release ritual](../../plugins/README.md#release-ritual-restact-binaries)). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one. Either needs an organization admin, since the tag ruleset blocks moving and deleting `v*` tags. Only a tag whose release was never published can be handled this way, since a published release's tag name cannot be reused; see [Published releases are immutable](#published-releases-are-immutable).
 
 ## The wasm-runner calibration
 
