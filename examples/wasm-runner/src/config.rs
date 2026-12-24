@@ -27,13 +27,14 @@ pub const PARALLEL_COMPILATION: bool = false;
 pub const MAX_WASM_STACK: usize = 1024 * 1024;
 
 /// restactd's pinned proposal surface (ADR-0082), name for name.
-pub const PROPOSALS: [(&str, bool); 7] = [
+pub const PROPOSALS: [(&str, bool); 8] = [
     ("wasm_component_model", true),
     ("wasm_gc", false),
     ("wasm_function_references", false),
     ("wasm_exceptions", false),
     ("wasm_wide_arithmetic", false),
     ("wasm_component_model_async", false),
+    ("wasm_component_model_map", false),
     ("wasm_threads", false),
 ];
 
@@ -47,6 +48,7 @@ fn set_proposal(config: &mut Config, name: &str, on: bool) -> Result<(), Failure
         "wasm_exceptions" => WasmFeatures::EXCEPTIONS,
         "wasm_wide_arithmetic" => WasmFeatures::WIDE_ARITHMETIC,
         "wasm_component_model_async" => WasmFeatures::CM_ASYNC,
+        "wasm_component_model_map" => WasmFeatures::CM_MAP,
         "wasm_threads" => WasmFeatures::THREADS,
         other => return Err(err(INTERNAL, format!("unknown proposal {other}"))),
     };
