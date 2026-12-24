@@ -286,7 +286,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
   The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
-  fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
+  fails `invalid-input`, a value over the size cap, or a write that would take the object over a per-object cap, `object-too-large`, a write over the storage quota
   `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
   object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
   `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
@@ -757,7 +757,7 @@ is checked again when the verb returns.
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
 | `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. An empty file name is no name and is never refused, and a non-empty `filename*` wins over `filename`. The host checks every file name the value carries, including one it does not send, and refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
-| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. |
+| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. That default goes when a component replaces the script, so a component that sets `application/json` needs it declared. |
 
 Whole-response rules:
 

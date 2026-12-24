@@ -28,7 +28,7 @@ pub(crate) struct Inflight {
 /// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
 pub(crate) type InflightOf<'a> = &'a dyn Fn(&str) -> Inflight;
 
-/// What a held binary write would create, built only for a refusal that sizes it.
+/// What a binary write would create, built only for a refusal that sizes it.
 pub(crate) type OwnWrites<'a> = &'a dyn Fn() -> crate::store::Attrs;
 
 pub(crate) fn no_inflight(_: &str) -> Inflight {
@@ -3042,8 +3042,8 @@ impl ExecCtx {
     /// and object-count admission is the caller's, as it is cached per buffer. One core for the
     /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
     /// the invocation holds in a buffer; `pending` is the creations it has staged that the
-    /// owner's count has not seen; `own` is what a held write would create, sized at a hidden
-    /// object (empty where the write is not held).
+    /// owner's count has not seen; `own` is what the write would create, sized at a hidden
+    /// object.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn blob_write_gate(
         &self,
@@ -3193,7 +3193,7 @@ impl ExecCtx {
     /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
     /// the bytes go to the content-addressed blob store (dedup'd), and the object's
     /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
-    /// object size cap and whole-map rewrite apply only to the tiny reference, not the
+    /// object size cap and whole-map rewrite count the tiny reference, not the
     /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
     /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
     /// whether the object was newly created.
@@ -3233,21 +3233,25 @@ impl ExecCtx {
         let actor = crate::delegation::request_actor();
         let pin = crate::store::BlobPin::new_tree();
         let written = self.with_governed_locks(&[path], &mut |hold| {
-            let mut attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+            let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
-            let owner_existing = attrs.str_of("$owner").map(String::from);
             let len = bytes.len() as u64;
-            let (anchor, missing) = self.blob_write_gate(
-                path,
-                principal,
-                &attrs,
-                pre.as_ref(),
-                false,
-                pending,
-                len,
-                inflight,
-                &BTreeMap::new,
-            )?;
+            let own = || {
+                let mut own = BTreeMap::new();
+                insert_blob_ref(&mut own, &sha, &ct, bytes.len());
+                own
+            };
+            let (anchor, missing) =
+                self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, len, inflight, &own)?;
+            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
+            // PUT onto an existing ownerless object never records its writer.
+            let mut after = attrs.clone();
+            insert_blob_ref(&mut after, &sha, &ct, bytes.len());
+            if created {
+                after.entry("$owner".to_string()).or_insert(caller.clone().into());
+            }
+            // Before the bytes are stored, so a refused write leaves none behind.
+            check_object_size(&after)?;
             // A binary write carries no `$policy`, so every create is newly governed (ADR-0209).
             if self.newly_governed(created, None, None)
                 && !hold.admit(path, anchor.as_deref(), &missing, false, principal)?
@@ -3258,18 +3262,11 @@ impl ExecCtx {
             self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
             // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
             self.check_blob_storage(path, principal, &attrs, len, inflight)?;
-            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
-            // PUT onto an existing ownerless object never records its writer.
-            let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store.put_data_blob(&sha, &bytes, &pin).map_err(|e| store_fault(path, "write", &e))?;
-            insert_blob_ref(&mut attrs, &sha, &ct, bytes.len());
-            if let Some(owner) = owner {
-                attrs.entry("$owner".to_string()).or_insert(owner.into());
-            }
             // ADR-0109 D10: a blob write is a committed mutation (provenance; the
             // lifecycle reaction runs after the lock), stamped into the map written below.
-            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
-            self.store.put_attrs(path, &attrs).map_err(|e| store_fault(path, "write", &e))?;
+            crate::provenance::stamp(&mut after, principal.subject.as_deref(), actor.as_deref(), created);
+            self.store.put_attrs(path, &after).map_err(|e| store_fault(path, "write", &e))?;
             // Recorded inside the lock so a racing delete's boundary cannot precede it (ADR-0156 D2).
             publish_write_event(self, path, created, principal.subject.as_deref());
             Ok(())
