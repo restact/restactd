@@ -12334,6 +12334,7 @@ fn authz_checks(
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     secrets_birth_checks(r, &ah, &bh);
     secrets_seal_checks(r, &ah, &bh, has_js);
+    deleg_seal_checks(r, &ah, &bh, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
     deleg_mcp_checks(r, &ah, &bh, latency_secs, has_js);
@@ -13925,7 +13926,8 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 /// shared owner after waiting out the window, so the case still runs.
 ///
 /// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
-/// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
+/// `deleg_more_checks`, `deleg_provenance_checks`, `deleg_actor_checks` and the two of
+/// `deleg_seal_checks`. Together they stay
 /// under 30 per window only because the QUIET/settle waits in those cases (at least 64 s at the
 /// 2 s schedule interval, 104 s at 10 s, between her 28th and 29th write, per review; the fixed window is 60 s) span a window boundary. Recount over those
 /// functions before shortening any wait.
@@ -14061,6 +14063,26 @@ fn seal_registration_refused(c: &Client, ah: &str, list: &str, control: &str, ta
     Ok(())
 }
 
+/// Both invocation tools refuse `seal` at the free path `p` for the credential `auth`, and nothing is stored there.
+fn facet_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
+    let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
+    for tool in ["call_function", "call_action"] {
+        let got = mcp_tool_result(&mcp_tool_call(c, auth, tool, args.clone())?)?;
+        let problem = &got["structuredContent"];
+        if !mcp_is_error(&got) || problem["status"] != 403 || problem["restact_code"] != "forbidden" {
+            return Err(format!(
+                "{tool} of the mount's `seal` is not a tool error with a 403 forbidden problem: {got}"
+            ));
+        }
+        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+            .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
+    }
+    // Control: `ah` may seal the same path over HTTP, so the refusal is the facet's.
+    seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+        .map(|_| ())
+        .map_err(|e| format!("control: seal over HTTP: {e}"))
+}
+
 /// The facet names no `seal` of the mount and calls none, so no secret reaches it through a model.
 fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
     if !gate(r, "OPT/SECRETS-SEAL-FACET", "mcp-facet") {
@@ -14081,22 +14103,7 @@ fn secrets_seal_facet_check(r: &mut Runner, ah: &str, path: &str) {
         }
         with_references(c, ah, |fresh| {
             let p = fresh("facet");
-            let args = serde_json::json!({"route": format!("{p}:seal"), "input": {"value": SEAL_VALUE}});
-            for tool in ["call_function", "call_action"] {
-                let got = mcp_tool_result(&mcp_tool_call(c, ah, tool, args.clone())?)?;
-                let problem = &got["structuredContent"];
-                if !mcp_is_error(&got) || problem["status"] != 403 || problem["restact_code"] != "forbidden" {
-                    return Err(format!(
-                        "{tool} of the mount's `seal` is not a tool error with a 403 forbidden problem: {got}"
-                    ));
-                }
-                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                    .map_err(|e| format!("the refused {tool} stored something: {e}"))?;
-            }
-            // Control: the same path is sealable over HTTP, so the refusal is the facet's.
-            seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-                .map(|_| ())
-                .map_err(|e| format!("control: seal over HTTP: {e}"))
+            facet_refuses_seal(c, ah, ah, &p)
         })
     });
 }
@@ -14107,44 +14114,93 @@ fn secrets_seal_compose_check(r: &mut Runner, ah: &str, has_js: bool) {
         return;
     }
     r.run("OPT/SECRETS-SEAL-COMPOSE", Level::Optional("secrets-management"), |c| {
-        with_references(c, ah, |fresh| {
-            let p = fresh("cmp");
-            let space = httpv_fresh_key("sealcmp");
-            let (plain, run, seal_route) = (format!("{space}:plain"), format!("{space}:run"), format!("{p}:seal"));
-            let res = (|| {
-                status(&deploy_kind(c, ah, &plain, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
-                // A body `seal` takes, so a server that ran it would store the value.
-                let input = format!(r#"'{{"value":"{SEAL_VALUE}"}}'"#);
-                let src = VND_JS_COMPOSER.replace(r#""p""#, &input);
-                let calls = format!("&exec=public&calls={plain},{seal_route}");
-                status(&deploy_kind(c, ah, &run, "action", &calls, src.as_bytes())?, 201)
-                    .map_err(|e| format!("deploying a verb that calls `seal`: {e}"))?;
-                let call = |target: &str| {
-                    let got =
-                        c.send("POST", &format!("/act/{run}"), &[("authorization", ah)], Some(target.as_bytes()))?;
-                    status(&got, 200)?;
-                    Ok::<_, String>(got.body)
-                };
-                let ran = call(&plain)?;
-                if !ran.starts_with("ok:") {
-                    return Err(format!("control: a composed call of a plain verb: {}", truncate(&ran)));
-                }
-                let got = call(&seal_route)?;
-                if !got.starts_with("caught:forbidden:") {
-                    return Err(format!("a composed call of `seal` is not refused as forbidden: {}", truncate(&got)));
-                }
-                status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
-                    .map_err(|e| format!("the refused call stored something: {e}"))?;
-                // Control: the same caller may seal this path over HTTP, so the refusal is the composition's.
-                seal_version(&seal(c, ah, &p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
-                    .map(|_| ())
-                    .map_err(|e| format!("control: seal over HTTP: {e}"))
-            })();
-            let made = [format!("/act/{run}/code"), format!("/act/{plain}/code"), format!("/act/{space}")];
-            remove_fixtures(c, &[("authorization", ah)], &made.each_ref().map(String::as_str));
-            res
-        })
+        with_references(c, ah, |fresh| composition_refuses_seal(c, ah, ah, &fresh("cmp")))
     });
+}
+
+/// A verb of `ah` that declares `seal` at the free path `p` and calls it, invoked with the credential `auth`, is
+/// refused as `forbidden`, and nothing is stored there.
+fn composition_refuses_seal(c: &Client, ah: &str, auth: &str, p: &str) -> Result<(), String> {
+    let c = &c.anonymous();
+    let space = httpv_fresh_key("sealcmp");
+    let (plain, run, seal_route) = (format!("{space}:plain"), format!("{space}:run"), format!("{p}:seal"));
+    let res = (|| {
+        status(&deploy_kind(c, ah, &plain, "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+        // A body `seal` takes, so a server that ran it would store the value.
+        let input = format!(r#"'{{"value":"{SEAL_VALUE}"}}'"#);
+        let src = VND_JS_COMPOSER.replace(r#""p""#, &input);
+        let calls = format!("&exec=public&calls={plain},{seal_route}");
+        status(&deploy_kind(c, ah, &run, "action", &calls, src.as_bytes())?, 201)
+            .map_err(|e| format!("deploying a verb that calls `seal`: {e}"))?;
+        let call = |target: &str| {
+            let got = c.send("POST", &format!("/act/{run}"), &[("authorization", auth)], Some(target.as_bytes()))?;
+            status(&got, 200)?;
+            Ok::<_, String>(got.body)
+        };
+        let ran = call(&plain)?;
+        if !ran.starts_with("ok:") {
+            return Err(format!("control: a composed call of a plain verb: {}", truncate(&ran)));
+        }
+        let got = call(&seal_route)?;
+        if !got.starts_with("caught:forbidden:") {
+            return Err(format!("a composed call of `seal` is not refused as forbidden: {}", truncate(&got)));
+        }
+        status(&c.send("GET", &format!("/act/{p}"), &[("authorization", ah)], None)?, 404)
+            .map_err(|e| format!("the refused call stored something: {e}"))?;
+        // Control: the verb's owner may seal this path over HTTP, so the refusal is the composition's.
+        seal_version(&seal(c, ah, p, &serde_json::json!({"value": SEAL_VALUE}), &[])?)
+            .map(|_| ())
+            .map_err(|e| format!("control: seal over HTTP: {e}"))
+    })();
+    let made = [format!("/act/{run}/code"), format!("/act/{plain}/code"), format!("/act/{space}")];
+    remove_fixtures(c, &[("authorization", ah)], &made.each_ref().map(String::as_str));
+    res
+}
+
+/// `seal` under a delegated token, where the refusal is the one any caller gets and not `delegation-bound`.
+fn deleg_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    let has_path = std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").is_ok_and(|p| !p.is_empty());
+    let has_mount = r.features.contains("secrets-management");
+    if !has_path || !has_mount {
+        for id in ["AUTHZ/DELEG-SECRET-FACET", "AUTHZ/DELEG-SECRET-COMPOSE"] {
+            if has_mount {
+                r.skip(id, "needs RESTACT_CONFORMANCE_SECRETS_PATH");
+            } else {
+                r.absent(id, "secrets-management");
+            }
+        }
+        return;
+    }
+    r.run("AUTHZ/DELEG-SECRET-FACET", Level::Optional("mcp-delegated-tokens"), |c| {
+        let c = &c.anonymous();
+        let reap = Reap::new();
+        let res = with_references(c, ah, |fresh| {
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            // Controls: the facet admits the token, and its grant is read-only.
+            let listed = mcp_tool_result(&mcp_tool_call(c, &dt, "list_verbs", serde_json::json!({}))?)?;
+            if mcp_is_error(&listed) {
+                return Err(format!("control: list_verbs under the delegated token: {listed}"));
+            }
+            let h = [("authorization", dt.as_str()), ("content-type", "application/json")];
+            let put = c.send("PUT", &format!("/act/{}", fresh("dgro")), &h, Some(br#"{"label":"x"}"#))?;
+            is_delegation_bound(&put).map_err(|e| format!("control: a write under a read-only grant: {e}"))?;
+            facet_refuses_seal(c, ah, &dt, &fresh("dgfacet"))
+        });
+        reap.reap(c);
+        res
+    });
+    if js_gate(r, has_js, "AUTHZ/DELEG-SECRET-COMPOSE", "composition") {
+        r.run("AUTHZ/DELEG-SECRET-COMPOSE", Level::Optional("delegated-tokens"), |c| {
+            let c = &c.anonymous();
+            let reap = Reap::new();
+            let res = with_references(c, ah, |fresh| {
+                let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                composition_refuses_seal(c, ah, &dt, &fresh("dgcmp"))
+            });
+            reap.reap(c);
+            res
+        });
+    }
 }
 
 /// A query parameter on `seal` is refused without looking at the reference, so a caller who may not read it (`bh`)
@@ -14338,14 +14394,21 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             let p = fresh("ref");
             let version = seal_version(&seal(c, ah, &p, &value, &[])?)?;
             let key = httpv_fresh_key("sealkey");
+            let next = serde_json::json!({"value": SEAL_VALUE_2});
             for (what, header) in [
                 ("Prefer: respond-async", ("prefer", "respond-async")),
                 ("Idempotency-Key", ("idempotency-key", key.as_str())),
-                ("If-Match", ("if-match", "*")),
             ] {
-                let next = serde_json::json!({"value": SEAL_VALUE_2});
-                client_error(&seal(c, ah, &p, &next, &[header])?, &format!("a seal with {what}"))?;
+                let got = seal(c, ah, &p, &next, &[header])?;
+                if got.status != 400 || problem_code(&got) != "invalid-input" {
+                    return Err(format!(
+                        "a seal with {what} is not 400 invalid-input: {} {}",
+                        got.status,
+                        truncate(&got.body)
+                    ));
+                }
             }
+            client_error(&seal(c, ah, &p, &next, &[("if-match", "*")])?, "a seal with If-Match")?;
             let absent = fresh("refa");
             for (what, body) in [
                 ("an unknown member", serde_json::json!({"value": SEAL_VALUE_2, "ifversion": version})),

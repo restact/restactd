@@ -194,6 +194,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-REGISTRATION" Delegation "Delegated tokens";
     "AUTHZ/DELEG-REVOKE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ROLLBACK-RESTAMP" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-COMPOSE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-FACET" Mcp "Model Context Protocol Facet";
     "AUTHZ/DELEG-SECRET-VALUE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN" Delegation "Delegated tokens";
     "AUTHZ/DELEG-TRACES" Delegation "Delegated tokens";
