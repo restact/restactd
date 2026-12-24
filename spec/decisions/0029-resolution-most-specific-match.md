@@ -71,10 +71,9 @@ depend on definition or storage order. At equal specificity an uploaded verb out
   rule; `spec/concepts.md` carries a one-line note. The MUST-NOT-depend-on-order clause makes the rule
   testable in the black-box conformance suite.
 - **Relation to [ADR-0020](0020-declared-data-properties.md) `property_conflict`.** That check
-  rejects two verbs on the *same* pattern declaring the same property (a genuine ambiguity). Two
-  verbs on *different* patterns of one object (`counters/{id}` vs `counters/2`) declaring the same
-  name are **not** a conflict — they are resolved by specificity, the most-specific object's
-  declaration (and its ACL) winning, consistent with verb resolution.
+  rejects two verbs on the *same* pattern declaring the same property (a genuine ambiguity). Two verbs on *different*
+  patterns of one object (`counters/{id}` vs `counters/2`) declaring the same name are **not** that
+  conflict: [ADR-0220](0220-property-rules-of-two-owners-add-up.md) says which declarations apply and which save is refused.
   Declared properties are the exception: matching declarations at one level add up ([ADR-0220](0220-property-rules-of-two-owners-add-up.md)).
 - **Frozen WIT untouched.** This is host resolution semantics, not a guest capability — `wit/` and
   the capability surface are unchanged.

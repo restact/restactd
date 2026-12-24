@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [29, 118]
+amends: [29, 108, 118, 155]
 summary: >-
   Declarations of one data property that match at one level add up instead of the most specific replacing the others. A
   props write is refused 409 where an overlapping declaration of a higher owner covers the name, or where a shared name
@@ -9,7 +9,7 @@ summary: >-
 # ADR-0220 — Property rules of two owners add up (restactd#2477)
 
 **Status.** Accepted. Accepted by: Christopher Byrd, 2026-12-24. · **Date:** 2026-12-24 ·
-**Amends:** ADR-0029 (most specific match), ADR-0118 (D8, D9, D10) · **Feature token:** none ·
+**Amends:** ADR-0029 (most specific match), ADR-0108 and ADR-0155 (the `props` lock), ADR-0118 (D8, D9, D10) · **Feature token:** none ·
 **Driven by:** restactd#2477 · **Relates to:** ADR-0020, ADR-0023, ADR-0042, ADR-0089, ADR-0112, ADR-0206. No `wit/`,
 x-restact schema or registry change. The Objects draft changes in its own pull request.
 

@@ -8,6 +8,8 @@ summary: >-
 
 Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a definition created by saving code over an inherited verb keeps that verb's `read` and `execute` rules, so it is not born owner-only (D1), and a policy write at an instance path with no stored record creates nothing (D11).
 
+Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): the `props` lock is one per number of path segments (D11).
+
 D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
 
 ## Context

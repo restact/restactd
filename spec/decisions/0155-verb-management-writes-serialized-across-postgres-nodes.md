@@ -10,6 +10,8 @@ summary: >-
 ---
 # ADR-0155 — Verb management writes are serialized across PostgreSQL nodes
 
+Amended by [ADR-0220](0220-property-rules-of-two-owners-add-up.md): the `props` lock is one per number of path segments (D1).
+
 Accepted 2026-11-05 (Chris: an amendment of ADR-0050, ADR-0060, ADR-0108 and ADR-0111, not a contradiction
 of any of them). That ruling covers the core design; the later parts (the lock-free `refresh_held` of #1177,
 the store-side route scans of #1197) were approved by Nathan, as ADR-0108's D11 amendments record.
