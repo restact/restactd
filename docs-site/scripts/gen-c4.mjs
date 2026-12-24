@@ -212,19 +212,21 @@ function edgesOf(pairs, names, minWeight, minor) {
     });
 }
 
+// A `tests` or `*_tests` segment at any depth is test code.
+const isTestPath = (segs) => segs.some((s) => s === 'tests' || s.endsWith('_tests'));
+
 // Host module for a path of segments: the crate root is `lib`; test files and binaries are no component.
 function hostModule(segs) {
   if (!segs.length) return 'lib';
-  const s = segs[0];
-  return s === 'tests' || s === 'bin' || s.endsWith('_tests') ? null : s;
+  return segs[0] === 'bin' || isTestPath(segs) ? null : segs[0];
 }
 
 // One scan of cli/src serves the client core (`core:<mod>`) and the bridge (`bridge:<mod>`, from `mcp::<mod>`).
 function cliModule(segs) {
   if (!segs.length) return 'core:lib';
+  if (segs[0] === 'bin' || isTestPath(segs)) return null;
   if (segs[0] === 'mcp') return segs.length > 1 ? `bridge:${segs[1]}` : 'bridge:mod';
-  const s = segs[0];
-  return s === 'tests' || s === 'bin' || s.endsWith('_tests') ? null : `core:${s}`;
+  return `core:${segs[0]}`;
 }
 
 /** The `- path:` entries of a note's frontmatter `sources:` list; a `- path:` line elsewhere is body text. */

@@ -798,6 +798,54 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
     }
 }
 
+/// A delivery is refused, with no key lookup, once the reference stores no `verifiers`, whatever a declared
+/// default lists.
+async fn a_listing_the_reference_does_not_store_accepts_no_delivery() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let body = br#"{"d":1}"#;
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let listed = format!("[{}]", entry(&g.route, "alice"));
+        plain(&rig.st, "alice", "ws/1/secrets/%7Bid%7D:mark", "action", RUN_PLAIN, "").await;
+        let props = json!({"dataProperties": [{"name": "verifiers", "inherit": true, "default": listed,
+            "acl": {"read": ["public"], "write": ["owner"]}}]});
+        let tok = token("alice");
+        let put = |uri: String, body: Value| {
+            let (st, tok) = (rig.st.clone(), tok.clone());
+            async move { send(&st, "PUT", &uri, Some(&tok), "application/json", json_bytes(&body), &[]).await }
+        };
+        let set = put("/act/ws/1/secrets/%7Bid%7D:mark/props".into(), props).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "[{be:?}] setup: {}", set.text);
+        let path = format!("/act/{}", g.reference);
+        // A write merges, so the reference is made again without its list.
+        let gone = send(&rig.st, "DELETE", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
+        assert!(gone.status.is_success(), "[{be:?}] setup: {}", gone.text);
+        write_ref(&rig.st, "alice", &g.reference, KEY, None).await;
+        let shown = send(&rig.st, "GET", &path, Some(&tok), "application/json", Vec::new(), &[]).await;
+        assert_eq!(shown.status, StatusCode::OK, "[{be:?}] {}", shown.text);
+        assert!(shown.json.get("verifiers").is_none(), "[{be:?}] GET shows no list: {}", shown.text);
+
+        for from in ["the default", "an ancestor"] {
+            if from == "an ancestor" {
+                let set = put("/act/ws/1/secrets".into(), json!({ "verifiers": listed })).await;
+                assert!(set.status.is_success(), "[{be:?}] setup: {}", set.text);
+            }
+            let before = rig.resolves();
+            let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+            let got = (r.status, r.code());
+            assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "[{be:?}] {from}: {}", r.text);
+            assert_eq!(rig.resolves(), before, "[{be:?}] {from}: refused with no key lookup");
+            assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] {from}: nothing ran");
+        }
+
+        // Control: the same list stored on the reference.
+        let set = put(path, json!({ "verifiers": listed })).await;
+        assert!(set.status.is_success(), "[{be:?}] {}", set.text);
+        let ok = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(ok.status, StatusCode::OK, "[{be:?}] control: {}", ok.text);
+    }
+}
+
 // ---- the claim's fate -----------------------------------------------------------------------------------
 
 /// Plan: "a 422 from the verb releases the claim, so a redelivery runs".
@@ -844,6 +892,7 @@ async fn each_step_reason_reaches_failure_verb_cases() {
         each_step_4_reason_is_a_403_and_never_reaches_the_backend,
         a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
         every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
+        a_listing_the_reference_does_not_store_accepts_no_delivery,
         a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
     );
 }

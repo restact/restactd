@@ -980,17 +980,29 @@ impl std::fmt::Display for AnchorWalkError {
 }
 
 impl ExecCtx {
-    /// Remove the shared state stored against definition path `def_path`. The
-    /// definitions are already gone when this runs, so a failure cannot be retried
+    /// Remove the shared state stored against definition path `def_path`, unless a native verb there still
+    /// declares some. The uploaded definitions are already gone when this runs, so a failure cannot be retried
     /// through the cascade: it is logged once (the route is the deployer's own
     /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
     /// otherwise succeeded.
-    pub(crate) fn prune_shared(&self, def_path: &str) {
+    fn prune_shared(&self, def_path: &str) {
+        if self.registry.native_shares_at(def_path) {
+            return;
+        }
         if let Err(e) = self.store.delete_attrs(&format!("@shared/{def_path}")) {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
             );
+        }
+    }
+
+    /// After the delete of `object_path` landed: remove the shared state an earlier definition left at that path, so a
+    /// later one there does not start from it. Only a coupled mode does, since its delete leaves no uploaded definition
+    /// at a literal path. A path with a wildcard segment is a pattern's, whose definition anchors elsewhere.
+    pub(crate) fn prune_leftover_shared(&self, mode: CascadeMode, object_path: &str) {
+        if mode.cascades() && !crate::registry::has_wild_segment(object_path) {
+            self.prune_shared(object_path);
         }
     }
 
@@ -1280,7 +1292,7 @@ impl ExecCtx {
                 op_start.elapsed().as_secs_f64(),
             );
             if result.is_ok() {
-                self.prune_shared(object_path);
+                self.prune_leftover_shared(mode, object_path);
             }
             result
         })?;
@@ -3953,7 +3965,10 @@ impl ExecCtx {
                     // gated by its own per-property ACL. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
                     // grant — the ACL only narrows, so it cannot be a way around a
-                    // read-denied object.
+                    // read-denied object. A secret reference shows no list but its own (ADR-0094 D4.1).
+                    if crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, name) {
+                        return Ok(None);
+                    }
                     if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
                         return Ok(None);
                     }
@@ -4117,6 +4132,12 @@ impl ExecCtx {
                 } else {
                     acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))
                 };
+                // A secret reference shows no list but its own (ADR-0094 D4.1), whatever `def_path` is.
+                if p.scope == PropScope::Shared
+                    && crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+                {
+                    return Ok(None);
+                }
                 if p.scope == PropScope::Shared && p_def_path != def_path {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
@@ -4145,6 +4166,10 @@ impl ExecCtx {
                     return Ok(None);
                 }
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
+                    let pattern = self.secrets_mount_pattern.as_deref();
+                    if crate::secrets::is_mount_list_member(pattern, object_path, name) {
+                        return Ok(None);
+                    }
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
