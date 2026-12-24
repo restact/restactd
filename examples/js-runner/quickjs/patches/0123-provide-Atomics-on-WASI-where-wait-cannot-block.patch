@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Thu, 24 Dec 2026 06:00:00 -0600
+Subject: [PATCH] Provide Atomics on WASI, where Atomics.wait() cannot block
+
+Atomics was compiled out under __wasi__ because cutils.h has no mutex or condition variable there (JS_HAVE_THREADS is 0).
+Only the waiter list of wait() and notify() needs them. The other operations use stdatomic.h, which clang lowers to plain
+loads and stores on a target with no threads. The waiter list is now compiled only with threads. Without them wait() checks
+its arguments and throws the TypeError the language gives an agent that cannot suspend, whatever JS_SetCanBlock() was told,
+and notify() answers 0, since nothing can wait. A build with threads is unchanged.
+
+Why it matters here: the source-language registry asks a server that offers text/javascript for the standard intrinsics, and
+the JS runner had SharedArrayBuffer without Atomics. Each operation is constant work, so none is polled.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 37 +++++++++++++++++++++++++++++--------
+ 1 file changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -72,7 +72,8 @@
+ // atomic_store etc. are completely busted in recent versions of tcc;
+ // somehow the compiler forgets to load |ptr| into %rdi when calling
+ // the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
+-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
++// WASI has no threads (JS_HAVE_THREADS is 0), so there the operations are plain ones and Atomics.wait() always refuses
++#if !__STDC_NO_ATOMICS__ && (defined(__wasi__) || (!defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__DJGPP)))
+ #include "quickjs-c-atomics.h"
+ #define CONFIG_ATOMICS
+ #endif
+@@ -67320,6 +67321,7 @@ static JSValue js_atomics_isLockFree(JSContext *ctx,
+     return js_bool(ret);
+ }
+ 
++#if JS_HAVE_THREADS
+ typedef struct JSAtomicsWaiter {
+     struct list_head link;
+     bool linked;
+@@ -67331,6 +67333,7 @@ static js_once_t js_atomics_once = JS_ONCE_INIT;
+ static js_mutex_t js_atomics_mutex;
+ static struct list_head js_atomics_waiter_list =
+     LIST_HEAD_INIT(js_atomics_waiter_list);
++#endif
+ 
+ // no-op: Atomics.pause() is not allowed to block or yield to another
+ // thread, only to hint the CPU that it should back off for a bit;
+@@ -67364,13 +67367,16 @@ static JSValue js_atomics_wait(JSContext *ctx,
+ {
+     int64_t v;
+     int32_t v32;
+-    void *ptr;
+     int64_t timeout;
+     uint64_t idx;
+     JSObject *p;
+-    JSAtomicsWaiter waiter_s, *waiter;
+-    int ret, size_log2, res;
++    int size_log2;
+     double d;
++#if JS_HAVE_THREADS
++    void *ptr;
++    JSAtomicsWaiter waiter_s, *waiter;
++    int ret, res;
++#endif
+ 
+     p = js_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
+     if (!p)
+@@ -67392,6 +67398,12 @@ static JSValue js_atomics_wait(JSContext *ctx,
+         timeout = 0;
+     else
+         timeout = (int64_t)d;
++#if !JS_HAVE_THREADS
++    /* no other agent could wake this one, whatever can_block says */
++    (void)v;
++    (void)timeout;
++    return JS_ThrowTypeError(ctx, "cannot block in this thread");
++#else
+     if (!ctx->rt->can_block)
+         return JS_ThrowTypeError(ctx, "cannot block in this thread");
+ 
+@@ -67435,26 +67447,28 @@ static JSValue js_atomics_wait(JSContext *ctx,
+     } else {
+         return JS_AtomToString(ctx, JS_ATOM_ok);
+     }
++#endif
+ }
+ 
+ static JSValue js_atomics_notify(JSContext *ctx,
+                                  JSValueConst this_obj,
+                                  int argc, JSValueConst *argv)
+ {
+-    struct list_head *el, *el1, waiter_list;
+-    int size_log2;
+     int count;
+     int32_t n;
+-    void *ptr;
+     uint64_t idx;
+     JSObject *p;
+     JSArrayBuffer *abuf;
++#if JS_HAVE_THREADS
++    struct list_head *el, *el1, waiter_list;
++    int size_log2;
++    void *ptr;
+     JSAtomicsWaiter *waiter;
++#endif
+ 
+     p = js_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1);
+     if (!p)
+         return JS_EXCEPTION;
+-    size_log2 = typed_array_size_log2(p->class_id);
+ 
+     if (JS_IsUndefined(argv[2])) {
+         count = INT32_MAX;
+@@ -67468,7 +67482,9 @@ static JSValue js_atomics_notify(JSContext *ctx,
+         return JS_ThrowRangeError(ctx, "out-of-bound access");
+ 
+     n = 0;
++#if JS_HAVE_THREADS
+     if (abuf->shared && count > 0) {
++        size_log2 = typed_array_size_log2(p->class_id);
+         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+ 
+         js_mutex_lock(&js_atomics_mutex);
+@@ -67490,6 +67506,7 @@ static JSValue js_atomics_notify(JSContext *ctx,
+         }
+         js_mutex_unlock(&js_atomics_mutex);
+     }
++#endif
+     return js_int32(n);
+ }
+ 
+@@ -67514,14 +67531,18 @@ static const JSCFunctionListEntry js_atomics_obj[] = {
+     JS_OBJECT_DEF("Atomics", js_atomics_funcs, countof(js_atomics_funcs), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+ };
+ 
++#if JS_HAVE_THREADS
+ static void js__atomics_init(void) {
+     js_mutex_init(&js_atomics_mutex);
+ }
++#endif
+ 
+ /* TODO(saghul) make this public and not dependent on typed arrays? */
+ static int JS_AddIntrinsicAtomics(JSContext *ctx)
+ {
++#if JS_HAVE_THREADS
+     js_once(&js_atomics_once, js__atomics_init);
++#endif
+ 
+     /* add Atomics as autoinit object */
+     return JS_SetPropertyFunctionList(ctx, ctx->global_obj, js_atomics_obj, countof(js_atomics_obj));

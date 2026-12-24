@@ -296,7 +296,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 
 A [data property](http-api.md#verb-properties) may be `instance`-scoped (one value per concrete
 object, the default) or `shared` (one value on the definition ancestor). A declaration can also
-set `final` to make a property write-once and restrict reads and writes with an ACL.
+set `final` to make a property write-once and restrict reads and writes with an ACL. When another verb declares the
+same name for the same objects, the save can be refused ([Overlapping declarations](http-api.md#overlapping-declarations)).
 
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML.
@@ -570,7 +571,7 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   value with a cycle fails the call `422` `script-error`. Compose results are decoded as UTF-8. To
   accept binary input, author the verb in Rust.
 - `invoke` may be `async`. Queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`) run to completion inside the call,
-  and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
+  and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. A tagged error keeps its own code there: a rejection reason or a job's error that carries a code answers with that code, as it does when the entry throws it. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
 - An uncaught exception is a `422` `script-error` with a fixed `detail`. Its message and source
   position are in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message), sent only to
   a caller who may replace the verb's code. When a lifecycle hook, a schedule or a

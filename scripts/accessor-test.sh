@@ -98,6 +98,24 @@ suite_query_names() {
   elif [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$m] Python runner missing ($PYR)"
   fi
 }
+# suite_overlap <label>: a data property rule overlapping another verb's is stored with the warning, and
+# `:verb/history` lists the other (ADR-0220).
+suite_overlap() {
+  local m="$1" v g P='{"dataProperties":[{"name":"count"}]}'
+  say "[$m] overlapping data property rules"
+  for v in 'ovl/x:a' 'ovl/{id}:b'; do
+    code "[$m] deploy $v" 201 -X POST --data-binary @"$OP" "$B/act/modules?verb=$v&kind=action&$WALL"
+  done
+  g="$(curl -gs -o /dev/null -D - -X PUT -H "$JA" -d "$P" "$B/act/ovl/x:a/props" | tr -d '\r')"
+  case "$g" in *" 204 "*) ok "[$m] the first declaration is stored";; *) bad "[$m] the first declaration: wanted 204, got $g";; esac
+  case "$g" in *property-overlap*) bad "[$m] the first declaration carries no warning: $g";; *) ok "[$m] the first declaration carries no warning";; esac
+  g="$(curl -gs -o /dev/null -D - -X PUT -H "$JA" -d "$P" "$B/act/ovl/{id}:b/props" | tr -d '\r')"
+  case "$g" in *" 204 "*) ok "[$m] the overlapping declaration is stored";; *) bad "[$m] the overlapping declaration: wanted 204, got $g";; esac
+  case "$g" in *"restact-warning: property-overlap"*) ok "[$m] ... with the property-overlap warning";; *) bad "[$m] no property-overlap warning: $g";; esac
+  g="$(curl -gs "$B/act/ovl/{id}:b/history")"
+  if printf '%s' "$g" | jq -e '.propertyOverlaps == [{"name":"count","kind":"same-level","route":"ovl/x:a"}] and (has("propertyOverlapsTruncated") | not)' >/dev/null 2>&1
+  then ok "[$m] history lists the overlapped rule"; else bad "[$m] history list: $g"; fi
+}
 # Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
 # match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
 # so a failed call can never pass vacuously.
@@ -334,10 +352,12 @@ build_guest component word-count || { echo "word-count build failed"; exit 2; }
 say "Backend: in-process"
 start_host && suite "in-process"
 start_host && suite_query_names "in-process"
+start_host && suite_overlap "in-process"
 
 say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
 start_host RESTACT_ISOLATION=process && suite_query_names "process"
+start_host RESTACT_ISOLATION=process && suite_overlap "process"
 
 
 # suite_precond <label> — restact#576 / restact#659: a precondition the host can't evaluate honestly
@@ -476,10 +496,16 @@ suite_inherit_auth() {
 
   # An attacker-chosen declaration on bob's own child.
   code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
-  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
+  code  "[$m] bob's sec declaration over alice's is refused" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8:steal/props"
   code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/act/ih/8"
+  # One level down the declaration is accepted, and the holder's ACL still gates the value.
+  code  "[$m] bob PUT ih/8/c (his own grandchild)"       201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ih/8/c"
+  code  "[$m] bob deploys ih/8/c:near"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:near&kind=action&exec=public&$WALL"
+  code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:near/props"
+  code  "[$m] bob: ih/8/c:near call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
+  nbody "[$m] bob: ih/8/c:near's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
 
   # Write-then-read: a member the verb writes is the child's own.
   body  "[$m] bob: set sec on ih/9"                      'ok'   "${BOB[@]}" -X POST --data 'set sec mine' "$B/act/ih/9:probe"
