@@ -110,7 +110,7 @@ A deploy without `--update` to a route that already holds a verb re-declares the
 
 `--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--redirects`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written. A deploy that returns `warnings` prints each as a `warning:` line on stderr (not with `--json`, whose `result` carries them).
 
-A deploy sends its options in the request target, and a target over 65,534 bytes (the host address counts) is refused before the deploy is sent, with exit 2. The message gives the size and names the largest field, usually `input_schema` or `output_schema`; shorten that field. Each byte outside `A-Z a-z 0-9 . _ ~ -` counts three once encoded.
+A deploy sends its options in the request target, and a target over 65,534 bytes (the host address counts) is refused before the deploy is sent, with exit 2. The message gives the size and names the largest field, usually `input_schema` or `output_schema`; shorten that field. Each byte outside `A-Z a-z 0-9 . _ ~ -` counts three once encoded. Any other command whose request URL is over that limit is refused the same way (exit 2) before it is sent.
 
 ### Call
 

@@ -1024,6 +1024,19 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
     result
 }
 
+/// The tool error for a request whose URL is over the limit, naming the field to shorten instead of showing
+/// an opaque transport failure.
+pub(crate) fn target_too_long(e: &restact::cmdargs::TargetTooLong, title: &str) -> CallToolResult {
+    let detail = e.to_string();
+    let mut result = CallToolResult::structured_error(json!({
+        "title": title,
+        "detail": detail,
+        "field": e.field.as_ref().map(|(name, _)| name),
+    }));
+    result.content = vec![ContentBlock::text(detail)];
+    result
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
@@ -1032,6 +1045,9 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
         return Ok(timeout_tool_error(&err));
+    }
+    if let Some(over) = err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+        return Ok(target_too_long(over, "request too long"));
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.

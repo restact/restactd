@@ -388,7 +388,7 @@ pub async fn deploy_impl(
         // covers a route this caller cannot see.
         let params = module_params(&route, kind, &args.language_or_default(), &args, None);
         if let Err(e) = host.check_module_target(&params) {
-            return Ok((target_too_long(&e), false));
+            return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = args.runs_as.as_deref() == Some("owner");
         // The route was absent from discovery, so this deploy must create and never replace
@@ -428,7 +428,7 @@ pub async fn deploy_impl(
             params.retain(|(k, _)| k != "request_query");
         }
         if let Err(e) = host.check_module_target(&params) {
-            return Ok((target_too_long(&e), false));
+            return Ok((tools::target_too_long(&e, "deploy request too long"), false));
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
         let invocation = host.post_module_params(&params, &language, &args.source).await;
@@ -951,19 +951,6 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         "options": named,
     }));
     result.content = vec![ContentBlock::text(message)];
-    result
-}
-
-/// The tool error for a deploy whose request target is over the limit, so the agent can shorten
-/// the named field instead of seeing an opaque transport failure.
-fn target_too_long(e: &restact::cmdargs::TargetTooLong) -> CallToolResult {
-    let detail = e.to_string();
-    let mut result = CallToolResult::structured_error(json!({
-        "title": "deploy request too long",
-        "detail": detail,
-        "field": e.field.as_ref().map(|(name, _)| name),
-    }));
-    result.content = vec![ContentBlock::text(detail)];
     result
 }
 

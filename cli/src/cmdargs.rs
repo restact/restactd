@@ -186,6 +186,18 @@ pub fn check_request_url(origin: &str, path_and_query: &str) -> Result<(), Targe
     check_target(wire_origin(origin).len(), path_and_query)
 }
 
+/// [`check_request_url`] for a URL a request is about to use, measured as the HTTP client sends it. A URL
+/// that does not parse passes: sending it reports why.
+pub fn check_sent_url(url: &str) -> Result<(), TargetTooLong> {
+    let Ok(url) = reqwest::Url::parse(url) else { return Ok(()) };
+    // Path and query only: userinfo leaves the URL as a header.
+    let target = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    check_target(url.origin().ascii_serialization().len(), &target)
+}
+
 fn check_target(origin_len: usize, target: &str) -> Result<(), TargetTooLong> {
     let len = origin_len + target.len();
     if len <= MAX_REQUEST_TARGET {

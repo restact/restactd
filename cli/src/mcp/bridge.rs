@@ -1099,8 +1099,12 @@ impl BridgeServer {
                 let line = format!("REST:ACT problem reading {uri}: {}", problem.summary());
                 Err(McpError::internal_error(problem.with_failure(line), None))
             }
+            // Its own message: the URI is what is too long, so it is not repeated.
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                match err.downcast_ref::<restact::cmdargs::TargetTooLong>() {
+                    Some(over) => over.to_string(),
+                    None => format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
+                },
                 None,
             )),
         }

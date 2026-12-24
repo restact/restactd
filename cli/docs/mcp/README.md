@@ -68,7 +68,9 @@ with `GET /act/<object>:<verb>` and an action with `POST`. A tool's input and ou
 from the schemas the verb declared at deploy, then from the server's OpenAPI document when it
 describes the route, and otherwise accept any object. Functions are marked read-only, since the
 server refuses any write a function attempts. A problem response from the server comes back as a
-tool error carrying the problem JSON.
+tool error carrying the problem JSON. A request whose URL is over 65,534 bytes (the server address
+counts) is not sent: a tool answers a `request too long` tool error naming the largest query field, and a
+resource request a protocol error with the same message.
 
 An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
 `outputSchema` is the envelope `{status, location?, body?}`, the verb's declared output schema types `body`,
