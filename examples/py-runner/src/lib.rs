@@ -1629,6 +1629,19 @@ mod tests {
         }
     }
 
+    /// The tag is `U+0001 restact-host-error U+0001 <code> U+0001 <message>`: without the last U+0001 it is a plain raise.
+    #[test]
+    fn a_host_error_tag_with_no_closing_delimiter_is_a_script_error() {
+        for code in ["conflict", "", "script-error", "memory-limit"] {
+            let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a raise");
+            assert_eq!(e.code, "script-error", "{code:?}: {}", e.message);
+        }
+        let closed = b"def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01conflict\\x01')\n";
+        let e = run(closed, b"").expect_err("a raise");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("conflict", ""), "control: an empty message is a message");
+    }
+
     #[test]
     fn a_script_error_tag_is_refused_when_typed_and_kept_when_minted() {
         let forged = b"def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01script-error\\x01x')\n";
@@ -3129,6 +3142,10 @@ mod tests {
         // Mode `0x01` never looks for `handle`.
         let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
         assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
+
+        // Binding the name is what selects `handle` here, unlike JavaScript: a value that cannot be called fails the call.
+        let e = http("handle = 5\ndef invoke(i):\n    return 'invoke'\n").unwrap_err();
+        assert_eq!(e.code, "script-error", "{e:?}");
 
         // Implicit/explicit None applies only prior setter calls.
         for s in [

@@ -1944,6 +1944,19 @@ mod tests {
         }
     }
 
+    /// The tag is `U+0001 restact-host-error U+0001 <code> U+0001 <message>`: without the last U+0001 it is a plain throw.
+    #[test]
+    fn a_host_error_tag_with_no_closing_delimiter_is_a_script_error() {
+        for code in ["conflict", "", "script-error", "memory-limit"] {
+            let script = format!("function invoke(i){{ throw new Error('\\x01restact-host-error\\x01{code}'); }}");
+            let e = run(script.as_bytes(), b"").expect_err("a throw");
+            assert_eq!(e.code, "script-error", "{code:?}: {}", e.message);
+        }
+        let closed = b"function invoke(i){ throw new Error('\\x01restact-host-error\\x01conflict\\x01'); }";
+        let e = run(closed, b"").expect_err("a throw");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("conflict", ""), "control: an empty message is a message");
+    }
+
     #[test]
     fn instance_lifecycle_and_forged_host_error_tags() {
         use super::{run_with_heap, validate_with_heap, Component, Guest};
@@ -2552,10 +2565,18 @@ mod http_mode_tests {
 
     #[test]
     fn handle_entry_resolution_and_missing_entry_errors() {
-        let e = call(HTTP, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }")
-            .expect_err("not callable");
+        // Only a function counts as a defined `handle`.
+        for value in ["{ status: 201 }", "5", "null", "undefined", "'handle'", "[]", "Symbol('handle')"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"invoke", "{value}");
+        }
+        for value in ["(i) => ({ body: 'handle' })", "(function (i) { return { body: 'handle' }; }).bind(null)"] {
+            let src = format!("var handle = {value}; function invoke(i){{ return 'invoke'; }}");
+            assert_eq!(call(HTTP, &src).unwrap_or_else(|e| panic!("{value}: {e:?}")), b"handle", "{value}");
+        }
+        let e = call(HTTP, "var handle = 5;").expect_err("nothing to call");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
-        assert!(e.message.contains("handle is not a function"), "{}", e.message);
+        assert!(e.message.contains("`handle(input)` or `invoke(input)`"), "{}", e.message);
         assert_eq!(
             call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(),
             b"invoke"
