@@ -110,6 +110,7 @@ mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
+mod object_log;
 mod origin_guard;
 mod page_token;
 mod phase_timing;

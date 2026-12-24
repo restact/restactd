@@ -2028,6 +2028,44 @@ impl ExecCtx {
         self.read_object_from_attrs(object_path, &attrs, principal)
     }
 
+    /// [`read_object_checked`](Self::read_object_checked) that also names the stored members it left out because
+    /// `principal` may not read them, from the same store read, for a caller to which
+    /// "not stored" and "not readable" differ. The names are for the host's own checks and log, never an answer.
+    pub(crate) fn read_object_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Ok(None);
+        }
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        let Some(readable) = self.read_object_from_attrs(object_path, &attrs, principal)? else {
+            return Ok(None);
+        };
+        let withheld = self.withheld_members(object_path, &attrs, &readable);
+        Ok(Some((readable, withheld)))
+    }
+
+    /// The stored members a read of `attrs` as `readable` left out. Reserved names and a mount's `value` are never
+    /// part of a representation, so they are not withheld from anyone in particular.
+    fn withheld_members(
+        &self,
+        object_path: &str,
+        attrs: &crate::store::Attrs,
+        readable: &crate::store::Attrs,
+    ) -> Vec<String> {
+        attrs
+            .keys()
+            .filter(|name| {
+                !readable.contains_key(*name)
+                    && !is_reserved_property(name)
+                    && !crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
     /// `acl_owner`) return the stored member `name` to `principal`? The one member
     /// gate: the declaration resolved registry-wide, `shared` state never part of an
@@ -4508,6 +4546,24 @@ impl ExecCtx {
         self.read_object_tagged_from(object_path, &attrs, principal)
     }
 
+    /// [`read_object_tagged_checked`](Self::read_object_tagged_checked) with the withheld members of
+    /// [`read_object_withheld`](Self::read_object_withheld).
+    pub(crate) fn read_object_tagged_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, String, Vec<String>)>, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Ok(None);
+        }
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        let Some((readable, tag)) = self.read_object_tagged_from(object_path, &attrs, principal)? else {
+            return Ok(None);
+        };
+        let withheld = self.withheld_members(object_path, &attrs, &readable);
+        Ok(Some((readable, tag, withheld)))
+    }
+
     fn read_object_tagged_from(
         &self,
         object_path: &str,
@@ -5902,7 +5958,7 @@ pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
         return InvokeError::Unavailable(format!(
-            "the object store could not be {what}: its index (objects.json) is damaged or unreadable"
+            "the object store could not be {what}: its index (objects.log) is damaged or unreadable"
         ));
     }
     InvokeError::Unavailable(format!("the object store could not be {what}"))

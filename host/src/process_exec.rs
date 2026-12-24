@@ -787,6 +787,8 @@ pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
 /// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
 /// files, by its pid, once the worker is gone.
+///
+/// Firing also calls [`Store::fold_if_due`](crate::store::Store::fold_if_due), which may block.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
@@ -802,6 +804,7 @@ impl ReapGuard<'_> {
         if !self.fired {
             self.fired = true;
             self.store.note_foreign_write();
+            self.store.fold_if_due();
             if let Err(e) = self.store.release_blob_pins(self.blob_scope, None) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE,
@@ -2424,6 +2427,13 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.inner.object_get_checked(object_path, principal)
+    }
+    fn object_get_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+        self.inner.object_get_withheld(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process

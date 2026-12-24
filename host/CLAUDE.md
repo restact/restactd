@@ -133,9 +133,9 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`); it ranks with `most_specific` (`(rank, is_native)`), and verb resolution does not use it.
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
-  reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
+  reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.log` path index
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
-  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
+  path — ADR-0028; the log format and catch-up are **`object_log.rs`**, ADR-0218; every write catches up under the exclusive index lock, and only a server's store may fold, `FsStore::with_folding`; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
   `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /act` (`query_objects` adds
   the ACL filter), the native `query` capability, and — since ADR-0071 — the UPLOADED-verb
   `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
@@ -156,7 +156,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
   injectable seam; the fetch runs detached on the blocking pool, and a request waits for it on the async side, holding no thread).
   `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
-  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/2`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
+  The Fs store's files live in `<data-dir>/store/` (`fs_store_root` in `store.rs`, the only data-dir path a worker opens, format `restact-fsstore/3`); parent-only files (`locks/data-dir.lock`, `webhook-replay.log`, `snapshots/`, `identity.key`) stay at the data-dir root, and a data dir with the old top-level layout is refused at start.
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.

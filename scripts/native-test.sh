@@ -111,7 +111,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # ADR-0077 amendment 2 (the object-index cache's freshness bargain), end to end.
   # `GET /act` is served by the PARENT's own store — under isolation it is the ONE
   # index read that does not happen inside the worker — so listing it BEFORE the
-  # worker creates `ctr/1` warms the parent's cached parse of `objects.json`. If the
+  # worker creates `ctr/1` warms the parent's cached view of `objects.log`. If the
   # generation stamp did not retire that parse on worker reap, the assertion below
   # would see a listing that predates the object (review OPS-1). Ordering matters:
   # this listing must stay ahead of the `ctr/1:bump` calls.
