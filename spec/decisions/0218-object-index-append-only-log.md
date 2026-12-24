@@ -9,7 +9,8 @@ summary: >-
 ---
 # ADR-0218 — The filesystem store's object index is an append-only log (restactd#2357)
 
-**Status.** Accepted 2026-12-22 (approved by Nathan Byrd, 2026-12-22) · **Date:** 2026-12-22 ·
+**Status.** Accepted 2026-12-22 (approved by Nathan Byrd, 2026-12-22; he approved D9's rule for creates on 2026-12-23) ·
+**Date:** 2026-12-22 ·
 **Amends:** ADR-0028 (the `FsStore` index), ADR-0077 (amendment 2), ADR-0184 (D3 and D5) · **Feature token:** none ·
 **Driven by:** restactd#2357. No `wit/`, x-restact schema, draft or registry change, and no HTTP status change.
 
@@ -73,6 +74,8 @@ release has not happened.
   change and a new dependency inside the worker sandbox.
 - **Keep the JSON file and only drop the redundant counts write.** Small, but it gains little and the cost still grows
   with the store.
+- **Fold only when deletes dominate.** Creates alone then leave one line for each path, which at 100,000 objects loaded
+  more slowly than the JSON file.
 - **Read the JSON file or convert it.** There are no existing hosts to support.
 - **Chain the line checksums.** It would catch the one case D5 misses (two appends undone within one read), and it
   would make the format and every test file more complex.
@@ -80,6 +83,9 @@ release has not happened.
 ## Consequences
 
 - A create or delete writes one line, whatever the number of stored objects. Creates still run one at a time.
+- Creates cause a fold too, each time what was appended outgrows the base plus 1 MiB, so the file stays near twice its
+  base plus 1 MiB at most while folds succeed. Under process isolation the call whose worker exits past the threshold
+  pays for the fold.
 - A listing that overlaps a create makes that create copy the set once.
 - A process holds one set of paths, and loading it still grows with the store, in every isolation worker too.
 - A fold runs inside the request that triggers it and holds the index lock: median 30 ms at 100,000 objects and 243 ms
@@ -89,7 +95,31 @@ release has not happened.
 
 ## Measurements
 
-> **TO BE ADDED:** create, delete, update, listing and worker index load times, before and after.
+Measured 2026-12-23: branch `0fb6a94f4` against main `0528789ba`, on an Intel i7-8665U (4 cores, 8 threads, 23 GiB RAM)
+with `/home` on btrfs (zstd:1), shared with other sessions. At 100,000 objects, the median of six paired runs' p50 (four
+pairs at 1,000,000):
+
+| Measure | Before | After |
+|---|---|---|
+| Create | 87.9 ms | 17.0 ms |
+| Delete | 165.7 ms | 10.0 ms |
+| Update | 9.8 ms | 8.3 ms |
+| Listing, page size 1000 | 16.1 ms | 15.3 ms |
+| `store_index` (worker index load) | 37.6 ms | 30.8 ms |
+| Whole isolated call | 64.6 ms | 55.9 ms |
+| `store_index`, 1,000,000 objects | 474 ms | 280 ms |
+| Whole isolated call, 1,000,000 objects | 568 ms | 354 ms |
+
+- Across the pairs at 100,000, create ran 60 to 90 ms before and 5.8 to 26 ms after; delete ran 156 to 196 ms before
+  and 3.6 to 10.7 ms after.
+- On an empty store the absolute times are inconclusive: the disk moved between a fast and a slow band, for updates
+  too, whose code did not change. The ratio to an update in the same run is the usable figure: a create was 3.6 to 4.0
+  times an update before and 1.6 to 2.5 times after.
+- The index was seeded at the worst that creates alone leave. After many deletes the rule allows a larger file, which
+  was not measured.
+- In one of the six pairs at 100,000 the new version loaded the index more slowly (42.8 against 35.8 ms).
+- The isolated call that pays for a fold took 68 to 86 ms, against about 43 ms for the calls before it and 33 ms for
+  those after it. These are single sequential calls, not comparable with the table.
 
 ## Channel reach
 
