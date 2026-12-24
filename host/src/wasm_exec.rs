@@ -5846,7 +5846,8 @@ fn clip_detail(detail: &str) -> &str {
 
 /// The codes the host itself minted anywhere in one request tree, each with the details it gave,
 /// so a verb that propagates a refusal can be told from one that forges the code. Every error the
-/// host hands a guest under a code it reserves is recorded (`ie`, the frame records below); a guest-returned error is never.
+/// host hands a guest under a code a verb may not raise is recorded (`ie`, the frame records below); a guest-returned
+/// error is never.
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
@@ -5861,8 +5862,8 @@ impl TreeRefusals {
     }
 
     fn record(&mut self, code: &str, detail: &str) {
-        // Only a reserved code is ever looked up. A native verb can pass on any code its child made up, so keeping the
-        // others would let the record grow with every call.
+        // Only a code a verb may not raise is ever looked up. A native verb can pass on any code its child made up, so
+        // keeping the others would let the record grow with every call.
         if !self.reserves(code) {
             return;
         }
@@ -10436,7 +10437,11 @@ mod frame_boundary_tests {
             }
             let mut kept: Vec<&str> = t.minted.keys().map(String::as_str).collect();
             kept.sort_unstable();
-            assert_eq!(kept, ["ancestor-claim", "cpu-budget", "internal", "memory-limit", "quota"], "checked={checked}");
+            assert_eq!(
+                kept,
+                ["ancestor-claim", "cpu-budget", "internal", "memory-limit", "quota"],
+                "checked={checked}"
+            );
             assert_eq!(t.mark(), if checked { 5 } else { 0 });
             assert_eq!(t.attested_detail("quota", "").as_deref(), Some("before"));
         }
