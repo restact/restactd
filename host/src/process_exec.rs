@@ -1762,7 +1762,7 @@ impl ProcessExecutor {
         let ok_body: Option<Vec<u8>> = resp.ok.then(|| unb64(resp.output_b64.as_deref().unwrap_or_default()));
         let mut breach: Option<String> = None;
         let mut events_allowed = true;
-        // An HTTP run serves the pinned record's declared type, never the worker's word for it.
+        // An HTTP run serves the pinned record's effective type, never the worker's word for it.
         let http_produces = http.as_ref().map(|r| r.produces.clone());
         if let (Some(run), Some(body)) = (http, ok_body.as_ref()) {
             match run.accept(resp.http.as_ref(), body.len()) {
@@ -1975,7 +1975,7 @@ impl ProcessExecutor {
         for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
             self.inner.replace_pending_replay_floor(path);
         }
-        // The type the response is served with is the one the worker's RAN definition declares.
+        // The type the response is served with is the effective one of the definition the worker RAN.
         if let Some(ctx) = crate::request::current() {
             ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
         }

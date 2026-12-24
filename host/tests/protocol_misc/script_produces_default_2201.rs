@@ -1,4 +1,4 @@
-//! A script deploy that sends no `produces` is declared JSON (restactd#2201).
+//! A script deploy that sends no `produces` answers JSON (restactd#2201).
 //!
 //! A deploy whose source language is `text/javascript` or `text/x-python` and that names no
 //! `produces` answers `application/json`; a wasm deploy keeps the octet-stream fallback; an explicit
@@ -96,7 +96,7 @@ fn invoke(h: &HostProc, method: &str, route: &str) -> (u16, Option<String>, Stri
     (st, ct, resp.into_body().read_to_string().unwrap_or_default())
 }
 
-// ---- the stored declaration --------------------------------------------------------------
+// ---- the advertised type --------------------------------------------------------------
 
 fn a_javascript_deploy_without_produces_declares_json() {
     crate::batch::each(&BACKENDS, |iso| {
@@ -183,7 +183,7 @@ fn put_code(h: &HostProc, route: &str, media: &str, code: &[u8]) -> u16 {
     status_of(http().put(&format!("{}/act/{route}/code", h.base)).header("Content-Type", media).send(code))
 }
 
-/// Roll `route` back to the version its history holds under `media`.
+/// Roll `route` back to the version its history holds under `media`; a component's entry names no source media type.
 fn roll_back_to(h: &HostProc, route: &str, media: &str) -> u16 {
     let url = format!("{}/act/{route}", h.base);
     let body = http().get(&format!("{url}/history")).call().expect("history").into_body().read_to_string().unwrap();
@@ -192,11 +192,13 @@ fn roll_back_to(h: &HostProc, route: &str, media: &str) -> u16 {
         .as_array()
         .expect("history entries")
         .iter()
-        .find(|e| e["sourceMediaType"] == media)
+        .find(|e| e["sourceMediaType"].as_str().unwrap_or(WASM) == media)
         .unwrap_or_else(|| panic!("no {media} version in the history: {body}"));
-    let mut target = json!({"sha256": entry["sha256"], "sourceMediaType": media});
-    if let Some(s) = entry.get("sourceSha256") {
-        target["sourceSha256"] = s.clone();
+    let mut target = json!({"sha256": entry["sha256"]});
+    for key in ["sourceSha256", "sourceMediaType"] {
+        if let Some(v) = entry.get(key) {
+            target[key] = v.clone();
+        }
     }
     let r = http().post(&format!("{url}/rollback")).header("Content-Type", "application/json");
     status_of(r.send(target.to_string()))
@@ -331,7 +333,7 @@ fn openapi_document(h: &HostProc) -> Value {
     serde_json::from_str(&body).expect("openapi json")
 }
 
-/// `/openapi.json` carries the verb's stored declaration in `x-restact-verb` and documents a JSON 200.
+/// `/openapi.json` carries the verb's type in `x-restact-verb` and documents a JSON 200.
 fn the_openapi_document_shows_json_for_a_script_verb() {
     crate::batch::each(&BACKENDS, |iso| {
         let Some(h) = start(iso, &[]) else { return };
@@ -358,6 +360,28 @@ fn the_openapi_document_shows_json_for_a_script_verb() {
             "text/html",
             "[{iso:?}] an explicit type still wins"
         );
+    });
+}
+
+/// The default is a type an HTTP script may set itself, and it leaves `httpVerb.produces` with the script.
+fn an_http_shaped_script_may_set_the_default_type() {
+    let Some(wasm) = word_count() else { return };
+    crate::batch::each(&BACKENDS, |iso| {
+        let Some(h) = start(iso, &[]) else { return };
+        let route = "sp/t:httpset";
+        let src = r#"function handle(input){ return {status: 200, headers: {'content-type': 'application/json'}, body: '{"a":1}'}; }"#;
+        let url =
+            format!("{}/act/modules?verb={}&kind=function&lang={JS_LANG}&http=true&wall_ms=30000", h.base, enc(route));
+        assert_eq!(status_of(http().post(&url).header("Content-Type", JS_LANG).send(src)), 201, "[{iso:?}] deploy");
+        let (st, ct, body) = invoke(&h, "GET", route);
+        assert_eq!(st, 200, "[{iso:?}] the default is a listed type: {body}");
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with(JSON)), "[{iso:?}] answers {JSON}: {ct:?}");
+
+        assert_eq!(put_code(&h, route, WASM, &wasm) / 100, 2, "[{iso:?}] PUT a component");
+        let d = descriptor(&h, route);
+        let listed = d["httpVerb"]["produces"].as_array().unwrap_or_else(|| panic!("[{iso:?}] still HTTP-shaped: {d}"));
+        assert!(!listed.iter().any(|t| t == JSON), "[{iso:?}] the script's default is gone: {d}");
+        assert_answers(&h, route, None, &format!("[{iso:?}] a component over an HTTP script"));
     });
 }
 
@@ -440,6 +464,7 @@ fn script_produces_default_2201_batch_04() {
         an_undeclared_type_follows_the_code,
         a_policy_write_does_not_declare_the_default,
         a_declared_type_survives_a_change_of_language,
+        an_http_shaped_script_may_set_the_default_type,
     );
 }
 

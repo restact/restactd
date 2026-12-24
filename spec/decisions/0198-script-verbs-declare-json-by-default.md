@@ -13,7 +13,8 @@ summary: >-
 the x-restact schema changes; no `wit/`, registry or draft change.
 
 **Amended 2026-12-24 (restactd#2409), approved by Chris Byrd:** the record stores only a declared `produces`, and a
-default follows the language of the current code, so a component that replaces a script no longer answers JSON.
+default follows the language of the current code, so a component that replaces a script with no declared
+type no longer answers JSON.
 
 ## Context
 

@@ -214,7 +214,7 @@ never reads the status or an account from the reply: it checks `http` with `chec
 the rules of the record it pinned, resolves `location` itself against the unmasked form of the
 worker's target (`HttpRun.target`, `HttpEntry::frame_target`; the worker holds the query masked,
 `masked_query`) and serves its own result, never the worker's resolved header, serves the checked
-fields, serves the pinned record's `produces` when the verb set no type, and publishes the worker's
+fields, serves the pinned record's effective `produces` when the verb set no type, and publishes the worker's
 events only when that status is below 400. A
 breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
 drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
