@@ -125,11 +125,15 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
-/// Parse the `kind` upload param; defaults to `action`, and so does any other value.
-pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
-    match s {
-        Some("function") => VerbKind::Function,
-        _ => VerbKind::Action,
+/// Parse the `kind` upload param: `function` or `action`, `action` when omitted, anything else refused, so a
+/// misspelt `function` never deploys a verb that may write.
+pub(crate) fn parse_kind(kind: Option<&str>, verb: &str) -> Result<VerbKind, Refusal> {
+    match kind {
+        None | Some("action") => Ok(VerbKind::Action),
+        Some("function") => Ok(VerbKind::Function),
+        Some(other) => {
+            Err(Refusal::invalid(format!("kind must be 'function' or 'action' (got '{other}')"), verb).about("kind"))
+        }
     }
 }
 
