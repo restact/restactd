@@ -397,7 +397,7 @@ pub(crate) fn node_of(pg: &PgBackends) -> Arc<PgBackend> {
 }
 
 /// Delete the objects under `tag`, their replay-floor tombstones and the exact paths `also` in one statement
-/// (a row at a time starves the tests waiting for connection units), crediting owners as `delete_attrs` does.
+/// (a row at a time starves the tests waiting for connection units), crediting each owner's count but not its bytes.
 /// Returns (deleted under `tag`, left under it).
 pub(crate) fn remove_tagged(pg: &Arc<PgBackend>, tag: &str, also: &[String]) -> io::Result<(i64, i64)> {
     let pool = pg.pool();

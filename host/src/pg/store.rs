@@ -1224,13 +1224,15 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
-            // One statement: the row goes and its owner's count and bytes are credited together.
-            let before: Option<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // One statement. `ON CONFLICT` also reaches a counts row committed while the delete waited for the
+            // object row, which an `UPDATE` misses; the "before" values are then absent.
+            let before: Option<(Option<i64>, Option<i64>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
                  RETURNING (CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' THEN attrs->>'$owner' END) AS owner, \
                            ({ROW_CHARGE_SQL}) AS charge) \
-                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
-                 WHERE c.owner = (SELECT owner FROM gone) \
+                 INSERT INTO object_counts AS c (owner, n, bytes) SELECT owner, 0, 0 FROM gone WHERE owner IS NOT NULL \
+                 ON CONFLICT (owner) DO UPDATE \
+                 SET n = GREATEST(c.n - 1, 0), bytes = GREATEST(c.bytes - (SELECT charge FROM gone), 0) \
                  RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner), \
                            (SELECT o.bytes FROM object_counts o WHERE o.owner = c.owner), (SELECT charge FROM gone)"
             )))
@@ -1238,7 +1240,7 @@ impl Store for PgStore {
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
-            if before.is_some_and(|(n, b, c)| n < 1 || b < c) {
+            if before.is_some_and(|(n, b, c)| n.is_some_and(|n| n < 1) || b.is_some_and(|b| b < c)) {
                 warn_count_drift();
             }
             Ok(())
@@ -3409,7 +3411,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for() {
         let Some(url) = oc_url("pg_ob_delete_credits_an_owner_whose_first_counts_row_it_waited_for") else { return };
-        let _units = with_lockers();
+        // A database of its own, so only this test's delete can be the backend seen waiting below.
+        let mut units = crate::pg::test_support::reserve(crate::pg::test_support::POOLS_WEIGHT + 3);
+        let drop_unit = units.split(1);
+        let _units = crate::pg::test_support::scope(units);
+        let (url, _drop) = crate::pg::test_support::scratch_database(&url, "pgob", drop_unit).await;
         let tag = ancestry_tag("ob16");
         let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
         let path = format!("{tag}/a1");
@@ -3443,7 +3449,8 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let blocked: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' \
+                 AND pg_backend_pid() = ANY (pg_blocking_pids(pid))",
             )
             .fetch_one(&mut other)
             .await
