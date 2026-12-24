@@ -1024,6 +1024,8 @@ impl WasmtimeExecutor {
         let own = split_route(&rec.route).0;
         // Each object's owner is read at most once in a save.
         let mut owners = HashMap::new();
+        // The answer is the same for every name the other verb declares.
+        let mut higher: HashMap<(&str, &str), bool> = HashMap::new();
         let own_shared = shared_names(props);
         let (new, stored) = (by_name(props), by_name(&rec.data_properties));
         let mut refused = Vec::new();
@@ -1035,9 +1037,18 @@ impl WasmtimeExecutor {
             let shared = own_shared.contains(name);
             let mut covered_by = Vec::new();
             for other in group {
-                let covered = shared
-                    || split_route(&other.route).0 == own
-                    || (other.policy.owner != rec.owner && !self.outranks(rec, other, &mut owners)?);
+                let mut covered = shared || split_route(&other.route).0 == own;
+                if !covered && other.policy.owner != rec.owner {
+                    let key = (&*other.route, other.policy.owner.as_str());
+                    covered = !match higher.get(&key) {
+                        Some(known) => *known,
+                        None => {
+                            let outranks = self.outranks(rec, other, &mut owners)?;
+                            higher.insert(key, outranks);
+                            outranks
+                        }
+                    };
+                }
                 if covered {
                     covered_by.push(overlap_of(other.clone(), &own_shared));
                 }
