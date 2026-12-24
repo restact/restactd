@@ -34,7 +34,8 @@ impl ReownVerbOutcome {
 }
 
 use crate::wasm_exec::{
-    DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
+    CodeTarget, DeployError, DeployInfo, DeployOptions, InheritedDefinition, InvokeError, Overridden, OverrideWrite,
+    PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
 };
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
@@ -292,7 +293,8 @@ pub(crate) trait Executor: Send + Sync {
     /// token is refused and hidden against none, so invocation and discovery share one predicate.
     fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
 
-    /// Replace an existing verb's code, preserving its other metadata.
+    /// Replace an existing verb's code, preserving its other metadata. `None` without a registration
+    /// at exactly `route`; an inherited path is `commit_override`'s.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.
     fn replace_code(
         &self,
@@ -316,10 +318,31 @@ pub(crate) trait Executor: Send + Sync {
         hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
+    /// What a `PUT :verb/code` at `route` writes; `Ok(None)` when the store and the registry disagree about
+    /// the exact route (ADR-0215). This and the two below are required, so no executor skips them.
+    fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>>;
+
+    /// [`Self::prepare_replace`] for an override; the result goes to `commit_override` as its `hint`.
+    fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace>;
+
+    /// Store the saver's own definition from `from`; refused if the route holds a record.
+    fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> Result<Overridden, DeployError>;
+
     /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
     /// slow half runs outside them: `media_type` is `None` for a wasm component, else the
     /// source language. The result goes to `replace_code` / `replace_source` as their `hint`.
-    /// `None` when the verb does not exist.
+    /// `None` without a registration at exactly `route`.
     fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace>;
 
     /// [`Self::prepare_replace`] for a rollback to the named history entry; the result goes to

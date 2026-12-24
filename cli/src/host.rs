@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use crate::discovery::{DiscoveryDoc, VerbKind};
-use crate::problem::{loggable_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
+use crate::problem::{loggable_location, sent_location, Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
 
 /// Connect-phase deadline for every outbound HTTP client this client builds — bounds a
@@ -469,8 +469,8 @@ impl HostClient {
         let content_type =
             response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
         if status.is_redirection() {
-            let sent = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok());
-            let location = sent.and_then(|l| loggable_location(response.url(), l));
+            let sent = sent_location(response.headers());
+            let location = sent.as_deref().and_then(|l| loggable_location(response.url(), l));
             let body = self.redirect_note(sent.is_some(), location.as_deref()).into_bytes();
             return Err(DiscoveryHttpFailure { status, content_type: None, body, location }.into());
         }
@@ -794,8 +794,7 @@ impl HostClient {
         let content_type =
             response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
         let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let location = sent_location(response.headers());
         let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
         let bytes = read_capped(&mut response, cap).await.map_err(|err| self.classify(err))?;
         if status.is_success() && bytes.len() > max_bytes {
@@ -899,8 +898,7 @@ impl HostClient {
         let warnings = crate::warning::parse_restact_warnings(
             response.headers().get_all("restact-warning").iter().filter_map(|v| v.to_str().ok()),
         );
-        let location =
-            response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let location = sent_location(response.headers());
         let write_scope = response.headers().get(WRITE_SCOPE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
         ctx.note_echo(status.is_success(), write_scope.as_deref());
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
@@ -1386,7 +1384,7 @@ impl HostCall<'_> {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let etag = header(reqwest::header::ETAG);
-        let location = header(reqwest::header::LOCATION);
+        let location = sent_location(response.headers());
         ctx.note_echo(
             status.is_success(),
             header(reqwest::header::HeaderName::from_static(WRITE_SCOPE_HEADER)).as_deref(),
@@ -1630,6 +1628,38 @@ mod tests {
         assert!(location.starts_with(&url), "the location is not resolved");
         assert_eq!(location.chars().count(), SYNTHESIZED_DETAIL_LIMIT);
         assert!(!err.to_string().contains("q-secret"));
+    }
+
+    /// A `Location` in raw UTF-8 names its target at every place that reads the header, and still without
+    /// userinfo, query or fragment.
+    #[tokio::test]
+    async fn a_non_ascii_redirect_location_is_read_everywhere() {
+        const SENT: &str = "http://u-secret:p-secret@other.example/caf\u{e9}?k=q-secret#f-secret";
+        const SHOWN: &str =
+            "the host redirected to Location: http://other.example/caf%C3%A9; the redirect was not followed";
+        let mock = mock_router(|_| (302, format!("location: {SENT}\r\n"), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+
+        let err = host.with_bearer(Some("t")).discover().await.unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert!(failure.location.as_deref() == Some("http://other.example/caf%C3%A9"), "discovery: the location");
+        assert!(failure.body_text() == SHOWN, "discovery: the sentence");
+        assert!(!err.to_string().contains("secret"), "discovery: part of the Location was shown");
+
+        let call = host.with_bearer(None);
+        let Invocation::Problem(invoked) = call.invoke("docs:go", VerbKind::Action, None).await.unwrap() else {
+            panic!("invoke: expected a problem")
+        };
+        let CodeReply::Problem(code) = call.verb_get_code("docs:go", 100).await.unwrap() else {
+            panic!("code: expected a problem")
+        };
+        let BlobFetch::Problem(blob) = call.get_blob("docs/a").await.unwrap() else {
+            panic!("blob: expected a problem")
+        };
+        for (at, p) in [("invoke", invoked), ("code", code), ("blob", blob)] {
+            assert!(p.detail.as_deref() == Some(SHOWN), "{at}: the sentence");
+            assert!(p.location.as_deref() == Some(SENT), "{at}: the location as sent");
+        }
     }
 
     #[tokio::test]

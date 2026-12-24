@@ -346,8 +346,7 @@ impl Client {
         if self.verbose {
             eprintln!("< {status}");
         }
-        let location =
-            resp.headers().get(reqwest::header::LOCATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        let location = restact::problem::sent_location(resp.headers());
         let content_type =
             resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
         let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);

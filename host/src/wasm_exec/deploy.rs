@@ -6,6 +6,7 @@
 //! shared interpreter runtime and the compile-only source validation it runs.
 
 use super::*;
+use crate::registry::HeldGrants;
 
 /// The import a link failure names: the backticked instance after "component imports instance",
 /// plus the member after "instance export" when the linker names one. The whole message when it
@@ -483,11 +484,12 @@ impl WasmtimeExecutor {
         prepared: PreparedDeploy,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        self.commit_deploy_with(route, bytes, prepared, opts, EdgeKinds::Record)
+        self.commit_deploy_with(route, bytes, prepared, opts, EdgeKinds::Record, None)
     }
 
     /// [`Self::commit_deploy`] with the edge-kind mode: a write that carries code or declarations records
-    /// the kinds, one that only restates the stored verb (a policy write) keeps them (ADR-0043).
+    /// the kinds, one that only restates the stored verb (a policy write) keeps them (ADR-0043). `inherited`
+    /// marks an override: the grant decisions it starts from, at a route that must hold no record yet.
     pub(super) fn commit_deploy_with(
         &self,
         route: &str,
@@ -495,12 +497,15 @@ impl WasmtimeExecutor {
         prepared: PreparedDeploy,
         opts: DeployOptions,
         edges: EdgeKinds,
+        inherited: Option<HeldGrants>,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
-                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges)
+                self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges, inherited)
             }
-            PreparedDeploy(Prepared::Source { runtime }) => self.commit_source(route, bytes, runtime, opts, edges),
+            PreparedDeploy(Prepared::Source { runtime }) => {
+                self.commit_source(route, bytes, runtime, opts, edges, inherited)
+            }
         }
     }
 
@@ -715,7 +720,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
-                self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts, edges)
+                self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts, edges, None)
             }
             PreparedDeploy(Prepared::Source { .. }) => {
                 Err(DeployError::Internal("a stored-code commit takes a component".into()))
@@ -734,6 +739,7 @@ impl WasmtimeExecutor {
         imports: Vec<String>,
         opts: DeployOptions,
         edges: EdgeKinds,
+        inherited: Option<HeldGrants>,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -802,8 +808,12 @@ impl WasmtimeExecutor {
                 ));
             }
         };
+        // An override only creates: a record here means the checks that allowed it no longer hold.
+        if inherited.is_some() && prior_rec.is_some() {
+            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+        }
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
-        let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&imports));
+        let held = prior_rec.as_ref().map(held_grants).or(inherited).unwrap_or_default().union(declared_caps(&imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
             .map(|r| {
@@ -1049,7 +1059,7 @@ impl WasmtimeExecutor {
         edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let prepared = self.prepare_source(route, source, &opts, bound, self.ctx.validate_wall_ms)?;
-        self.commit_deploy_with(route, source, prepared, opts, edges)
+        self.commit_deploy_with(route, source, prepared, opts, edges, None)
     }
 
     fn prepare_source(
@@ -1129,6 +1139,7 @@ impl WasmtimeExecutor {
         runtime: ScriptRuntime,
         opts: DeployOptions,
         edges: EdgeKinds,
+        inherited: Option<HeldGrants>,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
@@ -1207,8 +1218,17 @@ impl WasmtimeExecutor {
                 ));
             }
         };
+        // An override only creates: a record here means the checks that allowed it no longer hold.
+        if inherited.is_some() && prior_rec.is_some() {
+            return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
+        }
         // The record holds a grant decision for each capability some deployment's code declared (ADR-0205).
-        let held = prior_rec.as_ref().map(held_grants).unwrap_or_default().union(declared_caps(&runtime.imports));
+        let held = prior_rec
+            .as_ref()
+            .map(held_grants)
+            .or(inherited)
+            .unwrap_or_default()
+            .union(declared_caps(&runtime.imports));
         let prior_props: Vec<PropertyDefRecord> = prior_rec
             .as_ref()
             .map(|r| {

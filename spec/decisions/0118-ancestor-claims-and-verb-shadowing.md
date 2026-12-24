@@ -15,6 +15,8 @@ Amended 2026-12-22 (restactd#2329): with policy inheritance on, a creation holds
 which closes H7 and narrows H7b. Chris Byrd approved the fix and the 4-segment fold on 2026-12-22. The mechanism is
 [ADR-0209](0209-a-write-below-a-governing-anchor-holds-the-anchor.md) D1 and D2.
 
+Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): saving code over an inherited verb creates the shadow, owned by the caller (D9).
+
 Proposed 2026-10-17; accepted 2026-10-21, restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
 adopted amendments and the rulings of the same day, C1 to C9.
 
