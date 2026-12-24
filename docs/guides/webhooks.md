@@ -40,7 +40,7 @@ printf '%s' "$KEY" | jq -Rs '{value: .}' |
   RESTACT_URL=http://localhost:8080 RESTACT_TOKEN=$TOKEN restact call ws/1/secrets/github-acme:seal -
 ```
 
-The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Paste `$KEY` into the webhook's secret field at GitHub.
+The `verifiers` member is a string that holds a JSON array. Each entry names a route, written as discovery writes it, and the subject that owns the verb. The host deploys a verb with `verify` only when the reference lists that exact route and owner, so a secret cannot be pointed at a route its owner did not approve, and a verb that another principal later deploys at the same route does not inherit the binding. Only a list stored on the reference itself counts, never an ancestor's value or a declared default: a reference that stores no `verifiers` lists no route. Paste `$KEY` into the webhook's secret field at GitHub.
 
 ## 2. Deploy the receiver
 

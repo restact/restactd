@@ -17,7 +17,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
   CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_act` dispatcher and `GET /act` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
-  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit/mark frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp filter on sockets, exec and new processes; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   **`server/seal.rs`** (the HTTP edge of the server's `seal` verb on the secrets mount: refusal order, body parse, answer; the write is `wasm_exec/data.rs` `secret_seal`),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
@@ -121,6 +121,10 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `query`, binary `get_bytes` (ADR-0053), and `Accept` negotiation via the `request.rs` root-frame
   thread-local. Registered through `HostBuilder`/`configure_host` (the embedding seam, `main.rs`) in
   both the parent and the isolation worker, so native verbs resolve identically everywhere.
+- **`site_checks.rs`** + **`site_checks/`** — the embedder's rules on function results and raised errors (ADR-0221; operator
+  view in `docs/building-applications.md`). Invariant: every way a function's bytes or a raised error leave a frame passes the judge
+  in `invoke_core_resolved` or `invoke_native`, before the commit; a new exit, result kind or edge must be judged or refused at boot
+  (`registry::unskipped`). Workers cannot run them: a parent refuses to start, a worker with registrations answers `500`.
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and

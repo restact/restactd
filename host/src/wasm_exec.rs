@@ -37,6 +37,7 @@ use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, T
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, Registry, VerbInfo};
+use crate::site_checks::judge::Judge;
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -506,6 +507,8 @@ pub(crate) struct ExecCtx {
     /// This host provides `object.delete`/`object.delete-at` (feature `object-delete`). The upload gate reads it, so a
     /// host that lacks the feature refuses a component importing them.
     object_delete_supported: bool,
+    /// The embedder's frozen site checks (ADR-0221); `None` when none are registered.
+    site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`); `None` is no cap. Enforced on the
     /// HTTP management plane only, in the parent process.
     verb_cap: Option<u64>,
@@ -3164,9 +3167,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             mark_object(path, false);
             mark_blob(ctx, path, RowCharge::default(), None);
         }
-        // The batch landed, so the shared state of each deleted object goes (its failure only logs).
+        // The batch landed. State this frame wrote with it stays, as it does where the write follows the delete.
         for (path, _) in &checked {
-            ctx.prune_shared(path);
+            if !batch.iter().any(|(k, _)| k.strip_prefix("@shared/") == Some(*path)) {
+                ctx.prune_leftover_shared(delete_mode, path);
+            }
         }
         // The events are recorded under the sorted locks, with the set (ADR-0156).
         for (p, s) in pending.iter().zip(&staged) {
@@ -5828,15 +5833,58 @@ fn clip_detail(detail: &str) -> &str {
 #[derive(Default)]
 struct TreeRefusals {
     minted: std::collections::HashMap<String, Vec<String>>,
+    /// The code of each detail kept, in order, so a covered frame's can be taken back (ADR-0221 D9). Kept only while
+    /// a site check is registered, which also reserves `result-refused` (D8).
+    journal: Option<Vec<String>>,
 }
 
 impl TreeRefusals {
+    fn new(checked: bool) -> Self {
+        Self { journal: checked.then(Vec::new), ..Self::default() }
+    }
+
     fn record(&mut self, code: &str, detail: &str) {
         let detail = clip_detail(detail);
         let details = self.minted.entry(code.to_string()).or_default();
         if details.len() < MAX_DETAILS_PER_CODE && !details.iter().any(|d| d == detail) {
             details.push(detail.to_string());
+            if let Some(journal) = &mut self.journal {
+                journal.push(code.to_string());
+            }
         }
+    }
+
+    fn mark(&self) -> usize {
+        self.journal.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Takes back every detail kept since `mark`, which leaves room under the cap again.
+    fn rewind(&mut self, mark: usize) {
+        let Some(journal) = &mut self.journal else { return };
+        for code in journal.drain(mark.min(journal.len())..).rev() {
+            if let Some(details) = self.minted.get_mut(&code) {
+                details.pop();
+                if details.is_empty() {
+                    self.minted.remove(&code);
+                }
+            }
+        }
+    }
+
+    /// Whether a verb may return `code` only when the host minted it in this tree.
+    fn reserves(&self, code: &str) -> bool {
+        use crate::http_util::{guest_raisable, is_host_code};
+        (is_host_code(code) && !guest_raisable(code))
+            || (self.journal.is_some() && code == crate::site_checks::RESULT_REFUSED_CODE)
+    }
+
+    fn holds(&self, code: &str, detail: &str) -> bool {
+        self.minted.get(code).is_some_and(|details| details.iter().any(|d| d == clip_detail(detail)))
+    }
+
+    /// `code` as the table spells it, when only the server attests it and the host did not raise it here.
+    fn forged(&self, code: &str, message: &str) -> Option<&'static str> {
+        self.attested_detail(code, message).is_none().then(|| crate::site_checks::judge::server_code(code)).flatten()
     }
 
     /// The host's own words for `code`: the guest's message when it equals one the host gave,
@@ -5869,6 +5917,65 @@ impl Drop for TreeScope {
     }
 }
 
+/// Cuts the record back to where a covered frame began, on every way out of it, so nothing the frame's code chose
+/// stays attested beside what the checks saw (ADR-0221 D9).
+struct CoveredRecord<'a> {
+    refusal: &'a DelegationRefusal,
+    mark: usize,
+}
+
+impl<'a> CoveredRecord<'a> {
+    fn mark(refusal: &'a DelegationRefusal) -> Self {
+        Self { mark: refusal.lock_safe().mark(), refusal }
+    }
+
+    /// Records what the frame returns, as judged and past the gate, so its caller can pass it on. The cut before it
+    /// makes room under the cap, unless the frame's callers had filled the record themselves.
+    fn finish(self, result: &std::result::Result<Vec<u8>, InvokeError>) {
+        let refusal = self.refusal;
+        drop(self);
+        let mut refusal = refusal.lock_safe();
+        match result {
+            Err(InvokeError::Guest { code, message }) if refusal.reserves(code) => refusal.record(code, message),
+            Err(InvokeError::ScriptLimit { limit, detail }) => refusal.record(limit.code(), detail),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for CoveredRecord<'_> {
+    fn drop(&mut self) {
+        self.refusal.lock_safe().rewind(self.mark);
+    }
+}
+
+/// Whether the verb raised what its frame ended with, rather than the host ending it (ADR-0221 D5). Asked of the
+/// runtime's own result: a script runner reports its own ends as guest codes, unless one came from a sub-call.
+fn raised_by_verb(r: &std::result::Result<Vec<u8>, InvokeError>, is_script: bool, refusal: &DelegationRefusal) -> bool {
+    match r {
+        Err(InvokeError::Guest { code, message })
+            if is_script && matches!(code.as_str(), "cpu-budget" | "memory-limit" | "internal") =>
+        {
+            refusal.lock_safe().holds(code, message)
+        }
+        Err(InvokeError::Guest { .. }) => true,
+        Err(InvokeError::Refused { code, .. }) => code == "invalid-verb-response",
+        _ => false,
+    }
+}
+
+/// When a frame's checks must be done: the first of the walls now running (its own and every ancestor's), the
+/// tree's and the worker's.
+fn frame_ends(tree: &TreeDeadline) -> std::time::Instant {
+    let walls = [tree.frames_end(), tree.get(), WORKER_DEADLINE.get().copied()];
+    walls.into_iter().flatten().min().unwrap_or_else(std::time::Instant::now)
+}
+
+/// The type a function's answer is served as: a native root's own choice, else the declared one.
+fn answered_type(request: Option<&Arc<crate::request::RequestContext>>, dv: &DeployedVerb) -> Option<String> {
+    request.and_then(|r| r.response_content_type()).or_else(|| dv.effective_produces())
+}
+
 /// Note that the host minted `code` for a guest in the current tree.
 fn record_minted(code: &str, detail: &str) {
     CURRENT_TREE.with(|c| {
@@ -5885,9 +5992,7 @@ fn gate_guest_codes(
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
-        Err(InvokeError::Guest { code, message })
-            if crate::http_util::is_host_code(&code) && !crate::http_util::guest_raisable(&code) =>
-        {
+        Err(InvokeError::Guest { code, message }) if refusal.lock_safe().reserves(&code) => {
             let attested = refusal.lock_safe().attested_detail(&code, &message);
             Err(match attested {
                 Some(detail) => InvokeError::Guest { code, message: detail },
@@ -7011,13 +7116,27 @@ fn invoke_core_resolved(
     // nothing. Any other frame passes its caller's bit down (ADR-0196 D1).
     let lent = if switches { !principal.is_anonymous() } else { caller.lent };
 
+    // The site's checks for this call (ADR-0221), looked up once; a host with none does nothing more.
+    let judge = ctx.site_checks.as_deref().and_then(|checks| {
+        let bare_read =
+            is_root && (entry.is_some_and(|e| e.is_bare_read()) || request.as_ref().is_some_and(|r| r.bare_read));
+        let covering = checks.covering(route, bare_read)?;
+        Some(Judge { covering, route: route.trim_start_matches('/'), caller: invoker })
+    });
+    // A preparation covers only a definition it can hold to its answer (ADR-0221 D6), decided on the one that runs.
+    let prepares = judge.as_ref().is_some_and(|j| j.covering.prepares());
+    if prepares && !crate::site_checks::prepare::eligible(&dv) {
+        return Err(crate::site_checks::judge::refused());
+    }
+    let covered = judge.as_ref().map(|_| CoveredRecord::mark(delegation_refusal));
+
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
     // switched `principal`, the `effective` caps, the cycle/depth bounds, the
     // object-data snapshot, and the success-persist — but burns NO fuel (it is trusted
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
-        return invoke_native(
+        let run = invoke_native(
             ctx,
             route,
             &dv,
@@ -7038,19 +7157,24 @@ fn invoke_core_resolved(
             effective,
             native_fn,
             request,
+            judge.as_ref(),
         );
+        if let Some(covered) = covered {
+            covered.finish(&run);
+        }
+        return run;
     }
 
     // Script-backed verb (ADR-0024): the executable is the shared interpreter
-    // component, so frame its stored source ahead of the request input — the
-    // 0.1.0 `invoke(payload)` then carries both. Done before the call-stack push
+    // component, so its stored source is framed ahead of the input below — the
+    // 0.1.0 `invoke(payload)` then carries both. Read before the call-stack push
     // so a missing-source blob is a clean early return.
-    let (input, script) = match &dv.source_sha256 {
-        None => (input, None),
+    let (source, script) = match &dv.source_sha256 {
+        None => (None, None),
         Some(src) => {
             let source = ctx.source_bytes(src)?;
             let language = Language::of(&dv.source_media_type, source.as_slice());
-            (frame(run_mode(&dv), source.as_slice(), &input), Some(language))
+            (Some(source), Some(language))
         }
     };
     // What a failure of this frame is stamped with: the code that ran.
@@ -7083,18 +7207,38 @@ fn invoke_core_resolved(
 
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
-    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&route_pattern, &dv) {
-        Err(e) => {
-            // The host's own link refusal, kept for the tree (first wins), so a verb that
-            // passes it on is told from one that forges the code.
-            if let InvokeError::Refused { code, detail } = &e {
-                if code == "verb-unlinkable" {
-                    delegation_refusal.lock_safe().record("verb-unlinkable", detail);
+    let loaded = ctx.verb_pre(&route_pattern, &dv).inspect_err(|e| {
+        // The host's own link refusal, kept for the tree (first wins), so a verb that
+        // passes it on is told from one that forges the code.
+        if let InvokeError::Refused { code, detail } = e {
+            if code == "verb-unlinkable" {
+                delegation_refusal.lock_safe().record("verb-unlinkable", detail);
+            }
+        }
+    });
+    // A prepared frame's wall counts from its preparation, and the guest gets what is left (ADR-0221 D10).
+    let prepared_wall = (prepares && loaded.is_ok()).then(|| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    // Before any fuel is reserved, with no lock held and outside the epoch-interrupted call.
+    let loaded = loaded.and_then(|pre| {
+        let (replaced, prepared) = match judge.as_ref().filter(|_| prepares) {
+            Some(j) => j.prepare(ctx, frame_ends(tree_deadline))?,
+            None => Default::default(),
+        };
+        Ok((pre, replaced, prepared))
+    });
+    let run: std::result::Result<Vec<u8>, InvokeError> = match loaded {
+        Err(e) => Err(e),
+        Ok((pre, replaced, prepared)) => {
+            if replaced.is_some() {
+                if let Some(request) = crate::request::current() {
+                    request.mark_prepared_input();
                 }
             }
-            Err(e)
-        }
-        Ok(pre) => {
+            let input = replaced.unwrap_or(input);
+            let input = match &source {
+                Some(source) => frame(run_mode(&dv), source.as_slice(), &input),
+                None => input,
+            };
             // Reserve this frame's fuel slice from the shared pool (C3): take
             // min(remaining, this verb's limit) OUT of the pool now, so a composed
             // child — and any concurrent sibling — sees the reduced budget. The
@@ -7185,14 +7329,22 @@ fn invoke_core_resolved(
             let (r, store, trap_ran) = crate::delegation::with_request_actor(frame_actor.clone(), || {
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
-                let Some(deadline) = frame_deadline_ticks(ctx, tree_deadline, frame_ticks) else {
+                let ticks = match prepared_wall.as_ref().and_then(|wall| wall.own) {
+                    None => Some(frame_ticks),
+                    Some(end) => ticks_until(end, ctx.tick_ms).map(|left| left.min(frame_ticks)),
+                };
+                let Some(deadline) = ticks.and_then(|t| frame_deadline_ticks(ctx, tree_deadline, t)) else {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store, None);
                 };
+                // Covered or not: a frame's wall bounds the checks of every call below it.
+                let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
                 let (r, mut store, trap_ran) =
                     instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let mut raised = judge.is_some() && raised_by_verb(&r, script.is_some(), delegation_refusal);
+                let mut forged = None;
                 let state = store.data_mut();
                 let mut r = frame_outcome(r, &mut state.failed_children, script);
                 if let Err(InvokeError::VerbFailed(failure)) = &mut r {
@@ -7202,7 +7354,29 @@ fn invoke_core_resolved(
                 if r.is_ok() {
                     if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
                         r = Err(e);
+                        raised = true;
                     }
+                }
+                // The one judging point, before the commit and with no lock held (ADR-0221 D5).
+                if let Some(j) = &judge {
+                    if dv.source_sha256.is_some() {
+                        record_runner_refusal(&r, delegation_refusal);
+                    }
+                    r = r.map_err(rewrite_not_deployed);
+                    // Read before the gate rewrites it: a prepared route names the code the verb forged.
+                    if let Err(InvokeError::Guest { code, message }) = &r {
+                        forged = delegation_refusal.lock_safe().forged(code, message);
+                    }
+                    r = match gate_guest_codes(r, delegation_refusal) {
+                        // An action's answer and an HTTP response are not judged.
+                        Ok(bytes) if dv.kind == VerbKind::Function && dv.http.is_none() => {
+                            let media_type = answered_type(request.as_ref(), &dv);
+                            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), prepared)
+                                .map(|()| bytes)
+                        }
+                        Err(e) if raised => Err(j.raised(e, forged, frame_ends(tree_deadline))),
+                        other => other,
+                    };
                 }
                 // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
                 let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
@@ -7217,7 +7391,11 @@ fn invoke_core_resolved(
                             frame_atomic(ctx, store.data().http.as_ref()),
                             write_scope.as_deref(),
                         ) {
-                            r = Err(e);
+                            // What the commit refuses is an error like any other.
+                            r = Err(match &judge {
+                                Some(j) => j.raised(e, None, frame_ends(tree_deadline)),
+                                None => e,
+                            });
                         }
                     }
                 }
@@ -7260,6 +7438,9 @@ fn invoke_core_resolved(
     };
 
     call_stack.lock_safe().pop();
+    if let Some(covered) = covered {
+        covered.finish(&run);
+    }
     run
 }
 
@@ -7272,11 +7453,41 @@ struct TreeDeadline {
     cap: Option<std::time::Instant>,
     /// `None` once started means no deadline: the wall overflows an `Instant`.
     at: std::sync::OnceLock<Option<std::time::Instant>>,
+    /// The earliest wall of the frames now running, in this tree and around it. Only site checks read it, so it
+    /// shortens no verb's run; only a host with registrations keeps it (ADR-0221 D10).
+    frames_end: Mutex<Option<std::time::Instant>>,
+}
+
+/// Drops one frame's wall from its tree, however the frame is left.
+struct FrameWall<'a> {
+    tree: &'a TreeDeadline,
+    outer: Option<std::time::Instant>,
+    /// This frame's wall alone; `None` when it overflows an `Instant`.
+    own: Option<std::time::Instant>,
+}
+
+impl Drop for FrameWall<'_> {
+    fn drop(&mut self) {
+        *self.tree.frames_end.lock_safe() = self.outer;
+    }
 }
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, cap: None, at: std::sync::OnceLock::new() }
+        Self { wall, cap: None, at: std::sync::OnceLock::new(), frames_end: Mutex::new(None) }
+    }
+
+    fn frames_end(&self) -> Option<std::time::Instant> {
+        *self.frames_end.lock_safe()
+    }
+
+    /// Counts the wall of a frame starting now until the guard drops.
+    fn enter_frame(&self, wall_clock_ms: u64) -> FrameWall<'_> {
+        let own = std::time::Instant::now().checked_add(std::time::Duration::from_millis(wall_clock_ms));
+        let mut end = self.frames_end.lock_safe();
+        let outer = *end;
+        *end = [outer, own].into_iter().flatten().min();
+        FrameWall { tree: self, outer, own }
     }
 
     /// The deadline, starting the clock on first use (the root, before any child can run).
@@ -7359,6 +7570,12 @@ fn frame_deadline_ticks(ctx: &ExecCtx, tree_deadline: &TreeDeadline, frame_ticks
         left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
     });
     Some(clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms))
+}
+
+/// The ticks from now to `end`, `None` once it has passed.
+fn ticks_until(end: std::time::Instant, tick_ms: u64) -> Option<u64> {
+    let left = end.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())?;
+    Some((left.as_millis() as u64).div_ceil(tick_ms.max(1)).max(1))
 }
 
 /// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
@@ -7563,6 +7780,7 @@ fn invoke_native(
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
+    judge: Option<&Judge<'_>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
@@ -7603,6 +7821,7 @@ fn invoke_native(
         call_stack.lock_safe().pop();
         return Err(InvokeError::Timeout);
     };
+    let checked_request = judge.and_then(|_| request.clone());
     let state = HostState {
         wall: WallGuard::default(),
         wasi: WasiCtxBuilder::new().build(),
@@ -7650,6 +7869,9 @@ fn invoke_native(
     // A store fault at commit stays a typed `Unavailable` (503) rather than a guest-error code, and so does
     // the host's refusal of ADR-0209.
     let mut store_fault: Option<InvokeError> = None;
+    let _wall = ctx.site_checks.as_ref().map(|_| tree_deadline.enter_frame(dv.limits.wall_clock_ms));
+    // Set when a check was shown a refused commit, which then goes out as shown.
+    let mut judged_commit = false;
     let result = crate::delegation::with_request_actor(actor.clone(), || {
         let mut result = native_fn(&mut nctx);
         // A keyless identity read fails the frame even if the handler swallowed the error, and its
@@ -7667,8 +7889,11 @@ fn invoke_native(
         // A native verb is host code: what it refuses with is the host's word, except the codes in
         // `HOST_TRACKED_CODES`; those reach the record only when the host's own machinery raised them.
         if let Err(g) = &result {
-            if !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
-                delegation_refusal.lock_safe().record(&g.code, &g.message);
+            let mut refusal = delegation_refusal.lock_safe();
+            // Nor `result-refused` while checks are registered: only their refusal attests it.
+            let own_refusal = refusal.journal.is_some() && g.code == crate::site_checks::RESULT_REFUSED_CODE;
+            if !own_refusal && !HOST_TRACKED_CODES.contains(&g.code.as_str()) {
+                refusal.record(&g.code, &g.message);
             }
         }
         // Persist buffered object-data writes only on success (same as the wasm path); the
@@ -7680,6 +7905,7 @@ fn invoke_native(
                 if let Err(e) =
                     persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation, write_scope.as_deref())
                 {
+                    let seen = judge.filter(|_| crate::site_checks::judge::shown(&e).is_some());
                     result = Err(match e {
                         InvokeError::Refused { code, detail } if detail == MOVED_DETAIL => {
                             let g = ie(&code, detail.clone());
@@ -7702,6 +7928,13 @@ fn invoke_native(
                             ie("trap", crate::failure::HOST_FAULT_DETAIL.to_string())
                         }
                     });
+                    // A refused commit is judged here, where it happens, and not again below.
+                    if let (Some(j), Err(g)) = (seen, &result) {
+                        judged_commit = true;
+                        if let Err(instead) = j.error(&g.code, &g.message, frame_ends(tree_deadline)) {
+                            store_fault = Some(instead);
+                        }
+                    }
                 }
             }
         }
@@ -7719,7 +7952,22 @@ fn invoke_native(
         return Err(e);
     }
     let result = result.map_err(|g| guest_error(g.code, g.message));
-    frame_outcome(result, nctx.failed_children(), None)
+    let result = frame_outcome(result, nctx.failed_children(), None);
+    let Some(j) = judge else { return result };
+    // The host's own words, already judged: the gate below could answer with another detail of the same code.
+    if judged_commit {
+        return result;
+    }
+    match gate_guest_codes(result.map_err(rewrite_not_deployed), delegation_refusal) {
+        // A function commits nothing, so its answer is judged here.
+        Ok(bytes) if dv.kind == VerbKind::Function => {
+            let media_type = answered_type(checked_request.as_ref(), dv);
+            // No preparation covers a native: such a call was refused before it ran.
+            j.function(&bytes, media_type.as_deref(), frame_ends(tree_deadline), Default::default()).map(|()| bytes)
+        }
+        Err(e) => Err(j.raised(e, None, frame_ends(tree_deadline))),
+        ok => ok,
+    }
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -8559,12 +8807,18 @@ fn run_tree(
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
     let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    // A tree inside a frame (a lifecycle hook) keeps that frame's end for its checks.
+    let frames_end = ctx
+        .site_checks
+        .as_ref()
+        .and_then(|_| CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.frames_end())));
     let tree_deadline = Arc::new(TreeDeadline {
         cap,
+        frames_end: Mutex::new(frames_end),
         ..TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms))
     });
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
-    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
+    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::new(ctx.site_checks.is_some())));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
     // A hook counts against the ledgers of the tree that fired it; the rest of its stack is its own.
     let fired_by = (origin == TreeOrigin::Hook).then(|| CURRENT_LEDGER.with(|c| c.borrow().clone())).flatten();
@@ -10165,6 +10419,22 @@ mod frame_boundary_tests {
         assert_eq!(t.attested_detail("quota", "forged words").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("quota", "").as_deref(), Some("first words"));
         assert_eq!(t.attested_detail("timeout", "second words"), None);
+    }
+
+    /// The record is outside a verb's memory limit, so covered frames refused again and again must not grow it.
+    #[test]
+    fn covered_frames_never_grow_the_record_past_its_cap() {
+        let tree: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::new(true)));
+        for i in 0..4 * MAX_DETAILS_PER_CODE {
+            let covered = CoveredRecord::mark(&tree);
+            tree.lock_safe().record("ancestor-claim", &format!("inside {i}"));
+            let refused = InvokeError::Guest { code: "ancestor-claim".into(), message: format!("answered {i}") };
+            covered.finish(&Err(refused));
+        }
+        let t = tree.lock_safe();
+        let want: Vec<String> = (0..MAX_DETAILS_PER_CODE).map(|i| format!("answered {i}")).collect();
+        assert_eq!(t.minted["ancestor-claim"], want);
+        assert_eq!(t.mark(), MAX_DETAILS_PER_CODE);
     }
 
     /// A detail that quotes a guest's text is cut once, so the guest and the record hold the same words and a
