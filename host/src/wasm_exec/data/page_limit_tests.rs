@@ -497,6 +497,68 @@ fn an_ancestor_changed_between_loads_judges_the_later_rows() {
     assert_eq!(got, ["/p", "/p/r0"], "rows loaded after the change are judged by it");
 }
 
+/// The walk of one row holds no more of its ancestors than the memo limit, or one record over it, whatever the
+/// depth of the stored chain above the row.
+#[test]
+fn a_chain_of_stored_ancestors_is_held_within_the_memo_limit() {
+    const DEPTH: usize = 8;
+    const PAD: usize = 100 * KIB;
+    let (page_bytes, load, memo) = (64 * KIB, 16 * KIB, 4 * KIB);
+    for b in backends() {
+        let exec = executor(b.store.clone());
+        let pad = "p".repeat(PAD);
+        let chain = |tail: char, read: Subject| {
+            let mut at = root(tail);
+            for _ in 1..DEPTH {
+                put(&exec, &at, "alice", &[("pad", &pad)]);
+                at.push_str("/c");
+            }
+            put(&exec, &at, "alice", &[("pad", &pad)]);
+            declare_column(&exec, &at, "k", read);
+            // Each row under a stored parent of its own, so every row adds to the counted reads.
+            for i in 0..12 {
+                put(&exec, &format!("{at}/g{i:02}"), "bob", &[("k", &format!("{i:02}a"))]);
+                put(&exec, &format!("{at}/g{i:02}/x"), "bob", &[("k", &format!("{i:02}b"))]);
+            }
+            at
+        };
+        let (plain, placed) = (chain('n', Subject::Public), chain('o', Subject::Owner));
+        let held = |at: &str, bound: usize| {
+            let peak = super::held_bytes_peak();
+            assert!(peak >= PAD, "{at}: the gauge saw an ancestor: {peak}");
+            assert!(peak <= bound, "{at}: {peak} held, over {bound}");
+        };
+        let tight = limits(page_bytes, load, memo);
+        let wide = limits(page_bytes, load, 1 << 30);
+        // Page or window, load, the memo's records and notes, and one record over.
+        let bound = page_bytes + load + 2 * memo + PAD + 4 * KIB;
+        for (what, r, order) in [("query", &plain, None), ("placed", &placed, Some("k"))] {
+            for descending in [false, true] {
+                // In path order the ancestor-read bound ends pages too.
+                let max_reads = if order.is_none() { DEPTH + 4 } else { ASK.max_reads };
+                let ask = Ask { order, descending, max_reads, ..ASK };
+                let at = format!("{} {what} desc={descending}", b.name);
+                super::reset_held_bytes_peak();
+                let got = walk(&exec, r, ask, &tight);
+                held(&at, bound);
+                assert_eq!(names(&got).len(), 24, "{at}: every row once");
+                assert_eq!(got, walk(&exec, r, ask, &wide), "{at}: pages and token lengths");
+                assert!(order.is_some() || got.len() > 2, "{at}: the read bound was never met: {got:?}");
+            }
+        }
+        let shape = |l: &ReadLimits| {
+            let s = exec.ctx.object_shape_bounded(&plain, &bob(), None, l).expect("shape");
+            (s.properties, s.children, s.verbs)
+        };
+        let at = format!("{} shape", b.name);
+        super::reset_held_bytes_peak();
+        let got = shape(&tight);
+        held(&at, bound);
+        assert_eq!(got.1.len(), 12, "{at}");
+        assert_eq!(got, shape(&wide), "{at}");
+    }
+}
+
 /// A small seeded generator, so a failing tree can be run again.
 struct Rng(u64);
 
@@ -585,7 +647,6 @@ fn the_counted_reads_are_those_of_a_memo_that_drops_nothing() {
                 if rng.below(7) == 0 {
                     ancestor_memo_drop_held();
                 }
-                ancestor_memo_trim();
                 let row = &paths[rng.below(paths.len())];
                 let mut floor = ancestor_memo_floor(row);
                 let mut kept_floor = model.entries.get(row).map_or(0, |e| e.0);

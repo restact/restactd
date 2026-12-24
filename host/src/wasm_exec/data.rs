@@ -1778,7 +1778,6 @@ impl ExecCtx {
                     if batch > 0 && scanned > 0 && scanned.is_multiple_of(batch) {
                         ancestor_memo_new_window();
                     }
-                    ancestor_memo_trim();
                     // restact#458: every key the store hands back spends the scan cap and
                     // advances the resume point, addressable or not (a prefix scan over
                     // host-reserved rows must not walk them for free).
@@ -2075,7 +2074,6 @@ impl ExecCtx {
                     if scanned > 0 && scanned.is_multiple_of(PLACED_BATCH) {
                         ancestor_memo_new_window();
                     }
-                    ancestor_memo_trim();
                     if scanned >= max_scan
                         || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
                     {
@@ -3805,7 +3803,6 @@ impl ExecCtx {
             rest = &rest[covered..];
             for row in rows {
                 wall_check(deadline)?;
-                ancestor_memo_trim();
                 let owner_is_caller = row.attrs.str_of("$owner") == Some(principal.label());
                 let attrs = Cow::Owned(row.attrs);
                 if let Members::Readable(_, _, members) =
@@ -6158,7 +6155,7 @@ struct AncestorMemo {
     next: u64,
     next_counted: u64,
     misses: usize,
-    /// Most parsed bytes of records, and of notes, kept from one row to the next; unset keeps all and sizes none.
+    /// Most parsed bytes of records, and of notes, held; unset keeps all and sizes none.
     bound: Option<usize>,
     record_bytes: HeldBytes,
     note_bytes: HeldBytes,
@@ -6196,6 +6193,8 @@ impl AncestorMemo {
         }
     }
 
+    /// Keeps `entry`. The held records become notes first if it would take them past the bound, so no more than
+    /// the bound, or this one record over it, is held.
     fn keep(&mut self, path: &str, mut entry: Ancestor) -> u64 {
         entry.policy = None;
         if self.governance_only && !matches!(entry.governance, Governance::Anchor(_)) {
@@ -6204,23 +6203,23 @@ impl AncestorMemo {
         if self.bound.is_some() {
             entry.bytes = entry.record.as_deref().map_or(0, crate::store::row_parsed_size);
         }
+        if let Some((_, old)) = self.entries.remove(path) {
+            self.record_bytes.give_back(old.bytes);
+        }
+        if let Some(bound) = self.bound.filter(|b| self.record_bytes.bytes().saturating_add(entry.bytes) > *b) {
+            self.note_all(bound);
+        }
         if let Some(note) = self.notes.remove(path) {
             self.note_bytes.give_back(note_size(&note));
         }
         self.next += 1;
         self.record_bytes.add(entry.bytes);
-        if let Some((_, old)) = self.entries.insert(path.to_string(), (self.next, entry)) {
-            self.record_bytes.give_back(old.bytes);
-        }
+        self.entries.insert(path.to_string(), (self.next, entry));
         self.next
     }
 
-    /// Past the bound, every record becomes a note, and notes past it are dropped too.
-    fn trim(&mut self) {
-        let Some(bound) = self.bound else { return };
-        if self.record_bytes.bytes() <= bound {
-            return;
-        }
+    /// Every held record becomes a note; notes past `bound` are dropped too.
+    fn note_all(&mut self, bound: usize) {
         for (path, (stamp, entry)) in self.entries.drain() {
             let Some(record) = entry.record else { continue };
             let governance = match entry.governance {
@@ -6340,13 +6339,9 @@ fn ancestor_memo_drop_held() {
     with_memo(AncestorMemo::drop_held);
 }
 
-/// Bound what is kept from one row to the next, applied by [`ancestor_memo_trim`].
+/// Bound what the memo holds (see `AncestorMemo::keep`).
 fn ancestor_memo_bound(bytes: usize) {
     with_memo(|m| m.bound = Some(bytes));
-}
-
-fn ancestor_memo_trim() {
-    with_memo(AncestorMemo::trim);
 }
 
 /// The memo's stamps for `path`, or 0 when it is not memoised (or no memo is open): such a record was read
