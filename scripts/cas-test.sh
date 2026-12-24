@@ -539,6 +539,133 @@ atomic_open_matrix() {
   composed_commit_matrix "$p"
 }
 
+# ---- A write refused under a declared `acl` or `final` ends the verb's frame --------------------
+# The verbs catch the refusal and go on; `locked` admits no caller and `once` is write-once.
+RW_PROPS='[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]'
+RW_JS='function invoke(i){ var w=String(i);
+  if (w==="ok") { obj.set("open","1"); return "done"; }
+  if (w==="reserved") { try { obj.set("$x","z"); } catch(e){} obj.set("open","1"); return "caught"; }
+  obj.set("before","1");
+  try { if (w==="locked") obj.set("locked","z"); else obj.set("once","w"); } catch(e){}
+  if (w==="spin") { for(;;){} }
+  try { obj.set("after","2"); } catch(e){}
+  return "caught"; }'
+RW_PY='def invoke(i):
+    if i == "ok":
+        obj.set("open", "1")
+        return "done"
+    obj.set("before", "1")
+    try:
+        if i == "locked":
+            obj.set("locked", "z")
+        else:
+            obj.set("once", "w")
+    except Exception:
+        pass
+    try:
+        obj.set("after", "2")
+    except Exception:
+        pass
+    return "caught"'
+
+# rw_call <desc> <status> <substring> curl-args: one call, both answers.
+rw_call() {
+  local d="$1" w="$2" s="$3" g c; shift 3
+  g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  case "$c:$g" in "$w":*"$s"*) ok "$d (HTTP $c)" ;; *) bad "$d — wanted $w *$s*, got $c '$g'" ;; esac
+}
+
+# rw_seed <label> <path>: an object with the write-once property already set.
+rw_seed() { code "[$1] seed $2" 201 -X PUT -H "$JA" -d '{"once":"v"}' "$B/act/$2"; }
+
+# rw_dropped <label> <path>: nothing the refused frame buffered was stored.
+rw_dropped() {
+  body  "[$1] ...$2 keeps its write-once value" '"once":"v"' "$B/act/$2"
+  nbody "[$1] ...the write before the refusal is dropped" '"before"' "$B/act/$2"
+  nbody "[$1] ...the write after it is not stored" '"after"' "$B/act/$2"
+}
+
+rw_deploy() { # rw_deploy <label> <route> <language> <source> [extra]
+  code "[$1] deploy $2" 201 -X POST -H "Content-Type: $3" --data-binary "$4" "$B/act/modules?verb=$2&kind=action&lang=$3&${5:-$WALL}"
+}
+
+refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|atomic-invocation>
+  local p="rw-$1-$2" level="$2" o v lang lbl KID PAR HOOK_RW KEYED g c
+  say "[$p] a refused declared write ends the frame though the verb catches it"
+  need_js "[$p] refused-write matrix" || return 0
+
+  for lang in js py; do
+    if [ "$lang" = py ]; then
+      [ "$HAVE_PY" = 1 ] || { skip "[$p] Python cells: runner not built"; continue; }
+      rw_deploy "$p" "$p/%7Bid%7D:py" text/x-python "$RW_PY"
+    else
+      rw_deploy "$p" "$p/%7Bid%7D:js" text/javascript "$RW_JS"
+      code "[$p] declare the properties" 204 -X PUT -H "$JA" -d "{\"dataProperties\":$RW_PROPS}" "$B/act/$p/%7Bid%7D:js/props"
+    fi
+    lbl="$p/$lang"
+    o="$p/$lang-final"; rw_seed "$lbl" "$o"
+    rw_call "[$lbl] a caught final refusal answers 409" 409 '"restact_code":"property-final"' -X POST --data-binary once "$B/act/$o:$lang"
+    rw_dropped "$lbl" "$o"
+    o="$p/$lang-acl"; rw_seed "$lbl" "$o"
+    rw_call "[$lbl] a caught acl refusal answers 403" 403 '"restact_code":"forbidden"' -X POST --data-binary locked "$B/act/$o:$lang"
+    rw_dropped "$lbl" "$o"
+    rw_call "[$lbl] control: a call with no refusal answers 200" 200 'done' -X POST --data-binary ok "$B/act/$o:$lang"
+    body "[$lbl] control: its write is stored" '"open":"1"' "$B/act/$o"
+  done
+
+  o="$p/resv"; rw_seed "$p" "$o"
+  rw_call "[$p] control: a reserved-name refusal stays catchable" 200 'caught' -X POST --data-binary reserved "$B/act/$o:js"
+  body "[$p] control: the verb's own write is stored" '"open":"1"' "$B/act/$o"
+
+  o="$p/spin"; rw_seed "$p" "$o"
+  g="$(curl -gs -w '\n%{http_code}' -X POST --data-binary spin "$B/act/$o:js")"; c="${g##*$'\n'}"
+  case "$c:$g" in 200:*|409:*|*property-final*) bad "[$p] a limit after the refusal decides the outcome — got $c '${g%$'\n'*}'" ;; *) ok "[$p] a limit after the refusal decides the outcome (HTTP $c)" ;; esac
+  rw_dropped "$p" "$o"
+
+  # Composition: only the refused child ends, and only its own buffered writes go.
+  KID='function invoke(i){ obj.set("child","1"); obj.setAt(i+"-early","k","1");
+    try { obj.set("once","w"); } catch(e){}
+    try { obj.setAt(i+"-late","k","1"); } catch(e){}
+    return "kid"; }'
+  PAR="function invoke(i){ obj.set(\"mine\",\"1\"); var seen=\"none\";
+    try { compose(\"$p/c1:kid\", \"$p/c1\"); } catch(e){ seen=String(e.code||e.message); }
+    obj.set(\"mine2\",\"2\"); return seen; }"
+  o="$p/c1"; rw_seed "$p" "$o"
+  rw_deploy "$p" "$p/%7Bid%7D:kid" text/javascript "$KID"
+  rw_deploy "$p" "$p/%7Bid%7D:par" text/javascript "$PAR" "calls=$p/c1:kid&$WALL"
+  rw_call "[$p] the parent catches its child's property-final and succeeds" 200 'property-final' -X POST --data-binary go "$B/act/$o:par"
+  body  "[$p] ...the parent's write before the call is stored" '"mine":"1"' "$B/act/$o"
+  body  "[$p] ...and the one after it" '"mine2":"2"' "$B/act/$o"
+  nbody "[$p] ...the child's write to the same object is dropped" '"child"' "$B/act/$o"
+  # A foreign write that committed before the refusal stays (ADR-0033, ADR-0061).
+  if [ "$level" = conditional ]; then
+    body "[$p] ...the child's earlier foreign write had committed" '"k":"1"' "$B/act/$o-early"
+  else
+    code "[$p] ...the child's earlier foreign write is dropped" 404 "$B/act/$o-early"
+  fi
+  code "[$p] ...the child's later foreign write never lands" 404 "$B/act/$o-late"
+
+  # Dropped writes fire no hook; the same write, not refused, does.
+  HOOK_RW='function invoke(i){ obj.setAt("rwhit-"+obj.path().split("/").join("-"),"hit","1"); return "ok"; }'
+  o="$p/h1"; rw_seed "$p" "$o"
+  o="$p/h2"; rw_seed "$p" "$o"
+  rw_deploy "$p" "$p/%7Bid%7D:onChange" text/javascript "$HOOK_RW"
+  rw_call "[$p] a refused call with a buffered write" 409 'property-final' -X POST --data-binary once "$B/act/$p/h1:js"
+  code "[$p] ...fires no onChange" 404 "$B/act/rwhit-$p-h1"
+  rw_call "[$p] control: the same verb not refused" 200 'done' -X POST --data-binary ok "$B/act/$p/h2:js"
+  code "[$p] control: its write fires onChange" 200 "$B/act/rwhit-$p-h2"
+
+  # A keyed call stores the refusal: a replay answers it again though a second run would succeed.
+  KEYED='function invoke(i){ if (obj.getAt(obj.path()+"-gate","shut")==="1") { try { obj.set("once","w"); } catch(e){} } return "done"; }'
+  o="$p/k1"; rw_seed "$p" "$o"
+  code "[$p] shut the gate" 201 -X PUT -H "$JA" -d '{"shut":"1"}' "$B/act/$o-gate"
+  rw_deploy "$p" "$p/%7Bid%7D:keyed" text/javascript "$KEYED"
+  rw_call "[$p] a keyed call answers the refusal" 409 'property-final' -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
+  code "[$p] open the gate" 204 -X PUT -H "$JA" -d '{"shut":"0"}' "$B/act/$o-gate"
+  rw_call "[$p] its replay answers the stored refusal" 409 'property-final' -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
+  rw_call "[$p] control: a new key runs the verb again" 200 'done' -X POST -H "Idempotency-Key: $p-key2" --data-binary go "$B/act/$o:keyed"
+}
+
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
 JS_RM='function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }'
 JS_RMANY='function invoke(){ var n = 0; try { for (; n < 1024; n++) obj.remove("r" + n); obj.remove("last"); return "no-error"; } catch (e) { return n + " " + (String(e.code || e.message).indexOf("object-too-large") >= 0 ? "object-too-large" : e.message); } }'
@@ -1757,17 +1884,25 @@ group_1() { # open conditional host: CAS + self-path
     body "discovery advertises object-self-path"   '"object-self-path"'   "$B/.well-known/restact"
     body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
     cas_and_self_path_matrix "inproc"
+    refused_write_matrix inproc conditional
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
     body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
     cas_and_self_path_matrix "isolation"
+    refused_write_matrix isolation conditional
   fi
 }
 
 group_2() { # open atomic-invocation host
   need_js "atomic-invocation matrix" || return 0
-  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit; then atomic_open_matrix "inproc"; fi
-  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then atomic_open_matrix "isolation"; fi
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit; then
+    atomic_open_matrix "inproc"
+    refused_write_matrix inproc atomic-invocation
+  fi
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
+    atomic_open_matrix "isolation"
+    refused_write_matrix isolation atomic-invocation
+  fi
 }
 
 group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object-parity

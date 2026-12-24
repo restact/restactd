@@ -24046,6 +24046,8 @@ async fn n2_final(atomic: bool) {
     hb_c1_deploy(&st, &alice, "fz:decl", r#"function invoke(i){ return "d"; }"#, N2_FINAL_PROPS).await;
     assert_eq!(put_json_as(&st, "/act/fz/1", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     assert_eq!(put_json_as(&st, "/act/fz/9", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/act/fz/2", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
+    assert_eq!(put_json_as(&st, "/act/fz/8", &alice, br#"{"x":"1"}"#).await, StatusCode::CREATED);
     hb_c1_deploy(
         &st,
         &alice,
@@ -24059,11 +24061,12 @@ async fn n2_final(atomic: bool) {
         r#"{"dataProperties":[]}"#,
     )
     .await;
+    // The second write is refused, so the call ends with it and the frame's own first write is dropped.
     let (s, b) = post_as(&st, "/act/fz/1:twice", &alice, b"").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: bound: {b}");
+    assert_eq!(s, StatusCode::CONFLICT, "atomic={atomic}: bound: {b}");
+    assert!(b.contains("property-final"), "atomic={atomic}: bound: {b}");
     let (_, d) = get_as(&st, "/act/fz/1", &alice).await;
-    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first write stands: {d}");
+    assert!(!d.contains("\"once\""), "atomic={atomic}: the first write is dropped: {d}");
     hb_c1_deploy(
         &st,
         &alice,
@@ -24078,10 +24081,11 @@ async fn n2_final(atomic: bool) {
     )
     .await;
     let (s, b) = post_as(&st, "/act/fzx:go", &alice, b"").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: foreign: {b}");
+    assert_eq!(s, StatusCode::CONFLICT, "atomic={atomic}: foreign: {b}");
+    assert!(b.contains("property-final"), "atomic={atomic}: foreign: {b}");
+    // A foreign write made before the refusal had already committed, except under atomic invocation.
     let (_, d) = get_as(&st, "/act/fz/9", &alice).await;
-    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first foreign write stands: {d}");
+    assert_eq!(d.contains("\"once\":\"a\""), !atomic, "atomic={atomic}: the first foreign write: {d}");
 }
 
 #[tokio::test]
