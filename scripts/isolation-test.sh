@@ -67,6 +67,10 @@ code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/
 body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/act/modules?verb=hk1092:onFoo&kind=function&$WALL"
 code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:onFoo&kind=action&$WALL"
 code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/act/modules?verb=hk1092:online&kind=function&$WALL"
+body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "a misspelt kind -> 400"            400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=hk1092:typo&kind=functoin&$WALL"
+code "the misspelt-kind deploy left nothing" 404 "$B/act/hk1092:typo/meta"
+code "control: a deployed verb has a meta" 200 "$B/act/hk1092:online/meta"
 body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/act/hk1092:online"
 # ?input= reaches a function in the worker (query-input is a core token).
 body "?input= feeds a function in the worker" "3" -X GET "$B/act/hk1092:online?input=alpha%20beta%20gamma"

@@ -2148,24 +2148,24 @@ pub(crate) fn connector_policy(raw: Option<String>, connector: &str) -> Result<O
 /// The connector members [`validate_record`] reads.
 const HOST_READ_MEMBERS: &[&str] = &["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits"];
 
-/// Refuses a connector that stores a member of `needed` the caller may not read: only a member the record does not
-/// store takes its default. The answer does not say which member; the log does.
-pub(crate) fn refuse_withheld(connector: &str, withheld: &[String], needed: &[&str]) -> Result<(), EgressError> {
-    let members: Vec<&str> = needed.iter().copied().filter(|n| withheld.iter().any(|w| w == n)).collect();
-    if members.is_empty() {
-        return Ok(());
-    }
+/// Refuses a connector when a member of `needed` has a value the caller may not read, wherever it is: only a member
+/// with no value is read as absent. The answer does not say which member or where; the log does.
+pub(crate) fn refuse_withheld(
+    connector: &str,
+    withheld: &[crate::wasm_exec::Withheld],
+    needed: &[&str],
+) -> Result<(), EgressError> {
+    let Some(members) = crate::wasm_exec::withheld_for_log(withheld, needed) else { return Ok(()) };
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_EGRESS,
         "egress: refused: the caller may not read members the host needs connector={} members={}",
         escape_field(connector),
-        members.join(",")
+        escape_field(&members)
     );
     Err(EgressError::new(
         EGRESS_CONNECTOR_INVALID,
         format!(
-            "connector {connector:?}: the record stores a member the host needs and this caller may not read; rule \
-             member-readable"
+            "connector {connector:?}: a member the host needs has a value this caller may not read; rule member-readable"
         ),
     ))
 }
@@ -6929,6 +6929,176 @@ mod tests {
             a_member_the_record_does_not_store_keeps_its_default,
             a_caller_who_may_not_read_the_connector_learns_nothing_more,
             the_record_is_read_no_more_often_than_before,
+        );
+    }
+
+    // ---- an inherited value or a default the caller may not read -----------
+
+    const ABOVE: &str = "ws/1/connectors";
+    const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    const CLOSED_BELOW: &str = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    /// Prefixes that refuse [`req`], and prefixes that let it through.
+    const LIMIT: &str = r#"["/only"]"#;
+    const WIDE: &str = r#"["/v1"]"#;
+
+    /// Where a member the connector does not store takes its value from.
+    #[derive(Clone)]
+    struct Placed {
+        what: &'static str,
+        /// Ancestor records: path, `$policy` and `pathPrefixes`.
+        above: Vec<(&'static str, Option<&'static str>, Option<&'static str>)>,
+        default: Option<&'static str>,
+        read: crate::policy::Subject,
+        /// How the log names the member bob may not read.
+        logged: &'static str,
+    }
+
+    /// `LIMIT` where bob may not read it, alone and in front of a wider value he may.
+    fn hidden_limits() -> Vec<Placed> {
+        use crate::policy::Subject::{Owner, Public};
+        let near = "pathPrefixes(inherited:ws/1/connectors)";
+        let cell = |what, above, default, read, logged| Placed { what, above, default, read, logged };
+        vec![
+            cell("default", vec![], Some(LIMIT), Owner, "pathPrefixes(default)"),
+            cell("closed ancestor", vec![(ABOVE, Some(OWNER_ONLY), Some(LIMIT))], None, Public, near),
+            cell(
+                "ancestor closed by the anchor above it",
+                vec![("ws/1", Some(CLOSED_BELOW), None), (ABOVE, None, Some(LIMIT))],
+                None,
+                Public,
+                near,
+            ),
+            cell("read list", vec![(ABOVE, Some(OPEN), Some(LIMIT))], None, Owner, near),
+            cell(
+                "wider value farther up",
+                vec![("ws/1", Some(OPEN), Some(WIDE)), (ABOVE, Some(OWNER_ONLY), Some(LIMIT))],
+                None,
+                Public,
+                near,
+            ),
+            cell("wider default", vec![(ABOVE, Some(OWNER_ONLY), Some(LIMIT))], Some(WIDE), Public, near),
+        ]
+    }
+
+    fn placed_state(store: Arc<dyn Store>, p: &Placed) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
+        let mut objects = vec![(CONN, connector(&[("$policy", READ_BY_BOB)]))];
+        for (path, policy, value) in &p.above {
+            let mut attrs = BTreeMap::from([("$owner".to_string(), serde_json::Value::from("alice"))]);
+            attrs.extend(policy.map(|v| ("$policy".to_string(), v.into())));
+            attrs.extend(value.map(|v| ("pathPrefixes".to_string(), v.into())));
+            objects.push((path, attrs));
+        }
+        for (path, attrs) in &objects {
+            store.put_attrs(path, attrs).expect("seed object");
+        }
+        let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_policy_inheritance(true);
+        let exec = Arc::new(exec);
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
+        crate::tests::test_support::declare_inherited(&exec, CONN_VERB, &["pathPrefixes"], p.read.clone(), p.default);
+        (state, exec)
+    }
+
+    #[test]
+    fn a_connector_value_from_elsewhere_the_caller_may_not_read_cases() {
+        fn it_refuses_the_call_with_the_answer_for_a_stored_member() {
+            let (stored, _, _) = call_with_owner_only(full_connector(), &["limits"], &bob());
+            let answer = stored.expect_err("stored and hidden").detail;
+            for p in hidden_limits() {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let before = sends();
+                let (r, events) = crate::tests::test_support::logged(|| dispatch(&state, &cfg(), &bob(), &req()));
+                let e = r.expect_err(p.what);
+                assert_eq!((e.code, sends() - before), (EGRESS_CONNECTOR_INVALID, 0), "{}: {e}", p.what);
+                assert_eq!(e.detail, answer, "{}", p.what);
+                let named = format!("members={}", p.logged);
+                assert!(
+                    events.iter().any(|(t, m)| t == crate::telemetry::facade::TARGET_EGRESS
+                        && m.contains(CONN)
+                        && m.ends_with(&named)),
+                    "{}: {events:?}",
+                    p.what
+                );
+                // The owner reads the nearest value, so it limits the owner's call.
+                let e = dispatch(&state, &cfg(), &alice(), &req()).expect_err(p.what);
+                assert_rule(&e, "path-prefixes");
+            }
+        }
+        fn a_value_the_caller_may_read_applies_as_before() {
+            use crate::policy::Subject::{Owner, Public};
+            let cell = |what, above, default, read| Placed { what, above, default, read, logged: "" };
+            for p in [
+                cell("default", vec![], Some(LIMIT), Public),
+                cell("ancestor", vec![(ABOVE, Some(OPEN), Some(LIMIT))], None, Public),
+                cell("nearest", vec![("ws/1", Some(OPEN), Some(WIDE)), (ABOVE, Some(OPEN), Some(LIMIT))], None, Public),
+            ] {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err(p.what);
+                assert_rule(&e, "path-prefixes");
+            }
+            // What lies behind a readable value, or has no value at all, is no reason to refuse.
+            for p in [
+                cell(
+                    "hidden farther up",
+                    vec![("ws/1", Some(OWNER_ONLY), Some(LIMIT)), (ABOVE, Some(OPEN), Some(WIDE))],
+                    None,
+                    Public,
+                ),
+                cell("no value", vec![(ABOVE, Some(OWNER_ONLY), None)], None, Owner),
+            ] {
+                let (state, _) = placed_state(Arc::new(MemStore::new()), &p);
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err("loopback");
+                assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{}: {e}", p.what);
+            }
+        }
+        fn each_host_read_member_is_covered_and_no_other() {
+            for member in ["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits", "note"] {
+                let mut record = connector(&[("$policy", READ_BY_BOB)]);
+                if member == "destination" {
+                    record.remove(member);
+                }
+                let (state, exec) = state_with_exec(&[(CONN, record)]);
+                let read = crate::policy::Subject::Owner;
+                crate::tests::test_support::declare_inherited(&exec, CONN_VERB, &[member], read, Some("x"));
+                let e = dispatch(&state, &cfg(), &bob(), &req()).expect_err(member);
+                if member == "note" {
+                    assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
+                } else {
+                    assert_eq!(e.code, EGRESS_CONNECTOR_INVALID, "{member}: {e}");
+                    assert_rule(&e, "member-readable");
+                }
+            }
+        }
+        /// The refused call reads each record no more often than the same call did while the value was readable.
+        fn it_costs_no_extra_store_read() {
+            use crate::tests::fault_store_tests::FaultStore;
+            for hidden in hidden_limits() {
+                let mut readable = hidden.clone();
+                readable.read = crate::policy::Subject::Public;
+                for (_, policy, _) in &mut readable.above {
+                    *policy = Some(OPEN);
+                }
+                let [refused, control] = [&hidden, &readable].map(|p| {
+                    let store = FaultStore::new(Arc::new(MemStore::new()));
+                    let (state, _) = placed_state(store.clone(), p);
+                    let from = store.get_attrs_log().len();
+                    dispatch(&state, &cfg(), &bob(), &req()).expect_err("limited");
+                    let mut log = store.get_attrs_log().split_off(from);
+                    log.sort();
+                    log
+                });
+                for path in [CONN, ABOVE, "ws/1"] {
+                    let reads = |log: &[String]| log.iter().filter(|p| *p == path).count();
+                    let most = reads(&control).max(usize::from(path != CONN));
+                    assert!(reads(&refused) <= most, "{}: {path}: {refused:?} against {control:?}", hidden.what);
+                }
+            }
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_call_with_the_answer_for_a_stored_member,
+            a_value_the_caller_may_read_applies_as_before,
+            each_host_read_member_is_covered_and_no_other,
+            it_costs_no_extra_store_read,
         );
     }
 }

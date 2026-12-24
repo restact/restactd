@@ -340,6 +340,9 @@ case "$UNK_BODY" in *'"parameter":"frobnicate"'*) ok "unknown deploy parameter i
 check_code "the refused deploy left nothing deployed" 404 "$B/act/sp1153:unk/meta"
 check_code "a misspelt known deploy parameter (run_as) -> 400 (restact#1153)" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:typo&run_as=owner&$WALL"
 check_code "the misspelt-parameter deploy left nothing deployed" 404 "$B/act/sp1153:typo/meta"
+check_body "a misspelt kind is refused, naming the parameter" '"parameter":"kind"' -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_code "a misspelt kind -> 400" 400 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=sp1153:kind&kind=functoin&$WALL"
+check_code "the misspelt-kind deploy left nothing deployed" 404 "$B/act/sp1153:kind/meta"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
 check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/act/bp:pub/policy"
