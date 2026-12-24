@@ -18,6 +18,9 @@ use crate::tests::object_parsed_cap_tests::records;
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_on, scratch, spec, Rig, Verb, JSON};
 use crate::wasm_exec::{check_object_size_stamped, NativeCtx, NativeHandler};
 
+#[path = "hidden_size_cap_binary_tests.rs"]
+mod binary;
+
 const PATCH_JSON: &str = "application/merge-patch+json";
 const HIDING: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
@@ -1193,7 +1196,7 @@ async fn a_composed_bound_write_over_a_cap_is_answered_alike() {
 
 // ---- binary writes ------------------------------------------------------------------------------------
 
-/// A content type over the byte cap, on the two binary writes that are sized.
+/// A content type over the byte cap, on a verb's binary writes. [`binary`] has the data plane's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_binary_write_over_a_cap_is_answered_alike() {
     let Some(wasm) = have_probe() else { return };
@@ -1201,8 +1204,7 @@ async fn a_binary_write_over_a_cap_is_answered_alike() {
     let ctype = format!("text/plain;a={}", "x".repeat(1_200_000));
     let mut failures = Vec::new();
     for b in backends() {
-        // `set-bytes-at` is sized only where the invocation's writes commit together.
-        for (bound, atomic) in [(true, false), (true, true), (false, true)] {
+        for (bound, atomic) in [(true, false), (true, true), (false, false), (false, true)] {
             let r = rig_on(b.store.clone(), atomic, None, None);
             let (root, home) = (name("bw"), name("hm"));
             let _scratch = (scratch(&b, &root), scratch(&b, &home));
