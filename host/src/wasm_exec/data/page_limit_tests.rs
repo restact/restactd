@@ -612,8 +612,8 @@ fn an_ancestor_changed_between_loads_judges_the_later_rows() {
     assert_eq!(got, ["/p", "/p/r0"], "rows loaded after the change are judged by it");
 }
 
-/// A record kept only as a note judges no record read after it. The memo limit holds one padded ancestor, so the
-/// anchor is a note by the time the second row is judged.
+/// A record kept only as a note judges no record read after it. Each padded ancestor is over the memo limit, so
+/// only the last one read is held and the anchor is a note by the time the second row is judged.
 #[test]
 fn a_later_row_is_not_judged_by_a_note_taken_for_an_earlier_row() {
     const OPEN: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
