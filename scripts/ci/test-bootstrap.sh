@@ -44,10 +44,9 @@ done
 # installs a lock: the full one, or for ci.yml's plugins job the PyYAML-only one.
 R=scripts/ci/requirements.txt
 RP=scripts/ci/requirements-plugins.txt
-NIGHTLY=${RESTACT_TEST_NIGHTLY_YML:-.github/workflows/nightly.yml}
 pip_rules() { # file [other lock] -> prints the problems
   local f="$1" other="${2:-$R}" lines
-  lines=$(code "$f" | grep 'pip install')
+  lines=$(code "$f" | grep -E 'pip3? +install')
   [ -n "$lines" ] || { echo "no pip install line"; return; }
   printf '%s\n' "$lines" | grep -vq -e '--require-hashes' && echo "a pip install line without --require-hashes"
   printf '%s\n' "$lines" | grep -vq -e '--only-binary :all:' && echo "a pip install line without --only-binary :all:"
@@ -58,12 +57,16 @@ pp=$(pip_rules "$B" | head -3 | tr '\n' '|')
   && ok "bootstrap.sh pip-installs the hashed, pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh pip install lines: ${pp:-the lock lacks a pin}"
 pp=$(pip_rules "$CI" "$RP" | head -3 | tr '\n' '|')
 [ -z "$pp" ] && ok "every pip install in ci.yml is hashed, wheels only, and installs a lock" || bad "ci.yml pip install lines: $pp"
-pp=$(pip_rules "$NIGHTLY" | head -3 | tr '\n' '|')
-[ -z "$pp" ] && ok "every pip install in nightly.yml is hashed, wheels only, and installs requirements.txt" || bad "nightly.yml pip install lines: $pp"
+for wf in .github/workflows/*.yml .github/actions/*/action.yml; do
+  [ "$wf" != .github/workflows/ci.yml ] && grep -qE 'pip3? +install' "$wf" || continue
+  pp=$(pip_rules "$wf" | head -3 | tr '\n' '|')
+  [ -z "$pp" ] && ok "every pip install in $wf is hashed, wheels only, and installs requirements.txt" || bad "$wf pip install lines: $pp"
+done
 # The PyYAML-only lock belongs to the plugins job alone, and pins the same PyYAML files as the full lock.
 plugin_jobs=$(awk '/^  [A-Za-z0-9_-]+:/{job=$1} index($0, "requirements-plugins.txt") && /pip install/{print job}' "$CI" | tr '\n' ' ')
 [ "$plugin_jobs" = "plugins-static: " ] && ok "only ci.yml's plugins-static job installs $RP" \
   || bad "$RP is installed by '$plugin_jobs', want 'plugins-static: '"
+[ "$(grep -c '^[A-Za-z0-9].*==' "$RP" 2>/dev/null)" = 1 ] && ok "$RP holds one requirement" || bad "$RP must hold PyYAML and nothing else"
 yaml_pin() { awk '/^[A-Za-z0-9]/{on=($1 ~ /^pyyaml==/)} on && !/^ *#/' "$1" 2>/dev/null; }
 [ -n "$(yaml_pin "$RP")" ] && [ "$(yaml_pin "$RP")" = "$(yaml_pin "$R")" ] \
   && ok "$RP pins the same PyYAML files as $R" || bad "$RP does not pin the same PyYAML files as $R (regenerate both)"

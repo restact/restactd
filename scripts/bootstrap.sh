@@ -144,7 +144,7 @@ else
   if py_ok; then
     echo "    PyYAML + jsonschema: installed"
   else
-    echo "    PyYAML + jsonschema: MISSING (pip install failed or was refused, probably an externally managed Python)"
+    echo "    PyYAML + jsonschema: MISSING (pip install failed or was refused: an externally managed Python, or no wheel for this platform)"
     echo "    run: python3 -m venv .venv && .venv/bin/pip install --require-hashes --only-binary :all: -r scripts/ci/requirements.txt, then put .venv/bin first on PATH"
     echo "    (or: pipx/uv/distro packages python3-yaml python3-jsonschema)"
     missing="$missing pyyaml/jsonschema"
