@@ -260,6 +260,15 @@ fn print_test_probe() {
     );
     eprintln!("{P} seccomp={}", field("Seccomp:"));
     eprintln!("{P} fds={}", open_fds());
+    // No such program exists, so an attempt the kernel lets through fails with ENOENT and this process goes on.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut absent = std::process::Command::new("/nonexistent/program");
+        let class = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { "allowed" } else { "denied" };
+        eprintln!("{P} new_process={}", absent.status().map_or_else(class, |_| "allowed"));
+        eprintln!("{P} exec={}", class(absent.exec()));
+    }
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
         let target = if path == "PARENT_ENVIRON" {
             format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))

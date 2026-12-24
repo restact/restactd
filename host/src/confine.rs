@@ -6,8 +6,9 @@
 //! also cuts procfs and ptrace access to every process outside it, which closes the parent's
 //! `/proc/<ppid>/environ` without making the parent non-dumpable.
 //!
-//! A seccomp `socket()` filter ([`socket_filter`]) covers what Landlock's TCP rules do not: UDP, MPTCP, SCTP, raw
-//! and packet sockets, and `io_uring`, which could create a socket without the call.
+//! A seccomp filter ([`socket_filter`]) covers what Landlock's TCP rules do not: UDP, MPTCP, SCTP, raw and packet
+//! sockets, and `io_uring`, which could create a socket without the call. It also refuses exec, new processes and
+//! `ptrace`: Landlock does not path-check a memfd, so it alone would let a worker run a second program.
 //!
 //! The plan only ever lists rights the probed kernel ABI has, so `required` is "the whole plan is
 //! enforced" and the boot line can name exactly what is on.
@@ -127,8 +128,8 @@ pub struct ConfinePlan {
     pub tcp_connect_ports: Vec<u16>,
     pub scope_signal: bool,
     pub scope_abstract_unix: bool,
-    /// The seccomp `socket()` filter installed after the domain, or `None` for none (`best-effort` on a kernel or
-    /// architecture that cannot install it).
+    /// The seccomp filter installed after the domain, or `None` for none (`best-effort` on a kernel or architecture
+    /// that cannot install it). The value picks its socket rules; the exec, process and `ptrace` rules are always in it.
     pub socket_filter: Option<SocketFilter>,
 }
 
@@ -325,7 +326,10 @@ impl ConfinePlan {
             format!("landlock abi {abi} ({}; {})", rights.join(", "), open.join(", "))
         };
         match self.socket_filter {
-            Some(f) => format!("{landlock}; seccomp socket filter ({}, no MPTCP, SCTP or io_uring)", f.summary()),
+            Some(f) => format!(
+                "{landlock}; seccomp socket filter ({}, no MPTCP, SCTP or io_uring; no exec, new process or ptrace)",
+                f.summary()
+            ),
             None => landlock,
         }
     }
