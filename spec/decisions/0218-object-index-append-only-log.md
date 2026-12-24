@@ -99,7 +99,7 @@ release has not happened.
 
 ## Measurements
 
-Measured 2026-12-23: branch `0fb6a94f4` against main `0528789ba`, on an Intel i7-8665U (4 cores, 8 threads, 23 GiB RAM)
+Measured 2026-12-23: branch `e0564081a` against main `0528789ba`, on an Intel i7-8665U (4 cores, 8 threads, 23 GiB RAM)
 with `/home` on btrfs (zstd:1), shared with other sessions. At 100,000 objects, the median of six paired runs' p50 (four
 pairs at 1,000,000):
 
