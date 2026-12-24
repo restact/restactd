@@ -138,7 +138,9 @@ fn frame_round_trips_every_type() {
 
 fn type_bytes_are_the_agreed_wire_values() {
     assert_eq!(ALL_TYPES.map(|t| t.byte()), [0, 1, 2, 3, 4], "request 0, query 1, answer 2, reply 3, commit 4");
-    assert_eq!(FrameType::from_byte(6), None);
+    assert_eq!(FrameType::from_byte(6), Some(FrameType::Mark));
+    assert_eq!(FrameType::Mark.byte(), 6);
+    assert_eq!(FrameType::from_byte(7), None);
 }
 
 fn empty_payload_round_trips() {
@@ -180,7 +182,7 @@ fn the_cap_is_chosen_per_frame_type() {
 }
 
 fn unknown_type_byte_is_an_error() {
-    for b in [6u8, 7, 0x7f, 0xff] {
+    for b in [7u8, 8, 0x7f, 0xff] {
         let mut wire = header(1, b);
         wire.truncate(5);
         let err = read_frame(&mut Cursor::new(wire), cap(1024)).unwrap_err();
@@ -1817,6 +1819,110 @@ fn the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends() {
         "the reader kept reading a flood long after the exchange ended"
     );
     assert!(seen.forfeited() > 0, "the figures read before the end are kept");
+}
+
+// ---- mark frames (worker to parent: an object about to hold a `pending` mark) ----
+
+/// A mark frame as the wire carries it: type 6, the object's path.
+fn mark_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut v = forfeit_bytes(payload);
+    v[4] = 6;
+    v
+}
+
+/// Serves an exchange over `wire`, then end of file, and returns its result and the marks it kept.
+fn marks_of(wire: Vec<u8>) -> (Result<Vec<u8>, ExchangeError>, std::collections::BTreeSet<String>) {
+    let (_stdin_r, stdin_w) = pipe();
+    let d = ExchangeDeadline::from(Instant::now() + Duration::from_secs(5));
+    let seen = d.clone();
+    let res = bounded(move || serve_exchange(Cursor::new(wire), stdin_w, d, &limits(), |_| panic!("no query sent")));
+    (res, seen.take_marks())
+}
+
+#[test]
+fn mark_frames_are_kept_once_each_and_do_not_end_the_exchange() {
+    let mut wire = Vec::new();
+    for p in ["a/1", "a/2", "a/1"] {
+        wire.extend(mark_bytes(p.as_bytes()));
+    }
+    write_frame(&mut wire, FrameType::Reply, b"done").unwrap();
+    let (res, marks) = marks_of(wire);
+    assert_eq!(res.expect("the reply still ends the exchange"), b"done");
+    assert_eq!(marks.into_iter().collect::<Vec<_>>(), ["a/1", "a/2"]);
+}
+
+#[test]
+fn the_parent_keeps_at_most_the_cap_of_marks() {
+    let cap = crate::events::MAX_PENDING_MARKS;
+    let mut wire = Vec::new();
+    for i in 0..cap + 5 {
+        wire.extend(mark_bytes(format!("a/{i}").as_bytes()));
+    }
+    write_frame(&mut wire, FrameType::Reply, b"done").unwrap();
+    let (res, marks) = marks_of(wire);
+    assert!(res.is_ok(), "marks past the cap are dropped, not a fault: {res:?}");
+    assert_eq!(marks.len(), cap);
+}
+
+#[test]
+fn a_mark_frame_that_names_nothing_readable_or_is_oversized_is_refused() {
+    let longest = vec![b'a'; crate::wasm_exec::MAX_OBJECT_PATH_BYTES];
+    let over = [&longest[..], b"a"].concat();
+    for (what, bad) in [("empty", &b""[..]), ("not UTF-8", &[0xff, 0xfe][..]), ("over the path cap", &over[..])] {
+        let mut wire = mark_bytes(&longest);
+        wire.extend(mark_bytes(bad));
+        write_frame(&mut wire, FrameType::Reply, b"done").unwrap();
+        let (res, marks) = marks_of(wire);
+        assert!(matches!(res, Err(ExchangeError::Frame(_))), "{what}: {res:?}");
+        assert_eq!(marks.len(), 1, "{what}: the one before it, of the longest legal path, is kept");
+    }
+}
+
+/// The pipe of a killed worker can still hold frames when the exchange ends, so the marks are read out first.
+#[test]
+fn marks_still_in_the_pipe_when_the_exchange_ends_are_kept() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let d = ExchangeDeadline::from(Instant::now() + Duration::from_millis(50));
+    let seen = d.clone();
+    let res = serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent"));
+    assert!(matches!(res, Err(ExchangeError::Deadline)), "{res:?}");
+    w.write_all(&mark_bytes(b"a/late")).unwrap();
+    drop(w);
+    let marks = seen.take_marks();
+    assert!(marks.contains("a/late"), "{marks:?}");
+}
+
+/// A process that escaped the worker can hold the pipe open, so the wait for the reader is bounded.
+#[test]
+fn a_pipe_held_open_does_not_hold_the_marks_for_long() {
+    let (r, w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let d = ExchangeDeadline::from(Instant::now() + Duration::from_millis(50));
+    let seen = d.clone();
+    let _ = serve_exchange(r, stdin_w, d, &limits(), |_| panic!("no query sent"));
+    let marks = bounded(move || seen.take_marks());
+    assert!(marks.is_empty());
+    drop(w);
+}
+
+#[test]
+fn the_worker_names_an_object_before_the_mark_can_be_stored() {
+    let wire = Wire::default();
+    AskChannel::new(Cursor::new(Vec::new()), wire.clone(), 0).mark("a/1");
+    assert_eq!(*wire.0.lock().unwrap(), mark_bytes(b"a/1"));
+
+    let store = std::sync::Arc::new(crate::store::MemStore::new());
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(store).unwrap();
+    exec.event_bus().start_capture();
+    let _ = crate::frames::tests_marks::take();
+    let mut fresh = crate::store::Attrs::new();
+    // The stamp only fills the map its caller stores next.
+    exec.ctx().stamp_prop_replay_floor("a/1", &mut fresh).unwrap();
+    assert!(fresh.contains_key(crate::replay_floor::ATTR), "control: the stamp is made");
+    assert_eq!(crate::frames::tests_marks::take(), ["a/1"]);
+    exec.ctx().stamp_prop_replay_floor("a/1", &mut fresh).unwrap();
+    assert!(crate::frames::tests_marks::take().is_empty(), "one frame per object");
 }
 
 #[test]
