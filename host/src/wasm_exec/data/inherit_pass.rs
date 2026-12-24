@@ -9,7 +9,6 @@ use super::*;
 use crate::policy::ObjectPolicy;
 use serde_json::Value;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// Most parsed bytes of inherited values and used defaults one read returns.
 const MAX_INHERITED_PARSED_BYTES: usize = 32 << 20;
@@ -249,11 +248,7 @@ impl ExecCtx {
     /// A store fault is `Unavailable`: the walk never continues past it to a farther holder, whose value would
     /// be the wrong answer. Past the bound it is [`PassError::TooLarge`], which as a read's error is
     /// `memory-limit`; only what it returns counts.
-    pub(super) fn inherit_pass(
-        &self,
-        ask: Ask<'_>,
-        wanted: &[Arc<PropertyDef>],
-    ) -> std::result::Result<Pass, PassError> {
+    pub(super) fn inherit_pass(&self, ask: Ask<'_>, wanted: &[&PropertyRule]) -> std::result::Result<Pass, PassError> {
         let Ask { path, principal, held, keep, project, mut gate, defaults } = ask;
         // An object's own `$policy`, or inheritance off, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| !self.policy_inheritance || a.contains_key("$policy")) {
@@ -278,7 +273,7 @@ impl ExecCtx {
             // The stored record is read even where the frame holds a buffer or a deletion: it still governs
             // (ADR-0208 D6), and a fault on it fails the read.
             let names: Vec<&str> =
-                wanted.iter().zip(&slots).filter(|(_, s)| s.wants_holder()).map(|(d, _)| d.name.as_str()).collect();
+                wanted.iter().zip(&slots).filter(|(_, s)| s.wants_holder()).map(|(r, _)| r.name()).collect();
             let found = self.ancestor(&ancestor, &mut floor, Need::Holder(&names)).map_err(|e| {
                 if !waiting {
                     return store_fault(&ancestor, "read", &e);
@@ -324,19 +319,19 @@ impl ExecCtx {
             };
             let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());
             let mut own: Option<Option<bool>> = None;
-            for (decl, slot) in wanted.iter().zip(&mut slots) {
+            for (rule, slot) in wanted.iter().zip(&mut slots) {
                 // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
                 if !slot.wants_holder()
                     || crate::secrets::is_mount_value_member(
                         self.secrets_mount_pattern.as_deref(),
                         &ancestor,
-                        &decl.name,
+                        rule.name(),
                     )
                 {
                     continue;
                 }
-                let Some(value) = attrs.get(&decl.name) else { continue };
-                if own == Some(Some(false)) || !self.holder_admits(&ancestor, attrs, creator, decl, principal) {
+                let Some(value) = attrs.get(rule.name()) else { continue };
+                if own == Some(Some(false)) || !self.holder_admits(&ancestor, attrs, creator, rule, principal) {
                     slot.hide(&ancestor);
                     continue;
                 }
@@ -362,7 +357,7 @@ impl ExecCtx {
                     None if slot.undecided.is_some() => continue,
                     None => (totals.admitted.add(size_of(value), bound), &mut slot.undecided),
                 };
-                *place = Some(Found { holder: ancestor.clone(), value: fits.then(|| kept(&decl.name, value)) });
+                *place = Some(Found { holder: ancestor.clone(), value: fits.then(|| kept(rule.name(), value)) });
             }
             // Both outcomes are past the bound, so no verdict can change the answer. While the object's own gate
             // is open the walk goes on: a refused caller is answered as for an absent object.
@@ -379,8 +374,8 @@ impl ExecCtx {
         }
         let mut total = totals.admitted;
         let (mut members, mut hidden) = (Vec::new(), Vec::new());
-        for (decl, slot) in wanted.iter().zip(slots) {
-            let name = decl.name.clone();
+        for (rule, slot) in wanted.iter().zip(slots) {
+            let name = rule.name().to_string();
             let near = slot.hidden.is_some();
             if let Some(holder) = slot.hidden {
                 hidden.push(Withheld { name: name.clone(), place: Place::Ancestor(holder) });
@@ -390,8 +385,8 @@ impl ExecCtx {
                 if let Some(value) = value {
                     members.push(Member { name, value, holder: Some(holder) });
                 }
-            } else if let (Some((attrs, owner)), Some(default)) = (defaults, &decl.default) {
-                if !decl.acl.allows_read_ctx(principal, owner, Some(attrs)) {
+            } else if let (Some((attrs, owner)), Some(default)) = (defaults, rule.default_value()) {
+                if !rule.admits_read(principal, owner, attrs) {
                     if !near {
                         hidden.push(Withheld { name, place: Place::Default });
                     }
@@ -407,31 +402,29 @@ impl ExecCtx {
         Ok(Pass::Admitted { members, hidden })
     }
 
-    /// Conditions 2 and 3 of ADR-0112 A1: the declaration in effect at the object admits `principal` on the
+    /// Conditions 2 and 3 of ADR-0112 A1: the rule in effect at the object admits `principal` on the
     /// holder, and so does a direct read of the holder's member.
     fn holder_admits(
         &self,
         holder: &str,
         attrs: &crate::store::Attrs,
         creator: Option<&str>,
-        decl: &PropertyDef,
+        rule: &PropertyRule,
         principal: &Principal,
     ) -> bool {
         let owner = acl_owner_of(attrs, creator);
-        // `prop:x` resolves only against members of the holder that `principal` can read there, so a declaration
-        // chosen at the child is no oracle on hidden members.
+        // `prop:x` resolves only against members of the holder that `principal` can read there, so a rule
+        // in effect at the child is no oracle on hidden members.
         let mut ctx: crate::store::Attrs = BTreeMap::new();
-        for s in &decl.acl.read {
-            if let Subject::Prop(x) = s {
-                if let Some(xv) = attrs.get(x) {
-                    if self.member_read_permitted(holder, attrs, &owner, x, principal) {
-                        ctx.insert(x.clone(), xv.clone());
-                    }
+        for x in rule.read_prop_names() {
+            if let Some(xv) = attrs.get(x) {
+                if self.member_read_permitted(holder, attrs, &owner, x, principal) {
+                    ctx.insert(x.to_string(), xv.clone());
                 }
             }
         }
-        decl.acl.allows_read_ctx(principal, &owner, Some(&ctx))
-            && self.member_read_permitted(holder, attrs, &owner, &decl.name, principal)
+        rule.admits_read(principal, &owner, &ctx)
+            && self.member_read_permitted(holder, attrs, &owner, rule.name(), principal)
     }
 
     /// Condition 1 for a holder its own record judges; `None` while an anchor above it must. `parsed` is the
@@ -455,11 +448,11 @@ impl ExecCtx {
         Some(allowed)
     }
 
-    /// Whether any ancestor supplies `decl` to `principal`.
+    /// Whether any ancestor supplies `rule`'s property to `principal`.
     pub(super) fn has_holder(
         &self,
         path: &str,
-        decl: &Arc<PropertyDef>,
+        rule: &PropertyRule,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
         let ask = Ask {
@@ -471,16 +464,14 @@ impl ExecCtx {
             gate: None,
             defaults: None,
         };
-        Ok(
-            matches!(self.inherit_pass(ask, std::slice::from_ref(decl))?, Pass::Admitted { members, .. } if !members.is_empty()),
-        )
+        Ok(matches!(self.inherit_pass(ask, &[rule])?, Pass::Admitted { members, .. } if !members.is_empty()))
     }
 
     /// The holder values of `wanted` with no object gate and no default, by name.
     pub(super) fn held_values(
         &self,
         path: &str,
-        wanted: &[Arc<PropertyDef>],
+        wanted: &[&PropertyRule],
         principal: &Principal,
         held: Held<'_>,
         keep: Keep,
@@ -499,7 +490,7 @@ impl ExecCtx {
     pub(in crate::wasm_exec) fn seed_values(
         &self,
         path: &str,
-        wanted: &[Arc<PropertyDef>],
+        wanted: &[&PropertyRule],
         principal: &Principal,
     ) -> std::result::Result<Option<ByName>, InvokeError> {
         match self.held_values(path, wanted, principal, Held::NOTHING, Keep::Bounded) {

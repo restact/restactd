@@ -2252,12 +2252,8 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
     ) -> bool {
-        match self.registry.resolve_property(path, name) {
-            Some((p, _decl_owner, _def)) => {
-                p.in_instance_representation() && p.acl.allows_read_ctx(principal, acl_owner, Some(attrs))
-            }
-            None => true, // undeclared: instance-scoped, public read
-        }
+        // undeclared: instance-scoped, public read
+        self.registry.resolve_property(path, name).is_none_or(|r| r.admits_member_read(principal, acl_owner, attrs))
     }
 
     /// A strict ancestor: a memo hit only when stamped after `floor`, the record judged so far, and holding
@@ -2405,13 +2401,9 @@ impl ExecCtx {
         // property this object does NOT store takes the nearest ancestor value that
         // `principal` could read on that ancestor (gated at the holder), else the
         // declared `default`, which is gated by this object's own declaration.
-        let wanted: Vec<_> = self
-            .registry
-            .effective_properties(object_path)
-            .into_iter()
-            .map(|(p, _decl_owner, _def)| p)
-            .filter(|p| p.inherit && p.scope != PropScope::Shared && !attrs.contains_key(&p.name))
-            .collect();
+        let rules = self.registry.effective_properties(object_path);
+        let wanted: Vec<&PropertyRule> =
+            rules.iter().filter(|r| r.inherits() && !attrs.contains_key(r.name())).collect();
         // Object-level read gate (ADR-0031 baseline, ADR-0062 resolution): the
         // effective `$policy.read` — the object's own, else the nearest marked
         // ancestor anchor's, else the global default — gates the WHOLE object,
@@ -3946,21 +3938,22 @@ impl ExecCtx {
         // under `runs_as=owner` (ADR-0044).
         observe_read(path);
         Ok(match self.registry.resolve_property(path, name) {
-            Some((p, decl_owner, def_path)) => {
-                if p.scope == PropScope::Shared {
+            Some(rule) => {
+                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
+                if let Some(home) = rule.shared_path() {
                     // `shared` state is single-valued component-private state on the
                     // DEFINITION object, not part of the concrete object's data; it is
-                    // gated by its own per-property ACL. restact#284 F2: a read
+                    // gated by its own per-property ACLs. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
-                    // grant — the ACL only narrows, so it cannot be a way around a
+                    // grant — the ACLs only narrow, so they cannot be a way around a
                     // read-denied object.
-                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
+                    if !rule.admits_read(principal, &owner, attrs) {
                         return Ok(None);
                     }
                     if !self.object_read_allowed_checked(path, attrs, principal)? {
                         return Ok(None);
                     }
-                    let key = format!("@shared/{def_path}");
+                    let key = format!("@shared/{home}");
                     return Ok(self
                         .store
                         .get_attrs(&key)
@@ -3968,11 +3961,10 @@ impl ExecCtx {
                         .get(name)
                         .cloned());
                 }
-                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
                 // An `inherit` property on an object that EXISTS (`!attrs.is_empty()` is the existence
                 // gate): the nearest holder value the caller could read on the holder (ADR-0112 Amendment),
                 // else the default gated here. The pass decides this object's gate on the same walk.
-                if p.inherit && !attrs.is_empty() && !attrs.contains_key(name) {
+                if rule.inherits() && !attrs.is_empty() && !attrs.contains_key(name) {
                     let ask = Ask {
                         path,
                         principal,
@@ -3982,7 +3974,7 @@ impl ExecCtx {
                         gate: Some(attrs),
                         defaults: Some((attrs, &owner)),
                     };
-                    let Pass::Admitted { members, .. } = self.inherit_pass(ask, std::slice::from_ref(&p))? else {
+                    let Pass::Admitted { members, .. } = self.inherit_pass(ask, &[&rule])? else {
                         return Ok(None);
                     };
                     return Ok(members.into_iter().next().map(|m| {
@@ -3998,8 +3990,8 @@ impl ExecCtx {
                 if !self.object_read_allowed_checked(path, attrs, principal)? {
                     return Ok(None);
                 }
-                // The target's own value, gated by the declaration in effect at THIS object.
-                attrs.get(name).filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs))).cloned()
+                // The target's own value, gated by the rule in effect at THIS object.
+                attrs.get(name).filter(|_| rule.admits_read(principal, &owner, attrs)).cloned()
             }
             // Undeclared → instance-scoped, public per-property read (same default as
             // `get`), but still gated by the object-level `$policy.read` (C1). A
@@ -4032,11 +4024,10 @@ impl ExecCtx {
         if is_reserved_property(name) || instance_attrs.contains_key(name) {
             return Ok(None);
         }
-        let Some((p, _, _)) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
-        (p.scope != PropScope::Shared && p.inherit)
+        let Some(rule) = self.registry.resolve_property(object_path, name) else { return Ok(None) };
+        rule.inherits()
             .then(|| {
-                let one = std::slice::from_ref(&p);
-                let found = self.held_values(object_path, one, principal, held, Keep::Unbounded)?;
+                let found = self.held_values(object_path, &[&rule], principal, held, Keep::Unbounded)?;
                 Ok(found.into_values().next())
             })
             .transpose()
@@ -4076,31 +4067,26 @@ impl ExecCtx {
             return Ok(None);
         }
         Ok(match self.registry.resolve_property(object_path, name) {
-            Some((p, decl_owner, p_def_path)) => {
-                // F1: `owner` in an instance-scope ACL is the bound object's `$owner`;
-                // shared state belongs to its declaration, so keeps the declaring owner.
-                let decl_owner = if p.scope == PropScope::Shared {
-                    decl_owner
-                } else {
-                    acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))
-                };
-                if p.scope == PropScope::Shared && p_def_path != def_path {
+            Some(rule) => {
+                // F1: `owner` in an instance-scope ACL is the bound object's `$owner`; a
+                // shared rule names its verb owners instead.
+                let owner = acl_owner_of(instance_attrs, pending_create.then(|| principal.label()));
+                if let Some(home) = rule.shared_path().filter(|home| *home != def_path) {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
                     // it). The bound object's `$policy` does not gate component-private
                     // shared state of a foreign verb. A `prop:` matcher resolves
                     // against the BOUND object's instance attrs (ADR-0042).
-                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(instance_attrs)) {
+                    if !rule.admits_read(principal, &owner, instance_attrs) {
                         return Ok(None);
                     }
-                    let key = format!("@shared/{p_def_path}");
+                    let key = format!("@shared/{home}");
                     let shared = self.store.get_attrs(&key).map_err(|e| store_fault(&key, "read", &e))?;
                     return Ok(shared.get(name).cloned());
                 }
-                // Own-shared (buffer) or instance (buffer): the per-property ACL,
+                // Own-shared (buffer) or instance (buffer): the per-property ACLs,
                 // scope routing and the `inherit`-only default are the same decision
-                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's
-                // `$owner` for instance scope, the declaring owner for `shared`).
+                // the data plane makes — reuse it.
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
                 // restact#451: `inherited` also carries members only ANOTHER verb
@@ -4108,18 +4094,17 @@ impl ExecCtx {
                 // restact#449: record the holder that supplied the value.
                 // An absent object (nothing stored or buffered) has no inherited value
                 // and no default (restact#539).
-                if p.scope != PropScope::Shared && p.inherit && instance_attrs.is_empty() {
+                if rule.inherits() && instance_attrs.is_empty() {
                     return Ok(None);
                 }
-                if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
+                if rule.inherits() && !instance_attrs.contains_key(name) {
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
                         observe_read(&holder);
                         return Ok(Some(v));
                     }
                 }
-                let single = std::iter::once((name.to_string(), p)).collect();
-                prop_read(&single, principal, &decl_owner, instance_attrs, shared_attrs, name)
+                prop_read(Some(&rule), principal, &owner, instance_attrs, shared_attrs, name)
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (The object `$policy.read` gate above already ran.)
@@ -4167,8 +4152,8 @@ impl ExecCtx {
         name: &str,
         overlay: &crate::store::Attrs,
     ) -> Option<String> {
-        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
-        (p.scope != PropScope::Shared && p.final_ && overlay.contains_key(name))
+        let rule = self.registry.resolve_property(object_path, name)?;
+        (!rule.is_shared() && rule.is_final() && overlay.contains_key(name))
             .then(|| format!("property '{name}' is final (write-once) and already set"))
     }
 
@@ -4418,7 +4403,7 @@ impl ExecCtx {
         // a stamped write) may be written by a bound `set`.
         let resolved = self.registry.resolve_property(object_path, name);
         // Shared state writes no object, so the mount's birth rule does not reach it.
-        let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
+        let shared_name = resolved.as_ref().is_some_and(PropertyRule::is_shared);
         // A shared row is not an object, so writing one creates none.
         if !shared_name && pending_create && past_new_object_depth(object_path) {
             return Err(Deny::Refused { code: "invalid-input".to_string(), detail: new_object_depth_detail() });
@@ -4429,8 +4414,8 @@ impl ExecCtx {
             )));
         }
         match resolved {
-            Some((p, decl_owner, p_def_path)) => {
-                if p.scope == PropScope::Shared && p_def_path != def_path {
+            Some(rule) => {
+                if rule.shared_path().is_some_and(|home| home != def_path) {
                     // A verb may not write another verb's component-private shared
                     // state through its own bound `set` (the data plane likewise
                     // refuses shared writes: "write it through a verb").
@@ -4442,8 +4427,9 @@ impl ExecCtx {
                 // grant comes FIRST (a declared ACL only narrows it), with the same
                 // denial message as the undeclared arm. Shared state writes no object,
                 // so nothing narrows it (F2).
-                let acl_owner = if p.scope == PropScope::Shared {
-                    decl_owner
+                // A shared rule's lists name their verb owners, so it takes no object owner.
+                let acl_owner = if rule.is_shared() {
+                    String::new()
                 } else {
                     self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
                     let eff = self.bound_policy(object_path, instance_attrs, principal, pending_create)?;
@@ -4455,8 +4441,7 @@ impl ExecCtx {
                         (pending_create || instance_attrs.is_empty()).then(|| principal.label()),
                     )
                 };
-                let single = std::iter::once((name.to_string(), p)).collect();
-                prop_write_check(&single, principal, &acl_owner, instance_attrs, shared_attrs, name)
+                prop_write_check(Some(&rule), principal, &acl_owner, instance_attrs, shared_attrs, name)
             }
             None => {
                 // Undeclared → instance-scoped, governed by the object-level
@@ -4683,13 +4668,12 @@ impl ExecCtx {
             return Ok(false);
         }
         Ok(match self.registry.resolve_property(object_path, name) {
-            Some((p, decl_owner, _)) => {
-                let owner = if p.scope == PropScope::Shared { decl_owner } else { acl_owner_of(attrs, None) };
-                p.acl.allows_read_ctx(principal, &owner, Some(attrs))
+            Some(rule) => {
+                rule.admits_read(principal, &acl_owner_of(attrs, None), attrs)
                     // An unstored `inherit` member reads through its nearest readable holder.
-                    || (p.inherit
+                    || (rule.inherits()
                         && !attrs.contains_key(name)
-                        && self.has_holder(object_path, &p, principal)?)
+                        && self.has_holder(object_path, &rule, principal)?)
             }
             None => true,
         })
@@ -6607,7 +6591,7 @@ pub(crate) fn write_stateless_refusal(
             // `shared` state is single-valued on the definition object and not part of a
             // concrete object's representation; it is written through a verb's
             // `object::set` (review H-sec1).
-            Some((p, _, _)) if p.scope == PropScope::Shared => {
+            Some(rule) if rule.is_shared() => {
                 return Err(InvokeError::Forbidden(format!(
                     "property '{name}' is shared-scoped; write it through a verb"
                 )));
@@ -6707,7 +6691,7 @@ pub(crate) fn check_object_write(
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
-            Some((p, _decl_owner, _def)) => {
+            Some(rule) => {
                 // `shared` state is single-valued on the definition object and
                 // not part of a concrete object's representation; it must be
                 // written through a verb's `object::set` (review H-sec1).
@@ -6721,10 +6705,10 @@ pub(crate) fn check_object_write(
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(current, (pending_create || current.is_empty()).then_some(caller));
-                if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
+                if !rule.admits_write(principal, &acl_owner, current) {
                     return Err(InvokeError::PropertyForbidden(format!("may not write property '{name}'")));
                 }
-                if p.final_ && current.contains_key(name) {
+                if rule.is_final() && current.contains_key(name) {
                     return Err(InvokeError::PropertyFinal(format!(
                         "property '{name}' is final (write-once) and already set"
                     )));

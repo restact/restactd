@@ -36,7 +36,7 @@ use crate::http_verb::webhook::account::CostAccount;
 use crate::page_token::{PageTokenError, PageTokenKey, Position, QueryIdentity, TokenPlane};
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
-use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, Registry, VerbInfo};
+use crate::registry::{CodeFault, DeclaredGrants, DeployedVerb, PropertyRule, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -2512,7 +2512,7 @@ fn persist_object_data_tracked(
                             if v.is_none() && !fresh.contains_key(name) {
                                 continue;
                             }
-                            let prop = ctx.registry.resolve_property(&d.object_path, name);
+                            let rule = ctx.registry.resolve_property(&d.object_path, name);
                             // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
                             // buffered `object.set` checked `final` against the stale
                             // per-invocation snapshot; a concurrent writer may have set
@@ -2520,7 +2520,7 @@ fn persist_object_data_tracked(
                             // on the fresh reload, it was set by the winner of the race —
                             // do NOT overwrite it (the data plane re-checks identically).
                             let final_already_set =
-                                fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
+                                fresh.contains_key(name) && rule.as_ref().is_some_and(PropertyRule::is_final);
                             if final_already_set {
                                 // ADR-0100 D10: `name` (a
                                 // guest-chosen property name) and `d.object_path`
@@ -2541,8 +2541,8 @@ fn persist_object_data_tracked(
                             // (possibly stale) snapshot — for UNDECLARED and DECLARED
                             // instance members alike, the same two checks the buffered and
                             // data-plane writes run: the object's CURRENT effective
-                            // `$policy.write` (once owned), then, for a declared member, its
-                            // ACL against the FRESH `$owner` (the pending creator when the
+                            // `$policy.write` (once owned), then, for a declared member, every
+                            // write list against the FRESH `$owner` (the pending creator when the
                             // object is still absent/empty). A concurrent create or
                             // narrowing makes the racing write drop rather than land.
                             // An unresolvable policy is a store fault, not a narrowing: failing
@@ -2557,10 +2557,10 @@ fn persist_object_data_tracked(
                                     !s.allows_write(principal)
                                         || ctx.mount_own_grant_gate(&d.object_path, &fresh, s, principal).is_err()
                                 });
-                            let acl_vetoed = match &prop {
-                                Some((p, _, _)) if p.scope != PropScope::Shared => {
+                            let acl_vetoed = match &rule {
+                                Some(r) if !r.is_shared() => {
                                     let acl_owner = data::acl_owner_of(&fresh, created.then(|| principal.label()));
-                                    !p.acl.allows_write_ctx(principal, &acl_owner, Some(&fresh))
+                                    !r.admits_write(principal, &acl_owner, &fresh)
                                 }
                                 _ => false,
                             };
@@ -2575,7 +2575,7 @@ fn persist_object_data_tracked(
                                 // `name` shadowed in place.
                                 let name = crate::egress::escape_field(name);
                                 let object_path_esc = crate::egress::escape_field(&d.object_path);
-                                if prop.is_none() {
+                                if rule.is_none() {
                                     tracing::warn!(
                                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                         "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
@@ -3478,10 +3478,8 @@ impl HostState {
     /// (the registry says, no stored state is read), else the bound object. An unbound frame has none, which no scope holds.
     fn bound_write_target(&self, name: &str) -> String {
         let Some(d) = self.data.as_ref() else { return String::new() };
-        match self.ctx.registry.resolve_property(&d.object_path, name) {
-            Some((p, _, def)) if p.scope == PropScope::Shared => def,
-            _ => d.object_path.clone(),
-        }
+        let rule = self.ctx.registry.resolve_property(&d.object_path, name);
+        rule.as_ref().and_then(PropertyRule::shared_path).unwrap_or(&d.object_path).to_string()
     }
 
     /// ADR-0181: storing a real subject needs consent unless this frame is on an owner-rooted chain (the verb's
@@ -3992,8 +3990,7 @@ impl HostState {
         if d.wrote_instance.contains(&name) || d.wrote_shared.contains(&name) {
             return self.get_value(name);
         }
-        let shared =
-            matches!(self.ctx.registry.resolve_property(path, &name), Some((p, _, _)) if p.scope == PropScope::Shared);
+        let shared = self.ctx.registry.resolve_property(path, &name).is_some_and(|r| r.is_shared());
         if !shared
             && d.pending_create
             && self.ctx.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?.is_empty()
@@ -4714,7 +4711,7 @@ impl HostState {
     fn bound_member_closed(&self, name: &str) -> bool {
         let Some(d) = self.data.as_ref() else { return false };
         d.closed_paths.contains(&d.object_path)
-            && !matches!(self.ctx.registry.resolve_property(&d.object_path, name), Some((p, _, _)) if p.scope == PropScope::Shared)
+            && !self.ctx.registry.resolve_property(&d.object_path, name).is_some_and(|r| r.is_shared())
     }
 
     /// This frame deleted `path`, the bound object or another.
@@ -5153,10 +5150,11 @@ impl rest_act::plugin::object::Host for HostState {
             }
             // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
             // invocation's view; a `shared` name of this verb's own state needs none.
-            let own_shared = matches!(
-                self.ctx.registry.resolve_property(&d.object_path, &name),
-                Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
-            );
+            let own_shared = self
+                .ctx
+                .registry
+                .resolve_property(&d.object_path, &name)
+                .is_some_and(|r| r.shared_path() == Some(d.def_path.as_str()));
             let in_view = !d.stored_instance.is_empty() || leaves_set(&d.wrote_instance, &d.instance_attrs);
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
@@ -7570,7 +7568,7 @@ fn try_load_frame_snapshot(
     // could read on that ancestor; past the bound, none, and each `get` resolves its
     // own. Defaults are never seeded. Ancestor reads touch DIFFERENT keys; no lock is
     // held across the guest run.
-    let mut wanted = Vec::new();
+    let mut found = Vec::new();
     let mut inherit_checked = HashSet::new();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
@@ -7578,12 +7576,13 @@ fn try_load_frame_snapshot(
         if lent || pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
-        if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
-            if resolved.inherit && resolved.scope != PropScope::Shared && inherit_checked.insert(p.name.clone()) {
-                wanted.push(resolved);
+        if let Some(rule) = ctx.registry.resolve_property(&instance_key, &p.name) {
+            if rule.inherits() && inherit_checked.insert(p.name.clone()) {
+                found.push(rule);
             }
         }
     }
+    let wanted: Vec<&PropertyRule> = found.iter().collect();
     let seeded = ctx.seed_values(&instance_key, &wanted, principal)?;
     drop(guards);
     if seeded.is_none() {

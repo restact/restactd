@@ -14,6 +14,10 @@ use crate::policy::{Policy, PropScope, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
+mod property_rule;
+pub(crate) use property_rule::PropertyRule;
+use property_rule::{Candidate, Level};
+
 /// A verb's declared input/output JSON Schemas (ADR-0137): documentation only,
 /// already validated at the management plane. `None` = none declared.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -391,6 +395,13 @@ struct Entry {
     shadow_deny: bool,
     /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
     stamp: u64,
+}
+
+impl Entry {
+    /// `def`, one of this entry's declarations, as it enters a property rule.
+    fn candidate<'a>(&'a self, def: &'a Arc<PropertyDef>) -> Candidate<'a> {
+        Candidate { def, path: &self.path, verb: &self.verb, owner: &self.dv.policy.owner, is_native: self.is_native }
+    }
 }
 
 /// Clears the thread's reconcile floor when dropped (also on unwind).
@@ -1010,16 +1021,10 @@ impl Registry {
             .map(|e| (e.dv.clone(), render_path(&e.path), render_route(&e.path, &e.verb)))
     }
 
-    /// Find the declaration of data property `name` on the object at
-    /// `object_path`, walking up the ancestry (a property is declared on a verb
-    /// deployed on the object or an ancestor; ADR-0020). Returns the
-    /// `PropertyDef`, the declaring verb's policy owner (for the `owner` subject
-    /// matcher), and the DEFINITION path it was declared on (where a `shared`
-    /// value is stored). Used by the bare-object data plane and `object.get-at`
-    /// to apply per-property ACLs without running the declaring verb (ADR-0023).
-    /// `None` → undeclared (the caller applies the instance-scoped, public-read
-    /// default).
-    pub fn resolve_property(&self, object_path: &str, name: &str) -> Option<(Arc<PropertyDef>, String, String)> {
+    /// The rule in effect for data property `name` on the object at `object_path`: the declarations at the nearest
+    /// level, the object or an ancestor, that declares it (ADR-0020, ADR-0220). `None` → undeclared (the caller
+    /// applies the instance-scoped, public-read default).
+    pub(crate) fn resolve_property(&self, object_path: &str, name: &str) -> Option<PropertyRule> {
         // `$`- and `@`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
         // never resolved, even if a legacy record or an in-memory insert carries one.
         if crate::wasm_exec::props::is_reserved_property(name) {
@@ -1033,9 +1038,11 @@ impl Registry {
             // object wins (literal over wildcard), so the choice is deterministic.
             let declarers = r.iter_all().filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
             if let Some(e) = most_specific(declarers, anc) {
+                let mut level = Level::new();
                 if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
-                    return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
+                    level.add(e.candidate(p));
                 }
+                return level.finish();
             }
         }
         None
@@ -1044,6 +1051,8 @@ impl Registry {
     /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
     /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
     /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
+    /// These are raw definitions for one static question over many levels, not a rule: judge an object with
+    /// [`Self::resolve_property`].
     pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<Arc<PropertyDef>> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
@@ -1066,13 +1075,9 @@ impl Registry {
             .collect()
     }
 
-    /// Every data property IN EFFECT on `object_path`: the most-specific
-    /// declaration of each declared name resolvable up the ancestry (the same
-    /// resolution `resolve_property` applies per name; ADR-0020 / ADR-0029).
-    /// Returns `(def, declaring_owner, def_path)` per distinct name. Lets the data
-    /// plane and the snapshot loader apply value inheritance (ADR-0031) without
-    /// knowing in advance which names a path declares.
-    pub fn effective_properties(&self, object_path: &str) -> Vec<(Arc<PropertyDef>, String, String)> {
+    /// The rule of every declared property in effect on `object_path`, sorted by name: a name is listed exactly when
+    /// [`Self::resolve_property`] finds it.
+    pub(crate) fn effective_properties(&self, object_path: &str) -> Vec<PropertyRule> {
         let concrete = split_segments(object_path);
         // Gather candidate names: any property declared by an entry whose pattern
         // matches some ancestor level of the concrete path.
@@ -1093,7 +1098,10 @@ impl Registry {
         };
         // Resolve each name to its most-specific declaration (read lock released
         // above, so this re-locks per name without nesting).
-        names.into_iter().filter_map(|n| self.resolve_property(object_path, &n)).collect()
+        let mut rules: Vec<PropertyRule> =
+            names.into_iter().filter_map(|n| self.resolve_property(object_path, &n)).collect();
+        rules.sort_by(|a, b| a.name().cmp(b.name()));
+        rules
     }
 
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
@@ -1954,18 +1962,19 @@ mod tests {
 
         let (a, b) = (r.effective_properties("docs/1"), r.effective_properties("docs/1"));
         assert_eq!(a.len(), 64);
-        for ((x, ..), (y, ..)) in a.iter().zip(&b) {
-            assert!(std::sync::Arc::ptr_eq(x, y), "'{}' was copied for a read", x.name);
+        for (x, y) in a.iter().zip(&b) {
+            assert!(std::sync::Arc::ptr_eq(x.chosen_def(), y.chosen_def()), "'{}' was copied for a read", x.name());
         }
-        let (one, ..) = r.resolve_property("docs/1", "p0").expect("declared");
-        assert!(a.iter().any(|(x, ..)| std::sync::Arc::ptr_eq(x, &one)), "one lookup copied the declaration");
+        let rule = r.resolve_property("docs/1", "p0").expect("declared");
+        let one = rule.chosen_def();
+        assert!(a.iter().any(|x| std::sync::Arc::ptr_eq(x.chosen_def(), one)), "one lookup copied the declaration");
 
         let (info, again) = (r.descriptors(), r.descriptors());
         assert_eq!(info[0].data_properties.len(), 64);
         for (x, y) in info[0].data_properties.iter().zip(&again[0].data_properties) {
             assert!(std::sync::Arc::ptr_eq(x, y), "discovery copied '{}'", x.name);
         }
-        assert!(std::sync::Arc::ptr_eq(&info[0].data_properties[0], &one), "discovery holds a second copy");
+        assert!(std::sync::Arc::ptr_eq(&info[0].data_properties[0], one), "discovery holds a second copy");
     }
 
     /// `resolve_property_is_none_for_declared_dollar_names`: ADR-0111 F5: `$`-prefixed names are host-reserved, so
@@ -2011,13 +2020,10 @@ mod tests {
             // A property declared on the collection ancestor and one on the entity pattern.
             r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
             r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
-            let mut names: Vec<String> =
-                r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name.clone()).collect();
-            names.sort();
+            let names: Vec<String> = r.effective_properties("docs/123").iter().map(|p| p.name().to_string()).collect();
             // On the bare collection, only the collection-level declaration is in effect.
             assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
-            let names: Vec<String> =
-                r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name.clone()).collect();
+            let names: Vec<String> = r.effective_properties("docs").iter().map(|p| p.name().to_string()).collect();
             assert_eq!(names, vec!["theme".to_string()]);
             // A path with no declarations resolves to nothing.
             assert!(r.effective_properties("widgets/9").is_empty());
@@ -2382,8 +2388,9 @@ mod tests {
         // crossed patterns each declare `title`).
         for left_first in [true, false] {
             let r = Registry::new();
-            let l = |r: &Registry| r.insert("ws/1/{id}", "pl", dv_with_props(VerbKind::Action, vec![pdef("title")]));
-            let rt = |r: &Registry| r.insert("ws/{id}/p", "pr", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+            let titled = |d: &str| PropertyDef { default: Some(d.into()), ..pdef("title") };
+            let l = |r: &Registry| r.insert("ws/1/{id}", "pl", dv_with_props(VerbKind::Action, vec![titled("left")]));
+            let rt = |r: &Registry| r.insert("ws/{id}/p", "pr", dv_with_props(VerbKind::Action, vec![titled("right")]));
             if left_first {
                 l(&r);
                 rt(&r);
@@ -2391,11 +2398,12 @@ mod tests {
                 rt(&r);
                 l(&r);
             }
-            let (_, _, def_path) = r.resolve_property("ws/1/p", "title").expect("declared");
-            assert_eq!(def_path, "ws/1/{id}", "left_first={left_first}");
+            let left = serde_json::json!("left");
+            let rule = r.resolve_property("ws/1/p", "title").expect("declared");
+            assert_eq!(rule.default_value(), Some(&left), "left_first={left_first}");
             let eff = r.effective_properties("ws/1/p");
             assert_eq!(eff.len(), 1);
-            assert_eq!(eff[0].2, "ws/1/{id}", "effective_properties agrees (left_first={left_first})");
+            assert_eq!(eff[0].default_value(), Some(&left), "effective_properties agrees (left_first={left_first})");
         }
 
         // Native default takes part in the same leftmost-literal order.
