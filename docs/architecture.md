@@ -195,10 +195,12 @@ below are relative to `store/` unless they say otherwise.
 
 Two data-plane enablers sit on this store:
 
-- **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
-  predicate-filtered, keyset-paginated — backs `GET /act` object listing and the native `query`
-  capability (ACL-filtered above the store, so listing ⊆ readable); a verb's query prefix outside the listing grammar fails the invocation with `invalid-input` before any store read. A default scan on Mem/Fs; a real
-  indexed SQL query with a `(order, path)` keyset on PostgreSQL.
+- **The query primitive (collections).** An ordered (by a property value), prefix-scoped,
+  predicate-filtered, keyset-paginated read that backs `GET /act` object listing and the native `query`
+  capability (ACL-filtered above the store, so listing ⊆ readable); a verb's query prefix outside the listing grammar fails the invocation with `invalid-input` before any store read. It takes a page's sort keys
+  first (`Store::page_keys`) and the records a few MiB at a time (`Store::load_rows`), so it does not
+  hold every row it examines at once. A default scan on Mem/Fs; a real indexed SQL query with a
+  `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served

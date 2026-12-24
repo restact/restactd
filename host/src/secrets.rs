@@ -840,6 +840,13 @@ pub(crate) fn is_mount_value_member(mount_pattern: Option<&str>, object_path: &s
     name == "value" && mount_pattern.is_some_and(|pattern| mount_matches(pattern, object_path))
 }
 
+/// Is `name` one of the lists a secret reference keeps of who may use it (`connectors`, `verifiers`)? Only the
+/// reference's own stored value counts, so no read fills one in from an ancestor or a declared default.
+pub(crate) fn is_mount_list_member(mount_pattern: Option<&str>, object_path: &str, name: &str) -> bool {
+    matches!(name, "connectors" | "verifiers")
+        && mount_pattern.is_some_and(|pattern| mount_matches(pattern, object_path))
+}
+
 /// ADR-0087 D6/R4: the born-owner-only, UNMARKED `$policy` stamp every
 /// mediated CREATION injects into its own creating write (never a second
 /// step) — `read`/`write`/`delete`: `["owner"]`. Unmarked (D6.4): a reference

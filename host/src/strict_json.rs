@@ -230,6 +230,26 @@ pub(crate) fn parsed_size(v: &Value) -> usize {
     size
 }
 
+/// [`parsed_size`] of the object that would hold `members`, without building it.
+pub(crate) fn parsed_map_size<'a>(members: impl IntoIterator<Item = (&'a str, &'a Value)>) -> usize {
+    let mut size = size_of::<Value>();
+    let mut stack: Vec<&Value> = members
+        .into_iter()
+        .map(|(k, v)| {
+            size = size.saturating_add(block_bytes(k.len()));
+            v
+        })
+        .collect();
+    if stack.is_empty() {
+        return size;
+    }
+    size = size.saturating_add(node_bytes(stack.len()));
+    while let Some(v) = stack.pop() {
+        size = size.saturating_add(visit(v, &mut stack));
+    }
+    size
+}
+
 /// Refuse `members`, the properties one object would hold, when the object's JSON form would hold more than
 /// [`MAX_JSON_VALUES`] values or [`MAX_JSON_OBJECTS`] non-empty objects: the property map counts as one of each, so a
 /// stored object's own body is never a document the parsers refuse. Returns the estimated parsed size of that map,

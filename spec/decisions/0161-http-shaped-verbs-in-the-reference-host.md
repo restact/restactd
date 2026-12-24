@@ -646,7 +646,10 @@ Several of the draft's rules meet the engine as it stands:
       count exactly.
 - **D22 — Deploying `verify`.**
   - **When the invariants are checked.** On every write of the record, `PUT …:verb/policy` included.
-  - **The `verifiers` member.** It is parsed as `connectors` is. A malformed member lists nothing.
+  - **The `verifiers` member.** It is parsed as `connectors` is and, like it, taken only from the
+    value the reference itself stores, never from an inherited value or a declared default
+    (ADR-0094 D4.1). A malformed member lists nothing, and so does one the reference does not store.
+    *(Amended 2026-12-24, accepted by Christopher Byrd.)*
   - **The secret checks.** They run in the draft's order: `secret-not-mount`, `secret-denied`,
     `secret-not-bound`, `secret-too-short`. Because `read` comes before the binding, a deployer who
     may not read a reference learns nothing about its `verifiers` member or whether it exists.

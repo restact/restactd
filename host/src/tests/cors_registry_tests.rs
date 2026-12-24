@@ -37,6 +37,8 @@ const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
 /// Exposed on every host beyond the registry's binding: the host's own field, and `Content-Disposition`, which it
 /// sends on script-capable blobs and verb output whatever it advertises.
 const EXTRA_RESPONSE: &[&str] = &["restact-warning", "content-disposition"];
+/// Allowed beyond the registry's rows: MCP revision `2026-07-28` requires both on a request to `/mcp`.
+const EXTRA_REQUEST: &[(&str, Option<&str>)] = &[("mcp-method", Some("mcp-facet")), ("mcp-name", Some("mcp-facet"))];
 const TOKENS: &[&str] = &[
     "invocation-write-scope",
     "event-subscriptions",
@@ -99,9 +101,15 @@ fn want_expose(f: &BTreeSet<String>) -> BTreeSet<String> {
     w
 }
 
+fn want_allow(f: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut w = bound(REQUEST_ROWS, f);
+    w.extend(bound(EXTRA_REQUEST, f));
+    w
+}
+
 async fn assert_lists(f: &BTreeSet<String>) {
     let (preflight, simple) = answers(ORIGIN, f).await;
-    assert_eq!(list(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS), bound(REQUEST_ROWS, f), "allow, features {f:?}");
+    assert_eq!(list(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS), want_allow(f), "allow, features {f:?}");
     assert_eq!(list(&simple, header::ACCESS_CONTROL_EXPOSE_HEADERS), want_expose(f), "expose, features {f:?}");
 }
 

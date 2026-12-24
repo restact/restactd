@@ -512,6 +512,15 @@ pub struct WireResponse {
 impl WireResponse {
     /// The reply of a worker that ran nothing over a store fault; the parent answers in its own words.
     pub(crate) fn store_fault(kind: StoreFaultKind) -> Self {
+        WireResponse { store_fault: Some(kind), ..Self::ran_nothing() }
+    }
+
+    /// The reply of a worker that ran nothing and answers the call with this error.
+    pub(crate) fn refused(status: u16, code: String, detail: String) -> Self {
+        WireResponse { status: Some(status), code: Some(code), detail: Some(detail), ..Self::ran_nothing() }
+    }
+
+    fn ran_nothing() -> Self {
         WireResponse {
             ok: false,
             output_b64: None,
@@ -528,7 +537,7 @@ impl WireResponse {
             http: None,
             superseded: false,
             unknown_outcome: false,
-            store_fault: Some(kind),
+            store_fault: None,
             busy_retry_after: None,
             failure: None,
         }
@@ -2515,6 +2524,18 @@ impl Executor for ProcessExecutor {
         // The data plane runs in the PARENT (shared store), so delegate directly to
         // the in-process executor — no worker round-trip (ADR-0050 Phase 8).
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, principal)
+    }
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        self.inner.list_page(prefix, filter, mask, limit, token, principal, deadline)
     }
     fn object_put_blob_origin(
         &self,

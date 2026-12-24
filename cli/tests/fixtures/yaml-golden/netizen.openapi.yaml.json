@@ -126,16 +126,6 @@
     "/act/netizens/{handle}:get": {
       "get": {
         "operationId": "profileGet",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "read_mask",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "content": {
@@ -182,7 +172,7 @@
             "world": "plugin-compose"
           },
           "consistency": "conditional",
-          "description": "Composes child accessors; honors read_mask to prune children.",
+          "description": "Composes child accessors.",
           "kind": "function",
           "name": "get",
           "role": "accessor"

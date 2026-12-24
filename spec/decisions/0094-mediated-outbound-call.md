@@ -269,7 +269,11 @@ Splicing is governed by six rules, each refusing with its name:
    salvage 4 made structural *from the secret's side* — "`stripe/key` can only ever travel to
    `api.stripe.com`" becomes: the key's owner lists the connectors it may ride, each of which names
    one destination — and it closes the rebinding gap a connector-side-only rule leaves (a grantee
-   creating their own connector at another allowlisted destination).
+   creating their own connector at another allowlisted destination). The host takes `connectors` only
+   from the value the reference itself stores. An inherited value or a declared default never supplies
+   it, whoever wrote the declaration, and no read of the reference shows one: a reference that stores
+   no `connectors` lists nothing, and the call is refused `secret-not-bound`. *(Last three sentences added
+   2026-12-24, accepted by Christopher Byrd.)*
 2. **Mount-resident only (`secret-not-mount`).** `<path>` MUST match the configured
    `RESTACT_SECRETS_MOUNT` pattern ([ADR-0087] D3). A placeholder naming an ordinary object is refused
    — an ordinary object's members are already readable through the data plane, and the splice path
