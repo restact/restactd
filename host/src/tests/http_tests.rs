@@ -1799,7 +1799,7 @@ async fn function_get_with_input_cases() {
     async fn method_taxonomy_405s() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=t:action&kind=action", &demo).await; // default action
+        deploy_demo(&st, "verb=t:action&kind=action", &demo).await;
         deploy_demo(&st, "verb=t:fn&kind=function", &demo).await;
 
         // POST a function → 405; GET an action → 405.
@@ -25294,7 +25294,7 @@ async fn if_match_star_cases() {
     async fn method_mismatch_405_on_an_action_verb_carries_allow() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
-        deploy_demo(&st, "verb=al245:act&kind=action", &demo).await; // default kind: action
+        deploy_demo(&st, "verb=al245:act&kind=action", &demo).await;
         assert_405_allow_matches_options(&st, "GET", "/act/al245:act").await;
         assert_405_allow_matches_options(&st, "DELETE", "/act/al245:act").await;
     }

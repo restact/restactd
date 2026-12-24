@@ -282,7 +282,7 @@ async fn write_rules_char_deploy_size_caps() {
 }
 
 /// A kind that is neither `function` nor `action` is refused: nothing is stored at a new route, and a verb
-/// already there keeps its record. An omitted kind is an action.
+/// already there keeps its record.
 async fn write_rules_char_unknown_kind_is_refused() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);

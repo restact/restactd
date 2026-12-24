@@ -146,7 +146,7 @@ without roles, scopes, groups or claims.
 
 There is no `import`/`require`. Shared helpers live in a lib file that you
 **concatenate ahead of each verb's source at deploy time** —
-`restact deploy --verb 'rooms/{id}:look' --kind action --lib _lib.js verbs/look.js` does exactly this
+`restact deploy --verb 'rooms/{id}:look' --kind function --lib _lib.js verbs/look.js` does exactly this
 (each `--lib`, in the order given, is followed by one newline, then the source) (the pattern
 scales to dozens of verbs sharing one helper file).
 
