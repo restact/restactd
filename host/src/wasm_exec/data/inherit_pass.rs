@@ -214,6 +214,17 @@ impl ExecCtx {
         wanted: &[Arc<PropertyDef>],
     ) -> std::result::Result<Pass, PassError> {
         let Ask { path, principal, held, keep, mut gate, defaults } = ask;
+        // A secret reference's own lists are never filled in, so nothing is looked for either.
+        let own_only = |d: &PropertyDef| {
+            crate::secrets::is_mount_list_member(self.secrets_mount_pattern.as_deref(), path, &d.name)
+        };
+        let narrowed: Vec<Arc<PropertyDef>>;
+        let wanted = if wanted.iter().any(|d| own_only(d)) {
+            narrowed = wanted.iter().filter(|d| !own_only(d)).cloned().collect();
+            &narrowed[..]
+        } else {
+            wanted
+        };
         // An object's own `$policy`, or inheritance off, decides it without a walk.
         if let Some(attrs) = gate.filter(|a| !self.policy_inheritance || a.contains_key("$policy")) {
             let (allowed, effective) = self.object_read_gate(path, attrs, principal)?;

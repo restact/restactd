@@ -4534,7 +4534,57 @@ mod tests {
             assert_rule(&e, "secret-not-mount");
             assert_eq!(backend.resolves(), 0);
         }
+        fn a_list_the_reference_does_not_store_binds_nothing() {
+            let listed = format!("[\"{CONN}\"]");
+            for (what, above, default) in [
+                ("a default", None, Some(listed.as_str())),
+                ("an ancestor's value", Some(listed.as_str()), None),
+                ("both", Some(listed.as_str()), Some(listed.as_str())),
+            ] {
+                let mut folder = BTreeMap::from([("$owner".to_string(), serde_json::Value::from("alice"))]);
+                folder.extend(above.map(|v| ("connectors".to_string(), v.into())));
+                for own in ["", "[]", listed.as_str()] {
+                    let mut reference = secret_obj(&[("connectors", "")]);
+                    if !own.is_empty() {
+                        reference.insert("connectors".into(), own.into());
+                    }
+                    let c = connector(&[
+                        ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                        ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+                    ]);
+                    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+                    for (path, attrs) in [(CONN, &c), (SECRET, &reference), ("ws/1/secrets", &folder)] {
+                        store.put_attrs(path, attrs).expect("seed object");
+                    }
+                    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+                    exec.set_policy_inheritance(true);
+                    exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+                    let exec = Arc::new(exec);
+                    crate::tests::test_support::declare_inherited(
+                        &exec,
+                        "ws/1/secrets/{id}:mark",
+                        &["connectors"],
+                        crate::policy::Subject::Public,
+                        default,
+                    );
+                    let backend = CountingBackend::new(&[(SECRET, SENTINEL)]);
+                    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
+                    let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
+                    if own == listed {
+                        // Control: the reference's own list passes every gate up to the send.
+                        let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("loopback is refused at the send");
+                        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{what}: {e}");
+                        assert_eq!(backend.resolves(), 1, "{what}: the control resolves the value");
+                        continue;
+                    }
+                    let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
+                    assert_rule(&e, "secret-not-bound");
+                    assert_eq!(backend.resolves(), 0, "{what}, own list {own:?}");
+                }
+            }
+        }
         crate::tests::test_support::run_cases!(
+            a_list_the_reference_does_not_store_binds_nothing,
             a_reference_that_does_not_bind_the_connector_back_is_refused,
             a_template_naming_an_undeclared_reference_is_refused,
             a_declared_reference_no_template_references_is_refused,
