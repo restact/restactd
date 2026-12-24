@@ -206,7 +206,7 @@ updates:
       - dependency-name: "postgres"
         update-types: ["version-update:semver-major"]
 
-  # --- Python: the CI gate dependencies (scripts/ci/requirements.txt); weekly-tooling
+  # --- Python: the CI gate dependencies (both locks in scripts/ci); weekly-tooling
   - package-ecosystem: "pip"
     directory: "/scripts/ci"
     multi-ecosystem-group: "weekly-tooling"
