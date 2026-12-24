@@ -777,12 +777,61 @@ async fn a_shared_rules_default_never_applies_when_an_instance_rule_matches() {
     no_mismatches(bad);
 }
 
+/// The scope is `instance`, and `final` on the shared declaration still counts, judged against the object's
+/// own stored value.
+async fn a_shared_rules_final_counts_under_an_instance_rule() {
+    let mut bad = Vec::new();
+    for (arr, atomic) in [(Arr::HigherWide, false), (Arr::HigherSpec, false), (Arr::HigherSpec, true)] {
+        for fx in fixtures(atomic) {
+            fx.tree().await;
+            fx.probes().await;
+            let base = name("sf");
+            let mut names: Vec<String> = writes(atomic).iter().map(|op| format!("{base}_{op}")).collect();
+            // One with nothing stored on the shared declaration, one for the data plane's refusal.
+            names.push(format!("{base}_bare"));
+            names.push(format!("{base}_code"));
+            let inst = names.iter().map(|n| rule(n, &PUBLIC, &PUBLIC)).collect();
+            let sh = names.iter().map(|n| with(shared(n, &PUBLIC, &PUBLIC), "final", json!(true))).collect();
+            let (_, key) = mixed_pair(&fx, arr, inst, sh).await;
+            let held: Vec<(String, &str)> =
+                names.iter().filter(|n| !n.ends_with("_bare")).map(|n| (n.clone(), "shared-value")).collect();
+            fx.seed(&key, &held);
+            let sub = fx.path("sub");
+            for n in &names {
+                fx.probe(&token(BOTH), "sub:probe", json!({"op": "set", "n": n, "v": "v1"})).await;
+                let got = fx.stored(&sub, n);
+                if got != Some(json!("v1")) {
+                    bad.push(format!("[{}/{arr:?}] first write of {n}: instance {got:?}", fx.ctx));
+                }
+            }
+            // The second writes start from a stored instance value whatever the first ones did.
+            let seeded: Vec<(String, &str)> = names.iter().map(|n| (n.clone(), "v1")).collect();
+            fx.seed(&sub, &seeded);
+            for op in writes(atomic).into_iter().chain(["bare"]) {
+                let n = format!("{base}_{op}");
+                fx.write(&token(BOTH), if op == "bare" { "set" } else { op }, &n).await;
+                let got = fx.stored(&sub, &n);
+                if got != Some(json!("v1")) {
+                    bad.push(format!("[{}/{arr:?}] second write, {op}: instance {got:?}", fx.ctx));
+                }
+            }
+            let n = format!("{base}_code");
+            let r = fx.put_json(BOTH, &format!("/act/{sub}"), json!({ n.as_str(): "v2" })).await;
+            if r.status != StatusCode::CONFLICT || r.json["restact_code"] != "property-final" {
+                bad.push(format!("[{}/{arr:?}] second PUT answers {} {}", fx.ctx, r.status, r.json["restact_code"]));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn added_up_instance_over_shared_cases() {
     crate::tests::test_support::run_async_cases!(
         an_instance_rule_beats_a_shared_one_for_reads_and_writes,
         owner_in_a_shared_list_means_the_objects_owner_under_an_instance_rule,
         a_shared_rules_default_never_applies_when_an_instance_rule_matches,
+        a_shared_rules_final_counts_under_an_instance_rule,
     );
 }
 
