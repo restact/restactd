@@ -82,7 +82,20 @@ CH="Authorization: Bearer $(mint carol)"
 OH="Authorization: Bearer $(mint op)"
 
 # on_disk <text>: some file of the data directory holds text (a key of the filesystem store's index).
-on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
+# The index log keeps a deleted path's lines until it folds (ADR-0218), so there only a live path counts.
+on_disk() { grep -rlF --exclude=objects.log -- "$1" "$DATA" >/dev/null 2>&1 || listed "$1"; }
+# listed <text>: a path the index log still lists holds the text.
+listed() {
+  python3 -I - "$DATA/store/objects.log" "$1" <<'PY'
+import json, sys
+live = set()
+for line in open(sys.argv[1], "rb").read().split(b"\n")[1:-1]:
+    record = json.loads(line[9:])
+    live |= set(record.get("add", []))
+    live -= set(record.get("del", []))
+sys.exit(0 if any(sys.argv[2] in p for p in live) else 1)
+PY
+}
 # wait_gone <text>: the text leaves the data directory within 10 s (a boot sweep runs after the listener is up).
 wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
