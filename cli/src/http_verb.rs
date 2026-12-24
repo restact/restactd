@@ -1,5 +1,6 @@
 //! HTTP-shaped verbs (ADR-0161) in the client core: whose error an HTTP answer is, and the
-//! discovery lookup it needs. The command line and the bridge share it.
+//! discovery lookup it needs, and which stored `produces` is a script's default. The command line and
+//! the bridge share it.
 
 use crate::discovery::{DiscoveryDoc, VerbDescriptor, VerbKind};
 use crate::route::{route_matches_template, template_outranks};

@@ -320,7 +320,8 @@ the options a redeploy clears. For a JavaScript or Python verb with no declared 
 **Recommended change:** none asked for. A member that says the type is a default would be exact, at the cost of a new
 public member in every descriptor.
 
-**Interim workaround:** the client takes exactly `application/json` on a script verb for the default. The bridge does not
-send it back, and `restact deploy` does not warn when the new code is a script too. A declared `application/json` is
-lost on such a redeploy. The answers stay the same while the verb is a script; if a component later replaces it, the
-verb answers the component's default type.
+**Interim workaround:** the client takes exactly `application/json` on a script verb for the default. When the new code is a
+script too, the bridge does not send it back (in `http_produces` neither) and `restact deploy` does not warn. A declared
+`application/json` is lost on such a redeploy. The script's answers stay the same. A component that later replaces the
+script, or is saved as an override at a child path, answers its own default type, and an HTTP one gets
+`500 invalid-verb-response` when it sets `application/json` without declaring it.
