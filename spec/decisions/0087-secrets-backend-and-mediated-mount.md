@@ -1,7 +1,8 @@
 ---
 status: accepted
+amends: [138, 211]
 summary: >-
-  Secret values live in an external backend behind a host-internal SecretsBackend trait (file or OpenBao), never in the object store. At a configured mount pattern the server provides the action seal, which forwards the value; only metadata persists, references are born owner-only, a PUT of value is refused and no path returns one. Advertised as secrets-management.
+  Secret values live in an external backend behind a host-internal SecretsBackend trait (file or OpenBao), never in the object store. At a configured mount pattern the server provides the action seal, which forwards the value; only metadata persists, references are born owner-only, a PUT of value is refused and no path returns one. The name seal is reserved at every path. Feature secrets-management.
 ---
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
 
@@ -178,11 +179,22 @@ enters no worker, operation, idempotency entry or guest.
 and the creation gates (R3, D6) through the host's own engine, as for a `PUT` of the reference's
 metadata. An execute grant must never become an unguarded mount.
 
-**The entry is pinned.** On a path the mount pattern matches exactly, the server's `seal` answers before any
-upload, however specific. It does not answer for descendants of a slot, so `<mount path>/x:seal` is an ordinary
-route. A deployment at the mount pattern's `seal`, or one that would win over it on some mount path by
-the ordinary resolution rule, is refused `403`. A definition stored before the mount was configured stays in the store,
-is neither resolved nor listed on a mount path, and is named in one start-up warning.
+**The entry is pinned, and the name is reserved.** While a mount is configured, the verb name `seal` means only the
+server's verb, at every path. On a path the mount pattern matches exactly, the server's `seal` answers. It does not answer
+for descendants of a slot. On every other path nothing answers: a call is `404` `not-found`, whatever is stored there.
+
+- **Over HTTP** the dispatcher gives that `404` after authentication and after the two refusals that the credential alone
+  decides (a sub-token, a read-only grant), and before anything else. The body, the query, `Idempotency-Key` and
+  `Prefer` are not looked at, so no key is claimed, no operation or replay record is made, and the input is neither stored nor
+  given to a verb. The answer is the same for every method and does not say what is stored.
+- **Everywhere else** (a composed call, a hook's code, a schedule or subscription firing, the MCP facet) the resolver
+  gives `not-found`. It is not `verb-not-deployed`: a composing verb must not read a reserved name as a missing guard.
+- **Writes.** Every deployment of a verb named `seal` is refused `403` `forbidden`, and so is a `PUT` of its code, policy
+  or properties and a rollback. The detail says that the name is reserved. A seed manifest that names one refuses the boot.
+- **A definition stored before the mount was configured** stays in the store, the mount's own pattern included. It is
+  neither resolved nor listed, its other verb properties answer `404`, and it still counts against its owner's quota.
+  `DELETE …:seal/code` removes it, under its own policy and its own `ETag`. Without the mount it runs again. Start-up names
+  each in a warning. An embedder's own native verb of the name refuses the boot: the operator controls both settings.
 
 ### D5 — The pinned requirements
 
@@ -380,8 +392,10 @@ a stated capability difference between backends (the one D2b exception).
 - **`seal` as a plain `Shadow::Deny` native, without the pin** — less registry code, but a more specific upload stored
   before the mount existed would win for composed calls on a mount path, and the ancestor walk would make the native
   answer for descendants of a slot.
-- **Refusing to boot when a stored verb holds the route** — a tenant who guessed the pattern could keep the
+- **Refusing to boot when a stored verb holds the name** — a tenant who deployed one could keep the
   server from starting with its new mount.
+- **Reserving the name only where the mount's pattern matches** — a value sent to a mistyped path would reach whoever
+  deployed a `seal` there. A client could check discovery first, which protects only the clients that do.
 - **A value-returning `secrets.get` WIT method** — see non-goals.
 - **HashiCorp Vault as the backend** — BUSL-1.1 since 2023; fails the open-source requirement.
   OpenBao is the open continuation with the same API shape.
@@ -403,9 +417,8 @@ a stated capability difference between backends (the one D2b exception).
   object, log line, event payload or audit record ever contains a planted value; every D3 fatal
   row; token present iff mount in service; unset-env byte-identity.
 - **Residuals:** (i) a `read` grant confers metadata visibility only, plus the ADR-0094 splice through
-  connectors the owner bound; (ii) the server does not stop a tenant from deploying its own
-  `seal` off the mount, so a value sent to a mistyped path can reach that verb: a client copies the route from
-  discovery (restact/restact#348); (iii) the file backend's plaintext-at-rest is an accepted posture, with
+  connectors the owner bound; (ii) the reserved name protects only on a server with the mount: a value sent to a server
+  that does not advertise the token, or to a route that names another verb, reaches whatever answers there; (iii) the file backend's plaintext-at-rest is an accepted posture, with
   age-encryption as later hardening; (iv) the audit capability difference between backends (D8)
   is stated, not hidden; (v) two backends is a standing equivalence liability, bounded by D2b; (vi) the
   backend and the object store are two systems, so a rotation that fails after the forward leaves the new
@@ -471,3 +484,24 @@ Choices the ruling and the draft leave to the server:
 No change to `wit/` or to the x-restact schema. Reach: the HTTP API; `restact call` works unchanged, with the value from
 standard input; `restact mcp` hides and refuses `seal`; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL*` and
 `OPT/SECRETS-PUT-VALUE`, gated on `secrets-management`; `OPT/SECRETS-BIRTH-POLICY` creates its references through `seal` as well.
+
+## Amendment (2026-12-24, restactd#2330): the name `seal` is the server's at every path
+
+Ruled by Nathan Byrd, 2026-12-22 (restact/restact#348). The Connectors draft carries the normative text ("The name is the
+server's"). D4's paragraph on the pinned entry is rewritten above, residual (ii) is narrowed, and ADR-0138 D2.4 and ADR-0211 D6
+change with it.
+
+Choices the draft leaves to the server:
+
+- A refused deployment is `403` `forbidden`, the answer at any verb the server provides (ADR-0052).
+- A bad credential is `401` first. A sub-token and a read-only grant keep their `403`, which the Delegation draft asks for
+  before existence is consulted. Every other caller, the anonymous one included, gets the `404`.
+- A schedule or subscription cannot be created on a `seal` off the mount: the target resolves to no verb, `400`
+  `invalid-input`. One that exists records an `error` at each firing, and its owner can delete it.
+- For a stored definition the start-up warning is the notice to the operator, and the boot goes on, so a tenant cannot stop it.
+- On PostgreSQL, a `seal` stored by a node that has no mount is dormant on every node that has one.
+
+Without a mount nothing is reserved and nothing changes. No change to `wit/`, to the x-restact schema or to a stored format.
+Reach: the HTTP API and the `/mcp` facet on both executor backends and every store; `restact mcp` refuses every `seal` route of a
+host that advertises the token; the plugin skills change in text only. Conformance: `OPT/SECRETS-SEAL-OFF-MOUNT` and
+`OPT/SECRETS-SEAL-DEPLOY`, gated on `secrets-management`.

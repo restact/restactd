@@ -132,6 +132,10 @@ code.) A composer that builds `<id>:accept` from an attacker's id (`../x`, `@hos
 segment) must never hear "nothing deployed there", or it skips the guard; `not-found` makes it
 refuse. A well-formed route from a hostile id is answered truthfully; the composer validates ids.
 
+A name the server reserves is not "absent" either. While a secrets mount is configured, `seal` on a path that is not a
+mount path answers `not-found` over HTTP, over MCP and in composition, whether or not a definition of that name is stored
+there (ADR-0087 D4; the Connectors draft sets the code). The answer is the same for every caller, so P4 has nothing to hide.
+
 ### D3. Only the route the caller named
 
 The host mints the code at resolution only: in `invoke_core` (every frame), and at the root in
