@@ -528,6 +528,89 @@ async fn ad_the_walk_carries_nearer_anchors_across_pages() {
     }
 }
 
+/// The walk loads a page's records a few megabytes at a time and goes on where a load ended. Sixteen
+/// self-governed rows of 1 MiB fill four loads, each asking for no more than twice what the last one used, and a
+/// governed row behind them is still found.
+async fn ad_the_walk_loads_large_records_in_parts() {
+    for b in backends() {
+        let n = b.name;
+        let fault = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
+        let alice =
+            crate::auth::Principal { subject: Some("alice".to_string()), ..crate::auth::Principal::anonymous() };
+        // Once through the counting store, then on the backend's own loader.
+        for (name, store) in [("counted", fault.clone() as Arc<dyn Store>), ("own", b.store.clone())] {
+            let fx = Fx::new(store, true);
+            let a = fx.anchor(name, ANCHOR).await;
+            for i in 0..16 {
+                let mut m = crate::store::Attrs::new();
+                m.insert("k".to_string(), serde_json::Value::from("v".repeat(1 << 20)));
+                m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY));
+                b.store.put_attrs(&format!("{a}/p{i:02}"), &m).expect("seed a large row");
+            }
+            let check = || fx.exec.anchor_delete_refusal_within(&a, &alice, 1_000);
+            let before = fault.load_log().len();
+            assert!(check().is_ok(), "[{n}/{name}] every row governs itself");
+            if name == "counted" {
+                assert_eq!(fault.load_log()[before..], [16, 8, 8, 4], "[{n}] the paths each load was asked for");
+            }
+            fx.must_put(&fx.alice, &format!("{a}/q"), r#"{"k":"v"}"#).await;
+            assert!(
+                matches!(check(), Err(crate::wasm_exec::InvokeError::Refused { code, .. }) if code == "governing-anchor"),
+                "[{n}/{name}] the governed row behind them"
+            );
+        }
+    }
+}
+
+/// A record that cannot be read ends the check, wherever it lies in the page, and so does a passed deadline. A
+/// listed path whose record is gone is governed: a batch that took it away may still put it back.
+async fn ad_the_walk_judges_each_listed_record_by_its_load() {
+    for b in backends() {
+        let n = b.name;
+        let fault = crate::tests::fault_store_tests::FaultStore::new(b.store.clone());
+        let fx = Fx::new(fault.clone(), true);
+        let a = fx.anchor("ws", ANCHOR).await;
+        for i in 0..3 {
+            fx.must_put(&fx.alice, &format!("{a}/o{i}"), &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
+        }
+        let last = format!("{a}/o2");
+        fault.fail_get_attrs(&last);
+        let r = fx.delete(&fx.alice, &a).await;
+        fault.heal();
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] an unreadable last row: {}", r.body);
+        assert!(fx.exists(&a), "[{n}] the anchor stands");
+
+        fault.time_out_loads();
+        let r = fx.delete(&fx.alice, &a).await;
+        fault.heal();
+        assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "[{n}] a deadline in the load: {}", r.body);
+        assert!(fx.exists(&a), "[{n}] the anchor stands");
+
+        let kid = format!("{a}/kid");
+        fx.must_put(&fx.alice, &kid, r#"{"k":"v"}"#).await;
+        let (store, gone) = (b.store.clone(), kid.clone());
+        fault.after_page_keys(Box::new(move || {
+            store.delete_attrs(&gone).expect("delete the listed row");
+        }));
+        let r = fx.delete(&fx.alice, &a).await;
+        assert!(!fx.exists(&kid), "[{n}] control: the row was deleted in between");
+        assert_eq!(r.status, StatusCode::CONFLICT, "[{n}] a listed path with no record: {}", r.body);
+        assert!(fx.exists(&a), "[{n}] the anchor stands");
+
+        // The same below a nearer anchor, which governs it.
+        let near = format!("{a}/near");
+        fx.must_put(&fx.alice, &near, &format!(r#"{{"k":"v","$policy":{ANCHOR}}}"#)).await;
+        fx.must_put(&fx.alice, &format!("{near}/kid"), r#"{"k":"v"}"#).await;
+        let (store, gone) = (b.store.clone(), format!("{near}/kid"));
+        fault.after_page_keys(Box::new(move || {
+            store.delete_attrs(&gone).expect("delete the listed row");
+        }));
+        let ok = fx.delete(&fx.alice, &a).await;
+        assert!(!fx.exists(&format!("{near}/kid")), "[{n}] control: the row was deleted in between");
+        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] nothing the anchor governs is listed: {}", ok.body);
+    }
+}
+
 /// A delete refused at the bound answers exactly as one refused over a governed descendant: status,
 /// content type and body. Mem only: the bound is ten thousand rows, and the store does not decide it.
 async fn ad_the_bound_refusal_is_the_governed_refusal() {
@@ -577,6 +660,8 @@ fn ad_walk_fault_paging_bound_and_event_cases() {
         unpaused;
         ad_the_walk_fails_closed_on_a_store_fault_or_deadline,
         ad_the_walk_carries_nearer_anchors_across_pages,
+        ad_the_walk_loads_large_records_in_parts,
+        ad_the_walk_judges_each_listed_record_by_its_load,
         ad_the_bound_refusal_is_the_governed_refusal,
         ad_a_refused_delete_publishes_no_on_delete,
     );

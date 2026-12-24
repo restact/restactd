@@ -923,7 +923,7 @@ fn grant_true() -> bool {
 /// An ordered, prefix-scoped query over object state — the Collections query
 /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). The store
 /// returns CANDIDATE rows; per-property read-ACL filtering is applied ABOVE the
-/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the host's own scans whole rows.
+/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the replay floor's scan whole rows.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
@@ -2656,8 +2656,8 @@ pub trait Store: Send + Sync {
 
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
-    /// applied above). The host's own scans use it; a listing or query page reads
-    /// [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
+    /// applied above). The replay floor's scan uses it; a listing or query page, and the walk below
+    /// a governing anchor, read [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
     /// path index, and PostgreSQL with a SQL query. Every backend returns
