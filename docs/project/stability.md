@@ -37,4 +37,4 @@ Downgrades are not supported. Take a backup before you upgrade (see [Storage and
 
 ## Which releases get fixes
 
-Before 1.0, only the latest release gets fixes. Until the first release is tagged, that means the `main` branch. Report a vulnerability as [SECURITY.md](../../SECURITY.md) describes.
+Before 1.0, only the latest release gets fixes. Report a vulnerability as [SECURITY.md](../../SECURITY.md) describes.
