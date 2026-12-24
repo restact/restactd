@@ -138,11 +138,27 @@ The mediated outbound call and the `llm` interface add their own codes. They fal
 - A `503` means the secret backend or the object store could not be read (the connector, the secret reference, the budget or its ledger), or the call is refused for capacity: every mediated-call slot is in use or the budget ledger is contended (`secret-unresolvable`, `unavailable`). Retry later.
 - A `501` means the call needs something this host does not provide: the mediated call is switched off (`unsupported-feature`), or a typed connector is called from a verb under process isolation (`typed-call-unavailable-under-isolation`).
 
+The codes below name one rule each.
+
+| Code | Status | Cause | What to do |
+|---|---|---|---|
+| `secret-not-declared` | `403` | The connector's `splice` names a secret reference that its `secretRefs` does not list. | Add the reference to `secretRefs`, or take it out of `splice`. |
+| `secret-not-mount` | `403` | A secret reference, or a receiver's `verify_secret`, is not under the secrets mount. | Name a path under the mount. |
+| `secret-not-bound` | `403` | The secret reference does not allow this use: its `connectors` member does not list the connector, or, when a signed webhook receiver is deployed, its `verifiers` member does not list the route and owner. | The secret's owner adds the entry. On a deploy the `detail` gives it. |
+| `secret-too-short` | `403` | The value is under 8 bytes for a connector. For a webhook receiver it is under 16 bytes, or is not valid base64 for `standard-webhooks`. | Store a value that meets the rule. |
+| `placeholder-in-caller-data` | `403` | The headers or body the verb passed to the call contain the text `${secret:`. | Remove it. A secret is named only in the connector's own `splice`. |
+| `budget-ungoverned` | `403` | The budget object an `llm` connector charges, or a row of its ledger, does not have the `$policy` the host requires. | The owner gives the budget object a `$policy` whose `write` and `delete` are each exactly `["owner"]`, and makes sure that owner may write the ledger. |
+| `splice-slot-conflict` | `422` | The verb sent a header the connector fills, or a body that already has a value, or cannot take one, where the connector writes. | Leave that header or member out of the call. |
+| `splice-body-not-json` | `422` | The connector fills members of the body, and the body is not JSON. | Send a JSON body. |
+| `connector-birth-ungoverned` | `422` | Not from a call: a write creates an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` without a `$policy` whose `write` and `delete` are each exactly `["owner"]`, or removes the `$policy` of one there. | Create it with a data-plane `PUT` that carries that `$policy`, and keep the policy. |
+
 See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
 A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+
+`application-error` is not the code of a response. A schedule or subscription records it in `lastError.code` when a run failed in the verb with a code of the verb's own, so that the record holds only codes the host fixes; see [Schedules](../guides/schedules.md).
 
 ## A failed verb's runtime message
 
