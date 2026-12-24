@@ -24,7 +24,7 @@ object-binding-test.sh 466 8
 object-delete-test.sh 123 7
 oidc-test.sh 36 0
 pairwise-identity-test.sh 296 1
-parent-dumpable-test.sh 89 4
+parent-dumpable-test.sh 91 4
 postgres-test.sh 787 8
 py-parity-test.sh 317 2
 query-test.sh 300 5
