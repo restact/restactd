@@ -312,8 +312,8 @@ impl BridgeServer {
         }
     }
 
-    /// The caller's `if_match` / `idempotency_key` arguments as request options. A
-    /// non-string value is `invalid_params`, never silently ignored.
+    /// The caller's `if_match` / `if_none_match` / `idempotency_key` arguments as request
+    /// options. A non-string value is `invalid_params`, never silently ignored.
     fn request_options(arguments: Option<&rmcp::model::JsonObject>) -> Result<RequestOptions, McpError> {
         let read = |key: &str| -> Result<Option<String>, McpError> {
             match arguments.and_then(|args| args.get(key)) {
@@ -326,8 +326,8 @@ impl BridgeServer {
             if_match: read("if_match")?,
             if_none_match: match read("if_none_match")? {
                 None => None,
-                // ADR-0108 D10: `*` is the only precondition POST /act/modules accepts. Any
-                // other value would be a host 400 at best, so it is refused before sending.
+                // Create-only is all either write offers (ADR-0108 D10): `POST /act/modules`
+                // accepts only `*`, and `put_object` promises only that. Refused before sending.
                 Some(value) if value == "*" => Some(value),
                 Some(other) => {
                     return Err(McpError::invalid_params(
@@ -373,7 +373,7 @@ impl BridgeServer {
         } else {
             restact::host::VERB_CONDITIONAL_REQUESTS
         };
-        let checked = options.check_advertised_for(&doc.service.features, tokens, create_only);
+        let checked = options.check_advertised(&doc.service.features, tokens, create_only);
         Ok(checked.err().map(|message| tools::option_refusal(&message)))
     }
 
@@ -12612,6 +12612,33 @@ mod object_write_args_tests {
     #[tokio::test]
     async fn put_object_if_none_match_with_if_match() {
         if_none_match_with_if_match_is_a_tool_error_and_nothing_is_written().await;
+    }
+
+    /// The token is read from the host the call goes to, not from any other configured one.
+    #[tokio::test]
+    async fn put_object_if_none_match_is_judged_on_the_chosen_host() {
+        let lacks = host_with(&["data-plane"]).await;
+        let has = host_with(DATA).await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&lacks.url, None).unwrap(), HostClient::new(&has.url, None).unwrap()],
+            vec!["a".to_string(), "b".to_string()],
+            true,
+            true,
+            true,
+            None,
+            vec![None, None],
+            vec![true, true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        );
+        for (host, refused) in [("a", true), ("b", false)] {
+            let a = json!({"host": host, "path": "notes/a", "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error == Some(true), refused, "{host}: {}", text(&result));
+        }
+        assert!(writes(&lacks).is_empty(), "{:?}", writes(&lacks));
+        let sent = writes(&has);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].header("if-none-match"), Some("*"));
     }
 
     #[tokio::test]

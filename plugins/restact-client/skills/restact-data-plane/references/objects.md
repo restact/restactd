@@ -96,13 +96,13 @@ curl -gsS "$BASE/act/users/alice/avatar" -o got.png    # bytes + stored type + E
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge, `put_object` and `delete_object`** can dispatch an `:update` or `:delete` accessor that runs as you by default.
-  Their `idempotency_key` counts only when such an accessor serves the write; a plain write ignores it. `put_object` takes
-  `if_none_match: "*"` to create only (`412` if the object exists; needs `conditional-requests`).
   `RESTACT_MCP_FOREIGN_ACTIONS` (default `read-only`) limits such a write to its own path and the paths under it on a host with
   `invocation-write-scope`, and refuses it on a host without that feature when a listed accessor is another principal's; `allow` turns
   this off. `RESTACT_MCP_WRITE_SCOPE` (unset by default; `none` or one to 16 path prefixes) sends the scope on every data and verb
   call, whoever owns the verb (where both settings apply, the narrower wins), and refuses the deploy, verb-management and registration tools; a host without
-  `invocation-write-scope` is refused.
+  `invocation-write-scope` is refused. Their `idempotency_key` counts only when such an accessor serves the write; a plain
+  write ignores it. `put_object` takes `if_none_match: "*"` to create only (`412` if the object exists; needs
+  `conditional-requests`).
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
   `get_blob {path, file, overwrite?, inline?}` saves one, returning
