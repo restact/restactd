@@ -7,24 +7,30 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::registry::Covering;
-use super::{SiteKind, SiteResult, CHECK_FAILED_DETAIL, REFUSED_DETAIL, RESULT_REFUSED_CODE};
+use super::prepare::Prepared;
+use super::registry::{Covering, Stage};
+use super::{
+    AcceptFn, Answer, Registration, SiteKind, SiteResult, CHECK_FAILED_DETAIL, RAISED_DETAIL, REFUSED_DETAIL,
+    RESULT_REFUSED_CODE,
+};
 use crate::wasm_exec::InvokeError;
 use crate::Principal;
 
 const ERROR_MEDIA_TYPE: &str = "text/plain; charset=utf-8";
 const MAX_JSON_DEPTH: usize = 64;
+/// The codes of a verb's own that a prepared route keeps.
+const KEPT_CODES: [&str; 4] = ["invalid-input", "forbidden", "not-found", "conflict"];
 
 pub(crate) fn refused() -> InvokeError {
     InvokeError::Refused { code: RESULT_REFUSED_CODE.to_string(), detail: REFUSED_DETAIL.to_string() }
 }
 
-fn check_failed() -> InvokeError {
+pub(super) fn check_failed() -> InvokeError {
     InvokeError::Internal(CHECK_FAILED_DETAIL.to_string())
 }
 
 /// A verdict given after the deadline is dropped, whatever it says.
-fn in_time(deadline: Instant) -> Result<(), InvokeError> {
+pub(super) fn in_time(deadline: Instant) -> Result<(), InvokeError> {
     if Instant::now() < deadline {
         Ok(())
     } else {
@@ -66,6 +72,39 @@ pub(crate) fn shown(e: &InvokeError) -> Option<(&str, Cow<'_, str>)> {
     })
 }
 
+/// The table's own spelling of a code only the server attests, so none of a verb's text passes for one.
+pub(crate) fn server_code(code: &str) -> Option<&'static str> {
+    if code == RESULT_REFUSED_CODE {
+        return Some(RESULT_REFUSED_CODE);
+    }
+    crate::http_util::CODES.iter().find(|row| row.0 == code && !row.2).map(|row| row.0)
+}
+
+/// The verb's own code and text would let it answer anything, so a prepared route sends fixed text (ADR-0220 D6).
+/// `e` has passed the code gate; `forged` is the code the gate took from the verb.
+fn prepared_error(e: InvokeError, forged: Option<&'static str>) -> InvokeError {
+    let Some((code, _)) = shown(&e) else { return e };
+    let server = server_code(code).filter(|c| *c != "script-error");
+    let code = server.or_else(|| KEPT_CODES.into_iter().find(|kept| *kept == code)).unwrap_or("invalid-input");
+    let detail = if code == RESULT_REFUSED_CODE { REFUSED_DETAIL } else { RAISED_DETAIL };
+    match e {
+        InvokeError::VerbFailed(mut failure) => {
+            failure.answer_as(code, detail);
+            InvokeError::VerbFailed(failure)
+        }
+        InvokeError::ScriptLimit { limit, .. } => InvokeError::ScriptLimit { limit, detail: detail.to_string() },
+        // Not a guest error, so the gate cannot put an earlier detail of the same code in its place.
+        _ if server.is_some() => InvokeError::Refused { code: code.to_string(), detail: detail.to_string() },
+        _ => InvokeError::Guest {
+            code: code.to_string(),
+            message: forged.map_or_else(
+                || detail.to_string(),
+                |forged| format!("the verb returned `{forged}`, a code only the server attests"),
+            ),
+        },
+    }
+}
+
 /// The checks covering one call.
 pub(crate) struct Judge<'a> {
     pub(crate) covering: Covering<'a>,
@@ -75,10 +114,11 @@ pub(crate) struct Judge<'a> {
 }
 
 impl Judge<'_> {
-    /// What the frame answers for its error `e`: `e` itself unless a check sees it and does not accept it.
-    pub(crate) fn raised(&self, e: InvokeError, deadline: Instant) -> InvokeError {
+    /// What the frame answers for its error `e`. One that no check refuses stays `e`, but on a prepared route.
+    pub(crate) fn raised(&self, e: InvokeError, forged: Option<&'static str>, deadline: Instant) -> InvokeError {
         let Some((code, message)) = shown(&e) else { return e };
         match (self.error(code, &message, deadline), e) {
+            (Ok(()), e) if self.covering.prepares() => prepared_error(e, forged),
             (Ok(()), e) => e,
             // A refused failure keeps its `restact_failure` for who may replace the code.
             (Err(InvokeError::Refused { .. }), InvokeError::VerbFailed(mut failure)) => {
@@ -95,12 +135,16 @@ impl Judge<'_> {
         bytes: &[u8],
         media_type: Option<&str>,
         deadline: Instant,
+        prepared: Prepared,
     ) -> Result<(), InvokeError> {
         // Before anything is parsed: this bounds what one result costs the hooks.
         if bytes.len() > crate::MAX_REQUEST_BODY_BYTES {
             return Err(check_failed());
         }
         in_time(deadline)?;
+        if prepared.max_bytes.is_some_and(|n| bytes.len() > n) {
+            return Err(refused());
+        }
         let media_type = crate::invoke::served_media_type(media_type);
         let (json, utf8) = classify(media_type);
         let value = if json { parse(bytes) } else { None };
@@ -116,7 +160,7 @@ impl Judge<'_> {
             decoded(value, &mut found);
             found
         });
-        self.run(&SiteResult {
+        let result = SiteResult {
             kind: SiteKind::Function,
             bytes,
             media_type,
@@ -127,19 +171,20 @@ impl Judge<'_> {
             route: self.route,
             caller: self.caller,
             deadline,
-        })
+        };
+        self.run(&result, prepared.accept)
     }
 
     /// `Err` is what the caller gets instead of the error.
     pub(crate) fn error(&self, code: &str, message: &str, deadline: Instant) -> Result<(), InvokeError> {
-        if self.covering.checks(SiteKind::Error).next().is_none() {
+        if self.covering.hooks(SiteKind::Error).next().is_none() {
             return Ok(());
         }
         if message.len() > crate::MAX_REQUEST_BODY_BYTES {
             return Err(check_failed());
         }
         in_time(deadline)?;
-        self.run(&SiteResult {
+        let result = SiteResult {
             kind: SiteKind::Error,
             bytes: message.as_bytes(),
             media_type: ERROR_MEDIA_TYPE,
@@ -150,14 +195,25 @@ impl Judge<'_> {
             route: self.route,
             caller: self.caller,
             deadline,
-        })
+        };
+        self.run(&result, Vec::new())
     }
 
-    /// Every covering check in order, up to the first that does not accept. No lock is held here.
-    fn run(&self, result: &SiteResult<'_>) -> Result<(), InvokeError> {
-        for (index, rule, check) in self.covering.checks(result.kind) {
+    /// Every covering check and predicate in order, up to the first that does not accept. No lock is held here.
+    fn run(&self, result: &SiteResult<'_>, mut accepts: Vec<(usize, AcceptFn)>) -> Result<(), InvokeError> {
+        for (index, rule, stage) in self.covering.hooks(result.kind) {
             in_time(result.deadline)?;
-            let said = catch_unwind(AssertUnwindSafe(|| check(result)));
+            let said = match stage {
+                Stage::Check(check) => catch_unwind(AssertUnwindSafe(|| check(result))),
+                Stage::Predicate => {
+                    // Fails closed: an answer a preparation covers is never passed on without its predicate.
+                    let at = accepts.iter().position(|(i, _)| *i == index).ok_or_else(check_failed)?;
+                    let (_, accept) = accepts.swap_remove(at);
+                    let value = result.value.ok_or_else(refused)?;
+                    let answer = Answer { value, deadline: result.deadline };
+                    catch_unwind(AssertUnwindSafe(move || accept(&answer)))
+                }
+            };
             // Logged before the clock is read, which would otherwise hide the failure.
             let failure = match &said {
                 Ok(Ok(_)) => None,
@@ -165,16 +221,13 @@ impl Judge<'_> {
                 Err(panic) => Some(panic_text(panic.as_ref())),
             };
             if let Some(text) = failure {
-                let name = rule.name(index);
-                let text = crate::failure::log_safe(text);
-                tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, "{name} failed: {text}");
+                log_failure(rule, index, text);
             }
             in_time(result.deadline)?;
             match said {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {
-                    let name = rule.name(index);
-                    tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "{name} refused a result");
+                    log_refusal(rule, index, "result");
                     return Err(refused());
                 }
                 _ => return Err(check_failed()),
@@ -184,7 +237,20 @@ impl Judge<'_> {
     }
 }
 
-fn panic_text(panic: &(dyn Any + Send)) -> &str {
+/// The hook's own words go to the operator's log alone, escaped.
+pub(super) fn log_failure(rule: &Registration, index: usize, text: &str) {
+    let name = rule.name(index);
+    let text = crate::failure::log_safe(text);
+    tracing::error!(target: crate::telemetry::facade::TARGET_INVOKE, "{name} failed: {text}");
+}
+
+/// Names the registration and nothing of what it saw.
+pub(super) fn log_refusal(rule: &Registration, index: usize, what: &str) {
+    let name = rule.name(index);
+    tracing::debug!(target: crate::telemetry::facade::TARGET_INVOKE, "{name} refused a {what}");
+}
+
+pub(super) fn panic_text(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<&str>().copied();
     text.or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("a panic with no message")
 }
@@ -199,6 +265,12 @@ fn classify(media_type: &str) -> (bool, bool) {
         !name.trim().eq_ignore_ascii_case("charset") || value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
     });
     (json, utf8)
+}
+
+/// The one type a prepared function may declare: `application/json`, with no charset but UTF-8.
+pub(super) fn preparable(media_type: &str) -> bool {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("application/json") && classify(media_type).1
 }
 
 /// `None` for anything the strict parser refuses or nested past [`MAX_JSON_DEPTH`].

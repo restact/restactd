@@ -398,6 +398,10 @@ pub(crate) mod site_checks_error_tests;
 pub(crate) mod site_checks_guard_tests;
 #[cfg(test)]
 pub(crate) mod site_checks_http_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_prepare_tests;
+#[cfg(test)]
+pub(crate) mod site_checks_read_tests;
 /// ADR-0220: site-check registration, coverage and order.
 #[cfg(test)]
 pub(crate) mod site_checks_registry_tests;

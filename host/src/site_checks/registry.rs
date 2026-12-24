@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{CheckFn, Registered, Registration, Scope, SiteKind, Skip};
+use super::{CheckFn, PrepareFn, Registered, Registration, Scope, SiteKind, Skip};
 use crate::registry::{join_verb_alias, split_segments};
 use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
@@ -36,6 +36,13 @@ pub(crate) struct SiteRegistry {
     root: Node,
 }
 
+/// What one covering rule does with a result.
+pub(super) enum Stage<'a> {
+    Check(&'a CheckFn),
+    /// The predicate its preparation returned for this call.
+    Predicate,
+}
+
 /// The rules that cover one call, in the order they apply.
 pub(crate) struct Covering<'a> {
     /// With their place in the list, for the log.
@@ -43,16 +50,25 @@ pub(crate) struct Covering<'a> {
 }
 
 impl<'a> Covering<'a> {
-    /// The checks that see a result of `kind`, in order.
-    pub(super) fn checks<'s>(
+    /// What judges a result of `kind`, in order. A predicate judges a function's answer alone.
+    pub(super) fn hooks<'s>(
         &'s self,
         kind: SiteKind,
-    ) -> impl Iterator<Item = (usize, &'a Registration, &'a CheckFn)> + 's {
+    ) -> impl Iterator<Item = (usize, &'a Registration, Stage<'a>)> + 's {
         self.rules.iter().filter_map(move |&(i, rule)| match &rule.hook {
             Registered::Check(hook) if kind != SiteKind::Error || !hook.skips.contains(&Skip::Errors) => {
-                Some((i, rule, &hook.check))
+                Some((i, rule, Stage::Check(&hook.check)))
             }
+            Registered::Prepare(_) if kind == SiteKind::Function => Some((i, rule, Stage::Predicate)),
             _ => None,
+        })
+    }
+
+    /// The preparations, deepest first.
+    pub(super) fn preparations<'s>(&'s self) -> impl Iterator<Item = (usize, &'a Registration, &'a PrepareFn)> + 's {
+        self.rules.iter().filter_map(|&(i, rule)| match &rule.hook {
+            Registered::Prepare(prepare) => Some((i, rule, prepare)),
+            Registered::Check(_) => None,
         })
     }
 

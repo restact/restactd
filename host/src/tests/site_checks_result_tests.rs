@@ -650,7 +650,8 @@ async fn a_hooks_time_ends_with_the_parents_wall() {
     assert!(log.last().time_left <= Duration::from_secs(2), "the parent's two seconds, not the child's fifteen");
     late.store(true, Ordering::SeqCst);
     let r = get(&site, "zz:parent").await;
-    assert_problem(&r, StatusCode::GATEWAY_TIMEOUT, "timeout", TIMED_OUT);
+    // The detail says which of the parent's two clocks noticed first, so only status and code are fixed.
+    assert_eq!((r.status, &r.json["restact_code"]), (StatusCode::GATEWAY_TIMEOUT, &json!("timeout")), "{}", r.text);
     assert_eq!(log.count(), 2);
     assert!(log.last().deadline < Instant::now());
 }

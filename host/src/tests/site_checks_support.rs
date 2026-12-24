@@ -1,6 +1,7 @@
 //! A host with site checks registered, shared by the `site_checks_*` tests.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,16 @@ pub(super) fn host_on(b: HostBuilder, store: Arc<dyn Store>) -> Site {
 
 /// [`host_on`] with the engine switches `set` turns on.
 pub(super) fn host_with(b: HostBuilder, store: Arc<dyn Store>, set: impl FnOnce(&mut WasmtimeExecutor)) -> Site {
+    host_tuned(b, store, set, |_| {})
+}
+
+/// [`host_with`] that may also change the server state before it is shared.
+pub(super) fn host_tuned(
+    b: HostBuilder,
+    store: Arc<dyn Store>,
+    set: impl FnOnce(&mut WasmtimeExecutor),
+    set_state: impl FnOnce(&mut AppState),
+) -> Site {
     let served = Served { http_verbs: true, events: true, process_isolation: false };
     let registry = SiteRegistry::build(&b.site_checks, served).expect("a valid list");
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
@@ -174,7 +185,9 @@ pub(super) fn host_with(b: HostBuilder, store: Arc<dyn Store>, set: impl FnOnce(
     st.store = store;
     st.http_verbs = Some(HttpVerbsConfig::for_test(&[], &[], false));
     st.mcp_enabled = true;
-    let st = Arc::new(AppState { site_checks: registry, ..st });
+    st.site_checks = registry;
+    set_state(&mut st);
+    let st = Arc::new(st);
     if let Some(js) = js_runner() {
         crate::bootstrap::bootstrap_js_runner(&st, &js);
     }
@@ -184,6 +197,34 @@ pub(super) fn host_with(b: HostBuilder, store: Arc<dyn Store>, set: impl FnOnce(
     crate::discovery::refresh_advertised_features(&st);
     Site { st, exec }
 }
+
+/// How often the witness ran. A function cannot write, so this is how a test knows that a guest did.
+#[derive(Clone, Default)]
+pub(super) struct Witness(Arc<AtomicUsize>);
+
+pub(super) const WITNESS: &str = "zz:ran";
+
+impl Witness {
+    pub(super) fn ran(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn on(&self, b: HostBuilder) -> HostBuilder {
+        let count = self.0.clone();
+        let handler: NativeHandler = Arc::new(move |_: &mut NativeCtx| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(b"0".to_vec())
+        });
+        b.register_native_verb(WITNESS, spec(VerbKind::Function), handler)
+    }
+}
+
+/// Runs the witness, then answers its input's bytes in brackets: what a guest was given shows in the answer.
+pub(super) const JS_ECHO: &str = r#"function invoke(i){ compose("zz:ran"); return "[" + i + "]"; }"#;
+pub(super) const PY_ECHO: &str =
+    "def invoke(input):\n    compose(\"zz:ran\", \"\")\n    return \"[\" + input + \"]\"\n";
+/// The query of a function that uses [`JS_ECHO`].
+pub(super) const ECHOES: &str = "kind=function&calls=zz:ran";
 
 /// Straight into the engine, as `alice`.
 pub(super) fn invoke(site: &Site, route: &str, input: &str) -> Result<Vec<u8>, InvokeError> {
@@ -207,9 +248,10 @@ pub(super) async fn post(site: &Site, route: &str) -> Resp {
 pub(super) async fn upload(site: &Site, route: &str, media: &str, extra: &str, body: Vec<u8>) {
     let lang = if media == "application/wasm" { String::new() } else { format!("&lang={media}") };
     let wall = if extra.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
+    let open = if extra.contains("exec=") { "" } else { "&exec=public" };
     let req = axum::http::Request::builder()
         .method("POST")
-        .uri(format!("/act/modules?verb={route}&exec=public&{extra}{lang}{wall}"))
+        .uri(format!("/act/modules?verb={route}{open}&{extra}{lang}{wall}"))
         .header(axum::http::header::HOST, "localhost")
         .header(axum::http::header::AUTHORIZATION, format!("Bearer {}", token("alice")))
         .header(axum::http::header::CONTENT_TYPE, media)

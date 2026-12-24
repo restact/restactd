@@ -2,7 +2,6 @@
 //! caps (ADR-0220 D5, D7, D9, D10).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -146,40 +145,53 @@ async fn a_scripts_refused_commit_is_judged_and_nothing_is_deleted() {
     }
 }
 
-/// Preparations do not run yet, so a call one covers must be refused and not run unprepared.
 #[tokio::test]
-async fn a_call_a_preparation_covers_is_refused_before_the_verb_runs() {
-    let ran = Arc::new(AtomicUsize::new(0));
-    let counted = ran.clone();
-    let counts: NativeHandler = Arc::new(move |_: &mut NativeCtx| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        Ok(b"{}".to_vec())
+async fn a_preparation_runs_by_route_at_a_deeper_address_and_through_a_parent() {
+    if js_runner().is_none() {
+        return;
+    }
+    let ran = Witness::default();
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let routes = prepared.clone();
+    let b = HostBuilder::new().register_site_prepare("club:pick", REV, move |c: &mut PrepareCall<'_>| {
+        routes.lock().unwrap().push(c.route().to_string());
+        Some(Preparation::accept(|_| true))
     });
-    let build = |b: HostBuilder| {
-        host(
-            b.register_native_verb("club:pick", spec(VerbKind::Function), counts.clone())
-                .register_native_verb("club/x:pick", spec(VerbKind::Function), counts.clone())
-                .register_native_verb(
-                    "zz:parent",
-                    composing(VerbKind::Function, &["club:pick"]),
-                    passes_on("club:pick"),
-                ),
-        )
-    };
-    let routes = ["club:pick", "club/x:pick", "zz:parent"];
-    let site = build(
-        HostBuilder::new().register_site_prepare("club:pick", REV, |_: &mut PrepareCall<'_>| None::<Preparation>),
-    );
-    for route in routes {
+    let site = host(ran.on(b));
+    js(&site, "club:pick", ECHOES, JS_ECHO).await;
+    let parent = r#"function invoke(i){ return compose("club:pick"); }"#;
+    js(&site, "zz:parent", "kind=function&calls=club:pick", parent).await;
+    for (n, (route, at)) in
+        [("club:pick", "club:pick"), ("club/x:pick", "club/x:pick"), ("zz:parent", "club:pick")].into_iter().enumerate()
+    {
         let r = get(&site, route).await;
-        assert_refused(&r);
+        assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "[]"), "{route}");
+        assert_eq!(prepared.lock().unwrap().last().map(String::as_str), Some(at), "{route}");
+        assert_eq!(prepared.lock().unwrap().len(), n + 1, "{route}: prepared once");
+        assert_eq!(ran.ran(), n + 1, "{route}: the guest ran");
     }
-    assert_eq!(ran.load(Ordering::SeqCst), 0, "no covered verb ran");
-    let plain = build(HostBuilder::new());
-    for route in routes {
-        assert_eq!(get(&plain, route).await.status, StatusCode::OK, "{route}");
+}
+
+/// A runner's own end is not the script's choice of a reserved code, so a covered address keeps it.
+#[tokio::test]
+async fn a_runners_own_refusal_keeps_its_code_at_a_covered_address() {
+    if js_runner().is_none() {
+        return;
     }
-    assert_eq!(ran.load(Ordering::SeqCst), 3, "the control: without the preparation each runs");
+    let call = |b: HostBuilder| async move {
+        let site = host(b);
+        let src = r#"function handle(i){ return "not a response"; }"#;
+        js(&site, "club:http", "kind=action&http=true&redirects=none", src).await;
+        post(&site, "club:http").await
+    };
+    let plain = call(HostBuilder::new()).await;
+    assert_eq!(plain.json["restact_code"], "invalid-verb-response", "control: {}", plain.text);
+    let detail = plain.json["detail"].as_str().expect("detail").to_string();
+    let log = Log::default();
+    let r = call(under("club", &log, accept)).await;
+    let s = log.only();
+    assert_eq!((s.kind, s.code.as_deref()), (SiteKind::Error, Some("invalid-verb-response")));
+    assert_problem(&r, StatusCode::INTERNAL_SERVER_ERROR, "invalid-verb-response", &detail);
 }
 
 #[tokio::test]

@@ -5,15 +5,20 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::wasm_exec::{ExecCtx, InvokeError};
 use crate::Principal;
 
 pub(crate) mod judge;
+pub(crate) mod prepare;
 pub(crate) mod registry;
 
 /// Attested by the server alone while a registration exists (ADR-0220 D8).
 pub(crate) const RESULT_REFUSED_CODE: &str = "result-refused";
 pub(crate) const REFUSED_DETAIL: &str = "the site's rules refused this result";
 pub(crate) const CHECK_FAILED_DETAIL: &str = "the server could not check this result";
+/// All a prepared route says of an error its verb raised (ADR-0220 D6).
+const RAISED_DETAIL: &str = "the verb raised an error";
+const INPUT_TOO_LARGE_DETAIL: &str = "the input the server prepared is larger than a request may be";
 
 type CheckFn = Arc<dyn Fn(&SiteResult<'_>) -> Result<bool, String> + Send + Sync>;
 type PrepareFn = Arc<dyn Fn(&mut PrepareCall<'_>) -> Result<Option<Preparation>, String> + Send + Sync>;
@@ -30,7 +35,7 @@ pub(crate) struct Registration {
 #[derive(Clone)]
 enum Registered {
     Check(Hook),
-    Prepare(#[expect(dead_code)] PrepareFn),
+    Prepare(PrepareFn),
 }
 
 impl Registration {
@@ -212,6 +217,18 @@ pub struct PrepareCall<'a> {
     route: &'a str,
     caller: &'a Principal,
     deadline: Instant,
+    exec: &'a ExecCtx,
+    reading: Reading,
+}
+
+/// What became of a preparation's one read. It is kept here, so what the hook does afterwards cannot change it.
+enum Reading {
+    Unused,
+    Done,
+    /// The call's answer.
+    Failed(InvokeError),
+    /// Asked again after a read that worked: the hook's own fault.
+    Twice,
 }
 
 impl PrepareCall<'_> {
@@ -234,9 +251,27 @@ impl PrepareCall<'_> {
     /// that must own the object. A member that is missing, not readable or on an object of another owner refuses the call,
     /// whatever this hook does next, and the error does not say which. A second read is a failure of the hook.
     pub fn read(&mut self, path: &str, member: &str, owner: &str) -> Result<serde_json::Value, ReadRefused> {
-        // Refuses every read until the server can serve one.
-        let _ = (path, member, owner);
-        Err(ReadRefused { _private: () })
+        const REFUSED: ReadRefused = ReadRefused { _private: () };
+        match self.reading {
+            Reading::Unused => {}
+            Reading::Failed(_) => return Err(REFUSED),
+            Reading::Done | Reading::Twice => {
+                self.reading = Reading::Twice;
+                return Err(REFUSED);
+            }
+        }
+        // Set first: a read that unwinds has failed, even if the hook catches it.
+        self.reading = Reading::Failed(judge::check_failed());
+        match self.exec.site_read(path, member, owner, self.caller) {
+            Ok(value) => {
+                self.reading = Reading::Done;
+                Ok(value)
+            }
+            Err(e) => {
+                self.reading = Reading::Failed(e);
+                Err(REFUSED)
+            }
+        }
     }
 }
 
@@ -255,7 +290,6 @@ impl Display for ReadRefused {
 impl std::error::Error for ReadRefused {}
 
 /// What a preparation gives one call.
-#[expect(dead_code)]
 pub struct Preparation {
     accept: AcceptFn,
     input: Option<serde_json::Value>,

@@ -2152,7 +2152,8 @@ fn produced_response_with_read_set(
     crate::http_util::harden_verb_output_headers(h, &chosen);
     // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
     if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
-        if let Some((reqctx, principal)) = read_set {
+        // Neither field nor the "capped" warning after a prepared input (ADR-0220 D9).
+        if let Some((reqctx, principal)) = read_set.filter(|(r, _)| !r.took_prepared_input()) {
             let (raw_paths, capped) = reqctx.read_paths();
             match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {
                 ReadSetHeader::Exact(v) => {
