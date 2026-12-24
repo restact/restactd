@@ -18,8 +18,8 @@
 //!   - `worker confinement probe: oom_score_adj=<n>`;
 //!   - `worker confinement probe: seccomp=<n>`, the `Seccomp:` mode of `/proc/self/status`;
 //!   - `worker confinement probe: fds=<n>,<n>...`, the open descriptor numbers;
-//!   - `worker confinement probe: new_process=allowed|denied` and `exec=allowed|denied`, from an attempt on a program
-//!     that does not exist;
+//!   - `worker confinement probe: new_process=allowed|denied`, from starting a process in a directory that does not
+//!     exist, and `exec=allowed|denied`, from an exec of a program that does not exist (another error prints its kind);
 //!   - `worker confinement probe: read <path>: allowed|denied` for each path; the token `PARENT_ENVIRON` stands for
 //!     `/proc/<ppid>/environ` and is printed as written.
 //!
