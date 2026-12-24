@@ -396,10 +396,10 @@ fn cancelled_result() -> CallToolResult {
 /// information, never fabricated success or silent empties) — the ONE
 /// conversion used for every tool, so they can never drift from each other.
 ///
-/// A success body is returned exactly as the verb produced it. A declared `Content-Type` classifies it;
-/// an undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is classified by
-/// content: strict JSON, else valid UTF-8 as text, else a blob.
-/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name, not the reserved
+/// A success body is returned exactly as the verb produced it, classified by its declared `Content-Type`.
+/// An undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is never JSON, even
+/// when it parses: it is text when valid UTF-8, else a blob.
+/// A JSON type (`application/json`, `text/json`, `+json`) whose body parses with no repeated member name, not the reserved
 /// raw-value one and within the document ceiling of values and non-empty objects (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
 /// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
 /// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
@@ -440,7 +440,7 @@ fn media_essence(content_type: &str) -> String {
 }
 
 fn is_json_essence(essence: &str) -> bool {
-    essence == "application/json" || essence.ends_with("+json")
+    matches!(essence, "application/json" | "text/json") || essence.ends_with("+json")
 }
 
 /// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
@@ -525,10 +525,10 @@ fn success_result(
     version: Option<&ProtocolVersion>,
     uri: &str,
 ) -> CallToolResult {
-    // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
+    // An undeclared type is the host's octet-stream fallback, not the verb's word: text or a blob, never JSON.
     let content_type = if undeclared { None } else { content_type };
     let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
+    let is_json = essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
@@ -1539,7 +1539,9 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let handler: NativeHandler = Arc::new(|_ctx| Ok(serde_json::to_vec(&json!({"ok": true})).unwrap()));
-        exec.register_native_verb(route, NativeVerbSpec::new(kind, policy), handler);
+        let mut spec = NativeVerbSpec::new(kind, policy);
+        spec.produces = Some("application/json".into());
+        exec.register_native_verb(route, spec, handler);
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
 
@@ -1765,11 +1767,9 @@ mod tests {
             ("demo:obj", "{\"a\": [1, 2], \"b\": null}"),
         ] {
             let handler: NativeHandler = Arc::new(move |_ctx| Ok(body.as_bytes().to_vec()));
-            exec.register_native_verb(
-                route,
-                NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
-                handler,
-            );
+            let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous"));
+            spec.produces = Some("application/json".into());
+            exec.register_native_verb(route, spec, handler);
         }
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 
@@ -1870,7 +1870,7 @@ mod tests {
 
     const NON_UTF8: [u8; 6] = [0x89, 0x00, 0xFF, 0xFE, 0x80, 0xC3];
 
-    /// `undeclared_json_object_is_structured_with_text`: A verb with no declared type and a JSON object body is structured, with the text block.
+    /// `undeclared_json_is_text`: A verb with no declared type and a JSON body, escapes included, is one text block of the exact bytes, on every revision.
     ///
     /// `undeclared_utf8_non_json_is_text`: An undeclared UTF-8 body that is not JSON is one text block.
     ///
@@ -1888,16 +1888,23 @@ mod tests {
             spec.produces = produces.map(str::to_string);
             exec.register_native_verb(route, spec, Arc::new(move |_ctx| Ok(body.clone())));
         };
-        reg("demo:u", None, br#"{ "a" : 1 }"#.to_vec());
+        let escaped = r#"{ "a" : "\u0062ad" }"#;
+        reg("demo:u", None, escaped.as_bytes().to_vec());
+        reg("demo:tj", Some("text/json; charset=utf-8"), br#"{"k":true}"#.to_vec());
         reg("demo:t", None, b"hello, world".to_vec());
         reg("demo:b", None, NON_UTF8.to_vec());
         reg("demo:p", Some("application/json"), br#"{"k":true}"#.to_vec());
         reg("demo:tp", Some("text/plain"), br#"{"k":true}"#.to_vec());
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 
-        let r = invoke_under(&state, Some("2025-11-25"), "demo:u").await;
-        assert_eq!(r["structuredContent"], json!({"a": 1}), "{r}");
-        assert_eq!(r["content"][0]["text"], r#"{ "a" : 1 }"#, "{r}");
+        for revision in ["2025-11-25", "2026-07-28"] {
+            let r = invoke_under(&state, Some(revision), "demo:u").await;
+            assert!(r.get("structuredContent").is_none(), "{revision}: {r}");
+            assert_eq!(r["content"], json!([{"type": "text", "text": escaped}]), "{revision}: {r}");
+        }
+
+        let r = invoke_under(&state, Some("2025-11-25"), "demo:tj").await;
+        assert_eq!(r["structuredContent"], json!({"k": true}), "{r}");
 
         let r = invoke_under(&state, Some("2025-11-25"), "demo:t").await;
         assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
@@ -2128,7 +2135,7 @@ mod tests {
         }
 
         // JSON kinds ignore case/parameters; unparseable JSON falls back to text.
-        for ct in ["Application/JSON; charset=utf-8", "application/ld+json", "application/problem+json"] {
+        for ct in ["Application/JSON; charset=utf-8", "text/json", "application/ld+json", "application/problem+json"] {
             let r = convert(Some(ct), br#"{"a":1}"#, &v25).await;
             assert_eq!(r["structuredContent"], json!({"a": 1}), "[{ct}] {r}");
         }

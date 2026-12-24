@@ -1930,7 +1930,7 @@ A successful verb or object body is returned byte-exact by its Content-Type, the
 tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
 `resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
 
-- JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
+- JSON (`application/json`, `text/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
   one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
   object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
   disagree.
@@ -1938,10 +1938,10 @@ tool, `call_function`, `call_action`, `get_object` (`_meta.etag` kept) and `reso
   `structuredContent`.
 - Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
   block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
-- An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
-  typed `application/octet-stream`); see SPEC-GAPS (l).
-- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
-  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
+- An absent or `application/octet-stream` type is never JSON, even when the body parses: UTF-8 is text, and anything
+  else a blob typed `application/octet-stream`; see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim (none for an
+  absent or octet-stream type), and anything else as blob contents.
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, keep their shapes. A `2xx` from one of those endpoints
