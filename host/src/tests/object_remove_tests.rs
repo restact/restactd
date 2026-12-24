@@ -1023,9 +1023,11 @@ async fn vr_shared_names_follow_set() {
         assert_eq!(code(&out[0]), "forbidden", "[{n}] control: foreign set-at of a shared name: {out:?}");
         assert_eq!(code(&out[1]), "forbidden", "[{n}] foreign remove-at of a shared name: {out:?}");
         assert_eq!(out[2], "5", "[{n}] the shared state is untouched");
-        let out = fx.run("bob", "run", &o1, "set lockcnt 1\nrm lockcnt");
-        assert_eq!(code(&out[0]), "forbidden", "[{n}] control: the shared name's write ACL refuses a set: {out:?}");
-        assert_eq!(code(&out[1]), "forbidden", "[{n}] and a removal: {out:?}");
+        // A declared property's write ACL ends the call, so each refusal is a call of its own.
+        for op in ["set lockcnt 1", "rm lockcnt"] {
+            let out = fx.try_run("bob", "run", &o1, op);
+            assert!(matches!(out, Err(InvokeError::Forbidden(_))), "[{n}] the shared name's write ACL, {op}: {out:?}");
+        }
     }
 }
 
@@ -1074,8 +1076,8 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let (hidden, free) = (fx.p("bnr-hidden"), fx.p("bnr-free"));
             fx.seed_raw_policy(&hidden, json!({"locked":"x","a":"1"}), OWNER_ONLY);
-            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt\nrm lockcnt");
-            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt\nrm lockcnt");
+            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt");
+            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt");
             let blank = |s: &str, p: &str| s.replace(p, "<P>");
             assert_eq!(
                 code(&at_hidden[0]),
@@ -1083,14 +1085,19 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
                 "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}"
             );
             assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
-            // Lines 2-3 are the verb's own shared names: the shared ACL decides, the same at both paths.
-            for i in 0..4 {
+            for i in 0..3 {
                 assert_eq!(
                     blank(&at_hidden[i], &hidden),
                     blank(&at_free[i], &free),
                     "[{n}] line {i}: status, code and message equal a free path's"
                 );
             }
+            // The verb's own shared name: the shared ACL decides, the same at both paths, and ends the call.
+            let shared_at = |p: &str| match fx.try_run("bob", "run", p, "rm lockcnt") {
+                Err(InvokeError::Forbidden(m)) => blank(&m, p),
+                other => panic!("[{n}] rm lockcnt: {other:?}"),
+            };
+            assert_eq!(shared_at(&hidden), shared_at(&free), "[{n}] the shared name's refusal");
             assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");
         }
     }

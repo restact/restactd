@@ -1409,6 +1409,10 @@ the key is removed, once it is older than both `RESTACT_PG_RETENTION_SECS` and t
 runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
+A synchronous run that ended in an error normally releases the key, so a repeat runs the action again. The exception is a
+write refused by a declared property's `acl` or `final`, which
+[ends the call](authoring-verbs.md#a-refused-write-of-a-declared-property-ends-the-call): that `403` or `409` is the stored
+result and a repeat replays it. A verb deployed with `http=true` stores only an answer below `400`.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409` `request-in-flight`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: read back the state the call would have changed, and send a new key only if the write is missing. A store fault at the commit of an atomic invocation does the same, in process or isolated, because the host can't tell what was written. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`

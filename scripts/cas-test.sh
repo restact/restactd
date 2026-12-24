@@ -590,7 +590,7 @@ rw_deploy() { # rw_deploy <label> <route> <language> <source> [extra]
 }
 
 refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|atomic-invocation>
-  local p="rw-$1-$2" level="$2" o v lang lbl KID PAR HOOK_RW KEYED g c
+  local p="rw-$1-$2" level="$2" o v lang lbl KID PAR HOOK_RW g c
   say "[$p] a refused declared write ends the frame though the verb catches it"
   need_js "[$p] refused-write matrix" || return 0
 
@@ -654,16 +654,25 @@ refused_write_matrix() { # refused_write_matrix <inproc|isolation> <conditional|
   code "[$p] ...fires no onChange" 404 "$B/act/rwhit-$p-h1"
   rw_call "[$p] control: the same verb not refused" 200 'done' -X POST --data-binary ok "$B/act/$p/h2:js"
   code "[$p] control: its write fires onChange" 200 "$B/act/rwhit-$p-h2"
+}
 
-  # A keyed call stores the refusal: a replay answers it again though a second run would succeed.
-  KEYED='function invoke(i){ if (obj.getAt(obj.path()+"-gate","shut")==="1") { try { obj.set("once","w"); } catch(e){} } return "done"; }'
-  o="$p/k1"; rw_seed "$p" "$o"
-  code "[$p] shut the gate" 201 -X PUT -H "$JA" -d '{"shut":"1"}' "$B/act/$o-gate"
-  rw_deploy "$p" "$p/%7Bid%7D:keyed" text/javascript "$KEYED"
-  rw_call "[$p] a keyed call answers the refusal" 409 'property-final' -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
-  code "[$p] open the gate" 204 -X PUT -H "$JA" -d '{"shut":"0"}' "$B/act/$o-gate"
-  rw_call "[$p] its replay answers the stored refusal" 409 'property-final' -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
-  rw_call "[$p] control: a new key runs the verb again" 200 'done' -X POST -H "Idempotency-Key: $p-key2" --data-binary go "$B/act/$o:keyed"
+# keyed_refusal_matrix <label>: an anonymous key is ignored, so these need a signed-in caller.
+keyed_refusal_matrix() {
+  local p="rwk-$1" o keyed; local -a A
+  A=(-H "Authorization: Bearer $(mint alice)")
+  say "[$p] a keyed call stores a declared property's refusal"
+  need_js "[$p] keyed refusal" || return 0
+  # The replay answers the refusal again though a second run would succeed.
+  keyed='function invoke(i){ if (obj.getAt(obj.path()+"-gate","shut")==="1") { try { obj.set("once","w"); } catch(e){} } return "done"; }'
+  o="$p/k1"
+  code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"once":"v"}' "$B/act/$o"
+  code "[$p] shut the gate" 201 "${A[@]}" -X PUT -H "$JA" -d '{"shut":"1"}' "$B/act/$o-gate"
+  code "[$p] deploy keyed" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$keyed" "$B/act/modules?verb=$p/%7Bid%7D:keyed&kind=action&lang=text/javascript&$WALL"
+  code "[$p] declare the properties" 204 "${A[@]}" -X PUT -H "$JA" -d "{\"dataProperties\":$RW_PROPS}" "$B/act/$p/%7Bid%7D:keyed/props"
+  rw_call "[$p] a keyed call answers the refusal" 409 'property-final' "${A[@]}" -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
+  code "[$p] open the gate" 204 "${A[@]}" -X PUT -H "$JA" -d '{"shut":"0"}' "$B/act/$o-gate"
+  rw_call "[$p] its replay answers the stored refusal" 409 'property-final' "${A[@]}" -X POST -H "Idempotency-Key: $p-key" --data-binary go "$B/act/$o:keyed"
+  rw_call "[$p] control: a new key runs the verb again" 200 'done' "${A[@]}" -X POST -H "Idempotency-Key: $p-key2" --data-binary go "$B/act/$o:keyed"
 }
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
@@ -955,9 +964,9 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   code "[$p] alice seeds dd/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/act/dd/1"
   code "[$p] alice seeds dd/1 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/1"
   deploy_props "$A" 'dd/{id}:two' action "$TWO" "$P448"
-  local R; R="$(curl -gs "${BH[@]}" -X POST "$B/act/dd/1:two")"
-  case "$R" in *editor:ok*) ok "[$p] bob may set editor";; *) bad "[$p] bob may set editor — got '$R'";; esac
-  case "$R" in *doc:refused*) ok "[$p] the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
+  # A refusal at the call ends it; one the call accepted would be dropped by the commit and answer 200.
+  local R; R="$(curl -gs -w '\n%{http_code}' "${BH[@]}" -X POST "$B/act/dd/1:two")"
+  case "$R" in *"property 'doc'"*$'\n'403) ok "[$p] bob may set editor; the guest is refused on doc at the call";; *) bad "[$p] the guest was not refused on doc — got '$R'";; esac
   body  "[$p] doc did not land" '"doc":"orig"' "${AH[@]}" "$B/act/dd/1"
   code "[$p] alice seeds dd/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"editor":"alice","$policy":{"write":["public"]}}' "$B/act/dd/3"
   code "[$p] alice seeds dd/3 doc" 204 "${AH[@]}" -X PUT "${J[@]}" --data '{"doc":"orig"}' "$B/act/dd/3"
@@ -1417,7 +1426,6 @@ JS_SCRUB_PROBE="$JS_HEAD"'
 function invoke(i){ return JSON.stringify({
   setat:  R(function(){ obj.setAt("fw/1","k","v"); }),
   getat:  R(function(){ obj.getAt("hid/1","k"); }),
-  prop:   R(function(){ obj.setAt("dd/1","doc","x"); }),
   declo:  R(function(){ obj.setAt("fp/1","pk","v"); }),
   policy: R(function(){ obj.setAt("pw/1","$policy",JSON.stringify({read:["public"]})); }),
   gov:    R(function(){ obj.setAt("gv/new","k","v"); }),
@@ -1437,8 +1445,15 @@ function invoke(i){ return JSON.stringify({
   remove: R(function(){ obj.remove("k"); }),
   cas:    R(function(){ obj.setAtIf("fw/1","k","v",null); })
 }); }'
-JS_BDD="$JS_HEAD"'
-function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("doc","x"); }) }); }'
+# A declared-`acl` refusal ends the call though the verb catches it, so each has a verb of its own.
+JS_PROP='function invoke(i){ try { obj.setAt("dd/1","doc","x"); } catch(e){} return "caught"; }'
+JS_BDD='function invoke(i){ try { obj.set("doc","x"); } catch(e){} return "caught"; }'
+PY_PROP='def invoke(i):
+    try:
+        obj.set_at("dd/1", "doc", "x")
+    except Exception:
+        pass
+    return "caught"'
 JS_BFP="$JS_HEAD"'
 function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("pk","v"); }) }); }'
 JS_INNER='function invoke(i){ obj.setAt("fw/1","k","v"); return "wrote"; }'
@@ -1456,7 +1471,6 @@ def invoke(i):
     return json.dumps({
         "setat": R(lambda: obj.set_at("fw/1", "k", "v")),
         "getat": R(lambda: obj.get_at("hid/1", "k")),
-        "prop":  R(lambda: obj.set_at("dd/1", "doc", "x")),
         "rmat":  R(lambda: obj.remove_at("fw/1", "k")),
         "cas":   R(lambda: obj.set_at_if("fw/1", "k", "v", None)),
         "comp":  R(lambda: compose("ex/1:locked", "")),
@@ -1510,13 +1524,22 @@ identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   scrub_deploy "$OT" "tokens/grants/x:probe" action text/javascript "$JS_SCRUB_BOUND" '&exec=public'
   scrub_deploy "$OT" "rv:run" action text/javascript "$JS_RV" '&exec=public&calls=tokens/grants/x:probe'
   scrub_deploy "$OT" "pp/{id}:run" action text/x-python "$PY_SCRUB_PROBE" '&exec=public&calls=ex/1:locked'
+  scrub_deploy "$OT" "pr/{id}:prop" action text/javascript "$JS_PROP" '&exec=public'
+  scrub_deploy "$OT" "pp/{id}:prop" action text/x-python "$PY_PROP" '&exec=public'
+
+  local body status
+  hit() {
+    local d="$1" want="$2"; shift 2
+    body="$(curl -gs -w '\n%{http_code}' "$@")"; status="${body##*$'\n'}"; body="${body%$'\n'*}"
+    [ "$status" = "$want" ] && ok "[$p] $d provoked (HTTP $status)" || bad "[$p] $d wanted $want, got $status: $body"
+    scrub_clean "[$p] $d body" "$body"
+  }
 
   R="$(curl -gs "${M[@]}" -X POST "$B/act/pr/1:run")"
   printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] probe did not return JSON: $R"; return; }
   scrub_expect "[$p] foreign set-at" "$R" .setat forbidden
   scrub_expect "[$p] get-at without read" "$R" .getat none
   code "[$p] control: hid/1 unreadable" 404 "${M[@]}" "$B/act/hid/1"
-  scrub_expect "[$p] property ACL" "$R" .prop forbidden
   scrub_expect "[$p] declared property under object grant" "$R" .declo forbidden
   scrub_expect "[$p] \$policy write" "$R" .policy forbidden
   scrub_expect "[$p] governed prefix" "$R" .gov forbidden
@@ -1531,7 +1554,7 @@ identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   scrub_expect "[$p] set-at reserved exchange path" "$R" .rsv2 forbidden
   scrub_expect "[$p] set-at-if reserved delegation path" "$R" .rsvat forbidden
   local k
-  for k in setat getat prop declo policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
+  for k in setat getat declo policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
     scrub_clean "[$p] JS $k message" "$(printf '%s' "$R" | jq -r ".$k.msg")"
   done
   case "$(printf '%s' "$R" | jq -r .owner.msg)" in *"$OWN"*) bad "[$p] runs-as-owner names '$OWN'";; *) ok "[$p] runs-as-owner names no principal";; esac
@@ -1542,9 +1565,8 @@ identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   scrub_expect "[$p] bound set-at-if" "$R" .cas forbidden
   scrub_clean "[$p] bound probe response" "$R"
 
-  R="$(curl -gs "${M[@]}" -X POST "$B/act/dd/1:bound")"
-  scrub_expect "[$p] bound set prop ACL" "$R" .set forbidden
-  scrub_clean "[$p] bound prop-ACL probe response" "$R"
+  hit "property ACL" 403 "${M[@]}" -X POST "$B/act/pr/1:prop"
+  hit "bound set prop ACL" 403 "${M[@]}" -X POST "$B/act/dd/1:bound"
   R="$(curl -gs "${M[@]}" -X POST "$B/act/fp/1:bound")"
   scrub_expect "[$p] bound set object grant" "$R" .set forbidden
   scrub_clean "[$p] bound object-grant probe response" "$R"
@@ -1571,33 +1593,27 @@ identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   R="$(curl -gs -H "Authorization: Bearer $DT" -X POST "$B/act/pr/1:run")"
   printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] delegated probe not JSON: $R"; return; }
   scrub_expect "[$p] delegated foreign set-at" "$R" .setat forbidden
-  scrub_expect "[$p] delegated property ACL" "$R" .prop forbidden
   scrub_expect "[$p] delegated compose execute" "$R" .comp forbidden
   scrub_expect "[$p] delegated reserved path" "$R" .rsv1 forbidden
   scrub_clean "[$p] delegated probe response" "$R"
   case "$R" in *"$ACT"*) bad "[$p] delegated probe names actor '$ACT': $R";; *) ok "[$p] delegated probe never names actor";; esac
+  hit "delegated property ACL" 403 -H "Authorization: Bearer $DT" -X POST "$B/act/pr/1:prop"
 
   # Python probe
   R="$(curl -gs "${M[@]}" -X POST "$B/act/pp/1:run")"
   printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] Python probe not JSON: $R"; return; }
-  for k in setat prop rmat cas comp; do
+  for k in setat rmat cas comp; do
     case "$(printf '%s' "$R" | jq -r ".$k.msg")" in *forbidden*) ok "[$p] Python $k provoked (forbidden)";; *) bad "[$p] Python $k not provoked: $(printf '%s' "$R" | jq -c ".$k")";; esac
   done
   scrub_expect "[$p] Python get-at absent" "$R" .getat none
   scrub_clean "[$p] Python probe response" "$R"
+  hit "Python property ACL" 403 "${M[@]}" -X POST "$B/act/pp/1:prop"
 
   # Owner control
   R="$(curl -gs "${O[@]}" -X POST "$B/act/pr/1:run")"
   scrub_expect "[$p] owner set-at admitted" "$R" .setat none
 
   # Direct data-plane, management & registration-cap refusals
-  local body status
-  hit() {
-    local d="$1" want="$2"; shift 2
-    body="$(curl -gs -w '\n%{http_code}' "$@")"; status="${body##*$'\n'}"; body="${body%$'\n'*}"
-    [ "$status" = "$want" ] && ok "[$p] $d provoked (HTTP $status)" || bad "[$p] $d wanted $want, got $status: $body"
-    scrub_clean "[$p] $d body" "$body"
-  }
   hit "PUT fw/1" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/act/fw/1"
   hit "PUT blob fw/1" 403 "${M[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'x' "$B/act/fw/1"
   hit "DELETE fw/1" 403 "${M[@]}" -X DELETE "$B/act/fw/1"
@@ -1928,6 +1944,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
       differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
     fi
     remove_matrix "inproc"
+    keyed_refusal_matrix "inproc-conditional"
     hidden_cap_matrix "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
@@ -1940,6 +1957,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
     remove_matrix "isolation"
+    keyed_refusal_matrix "isolation-conditional"
     hidden_cap_matrix "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi
@@ -1952,10 +1970,12 @@ group_4() { # HS256 atomic-invocation host: inherited holder gate + object-parit
   tokens
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation; then
     atomic_inherit_leg "inproc+auth"
+    keyed_refusal_matrix "inproc-atomic"
     object_parity_suite "inproc/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process; then
     atomic_inherit_leg "isolation+auth"
+    keyed_refusal_matrix "isolation-atomic"
     object_parity_suite "isolation/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process
   fi
 }

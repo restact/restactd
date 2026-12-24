@@ -908,6 +908,9 @@ pub enum InvokeError {
     Unauthorized,
     /// The authenticated caller lacks permission for the verb → 403.
     Forbidden(String),
+    /// A declared data property's `acl` refused a write → 403 `forbidden`. Apart from [`Self::Forbidden`] so the
+    /// frame that asked can end with it (restactd#2480).
+    PropertyForbidden(String),
     /// A write to a `final` (write-once) data property that is already set → 409.
     PropertyFinal(String),
     /// An `If-Match` (data plane) or `set-at-if` compare-and-swap (verb tier,
@@ -979,7 +982,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::ScriptLimit { limit, detail } => write!(f, "{}: {detail}", limit.code()),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
-            InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
+            InvokeError::Forbidden(m) | InvokeError::PropertyForbidden(m) => write!(f, "forbidden: {m}"),
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
             InvokeError::PreconditionFailed(m) => write!(f, "precondition-failed: {m}"),
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),

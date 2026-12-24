@@ -509,6 +509,40 @@ async fn rp_a_keyed_call_stores_the_refusal() {
     none(&bad);
 }
 
+/// A keyed call stores the refusal of its own frame only: a child's that the parent caught before failing on its
+/// own is not stored, and an HTTP verb's releases the key like its every answer from 400 up (ADR-0161 D14).
+async fn rp_a_keyed_call_stores_its_own_refusal_only() {
+    let runner = have_runner();
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), false, runner.as_deref()).await;
+        let home = fx.p("home");
+        fx.seed(&home, json!({"once":"v"}), OPEN);
+        let key = format!("\"{}\"", uniq("key"));
+        let headers = [("Idempotency-Key", key.as_str())];
+        let ops = format!("call {home}:kid set once w\nraise probe-failed boom");
+        let runs = fx.seen.runs.load(Ordering::SeqCst);
+        for which in ["first", "retry"] {
+            let r = fx.run_as("bob", &home, "run", &headers, &ops).await;
+            assert!(!r.status.is_success() && r.code() != "property-final", "[{}] {which}: {}", b.name, r.body);
+        }
+        assert_eq!(fx.seen.runs.load(Ordering::SeqCst), runs + 4, "[{}] the retry ran parent and child", b.name);
+
+        if runner.is_none() {
+            continue;
+        }
+        let src = r#"function invoke(i){ try{ obj.set("once","z"); }catch(e){} return "ran"; }"#;
+        deploy_js(&fx, "once", "&http=true", src).await;
+        let key = format!("\"{}\"", uniq("key"));
+        let headers = [("Idempotency-Key", key.as_str())];
+        let first = fx.run_as("bob", &home, "once", &headers, "").await;
+        assert!(first.is(409, "property-final"), "[{}] http verb: {} {}", b.name, first.status, first.body);
+        // Without a stored value the write passes, so a stored refusal would show here.
+        fx.seed(&home, json!({}), OPEN);
+        let again = fx.run_as("bob", &home, "once", &headers, "").await;
+        assert_eq!((again.status, again.body.as_str()), (StatusCode::OK, "ran"), "[{}] the retry runs", b.name);
+    }
+}
+
 fn built(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
@@ -619,31 +653,89 @@ async fn rp_an_http_verbs_buffered_events_are_not_sent() {
     }
 }
 
-/// The same for a component: a refusal it goes on past, an error of its own, and as a child.
-async fn rp_a_component_verbs_refusal_ends_its_frame() {
+fn probe() -> Option<Vec<u8>> {
     let path = built("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
-    let Ok(wasm) = std::fs::read(&path) else {
+    let wasm = std::fs::read(&path).ok();
+    if wasm.is_none() {
         crate::tests::require_artifact::missing(
             crate::tests::require_artifact::Artifact::Demo,
             "obj_remove_probe.wasm",
         );
-        return;
-    };
+    }
+    wasm
+}
+
+/// Deploy the probe component as the fixture's `:wrun`.
+async fn deploy_probe(fx: &Fx, wasm: &[u8]) {
+    let q = format!("verb={}/{{id}}:wrun&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/act/modules?{q}"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(wasm.to_vec()))
+        .unwrap();
+    let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::CREATED, "deploy the probe");
+}
+
+/// A trap after the refusal still decides the outcome.
+async fn rp_a_trap_after_the_refusal_decides() {
+    let Some(wasm) = probe() else { return };
+    for b in backends() {
+        let fx = Fx::new(b.store.clone(), false, None).await;
+        deploy_probe(&fx, &wasm).await;
+        let home = fx.p("home");
+        fx.seed(&home, json!({"once":"v"}), OPEN);
+        let alone = fx.run(&home, "wrun", "trap").await;
+        assert!(alone.is(500, "trap"), "[{}] control: {} {}", b.name, alone.status, alone.body);
+        let r = fx.run(&home, "wrun", "set before 1\nset once w\ntrap").await;
+        assert!(r.is(500, "trap"), "[{}] {} {}", b.name, r.status, r.body);
+        assert_eq!(fx.members(&home), json!({"once":"v"}), "[{}]", b.name);
+    }
+}
+
+/// A declared property refuses no binary write (their members are reserved), but after a refusal the frame's
+/// binary writes are refused like any other.
+async fn rp_no_binary_write_takes_effect_after_the_refusal() {
+    let Some(wasm) = probe() else { return };
     let mut bad = Vec::new();
     for b in backends() {
         for atomic in [false, true] {
             let what = format!("[{} atomic={atomic}]", b.name);
             let fx = Fx::new(b.store.clone(), atomic, None).await;
-            let q = format!("verb={}/{{id}}:wrun&kind=action&exec=public&object=allow&wall_ms=30000", fx.root);
-            let req = Request::builder()
-                .method("POST")
-                .uri(format!("/act/modules?{q}"))
-                .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
-                .header(header::CONTENT_TYPE, "application/wasm")
-                .body(Body::from(wasm.clone()))
-                .unwrap();
-            let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
-            assert_eq!(resp.status(), StatusCode::CREATED, "{what}: deploy the probe");
+            deploy_probe(&fx, &wasm).await;
+            let [home, held, empty] = ["home", "held", "empty"].map(|n| fx.p(n));
+            for p in [&home, &held, &empty] {
+                fx.seed(p, json!({"once":"v"}), OPEN);
+            }
+            let setup = fx.run(&home, "wrun", &format!("setbat {held} text/plain old")).await;
+            assert_eq!(setup.body, "ok", "{what}: setup {}", setup.status);
+            let blob = |p: &str| fx.st.store.get_attrs(p).expect("attrs").get("$blob").cloned();
+            let before = blob(&held);
+            assert!(before.is_some(), "{what}: setup stored no bytes");
+            let ops =
+                format!("set once w\nsetb text/plain new\nsetbat {empty} text/plain new\nsetbat {held} text/plain new");
+            for ops in [ops, format!("set once w\nrmbat {held}")] {
+                let r = fx.run(&home, "wrun", &ops).await;
+                check(&mut bad, r.is(409, "property-final"), || format!("{what} {ops:?}: {} {}", r.status, r.body));
+                check(&mut bad, blob(&held) == before, || format!("{what} {ops:?}: held bytes changed"));
+                check(&mut bad, blob(&empty).is_none() && blob(&home).is_none(), || format!("{what} {ops:?}: stored"));
+            }
+        }
+    }
+    none(&bad);
+}
+
+/// The same for a component: a refusal it goes on past, an error of its own, and as a child.
+async fn rp_a_component_verbs_refusal_ends_its_frame() {
+    let Some(wasm) = probe() else { return };
+    let mut bad = Vec::new();
+    for b in backends() {
+        for atomic in [false, true] {
+            let what = format!("[{} atomic={atomic}]", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            deploy_probe(&fx, &wasm).await;
             let (home, side) = (fx.p("home"), fx.p("side"));
             let start = json!({"locked":"x","once":"v","k":"0"});
             for (ops, status, code) in [
@@ -718,7 +810,10 @@ cases! {
     refused_property_write_other_refusals_stay_catchable => rp_other_refusals_stay_catchable,
     refused_property_write_timeout_decides => rp_a_timeout_after_the_refusal_decides,
     refused_property_write_keyed_call => rp_a_keyed_call_stores_the_refusal,
+    refused_property_write_keyed_own_only => rp_a_keyed_call_stores_its_own_refusal_only,
     refused_property_write_no_event_or_hook => rp_dropped_writes_send_no_event_and_run_no_hook,
     refused_property_write_http_events => rp_an_http_verbs_buffered_events_are_not_sent,
     refused_property_write_component => rp_a_component_verbs_refusal_ends_its_frame,
+    refused_property_write_trap_decides => rp_a_trap_after_the_refusal_decides,
+    refused_property_write_no_binary_write => rp_no_binary_write_takes_effect_after_the_refusal,
 }

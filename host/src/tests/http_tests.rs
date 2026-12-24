@@ -23754,13 +23754,10 @@ async fn n2_448_bound(atomic: bool) {
         "vacuity: the data plane refuses editor+doc in one PUT"
     );
 
+    // A refusal at the call ends it; one the call accepted would be dropped by the commit and answer 200.
     let (s, b) = post_as(&st, "/act/dd/1:two", &bob, b"").await;
-    assert_eq!(s, StatusCode::OK, "atomic={atomic}: {b}");
-    assert!(b.contains("editor:ok"), "atomic={atomic}: bob may set editor: {b}");
-    assert!(
-        b.contains("doc:refused"),
-        "atomic={atomic}: the guest was told a write succeeded that the commit drops: {b}"
-    );
+    assert_eq!(s, StatusCode::FORBIDDEN, "atomic={atomic}: {b}");
+    assert!(b.contains("property 'doc'"), "atomic={atomic}: bob may set editor and not doc: {b}");
     let (_, d) = get_as(&st, "/act/dd/1", &alice).await;
     assert!(d.contains("\"doc\":\"orig\""), "atomic={atomic}: doc must not have landed: {d}");
 
@@ -23970,10 +23967,10 @@ async fn n2_448_atomic_foreign_cases() {
             r#"{"dataProperties":[]}"#,
         )
         .await;
+        // A refusal at the call ends it; one the call accepted would be dropped by the commit and answer 200.
         let (s, b) = post_as(&st, "/act/ddx:go", &bob, b"").await;
-        assert_eq!(s, StatusCode::OK, "{b}");
-        assert!(b.contains("editor:ok"), "{b}");
-        assert!(b.contains("doc:refused"), "the buffered foreign set-at told the guest a dropped write succeeded: {b}");
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        assert!(b.contains("property 'doc'"), "bob may set editor and not doc: {b}");
         let (_, d) = get_as(&st, "/act/dd/5", &alice).await;
         assert!(d.contains("\"doc\":\"orig\""), "doc must not have landed: {d}");
     }
