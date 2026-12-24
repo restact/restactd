@@ -123,7 +123,7 @@ pub(crate) fn verb_meta_json(vi: &crate::registry::VerbInfo) -> serde_json::Valu
 /// `shape` call, reads the store at most once per distinct `readers:` path.
 pub(crate) struct RequestReaders<'a> {
     inner: &'a dyn crate::policy::ReadersResolver,
-    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    seen: std::cell::RefCell<std::collections::HashMap<String, crate::policy::Decision>>,
 }
 
 impl<'a> RequestReaders<'a> {
@@ -133,7 +133,7 @@ impl<'a> RequestReaders<'a> {
 }
 
 impl crate::policy::ReadersResolver for RequestReaders<'_> {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> crate::policy::Decision {
         if let Some(v) = self.seen.borrow().get(path) {
             return *v;
         }

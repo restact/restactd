@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::ancestry_guard::CreateOrigin;
-use crate::policy::Subject;
+use crate::policy::{Decision, Subject};
 use crate::store::AttrsExt;
 use crate::telemetry::facade::TARGET_MGMT;
 use std::collections::BTreeSet;
@@ -236,7 +236,7 @@ impl WasmtimeExecutor {
     }
 
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
-    pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+    pub fn readers_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.ctx.readers_can_read(path, principal)
     }
 
@@ -380,8 +380,8 @@ impl WasmtimeExecutor {
         // verb's policy (`GET .../policy`: read or manage), not to one who merely holds `write`.
         let pol = self.verb_policy(route)?;
         let resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-        if !(pol.allows(crate::policy::Action::Read, caller, resolver)
-            || pol.allows(crate::policy::Action::Manage, caller, resolver))
+        if !(pol.allows(crate::policy::Action::Read, caller, resolver).admits()
+            || pol.allows(crate::policy::Action::Manage, caller, resolver).admits())
         {
             return None;
         }
@@ -936,7 +936,7 @@ pub(crate) struct ObjShape {
 /// ADR-0108 D7: `readers:<path>` resolves against the live store through the
 /// object read gate, for exactly the principal being checked.
 impl crate::policy::ReadersResolver for ExecCtx {
-    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> Decision {
         self.readers_can_read(path, principal)
     }
 }
@@ -1146,7 +1146,7 @@ impl ExecCtx {
         let readers_resolver = crate::discovery::RequestReaders::new(self);
         let mut unmanaged: Vec<&crate::store::DeploymentRecord> = recs
             .iter()
-            .filter(|r| !r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver))
+            .filter(|r| !r.policy().allows(crate::policy::Action::Manage, principal, &readers_resolver).admits())
             .collect();
         if unmanaged.is_empty() {
             return Ok(());
@@ -5076,21 +5076,19 @@ impl ExecCtx {
 
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
     /// the object at `path` right now? Store reads are fresh per call, shared
-    /// only within one listing batch, shape chunk or read, and every
-    /// failure is a non-match with one `warn` line carrying only `path` (the
-    /// verb policy's own named object, no caller identity): an unreadable object
-    /// record, an unreadable record anywhere on the governing-anchor walk, and a
-    /// path-scoped sub-token whose scope does not contain `path`, and a stored
-    /// `$policy` that is present but malformed (on the object or an ancestor the
-    /// walk visits; the data plane resolves such a value to deny-all, restact#205). An
-    /// error never falls through to the default `read=[public]`.
-    pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+    /// only within one listing batch, shape chunk or read. A failed read of the object's
+    /// record, or of any record on the governing-anchor walk, is `Unknown`. A stored
+    /// `$policy` that is present but malformed (on the object or an ancestor the walk
+    /// visits) refuses, since a retry does not clear it. Both write one `warn` line
+    /// carrying only `path` (the verb policy's own named object, no caller identity).
+    /// Neither falls through to the default `read=[public]`.
+    pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> Decision {
         if !is_addressable_object_path(path) {
-            return false;
+            return Decision::Refuses;
         }
         if let Some(scope) = principal.sub_scope.as_ref() {
             if !crate::sub_tokens::in_scope(path, &scope.prefix) {
-                return false;
+                return Decision::Refuses;
             }
         }
         let warn = |e: &str| {
@@ -5103,16 +5101,16 @@ impl ExecCtx {
             Ok(a) => a,
             Err(e) => {
                 warn(&e.to_string());
-                return false;
+                return Decision::Unknown;
             }
         };
         if attrs.is_empty() {
-            return false;
+            return Decision::Refuses;
         }
         let eff = if let Some(raw) = attrs.get("$policy") {
             if !raw.as_str().is_some_and(crate::store::object_policy_parseable) {
                 warn("the object's stored $policy is malformed");
-                return false;
+                return Decision::Refuses;
             }
             self.effective_object_policy_from(&attrs, None)
         } else {
@@ -5120,11 +5118,14 @@ impl ExecCtx {
                 Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
                 Err(e) => {
                     warn(&e.to_string());
-                    return false;
+                    return match e {
+                        AnchorWalkError::Store(_) => Decision::Unknown,
+                        AnchorWalkError::Malformed(_) => Decision::Refuses,
+                    };
                 }
             }
         };
-        eff.allows_read(principal)
+        eff.allows_read(principal).into()
     }
 
     /// A gate ahead of a write refused it. A caller who cannot read the stored row is told what the same

@@ -6946,12 +6946,16 @@ fn invoke_core_resolved(
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
     let readers_resolver = crate::request::RequestScopedReaders(ctx);
-    if !dv.policy.allows(Action::Execute, principal, &readers_resolver) {
-        return Err(if principal.is_anonymous() {
-            InvokeError::Unauthorized
-        } else {
-            InvokeError::Forbidden(format!("may not execute '{route}'"))
-        });
+    match dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+        crate::policy::Decision::Admits => {}
+        crate::policy::Decision::Unknown => return Err(undecided_error()),
+        crate::policy::Decision::Refuses => {
+            return Err(if principal.is_anonymous() {
+                InvokeError::Unauthorized
+            } else {
+                InvokeError::Forbidden(format!("may not execute '{route}'"))
+            });
+        }
     }
 
     // A fenced record (ADR-0016): its code could not be read at restore, so nothing runs. After the
@@ -8384,7 +8388,7 @@ impl WasmtimeExecutor {
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver = crate::request::RequestScopedReaders(&self.ctx);
-            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {

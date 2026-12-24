@@ -19150,9 +19150,9 @@ async fn readers_on_a_public_cases() {
         let pol = policy_json_as(&st, "rds:run", &alice).await;
         assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
     }
-    /// A store error while resolving the governing ANCHOR is a non-match, never a
-    /// fall-through to the default `read=[public]`. FsStore, inheritance on, only the
-    /// anchor's state file corrupted.
+    /// A store error while resolving the governing ANCHOR leaves the matcher undecided
+    /// (`503`), never a fall-through to the default `read=[public]`. FsStore, inheritance
+    /// on, the fault injected below the store at the anchor only.
     async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let data = tempfile::tempdir().unwrap();
@@ -19189,14 +19189,14 @@ async fn readers_on_a_public_cases() {
         let anchor_file = data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(b"rdf")));
         assert!(anchor_file.exists());
         std::fs::write(&anchor_file, b"{ not json").unwrap();
-        assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN, "bob must stay refused");
+        assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::SERVICE_UNAVAILABLE, "bob is not admitted");
         assert_eq!(
             post(&st, "/act/rdf:run", b"echo hi").await.0,
-            StatusCode::UNAUTHORIZED,
-            "anonymous must stay refused"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "anonymous is not admitted"
         );
         let (s, b) = upload_as(&st, "verb=rdf:run", &bob, &demo).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "bob must not replace the verb's code: {b}");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob must not replace the verb's code: {b}");
     }
     crate::tests::test_support::run_async_cases!(
         readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member,
@@ -19205,14 +19205,14 @@ async fn readers_on_a_public_cases() {
     );
 }
 
-/// N-1/N-6: every failure inside the `readers:` resolver is a non-match with ONE
-/// path-only `warn` (no principal, no record content): an error on the named
-/// object, on an intermediate ancestor, a mode-000 record, and a readable record
-/// whose `$policy` value is corrupt (own, or on an ancestor the walk visits).
+/// No failure inside the `readers:` resolver admits, and each writes ONE path-only
+/// `warn` (no principal, no record content). A failed read, of the named object or an
+/// ancestor, is `Unknown`; a readable record with a malformed `$policy` value (own,
+/// or on an ancestor the walk visits) refuses.
 #[test]
 fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_fault() {
     use crate::auth::Principal;
-    use crate::policy::ReadersResolver;
+    use crate::policy::{Decision, ReadersResolver};
     use crate::telemetry::test_capture::CaptureLayer;
     use std::collections::BTreeMap;
     use tracing_subscriber::layer::SubscriberExt;
@@ -19257,27 +19257,30 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
     reset();
     // Healthy controls: the anchor admits bob (through the policy-less object)
     // and an own-policy object admits bob; no warn is written.
-    assert!(r.principal_can_read("rdn/mid/obj", &bob));
-    assert!(r.principal_can_read("rdn/own", &bob));
+    assert!(r.principal_can_read("rdn/mid/obj", &bob).admits());
+    assert!(r.principal_can_read("rdn/own", &bob).admits());
     assert!(warns(&layer).is_empty(), "healthy resolution is silent: {:?}", warns(&layer));
 
-    // (path, what to break, how)
+    // (path, what to break, how, the answer)
     type Break<'a> = Box<dyn Fn() + 'a>;
-    let cases: Vec<(&str, &str, Break)> = vec![
+    let cases: Vec<(&str, &str, Break, Decision)> = vec![
         (
             "rdn/mid/obj",
             "named object record unparseable",
             Box::new(|| std::fs::write(state_file("rdn/mid/obj"), format!("{{ {SENTINEL}")).unwrap()),
+            Decision::Unknown,
         ),
         (
             "rdn/mid/obj",
             "intermediate ancestor record unparseable",
             Box::new(|| std::fs::write(state_file("rdn/mid"), format!("{{ {SENTINEL}")).unwrap()),
+            Decision::Unknown,
         ),
         (
             "rdn/mid/obj",
             "anchor record unparseable",
             Box::new(|| std::fs::write(state_file("rdn"), format!("{{ {SENTINEL}")).unwrap()),
+            Decision::Unknown,
         ),
         (
             "rdn/mid/obj",
@@ -19286,12 +19289,28 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o000)).unwrap()
             }),
+            Decision::Unknown,
         ),
-        ("rdn/own", "own $policy value unparseable", Box::new(|| put("rdn/own", &format!("{{ {SENTINEL}")))),
-        ("rdn/mid/obj", "ancestor $policy value unparseable", Box::new(|| put("rdn/mid", &format!("{{ {SENTINEL}")))),
-        ("rdn/mid/obj", "anchor $policy value unparseable", Box::new(|| put("rdn", &format!("{{ {SENTINEL}")))),
+        (
+            "rdn/own",
+            "own $policy value unparseable",
+            Box::new(|| put("rdn/own", &format!("{{ {SENTINEL}"))),
+            Decision::Refuses,
+        ),
+        (
+            "rdn/mid/obj",
+            "ancestor $policy value unparseable",
+            Box::new(|| put("rdn/mid", &format!("{{ {SENTINEL}"))),
+            Decision::Refuses,
+        ),
+        (
+            "rdn/mid/obj",
+            "anchor $policy value unparseable",
+            Box::new(|| put("rdn", &format!("{{ {SENTINEL}"))),
+            Decision::Refuses,
+        ),
     ];
-    for (path, what, brk) in cases {
+    for (path, what, brk, want) in cases {
         reset();
         // Restore perms from a previous mode-000 case.
         {
@@ -19305,9 +19324,9 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
             eprintln!("  (skip) running as a user that ignores file modes");
             continue;
         }
-        assert!(!r.principal_can_read(path, &bob), "{what}: must fail closed for bob");
+        assert_eq!(r.principal_can_read(path, &bob), want, "{what}: must fail closed for bob");
         let owner = Principal { subject: Some("alice".to_string()), ..Principal::default() };
-        assert!(!r.principal_can_read(path, &owner), "{what}: fails closed for everyone");
+        assert_eq!(r.principal_can_read(path, &owner), want, "{what}: fails closed for everyone");
         let w = warns(&layer);
         let new: Vec<&String> = w.iter().skip(before).collect();
         assert_eq!(new.len(), 2, "{what}: one warn per evaluation: {new:?}");
@@ -19334,11 +19353,16 @@ async fn readers_resolver_applies_sub_cases() {
             ..Principal::default()
         };
         let r = crate::executors::ExecutorReaders(st.exec.as_ref());
-        use crate::policy::ReadersResolver;
-        assert!(r.principal_can_read("rdz/ws", &Principal { subject: Some("bob".into()), ..Principal::default() }));
-        assert!(r.principal_can_read("rdz/ws", &scoped("rdz")), "in scope");
-        assert!(!r.principal_can_read("rdz/ws", &scoped("elsewhere")), "out of scope");
-        assert!(!r.principal_can_read("rdz/ws", &scoped("rd")), "byte prefix is not a segment prefix");
+        use crate::policy::{Decision, ReadersResolver};
+        let bob = Principal { subject: Some("bob".into()), ..Principal::default() };
+        assert!(r.principal_can_read("rdz/ws", &bob).admits());
+        assert!(r.principal_can_read("rdz/ws", &scoped("rdz")).admits(), "in scope");
+        assert_eq!(r.principal_can_read("rdz/ws", &scoped("elsewhere")), Decision::Refuses, "out of scope");
+        assert_eq!(
+            r.principal_can_read("rdz/ws", &scoped("rd")),
+            Decision::Refuses,
+            "byte prefix is not a segment prefix"
+        );
     }
     /// D7 compose: runs-as-caller means the callee's `readers:` gate is evaluated
     /// at the inner hop for the ORIGINAL caller, live.
@@ -31607,7 +31631,7 @@ async fn issue_206_one_readers_cases() {
         }
         let injected0 = fs.injected();
         let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm2:run", &bob)).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "a failing walk is a deny, never an allow");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a failing walk refuses, never allows");
         assert!(
             fs.injected() > injected0,
             "no fault was injected: the readers reads do not reach the store at these paths"

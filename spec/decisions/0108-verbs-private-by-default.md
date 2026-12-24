@@ -124,15 +124,21 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
 - **The path.** A concrete object path in the data-plane grammar, with no leading `/`, no wildcard
   segment, no `.` or `..` segment and no verb. Any other path is a `400` at policy write, and is
   never normalized (a server that rewrote `a/../b` to `b` would consult an object nobody wrote).
-- **Fail closed.** An absent object, or one the principal may not read, is a non-match. If the
-  host cannot complete the evaluation (for example, its store is unavailable), the matcher is a
-  non-match and the host writes a `warn` log line naming only the subject's own path (no caller
-  identity); other matchers in the list are still evaluated, so the denial is never a widening.
-  This covers every store read the decision makes, including each record on the governing-anchor
-  walk: an unreadable anchor never falls through to the default `read=[public]`.
+- **Fail closed.** *Amended 2026-12-23:* an absent object, or one the principal may not read, is a
+  non-match. So is a stored `$policy` that is present but malformed: the damage is lasting and a
+  retry does not help. If a store read the decision needs fails, the matcher could not tell. It never
+  admits, and the host writes a `warn` log line naming only the subject's own path (no caller
+  identity). The other matchers in the list are still evaluated, and one that admits still admits.
+  When none admits and one could not tell, the answer is `503` with `Retry-After` in place of `401`
+  or `403`; listings keep hiding the verb. This covers every store read the decision makes,
+  including each record on the governing-anchor walk: an unreadable anchor never falls through to
+  the default `read=[public]`.
+  Each time it is evaluated, a `readers:` rule costs the store reads of one read check on the named
+  object, and a refusal adds none. While an ancestor cannot be read, a named object that takes its
+  policy from above gives `503` and an absent one is a non-match, the limit ADR-0062 records for `GET`.
 - **Cost.** *Amended 2026-12-08:* a request's invocation gates (the root pre-check and the execute check at
   each hop) and a webhook delivery's execute check ask for each distinct `readers:` path once per
-  principal, however many entries or policies name it. A walk that fails is remembered as a non-match, so a
+  principal, however many entries or policies name it. A walk that could not tell is remembered as that, so a
   faulty store writes one `warn` per (principal, path) per request in each process that evaluates it (the
   worker is a second process): under `RESTACT_ISOLATION=process` the parent and the worker each ask once,
   and the parent's answers do not travel to the worker. The answers
