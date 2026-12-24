@@ -249,14 +249,34 @@ async fn write_rules_char_deploy_size_caps() {
     }
 }
 
-/// An unknown kind value deploys as an action today.
-async fn write_rules_char_unknown_kind_is_an_action() {
+/// A kind that is neither `function` nor `action` is refused: nothing is stored at a new route, and a verb
+/// already there keeps its record. An omitted kind is an action.
+async fn write_rules_char_unknown_kind_is_refused() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
-        let (s, body) = upload(&st, "verb=kindy:v&kind=bogus", WASM, component()).await;
+        let (fresh, held, plain) = (tag(), tag(), tag());
+        let stored = |route: &str| {
+            let records = b.store.deployments().expect("records");
+            records.into_iter().find(|r| r.route == route).map(|r| serde_json::to_value(r).expect("json"))
+        };
+        for kind in ["functoin", "Function", ""] {
+            let (s, body) = upload(&st, &format!("verb={fresh}:v&kind={kind}"), WASM, component()).await;
+            assert_eq!((s, code_of(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid-input"), "[{}] {body}", b.name);
+            assert!(st.exec.verb_info(&format!("{fresh}:v")).is_none(), "[{}] {kind:?} is registered", b.name);
+            assert_eq!(stored(&format!("{fresh}:v")), None, "[{}] {kind:?} is stored", b.name);
+        }
+
+        let (s, body) = upload(&st, &format!("verb={held}:v&kind=function"), WASM, component()).await;
         assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
-        assert_eq!(serde_json::from_str::<Value>(&body).expect("json")["kind"], "action", "[{}] {body}", b.name);
-        assert_eq!(st.exec.verb_info("kindy:v").expect("deployed").kind.as_str(), "action", "[{}]", b.name);
+        let before = stored(&format!("{held}:v"));
+        assert!(before.is_some(), "[{}] control: the function is stored", b.name);
+        let (s, body) = upload(&st, &format!("verb={held}:v&kind=functoin"), WASM, component()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{}] a redeploy: {body}", b.name);
+        assert_eq!(stored(&format!("{held}:v")), before, "[{}] the refused redeploy changed the record", b.name);
+
+        let (s, body) = upload(&st, &format!("verb={plain}:v"), WASM, component()).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] {body}", b.name);
+        assert_eq!(st.exec.verb_info(&format!("{plain}:v")).expect("deployed").kind.as_str(), "action", "[{}]", b.name);
     }
 }
 
@@ -818,7 +838,7 @@ fn write_rules_char_deploy_cases() {
         write_rules_char_deploy_refusals,
         write_rules_char_deploy_clamps_the_limits,
         write_rules_char_deploy_size_caps,
-        write_rules_char_unknown_kind_is_an_action,
+        write_rules_char_unknown_kind_is_refused,
         write_rules_char_deploy_accepted_values_are_recorded,
         write_rules_char_script_llm_needs_the_connector,
         write_rules_char_deploy_exact_and_precedence,

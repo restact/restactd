@@ -173,6 +173,13 @@ fn server_codes(c: &Client, route: &str, codes: &[&str]) -> Result<(), String> {
     }
 }
 
+/// A message with no U+0001 after the code is no tag, so it is an uncaught throw; the same text with one is.
+fn unclosed_tag(c: &Client, route: &str) -> Result<(), String> {
+    script_error(&invoke(c, route, "conflict")?, "a tag with no U+0001 after the code")?;
+    vnd_problem(&invoke(c, route, "conflict\u{1}")?, 409, "conflict")
+        .map_err(|e| format!("a tag with an empty message: {e}"))
+}
+
 /// Codes that are not a lower-kebab-case token of at most 64 bytes, and the longest one that is.
 fn malformed_codes(c: &Client, route: &str) -> Result<(), String> {
     let long = "a".repeat(65);
@@ -321,6 +328,19 @@ fn javascript(r: &mut Runner, has_js: bool) {
         r.run("OPT/JSG-HTTP-INVOKE", opt, |c| {
             deploy_http(c, JS, "gcjs-nohandle:go", r#"function invoke(i){ return "invoke " + i; }"#)?;
             answers(&invoke(c, "gcjs-nohandle:go", "in")?, b"invoke in", "an HTTP verb without handle")
+        });
+    }
+    // The contract calls `handle` when the script "defines a function" as that property, else `invoke`.
+    if ready(r, "OPT/JSG-HANDLE-NOT-FUNCTION", has_js, Some(HTTP_TOKEN)) {
+        r.run("OPT/JSG-HANDLE-NOT-FUNCTION", opt, |c| {
+            for (route, value) in
+                [("gcjs-handlenum:go", "5"), ("gcjs-handlenull:go", "null"), ("gcjs-handleobj:go", "{status: 201}")]
+            {
+                let src = format!(r#"var handle = {value}; function invoke(i){{ return "invoke " + i; }}"#);
+                deploy_http(c, JS, route, &src)?;
+                answers(&invoke(c, route, "in")?, b"invoke in", &format!("handle is {value}"))?;
+            }
+            Ok(())
         });
     }
     if ready(r, "OPT/JSG-PLAIN-HANDLE", has_js, Some(HTTP_TOKEN)) {
@@ -564,6 +584,13 @@ function invoke(i){{ return v[i](); }}"#
         r.run("OPT/JSG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, JS, "gcjs-malformed:go", &js_tagged(), "")?;
             malformed_codes(c, "gcjs-malformed:go")
+        });
+    }
+    if ready(r, "OPT/JSG-ERR-UNCLOSED-TAG", has_js, None) {
+        r.run("OPT/JSG-ERR-UNCLOSED-TAG", opt, |c| {
+            let src = format!(r#"function invoke(i){{ throw new Error("{TAG}" + i); }}"#);
+            deploy(c, JS, "gcjs-unclosed:go", &src, "")?;
+            unclosed_tag(c, "gcjs-unclosed:go")
         });
     }
     if ready(r, "OPT/JSG-ERR-SCRIPT-ERROR-CODE", has_js, None) {
@@ -835,6 +862,13 @@ fn python(r: &mut Runner, has_py: bool) {
         r.run("OPT/PYG-ERR-MALFORMED-CODE", opt, |c| {
             deploy(c, PY, "gcpy-malformed:go", &py_tagged(), "")?;
             malformed_codes(c, "gcpy-malformed:go")
+        });
+    }
+    if ready(r, "OPT/PYG-ERR-UNCLOSED-TAG", has_py, None) {
+        r.run("OPT/PYG-ERR-UNCLOSED-TAG", opt, |c| {
+            let src = format!("def invoke(i):\n    raise RuntimeError(\"{TAG}\" + i)\n");
+            deploy(c, PY, "gcpy-unclosed:go", &src, "")?;
+            unclosed_tag(c, "gcpy-unclosed:go")
         });
     }
     if ready(r, "OPT/PYG-ERR-SCRIPT-ERROR-CODE", has_py, None) {

@@ -26,7 +26,7 @@ def invoke(input):
 ## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
 
 Deployed with `http=true`, a script defines `handle(input)` instead of
-`invoke` and returns the response; without `http=true` `handle` is never called. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous: a top-level `async def invoke` with no `handle` (or `async def handle` with no `invoke`) is refused at upload (`422` `invalid-source`), and an entry that returns a coroutine or `asyncio.gather(...)` fails the call `422` `script-error`; use `asyncio.run(...)` inside a plain `def`.
+`invoke` and returns the response; without `http=true` `handle` is never called. A JavaScript `handle` that is not a function counts as not defined, so `invoke` runs; Python calls whatever `handle` is bound to. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous: a top-level `async def invoke` with no `handle` (or `async def handle` with no `invoke`) is refused at upload (`422` `invalid-source`), and an entry that returns a coroutine or `asyncio.gather(...)` fails the call `422` `script-error`; use `asyncio.run(...)` inside a plain `def`.
 
 ```js
 function handle(input) {
@@ -98,7 +98,7 @@ declared in `request_headers`. An accessor's `request_query` also decides which 
 - A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
   (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
   `invalid-input` answers `invalid-input` naming it, and so does `script-error`, the code of an
-  uncaught exception. Only an error the host raised in this request
+  uncaught exception. A tag whose code has no `U+0001` after it is no tag, and answers `script-error`. Only an error the host raised in this request
   (rethrown as caught) keeps its code and status.
 
 ## Capability globals

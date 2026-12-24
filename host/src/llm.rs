@@ -3955,4 +3955,105 @@ mod tests {
             a_member_the_record_does_not_store_keeps_its_default,
         );
     }
+
+    // ---- an inherited value or a default the caller may not read -----------
+
+    #[test]
+    fn a_connector_value_from_elsewhere_the_caller_may_not_read_cases() {
+        use crate::policy::Subject;
+        const ABOVE: &str = "ws/1/connectors";
+        const OPEN: &str = r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+        /// A `models` that refuses the model bob asks for, and one that allows it.
+        const LIMIT: &str = r#"{"allowed":["other"]}"#;
+        const WIDE: &str = r#"{"allowed":["claude-3-opus"]}"#;
+
+        /// bob's call over a connector that stores `FULL` without `member`, which `above` or `default` supplies.
+        /// Returns also how often the ancestor was read.
+        #[allow(clippy::type_complexity)]
+        fn call(
+            member: &str,
+            above: Option<(&str, &str)>,
+            read: Subject,
+            default: Option<&str>,
+        ) -> (Result<(), LlmError>, usize, bool, Vec<(String, String)>, usize) {
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+            let mut extra = FULL.to_vec();
+            extra.push((member, ""));
+            let exec = executor_on(store.clone(), llm_connector(listener.port(), &extra), &[]);
+            let put = |path: &str, policy: &str, mut attrs: crate::store::Attrs| {
+                attrs.insert("$owner".to_string(), "alice".into());
+                attrs.insert("$policy".to_string(), policy.into());
+                store.put_attrs(path, &attrs).expect("seed");
+            };
+            put(SECRET, READ_BY_BOB, secret_obj());
+            if let Some((policy, value)) = above {
+                put(ABOVE, policy, BTreeMap::from([(member.to_string(), value.into())]));
+            }
+            let route = "ws/{ws}/connectors/{c}:edit";
+            crate::tests::test_support::declare_inherited(&exec, route, &[member], read, default);
+            let ask = CompletionRequest { model: Some("claude-3-opus".to_string()), ..req(one_message()) };
+            let state = || store.get_attrs(&format!("{BUDGET}/state")).expect("budget state");
+            let before = state();
+            let from = store.get_attrs_log().len();
+            let (r, events) =
+                crate::tests::test_support::logged(|| complete(exec.ctx(), &bob(), &bob(), TEST_VERB, ask).map(|_| ()));
+            let reads = store.get_attrs_log()[from..].iter().filter(|p| *p == ABOVE).count();
+            (r, listener.requests().len(), state() == before, events, reads)
+        }
+
+        fn it_refuses_the_call_before_a_reservation() {
+            let (stored, ..) = call_with_owner_only(FULL, &["kind"], &bob());
+            let answer = stored.expect_err("stored and hidden").detail;
+            let inherited = "members=models(inherited:ws/1/connectors)";
+            for (what, above, read, default, logged) in [
+                ("default", None, Subject::Owner, Some(LIMIT), "members=models(default)"),
+                ("closed ancestor", Some((OWNER_ONLY, LIMIT)), Subject::Public, None, inherited),
+                ("read list", Some((OPEN, LIMIT)), Subject::Owner, None, inherited),
+                ("wider default", Some((OWNER_ONLY, LIMIT)), Subject::Public, Some(WIDE), inherited),
+            ] {
+                let (r, sent, budget_untouched, events, reads) = call("models", above, read, default);
+                let e = r.expect_err(what);
+                assert_eq!(
+                    (e.code, sent, budget_untouched),
+                    (egress::EGRESS_CONNECTOR_INVALID, 0, true),
+                    "{what}: {e}"
+                );
+                assert_eq!(e.detail, answer, "{what}");
+                assert!(events.iter().any(|(_, m)| m.contains(CONN) && m.ends_with(logged)), "{what}: {events:?}");
+                assert_eq!(reads, 1, "{what}: the ancestor is read once");
+            }
+        }
+        fn a_value_the_caller_may_read_applies_as_before() {
+            for (above, default) in
+                [(None, Some(LIMIT)), (Some((OPEN, LIMIT)), None), (Some((OPEN, LIMIT)), Some(WIDE))]
+            {
+                let (r, sent, _, _, reads) = call("models", above, Subject::Public, default);
+                let e = r.expect_err("limited");
+                assert_eq!((e.code, sent), (LLM_MODEL_NOT_ALLOWED, 0), "{e}");
+                assert_eq!(reads, 1, "the ancestor is read once");
+            }
+            let (r, sent, ..) = call("models", Some((OPEN, WIDE)), Subject::Public, None);
+            assert_eq!(sent, 1, "{r:?}");
+        }
+        fn each_host_read_member_is_covered_and_no_other() {
+            for member in HOST_READ_MEMBERS {
+                let (r, sent, budget_untouched, ..) = call(member, None, Subject::Owner, Some("x"));
+                let e = r.expect_err(member);
+                assert_eq!(
+                    (e.code, sent, budget_untouched),
+                    (egress::EGRESS_CONNECTOR_INVALID, 0, true),
+                    "{member}: {e}"
+                );
+                assert!(e.detail.contains("rule member-readable"), "{member}: {e}");
+            }
+            let (r, sent, ..) = call("limits", None, Subject::Owner, Some("x"));
+            assert_eq!(sent, 1, "the `llm` interface does not read `limits`: {r:?}");
+        }
+        crate::tests::test_support::run_cases!(
+            it_refuses_the_call_before_a_reservation,
+            a_value_the_caller_may_read_applies_as_before,
+            each_host_read_member_is_covered_and_no_other,
+        );
+    }
 }

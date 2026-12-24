@@ -420,8 +420,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/JSG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/JSG-ERR-SERVER-CODE" Core "Errors";
     "OPT/JSG-ERR-THROW" Core "Errors";
+    "OPT/JSG-ERR-UNCLOSED-TAG" Core "Errors";
     "OPT/JSG-HANDLE-ABSENT" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-APPLY" HttpVerbs "The guest contract";
+    "OPT/JSG-HANDLE-NOT-FUNCTION" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-REFUSED" HttpVerbs "The guest contract";
     "OPT/JSG-HANDLE-SYMBOL-KEY" HttpVerbs "The guest contract";
     "OPT/JSG-HTTP-HANDLE" HttpVerbs "The guest contract";
@@ -443,6 +445,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PYG-ERR-SCRIPT-ERROR-CODE" Core "Errors";
     "OPT/PYG-ERR-SERVER-CODE" Core "Errors";
     "OPT/PYG-ERR-THROW" Core "Errors";
+    "OPT/PYG-ERR-UNCLOSED-TAG" Core "Errors";
     "OPT/PYG-HANDLE-ABSENT" HttpVerbs "The guest contract";
     "OPT/PYG-HANDLE-APPLY" HttpVerbs "The guest contract";
     "OPT/PYG-HANDLE-REFUSED" HttpVerbs "The guest contract";

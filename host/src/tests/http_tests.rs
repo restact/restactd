@@ -9439,12 +9439,13 @@ fn env_u64_falls_back_cases() {
         // An unset key → the default; we don't mutate the env (other tests race).
         assert_eq!(crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242), 4242);
     }
-    fn parse_kind_defaults_to_action() {
+    fn parse_kind_takes_two_values_and_defaults_to_action() {
         use crate::wasm_exec::VerbKind;
-        assert_eq!(crate::parse_kind(Some("function")), VerbKind::Function);
-        assert_eq!(crate::parse_kind(Some("action")), VerbKind::Action);
-        assert_eq!(crate::parse_kind(None), VerbKind::Action);
-        assert_eq!(crate::parse_kind(Some("bogus")), VerbKind::Action);
+        let kind = |s: Option<&str>| crate::parse_kind(s, "docs:v").ok();
+        assert_eq!(kind(Some("function")), Some(VerbKind::Function));
+        assert_eq!(kind(Some("action")), Some(VerbKind::Action));
+        assert_eq!(kind(None), Some(VerbKind::Action));
+        assert_eq!(kind(Some("bogus")), None);
     }
     fn operation_json_renders_done_result_and_error() {
         // Pending operation.
@@ -9471,7 +9472,7 @@ fn env_u64_falls_back_cases() {
     }
     crate::tests::test_support::run_cases!(
         env_u64_falls_back_to_default,
-        parse_kind_defaults_to_action,
+        parse_kind_takes_two_values_and_defaults_to_action,
         operation_json_renders_done_result_and_error,
     );
 }

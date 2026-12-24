@@ -1471,7 +1471,7 @@ fn diff_props() -> Vec<PropertyDef> {
     vec![
         prop("p", Subject::Prop("reader".into()), None),
         prop("q", Subject::Public, Some(Value::from("dq"))),
-        prop("r", Subject::Owner, None),
+        prop("r", Subject::Owner, Some(Value::from("dr"))),
         // The member name a secret mount withholds on its slots.
         prop("value", Subject::Public, None),
     ]
@@ -1554,6 +1554,8 @@ struct Seen {
     refused_object: usize,
     defaulted: usize,
     faulted: usize,
+    hidden: usize,
+    hidden_defaults: usize,
 }
 
 fn class(e: InvokeError) -> (u16, String) {
@@ -1567,9 +1569,13 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool) {
     let r = rig_with(store, diff_props(), true);
     let depth = if layered { 6 } else { 2 + rng.below(5) as usize };
     let random_record = if layered { layered_record } else { random_record };
+    // Nearest first.
+    let mut above: Vec<(String, crate::store::Attrs)> = Vec::new();
     for i in 1..depth {
         if rng.below(8) != 0 {
-            r.exec.ctx.store.put_attrs(&r.at(i), &random_record(rng, i, false)).expect("seed");
+            let attrs = random_record(rng, i, false);
+            r.exec.ctx.store.put_attrs(&r.at(i), &attrs).expect("seed");
+            above.insert(0, (r.at(i), attrs));
         }
     }
     let leaf = r.at(depth);
@@ -1614,6 +1620,28 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool) {
             let want_holders: std::collections::BTreeSet<_> = want.values().filter_map(|w| w.0.clone()).collect();
             let got_holders: std::collections::BTreeSet<_> = holders.into_iter().collect();
             assert_eq!(got_holders, want_holders, "seed {seed}: GET holders");
+            // A value is hidden when the nearest record that stores it is not the one that supplied it.
+            let mut want_hidden = Vec::new();
+            for p in r.props.iter().filter(|p| !own.contains_key(&p.name)) {
+                let mount = Some(format!("{}/{{id}}", r.root));
+                let nearest = above.iter().map(|(path, attrs)| (path, attrs)).find(|(path, attrs)| {
+                    attrs.contains_key(&p.name)
+                        && !crate::secrets::is_mount_value_member(mount.as_deref(), path, &p.name)
+                });
+                let place = match (nearest, want.get(&p.name)) {
+                    (Some((path, _)), got) if got.and_then(|w| w.0.as_ref()) != Some(path) => {
+                        Place::Ancestor(path.clone())
+                    }
+                    (None, None) if p.default.is_some() => Place::Default,
+                    _ => continue,
+                };
+                want_hidden.push(Withheld { name: p.name.clone(), place });
+            }
+            let (_, withheld) = ctx.read_object_withheld(&leaf, &principal).expect("reads").expect("readable");
+            let got_hidden: Vec<_> = withheld.into_iter().filter(|w| w.place != Place::Record).collect();
+            assert_eq!(got_hidden, want_hidden, "seed {seed}: hidden values");
+            seen.hidden += want_hidden.iter().filter(|w| w.place != Place::Default).count();
+            seen.hidden_defaults += want_hidden.iter().filter(|w| w.place == Place::Default).count();
             seen.inherited += want.values().filter(|w| w.0.is_some()).count();
             seen.defaulted += want.values().filter(|w| w.0.is_none()).count();
         }
@@ -1665,6 +1693,7 @@ fn differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Range<u64>)
         compare(store(), seed, &mut seen, false);
     }
     // The generator must keep reaching every outcome, or the comparison is vacuous.
+    assert!(seen.hidden > n / 4 && seen.hidden_defaults > n / 40, "{seen:?} over {n} chains");
     assert!(
         seen.inherited > n / 4 && seen.refused_object > n / 20 && seen.defaulted > n / 10 && seen.faulted > n / 40,
         "{seen:?} over {n} chains"
@@ -1682,7 +1711,7 @@ fn layered_differential(store: &dyn Fn() -> Arc<dyn Store>, seeds: std::ops::Ran
     for seed in seeds {
         compare(store(), seed, &mut seen, true);
     }
-    assert!(seen.inherited > n / 2, "{seen:?} over {n} chains");
+    assert!(seen.inherited > n / 2 && seen.hidden > n / 4, "{seen:?} over {n} chains");
 }
 
 #[test]
