@@ -13,14 +13,19 @@ use crate::wasm_exec::http_isolation_tests::served;
 use axum::body::Body;
 use axum::http::{header, Request};
 use serde_json::{json, Value};
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::LazyLock;
 use tower::ServiceExt;
 
 /// The real bound on the parsed size of the values one read inherits.
 const BOUND: usize = 32 << 20;
 const DETAIL: &str = "the values this object inherits are too large to return together";
-const SECRET: &[u8] = b"one-pass-secret";
+/// The key that signs this file's bearers, fresh per run.
+static SIGNING_KEY: LazyLock<Vec<u8>> =
+    LazyLock::new(|| (0..4).flat_map(|_| RandomState::new().build_hasher().finish().to_ne_bytes()).collect());
 /// The overridden bound, and a value of which two fit under it and three do not.
 const SMALL_BOUND: usize = 10_000;
 const PART: usize = 4_000;
@@ -714,7 +719,7 @@ async fn a_hidden_value_of_any_size_changes_no_http_response() {
     const EDGE: usize = 512 << 10;
     for (leaf_policy, marked_holder, callers, admitted) in hidden_arrangements() {
         let h = Hidden::new(mem(), READ, leaf_policy, marked_holder);
-        let state = crate::tests::http_tests::mk_state(h.r.exec.clone(), Some(SECRET.to_vec()), Default::default());
+        let state = crate::tests::http_tests::mk_state(h.r.exec.clone(), Some(SIGNING_KEY.clone()), Default::default());
         let uri = format!("/act/{}", h.leaf);
         let access = format!("{uri}?meta=access");
         let requests = [("GET", &uri), ("HEAD", &uri), ("GET", &access)];
@@ -848,7 +853,7 @@ async fn send(
     extra: &[(&str, &str)],
     body: &str,
 ) -> Wire {
-    let tok = crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9_999_999_999u64}), SECRET);
+    let tok = crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9_999_999_999u64}), &SIGNING_KEY);
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
@@ -877,7 +882,7 @@ async fn the_bound_is_32_mib_and_the_refusal_names_no_object() {
         let (r, leaf) = three_holders(mem(), total / 3);
         let state = crate::tests::http_tests::with_mcp_enabled(crate::tests::http_tests::mk_state(
             r.exec.clone(),
-            Some(SECRET.to_vec()),
+            Some(SIGNING_KEY.clone()),
             Default::default(),
         ));
         let uri = format!("/act/{leaf}");
