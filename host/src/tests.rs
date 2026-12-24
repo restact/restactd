@@ -101,6 +101,9 @@ pub(crate) mod property_addup_tests;
 /// Data-property declarations of two verbs whose patterns overlap.
 #[cfg(test)]
 pub(crate) mod property_overlap_tests;
+/// The work and time declaration resolution takes beside many other verbs.
+#[cfg(test)]
+pub(crate) mod property_resolution_cost_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]

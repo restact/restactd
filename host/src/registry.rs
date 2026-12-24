@@ -2444,6 +2444,28 @@ mod tests {
         work::seg_eq()
     }
 
+    /// Reading every declared name walks the entries once, however many names are declared.
+    #[test]
+    fn effective_properties_visits_each_entry_once() {
+        const OTHERS: usize = 1000;
+        const FIELDS: usize = 20;
+        let r = Registry::new();
+        for i in 0..OTHERS {
+            r.insert(&format!("items/i{i:05}"), "run", dv(VerbKind::Action));
+        }
+        let props = (0..FIELDS).map(|i| pdef(&format!("f{i:02}"))).collect();
+        r.insert("ws/{id}", "decl", dv_with_props(VerbKind::Action, props));
+        let entries = (OTHERS + 1) as u64;
+
+        work::reset();
+        let found = r.effective_properties("ws/o1").len();
+        let visits = work::entry_visit();
+
+        assert_eq!(found, FIELDS, "control: every declared name is in effect");
+        assert!(visits > 0, "control: the walk is counted");
+        assert!(visits <= entries, "{FIELDS} declared names: {visits} entry visits over {entries} entries");
+    }
+
     /// `resolve_work_is_independent_of_entry_count`: `resolve` walks a trie, so its per-entry `pattern_matches` cost does not grow with the entry count.
     #[test]
     fn exact_key_and_resolve_work_is_independent_of_entry_count() {
