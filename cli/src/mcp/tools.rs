@@ -3782,6 +3782,49 @@ mod tests {
     }
 
     #[test]
+    fn object_writes_offer_an_idempotency_key_and_say_when_the_host_honours_it() {
+        // No token advertises the header, so a bare data plane offers it too.
+        let doc = doc_with_features(&["data-plane"]);
+        for tool in ["put_object", "delete_object"] {
+            let p = props_of(&doc, tool);
+            let key = p.get("idempotency_key").unwrap_or_else(|| panic!("{tool}: no idempotency_key"));
+            assert_eq!(key["type"], "string", "{tool}");
+            let d = key["description"].as_str().unwrap().to_lowercase();
+            assert!(d.contains("idempotency-key") && d.contains("accessor"), "{tool}: {d}");
+            assert!(d.contains("plain") && d.contains("ignore"), "{tool}: {d}");
+        }
+        assert!(!props_of(&doc, "get_object").contains_key("idempotency_key"));
+        assert!(!props_of(&doc, "list_objects").contains_key("idempotency_key"));
+        assert!(!props_of(&doc, "call_function").contains_key("idempotency_key"));
+        let admin = build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        for tool in ["deploy_verb", "delete_verb", "rollback_verb", "set_verb_policy", "set_verb_props"] {
+            let p = find_tool(&admin, tool).input_schema["properties"].as_object().unwrap();
+            assert!(!p.contains_key("idempotency_key"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn put_object_offers_if_none_match_only_under_conditional_requests() {
+        let with = doc_with_features(&["data-plane", "conditional-requests"]);
+        let p = props_of(&with, "put_object");
+        let inm = p.get("if_none_match").expect("if_none_match under the token");
+        assert_eq!(inm["enum"], json!(["*"]));
+        let d = inm["description"].as_str().unwrap();
+        assert!(d.contains("`conditional-requests`") && d.to_lowercase().contains("create"), "{d}");
+        assert!(!props_of(&with, "delete_object").contains_key("if_none_match"));
+
+        for features in [&["data-plane"][..], &["data-plane", VERB_COND][..]] {
+            let without = doc_with_features(features);
+            assert!(!props_of(&without, "put_object").contains_key("if_none_match"), "{features:?}");
+        }
+
+        let bare = doc_with_features(&["data-plane"]);
+        let multi = build_catalog_with_gates(&[hd(0, "a", &bare), hd(1, "b", &with)], true, &all_open());
+        let p = find_tool(&multi, "put_object").input_schema["properties"].as_object().unwrap();
+        assert!(p.contains_key("if_none_match"), "some host honours it");
+    }
+
+    #[test]
     fn verb_conditional_requests_schema_and_descriptions() {
         let with = conditional_doc();
         let without = rich_doc();

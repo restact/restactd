@@ -10385,6 +10385,44 @@ mod foreign_action_tests {
         without_the_token_a_listed_foreign_accessor_refuses_the_write_and_an_unlisted_one_does_not().await;
     }
 
+    /// The key changes nothing about the gate (ADR-0190): another principal's accessor is refused
+    /// without the scope feature and scoped with it.
+    async fn a_keyed_object_write_through_a_foreign_accessor_stays_gated() {
+        let foreign = || {
+            vec![
+                entry("docs/{id}:update", "action", Some(STATEFUL), Some(false)),
+                entry("docs/{id}:delete", "action", Some(STATEFUL), Some(false)),
+            ]
+        };
+        let calls = [
+            ("put_object", json!({"path": "docs/a1", "value": {"a": 1}, "idempotency_key": "k-1"})),
+            ("delete_object", json!({"path": "docs/a1", "idempotency_key": "k-1"})),
+        ];
+        let without = host_of(NO_SCOPE, foreign()).await;
+        let srv = server(&without, ForeignActions::ReadOnly, None);
+        for (tool, a) in &calls {
+            let r = bounded(srv.call_builtin_data_tool_impl(tool, obj(a.clone()), Some("bob"))).await;
+            assert!(refused(&r), "{tool}: {}", said(&r));
+            assert!(!said(&r).contains("unexpected argument"), "{tool}: {}", said(&r));
+        }
+        assert!(acted(&without).is_empty(), "{:?}", acted(&without));
+
+        let with = host_of(WITH_SCOPE, foreign()).await;
+        let srv = server(&with, ForeignActions::ReadOnly, None);
+        for (tool, a) in &calls {
+            let r = bounded(srv.call_builtin_data_tool_impl(tool, obj(a.clone()), Some("bob"))).await;
+            assert!(!refused(&r), "{tool}: {}", said(&r));
+        }
+        let keys: Vec<_> = acted(&with).iter().map(|r| r.header("idempotency-key").map(str::to_string)).collect();
+        assert_eq!(keys, vec![Some("k-1".to_string()); 2]);
+        assert_eq!(scope_sent(&with), vec![Some("\"docs/a1\"".to_string()); 2]);
+    }
+
+    #[tokio::test]
+    async fn foreign_action_gate_holds_for_a_keyed_object_write() {
+        a_keyed_object_write_through_a_foreign_accessor_stays_gated().await;
+    }
+
     #[tokio::test]
     async fn foreign_action_registration_gating() {
         a_foreign_stateful_target_is_refused_at_registration_under_refuse_and_read_only().await;
@@ -12293,5 +12331,277 @@ mod delete_refuse_cascade_tests {
             assert!(err.message.contains("unexpected argument"), "{}", err.message);
         }
         assert_eq!(lines(&mock), Vec::<String>::new());
+    }
+}
+
+// `idempotency_key` (restactd#2394) and `if_none_match` (restactd#2323) on the object writes.
+#[cfg(test)]
+mod object_write_args_tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, CapturedRequest, MockHost};
+
+    const DATA: &[&str] = &["data-plane", "conditional-requests"];
+
+    /// Object writes answer 204; a key over 255 bytes is the host's 400, and `If-None-Match`
+    /// on `held/` is its 412.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == "/.well-known/restact" {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": [
+                        {"route": "demo:go", "verb": {"name": "go", "kind": "action"}}]}),
+                );
+            }
+            if req.method == "OPTIONS" {
+                return problem_reply(404, "no verb deployed");
+            }
+            if req.header("idempotency-key").is_some_and(|k| k.len() > 255) {
+                return problem_reply(400, "the Idempotency-Key header is longer than 255 bytes");
+            }
+            if req.path.starts_with("/act/held/") && req.header("if-none-match") == Some("*") {
+                return problem_reply(412, "precondition failed");
+            }
+            (204, String::new(), Vec::new())
+        })
+        .await
+    }
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
+    }
+
+    fn writes(host: &MockHost) -> Vec<CapturedRequest> {
+        host.requests().into_iter().filter(|r| r.method != "GET" && r.method != "OPTIONS").collect()
+    }
+
+    async fn data(srv: &BridgeServer, tool: &str, a: Value) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await
+    }
+
+    fn write_args(tool: &str) -> (Value, &'static str) {
+        if tool == "put_object" {
+            (json!({"path": "notes/a", "value": {"k": "v"}}), "PUT")
+        } else {
+            (json!({"path": "notes/a"}), "DELETE")
+        }
+    }
+
+    async fn idempotency_key_is_sent_unchanged_and_only_when_given() {
+        for tool in ["put_object", "delete_object"] {
+            let host = host_with(&["data-plane"]).await;
+            let srv = server(&host.url);
+            let (base, method) = write_args(tool);
+            let mut keyed = base.clone();
+            keyed["idempotency_key"] = json!("run 7/a~!");
+            for a in [keyed, base] {
+                let result = data(&srv, tool, a).await.unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+                assert_ne!(result.is_error, Some(true), "{tool}: {}", text(&result));
+            }
+            let sent = writes(&host);
+            assert_eq!(sent.len(), 2, "{tool}: {sent:?}");
+            assert!(sent.iter().all(|r| r.method == method), "{tool}: {sent:?}");
+            assert_eq!(sent[0].header("idempotency-key"), Some("run 7/a~!"), "{tool}");
+            assert_eq!(sent[1].header("idempotency-key"), None, "{tool}");
+        }
+    }
+
+    /// The call's shape: a protocol error's code, or a tool result's error flag.
+    fn shape(result: &Result<CallToolResult, McpError>) -> (Option<ErrorCode>, bool) {
+        match result {
+            Ok(r) => (None, r.is_error == Some(true)),
+            Err(e) => (Some(e.code), true),
+        }
+    }
+
+    async fn a_bad_idempotency_key_is_answered_as_call_action_answers_it() {
+        for bad in [json!(7), json!("k".repeat(256)), json!("a\nb")] {
+            for tool in ["put_object", "delete_object"] {
+                let host = host_with(&["data-plane"]).await;
+                let srv = server(&host.url);
+                let by_action = bounded(srv.call_verb_tool_impl(
+                    "call_action",
+                    args(json!({"route": "demo:go", "idempotency_key": bad})),
+                    None,
+                ))
+                .await;
+                let action_writes = writes(&host).len();
+                let (mut a, _) = write_args(tool);
+                a["idempotency_key"] = bad.clone();
+                let by_tool = data(&srv, tool, a).await;
+                assert_eq!(shape(&by_tool), shape(&by_action), "{tool} {bad}: {by_tool:?} vs {by_action:?}");
+                let sent = writes(&host);
+                assert_eq!(sent.len() - action_writes, action_writes, "{tool} {bad}: {sent:?}");
+                match &by_tool {
+                    Err(e) if bad.is_number() => {
+                        assert!(e.message.contains("'idempotency_key' must be a string"), "{}", e.message);
+                    }
+                    Err(e) => assert!(!e.message.contains("unexpected argument"), "{}", e.message),
+                    Ok(r) => assert!(!text(r).contains("unexpected argument"), "{}", text(r)),
+                }
+                if let Some(last) = sent.get(action_writes) {
+                    assert_eq!(last.header("idempotency-key"), bad.as_str(), "{tool}: sent unchanged");
+                }
+            }
+        }
+    }
+
+    async fn other_tools_refuse_an_idempotency_key_and_send_nothing() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let refused = |name: &str, err: McpError| {
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{name}");
+            assert!(err.message.contains("idempotency_key"), "{name}: {}", err.message);
+        };
+        for name in [tools::GET_OBJECT_TOOL_NAME, tools::LIST_OBJECTS_TOOL_NAME] {
+            let a = if name == tools::GET_OBJECT_TOOL_NAME { json!({"path": "notes/a"}) } else { json!({}) };
+            let mut a = a;
+            a["idempotency_key"] = json!("k-1");
+            refused(name, data(&srv, name, a).await.unwrap_err());
+        }
+        for name in [tools::DEPLOY_VERB_TOOL_NAME, tools::DELETE_VERB_TOOL_NAME] {
+            let a = json!({"object": "demo", "verb": "go", "idempotency_key": "k-1"});
+            refused(name, bounded(srv.call_builtin_tool_impl(name, args(a), None)).await.unwrap_err());
+        }
+        for name in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS, admin_tools::ROLLBACK_VERB] {
+            let a = json!({"object": "demo", "verb": "go", "idempotency_key": "k-1"});
+            refused(name, bounded(srv.call_admin_tool_impl(name, args(a), None)).await.unwrap_err());
+        }
+        let a = json!({"route": "demo:go", "idempotency_key": "k-1"});
+        refused("call_function", bounded(srv.call_verb_tool_impl("call_function", args(a), None)).await.unwrap_err());
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    async fn if_none_match_star_is_sent_and_the_hosts_412_is_a_tool_error() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        for (path, held) in [("notes/a", false), ("held/a", true)] {
+            let a = json!({"path": path, "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error == Some(true), held, "{path}: {}", text(&result));
+            if held {
+                let sc = result.structured_content.clone().unwrap_or(Value::Null);
+                assert_eq!(sc["status"], json!(412), "{sc}");
+            }
+        }
+        let sent = writes(&host);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for r in &sent {
+            assert_eq!((r.method.as_str(), r.header("if-none-match")), ("PUT", Some("*")), "{r:?}");
+            assert_eq!(r.header("if-match"), None, "{r:?}");
+        }
+    }
+
+    /// Create-only on the data plane is `conditional-requests`; the verb plane's token is not it.
+    async fn if_none_match_without_the_token_is_refused_naming_it() {
+        for features in [&["data-plane"][..], &["data-plane", "verb-conditional-requests"][..]] {
+            let host = host_with(features).await;
+            let srv = server(&host.url);
+            let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": "*"});
+            let result = data(&srv, "put_object", a).await.unwrap();
+            assert_eq!(result.is_error, Some(true), "{features:?}");
+            assert!(text(&result).contains("`conditional-requests`"), "{features:?}: {}", text(&result));
+            assert!(writes(&host).is_empty(), "{features:?}: {:?}", writes(&host));
+        }
+    }
+
+    async fn if_none_match_other_than_star_is_invalid_params() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        for bad in [json!("\"e1\""), json!(""), json!("**"), json!(true)] {
+            let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": bad});
+            let err = data(&srv, "put_object", a).await.expect_err(&bad.to_string());
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+            assert!(err.message.contains("if_none_match"), "{bad}: {}", err.message);
+        }
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    async fn if_none_match_with_if_match_is_a_tool_error_and_nothing_is_written() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let a = json!({"path": "notes/a", "value": {"k": "v"}, "if_none_match": "*", "if_match": "\"e1\""});
+        let result = data(&srv, "put_object", a).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let said = text(&result);
+        assert!(said.contains("'if_none_match'") && said.contains("'if_match'"), "{said}");
+        assert!(said.contains("cannot"), "{said}");
+        assert!(writes(&host).is_empty(), "{:?}", writes(&host));
+    }
+
+    async fn delete_object_refuses_if_none_match() {
+        let host = host_with(DATA).await;
+        let srv = server(&host.url);
+        let a = json!({"path": "notes/a", "if_none_match": "*"});
+        let result = data(&srv, "delete_object", a).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).contains("if_none_match"), "{}", text(&result));
+        assert!(host.requests().is_empty(), "{:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn object_write_idempotency_key() {
+        idempotency_key_is_sent_unchanged_and_only_when_given().await;
+    }
+
+    #[tokio::test]
+    async fn object_write_bad_idempotency_key() {
+        a_bad_idempotency_key_is_answered_as_call_action_answers_it().await;
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_stays_off_other_tools() {
+        other_tools_refuse_an_idempotency_key_and_send_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_sent() {
+        if_none_match_star_is_sent_and_the_hosts_412_is_a_tool_error().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_needs_the_token() {
+        if_none_match_without_the_token_is_refused_naming_it().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_bad_values() {
+        if_none_match_other_than_star_is_invalid_params().await;
+    }
+
+    #[tokio::test]
+    async fn put_object_if_none_match_with_if_match() {
+        if_none_match_with_if_match_is_a_tool_error_and_nothing_is_written().await;
+    }
+
+    #[tokio::test]
+    async fn delete_object_takes_no_if_none_match() {
+        delete_object_refuses_if_none_match().await;
     }
 }

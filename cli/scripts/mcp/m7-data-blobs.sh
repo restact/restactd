@@ -459,6 +459,132 @@ run_etag_round() {
   section_done run_etag_round
 }
 
+# restactd#2394/#2323: put_object/delete_object send Idempotency-Key and create-only If-None-Match.
+run_write_args_round() {
+  js_runner_or_fail || return 0
+  say "M7 — idempotency_key and if_none_match on the object writes"
+
+  # An authenticated host: the host ignores an anonymous caller's key.
+  local alice long
+  alice=$(mint_sub alice)
+  long=$(printf 'k%.0s' $(seq 1 300))
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
+
+  # Strict binding: the objects exist before their accessors. Each accessor only counts its runs.
+  local o
+  for o in idem idem/doc idem/plain; do
+    req PUT "$BASE/act/$o" '{"s":"anchor"}' "$alice"
+    is_2xx || bad "setup: create $o ($RC): $BODY"
+  done
+  local counting='function invoke(i){ var n = parseInt(obj.get("runs") || "0", 10) + 1; obj.set("runs", String(n)); return { runs: n }; }'
+  for o in update delete; do
+    deploy_js "idem/doc:$o" action "" "$alice" "$counting"
+    [ "$RC" = 201 ] || bad "setup: deploy idem/doc:$o ($RC): $BODY"
+  done
+  runs() { curl -gs -H "authorization: Bearer $alice" "$BASE/act/idem/doc" | jq -r '.runs // "0"'; }
+  stored() { curl -gs -H "authorization: Bearer $alice" "$BASE/act/$1" | jq -r '.title // ""'; }
+  # keyed_put <path> <title> <key> -> the host's status.
+  keyed_put() {
+    curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $alice" -H "idempotency-key: $3" \
+      -H 'content-type: application/json' --data-binary "{\"title\":\"$2\"}" "$BASE/act/$1"
+  }
+
+  # What the descriptions claim about the host, asked of the host itself.
+  if [[ "$(keyed_put idem/plain one same-key)" == 2?? ]] && [[ "$(keyed_put idem/plain two same-key)" == 2?? ]] \
+     && [ "$(stored idem/plain)" = "two" ]; then
+    ok "host: a plain object write ignores Idempotency-Key (the second write with one key is applied)"
+  else
+    bad "host: expected the second keyed plain write to apply, stored '$(stored idem/plain)'"
+  fi
+  if [[ "$(keyed_put idem/plain three "$long")" == 2?? ]] && [ "$(keyed_put idem/doc x "$long")" = 400 ]; then
+    ok "host: a 300-byte key is refused only where an accessor serves the write"
+  else
+    bad "host: a 300-byte key should be ignored on a plain write and 400 on an accessor write"
+  fi
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$alice"
+
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      [.result.tools[] | select(.name=="put_object" or .name=="delete_object") | {(.name): .inputSchema.properties}]
+      | add | (.put_object | has("idempotency_key") and has("if_none_match"))
+        and (.delete_object | has("idempotency_key") and (has("if_none_match") | not))
+    ' >/dev/null 2>&1; then
+    ok "tools/list: both writes offer idempotency_key, put_object alone offers if_none_match"
+  else
+    bad "tools/list: put_object/delete_object arguments are wrong ($BODY)"
+  fi
+
+  local tool args before first
+  for tool in put_object delete_object; do
+    args='{"path":"idem/doc","value":{"title":"t"}}'
+    [ "$tool" = delete_object ] && args='{"path":"idem/doc"}'
+
+    before=$(runs)
+    call "$tool" "$(jq -c --arg k "key-$tool" '. + {idempotency_key: $k}' <<<"$args")"
+    first=$(printf '%s' "$BODY" | jq -c '.result.isError != true and (.result | type) == "object"')
+    call "$tool" "$(jq -c --arg k "key-$tool" '. + {idempotency_key: $k}' <<<"$args")"
+    if [ "$first" = true ] && tool_ok && [ "$(runs)" -eq $((before + 1)) ]; then
+      ok "$tool: two calls with one idempotency_key run the accessor once"
+    else
+      bad "$tool: one key should run the accessor once (runs $before -> $(runs)) ($BODY)"
+    fi
+
+    before=$(runs)
+    call "$tool" "$args"
+    call "$tool" "$args"
+    if tool_ok && [ "$(runs)" -eq $((before + 2)) ]; then
+      ok "$tool: two calls without a key run the accessor twice"
+    else
+      bad "$tool: unkeyed calls should each run the accessor (runs $before -> $(runs)) ($BODY)"
+    fi
+  done
+
+  before=$(runs)
+  call put_object "$(jq -nc --arg k "$long" '{path:"idem/doc", value:{title:"t"}, idempotency_key:$k}')"
+  if refused_as tool 'Idempotency-Key' && [ "$(runs)" -eq "$before" ]; then
+    ok "put_object: the host's 400 for an over-long key is a tool error and nothing runs"
+  else
+    bad "put_object: an over-long key should be the host's 400 ($BODY)"
+  fi
+
+  call put_object '{"path":"idem/plain","value":{"title":"four"},"idempotency_key":"again"}'
+  first=$(printf '%s' "$BODY" | jq -c '.result.isError != true and (.result | type) == "object"')
+  call put_object '{"path":"idem/plain","value":{"title":"five"},"idempotency_key":"again"}'
+  if [ "$first" = true ] && tool_ok && [ "$(stored idem/plain)" = five ]; then
+    ok "put_object: a key on a plain write is accepted and both writes apply"
+  else
+    bad "put_object: a plain write should ignore the key, stored '$(stored idem/plain)' ($BODY)"
+  fi
+
+  before=$(runs)
+  call put_object '{"path":"idem/doc","value":{"title":"t"},"if_none_match":"*"}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 400)' >/dev/null 2>&1 \
+     && [ "$(runs)" -eq "$before" ]; then
+    ok "put_object if_none_match through an accessor: the host's 400 is a tool error and nothing runs"
+  else
+    bad "put_object if_none_match on an accessor-served path should be the host's 400 ($BODY)"
+  fi
+
+  call put_object '{"path":"idem/fresh","value":{"title":"created"},"if_none_match":"*"}'
+  if tool_ok && [ "$(stored idem/fresh)" = created ]; then
+    ok "put_object if_none_match creates an absent object"
+  else
+    bad "put_object if_none_match should create idem/fresh ($BODY)"
+  fi
+  call put_object '{"path":"idem/fresh","value":{"title":"clobbered"},"if_none_match":"*"}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 412)' >/dev/null 2>&1 \
+     && [ "$(stored idem/fresh)" = created ]; then
+    ok "put_object if_none_match on an existing object is the host's 412 and the value is unchanged"
+  else
+    bad "put_object if_none_match on idem/fresh should be a 412 tool error ($BODY)"
+  fi
+
+  mcp_stop
+  stop_host
+  section_done run_write_args_round
+}
+
 # restact/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
 # never fails discovery, so a stub stands in (python3; killed by the recorded PID only).
 M7_STUB_PORT="${M7_STUB_PORT:-18197}"
@@ -953,8 +1079,9 @@ run_confinement_round
 m9b_run_gating_round
 run_overwrite_gate_round
 run_binary_read_round
+run_write_args_round
 
 force_stop_host
-MCP_SECTIONS="run_data_tools_round run_discovery_http_failure_round run_etag_round run_ancestor_claim_round run_write_gate_round run_instructions_round run_roundtrip_round run_cap_round run_confinement_round m9b_run_gating_round run_overwrite_gate_round run_binary_read_round"
-MCP_EXPECT_ROWS=128
+MCP_SECTIONS="run_data_tools_round run_write_args_round run_discovery_http_failure_round run_etag_round run_ancestor_claim_round run_write_gate_round run_instructions_round run_roundtrip_round run_cap_round run_confinement_round m9b_run_gating_round run_overwrite_gate_round run_binary_read_round"
+MCP_EXPECT_ROWS=140
 summary
