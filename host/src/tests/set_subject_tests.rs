@@ -905,10 +905,11 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
             } else {
                 let (bcode, bmsg) = baseline.take().expect("the baseline ran first");
                 match expect {
-                    Expect::Ok => {
+                    // An object the caller may not read answers as an empty path, where the write is allowed.
+                    _ if matches!(expect, Expect::Ok) || matches!(case, Case::NonReader) => {
                         assert_eq!(
                             code, "forbidden",
-                            "{label}: where `set` of \"\" succeeds the anonymous caller gets forbidden: {lines:?}"
+                            "{label}: where a creation is allowed the anonymous caller gets forbidden: {lines:?}"
                         );
                         assert!(
                             msg.contains("no subject"),
@@ -918,7 +919,7 @@ async fn core_differential(fx: &Fx, cfg: Cfg, n: &str, baseline_only: bool) {
                             assert!(!msg.contains(who.as_str()), "{label}: the message names a principal: {msg:?}");
                         }
                     }
-                    Expect::Err(_) => {
+                    _ => {
                         assert_eq!(code, bcode, "{label}: the same refusal code as `set`: {lines:?}");
                         assert_eq!(norm(&msg, &p, &ws), bmsg, "{label}: the same message as `set`");
                     }

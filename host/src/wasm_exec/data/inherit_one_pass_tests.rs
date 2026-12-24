@@ -1588,7 +1588,7 @@ fn compare(store: Arc<dyn Store>, seed: u64, seen: &mut Seen, layered: bool) {
     let attrs = if deleted { BTreeMap::new() } else { random_record(rng, 90, false) };
     let buffered = if rng.below(2) == 0 {
         let wrote = attrs.keys().cloned().collect();
-        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_admitted: false, deleted };
+        let buf = ForeignBuf { attrs, stored, wrote, pending_create: false, ancestry_checked: None, deleted };
         ForeignBufs::from([(buffer_at, buf)])
     } else {
         ForeignBufs::new()

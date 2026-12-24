@@ -289,5 +289,5 @@ refused on the other, freed by a delete there).
 - `host/src/quota.rs`, `host/src/store.rs` (`RowKey`, `put_row`, `ObjectQuotaRefusal`),
   `host/src/pg/store.rs` (`write_rows`, `delete_attrs`), `host/src/wasm_exec.rs` (`CallStack`,
   `stage_bound_blob`, `buffer_foreign_blob`), `host/src/wasm_exec/data.rs`
-  (`object_put_blob_pending`, `free_path_answer`), `host/src/data_plane.rs`,
-  `host/src/process_exec.rs`.
+  (`object_put_blob_pending`), `host/src/wasm_exec/creation.rs` (`hidden_answer`),
+  `host/src/data_plane.rs`, `host/src/process_exec.rs`.

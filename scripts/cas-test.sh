@@ -231,6 +231,28 @@ hidden_cap_matrix() {
   done
 }
 
+# A verb's refused creation answers alike at an absent and a hidden object, wherever the verb runs.
+# The ancestor guard is on under policy inheritance.
+hidden_refusal_matrix() {
+  local p="hr-$1" AH BH why want free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  need_js "[$p] a verb's refused creation at a hidden object" || return 0
+  code "[$p] deploy the writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ var a=i.split(" "); obj.setAt(a[1],"k",a[0]==="size"?Array.from({length:50000},function(){return {x:1,y:2};}):"v"); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:wr&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  for why in size claim; do
+    case "$why" in size) want=object-too-large ;; claim) want=ancestor-claim ;; esac
+    code "[$p] seed a hidden object ($why)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-$why"
+    if [ "$why" = claim ]; then
+      code "[$p] seed an object below the absent path" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1"}' "$B/act/$p/a-$why/c"
+      code "[$p] seed an object below the hidden one" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1"}' "$B/act/$p/h-$why/c"
+    fi
+    free="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$why $p/a-$why" | sed "s|$p/a-$why|{p}|g")"
+    want_sub "[$p] the absent path is $want" "\"restact_code\":\"$want\"" "$free"
+    got="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$why $p/h-$why" | sed "s|$p/h-$why|{p}|g")"
+    same_val "[$p] a hidden object answers as an absent path ($why)" "$free" "$got"
+    nbody "[$p] the refused write stored nothing ($why)" '"k":' -H "$AH" "$B/act/$p/h-$why"
+  done
+}
+
 # At the object limit a bound write answers a caller who may not read the object as at an absent path, and
 # a write over a size cap is that refusal first. A seeder holds one object, the limit being per owner.
 count_cap_matrix() {
@@ -1816,12 +1838,14 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
     identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+    hidden_refusal_matrix "inproc"
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
     live_create_delete_suite "isolation"
     create_race_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+    hidden_refusal_matrix "isolation"
     access_facet_suite "isolation"
     object_query_suite "isolation"
   fi

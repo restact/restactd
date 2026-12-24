@@ -28,6 +28,7 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::ancestry_guard::CreateOrigin;
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
 use crate::failure::{ChildFailures, Failure, FailureKind, Language};
@@ -59,9 +60,11 @@ mod anchor_delete;
 mod clocks;
 // Charged-bytes rule for the loaded-component cache (ADR-0168).
 pub(crate) mod component_charge;
+mod creation;
 mod data;
 mod deploy;
 mod governor_hold;
+use creation::{BlobCharge, Creation, SizedRow, ADMISSION};
 pub(crate) use deploy::{begin_validation_ledger, effective_event_grant, effective_llm_grant, take_validation_spend};
 pub use deploy::{PreparedDeploy, PreparedReplace};
 use governor_hold::{with_governor_hold, GovernorHold, MOVED_DETAIL};
@@ -102,6 +105,7 @@ pub use types::*;
 use data::store_fault;
 pub(crate) use data::store_fault_def_key;
 pub(crate) use data::BlobReadError;
+use data::BoundDecision;
 pub(crate) use data::CascadeMode;
 pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
@@ -1968,8 +1972,8 @@ struct ObjData {
     /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
     /// A bound swap stores the object, which ends this.
     pending_create: bool,
-    /// The ancestor-creation guard's answer for the bound object's creation, decided at the
-    /// first creating `set` of this invocation and reused by every later one: `None` = not
+    /// The ancestor-creation guard's answer for a creation at the bound object's path, decided at the
+    /// first write of this invocation that asks and reused by every later one: `None` = not
     /// asked yet, `Some(None)` = admitted, `Some(Some(detail))` = refused with that detail.
     ancestry_checked: Option<Option<String>>,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
@@ -2074,8 +2078,8 @@ struct ForeignBuf {
     /// The foreign object did not exist at snapshot time: the writer is its pending
     /// creator for the whole invocation (see `ObjData::pending_create`).
     pending_create: bool,
-    /// The ancestor-creation guard admitted this buffer's creation at an earlier call.
-    ancestry_admitted: bool,
+    /// The ancestor-creation guard's answer for this path, kept as `ObjData::ancestry_checked` is.
+    ancestry_checked: Option<Option<String>>,
     /// This frame deleted the object: it commits as a deletion in the write set, or as nothing when the frame
     /// was the object's pending creator.
     deleted: bool,
@@ -3238,41 +3242,6 @@ fn discarded_set_outcome(held_delete: bool) -> std::result::Result<(), InvokeErr
     Ok(())
 }
 
-/// The ancestor-creation guard's answer for the bound object's creation, asked once per
-/// invocation and reused by every later creating write (`set`, `set-bytes`). Foreign creations
-/// already staged count against the owner too.
-fn bound_creation_admission(
-    ctx: &ExecCtx,
-    principal: &Principal,
-    d: &mut ObjData,
-    site: &str,
-) -> std::result::Result<(), InvocationError> {
-    let verdict = match &d.ancestry_checked {
-        Some(v) => v.clone(),
-        None => {
-            let staged = d.staged_creations();
-            let v = match ctx.admit_creation_pending(
-                &d.object_path,
-                principal,
-                true,
-                crate::ancestry_guard::CreateOrigin::VerbFrame,
-                site,
-                staged,
-            ) {
-                Ok(()) => None,
-                Err(InvokeError::Refused { detail, .. }) => Some(detail),
-                Err(e) => return Err(invoke_error_to_ie(e)),
-            };
-            d.ancestry_checked = Some(v.clone());
-            v
-        }
-    };
-    match verdict {
-        Some(detail) => Err(ie(crate::ancestry_guard::CLAIM_CODE, detail)),
-        None => Ok(()),
-    }
-}
-
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
@@ -3848,7 +3817,6 @@ impl HostState {
                 &self.principal,
                 &name,
                 d.pending_create,
-                Some((&value, d)),
             )
         };
         let d = match self.data.as_mut() {
@@ -3856,7 +3824,7 @@ impl HostState {
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         match decision {
-            Ok(true) => {
+            Ok(BoundDecision::Shared) => {
                 // restact#450: the per-object size caps apply to the shared scope too.
                 if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((name.as_str(), &value))) {
                     return Err(invoke_error_to_ie(e));
@@ -3868,33 +3836,45 @@ impl HostState {
                 d.wrote_shared.insert(name);
                 Ok(())
             }
-            Ok(false) => {
+            Ok(BoundDecision::Object) => {
                 if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
                     return Err(ie("property-final", m));
                 }
-                // restact#262: the per-object size caps apply to a bound `set` at
-                // EVERY consistency level, at the call (same refusal as a foreign
-                // `set-at` and the data-plane PUT), so the guest sees the error.
-                // M1b (restact#295): a create also stamps `$owner` at commit, so the
-                // call-time check counts it (the commit's check would otherwise drop
-                // a write the guest saw succeed).
-                let stamp = d.pending_create.then(|| self.principal.label().to_string());
-                let sized =
-                    data::check_object_size_stamped(&d.instance_attrs, Some((name.as_str(), &value)), stamp.as_deref());
-                if let Err(e) = sized {
-                    return Err(invoke_error_to_ie(e));
-                }
-                // The ancestor-creation guard, asked once per invocation when this write would
-                // create the bound object; the answer is reused for every later `set`.
-                if d.pending_create {
-                    bound_creation_admission(&self.ctx, &self.principal, d, "verb set")?;
-                }
-                if check_only {
-                    return Err(no_subject_refusal());
-                }
+                // The admission rules apply at EVERY consistency level, at the call, so the guest sees the refusal
+                // (restact#262). A create is sized with the `$owner` the commit stamps (restact#295).
+                let pending = d.staged_creations();
+                let mut write = Creation {
+                    held: true,
+                    creates: d.pending_create,
+                    counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
+                    pending,
+                    sized: Some(SizedRow {
+                        base: &d.instance_attrs,
+                        extra: Some((name.as_str(), &value)),
+                        stamps_owner: d.pending_create,
+                    }),
+                    no_subject: check_only,
+                    verdict: Some(&mut d.ancestry_checked),
+                    ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
+                };
+                self.ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
                 Ok(())
+            }
+            Ok(BoundDecision::Hidden) => {
+                // The size of what this frame would create, never of what is stored.
+                let staged = data::own_writes(&d.instance_attrs, &d.wrote_instance);
+                let pending = d.staged_creations();
+                let write = Creation {
+                    held: true,
+                    pending,
+                    sized: Some(SizedRow { base: &staged, extra: Some((name.as_str(), &value)), stamps_owner: true }),
+                    no_subject: check_only,
+                    verdict: Some(&mut d.ancestry_checked),
+                    ..Creation::new(&d.object_path, &self.principal, CreateOrigin::VerbFrame, "verb set")
+                };
+                Err(object_write_error_to_ie(self.ctx.hidden_admission(write)))
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
             Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
@@ -4225,32 +4205,33 @@ impl HostState {
             data::insert_blob_ref(&mut own, &sha, &ct, data.len());
             own
         };
-        ctx.blob_write_gate(
-            path,
-            &self.principal,
-            &d.stored_instance,
-            None,
-            true,
-            staged,
-            data.len() as u64,
-            &inflight,
-            &own,
-        )
-        .map_err(object_write_error_to_ie)?;
-        if d.pending_create {
-            bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
-        }
-        // The per-object size caps on the candidate, with the `$owner` a create stamps (M1b).
+        let len = data.len() as u64;
+        let gate = Creation {
+            held: true,
+            pending: staged,
+            blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
+            verdict: Some(&mut d.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
+        };
+        ctx.blob_write_gate(&d.stored_instance, None, &own, gate).map_err(object_write_error_to_ie)?;
+        // Sized with the `$owner` a create stamps (restact#295). The storage check is advisory: the store's
+        // commit check is the authoritative one.
         let mut candidate = d.instance_attrs.clone();
         data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
         if d.pending_create && !candidate.contains_key("$owner") {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
-        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        // The advisory storage check at the call, after the size checks (the store's commit check is the
-        // authoritative one).
-        ctx.check_blob_storage(path, &self.principal, &d.stored_instance, data.len() as u64, &inflight)
-            .map_err(invoke_error_to_ie)?;
+        let mut write = Creation {
+            held: true,
+            creates: d.pending_create,
+            counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
+            pending: staged,
+            sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
+            blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
+            verdict: Some(&mut d.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes")
+        };
+        ctx.admit(ADMISSION, &mut write).map_err(invoke_error_to_ie)?;
         cs.put_data_blob(&ctx.store, &sha, &data)
             .map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         cs.stage_blob(&mut d.blob_holds, &self.principal, path, &d.stored_instance, data.len() as u64, &sha);
@@ -4299,7 +4280,7 @@ impl HostState {
                 path.to_string(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                     stored: attrs.clone(),
                     attrs,
@@ -4318,46 +4299,33 @@ impl HostState {
             data::insert_blob_ref(&mut own, &sha, &ct, data.len());
             own
         };
-        let checked = ctx
-            .blob_write_gate(
-                path,
-                &self.principal,
-                &buf.stored,
-                None,
-                true,
-                pending_creates,
-                data.len() as u64,
-                &inflight,
-                &own,
-            )
-            // The ancestor-creation guard, at the call, after the authorization gates; a create
-            // the guard admitted once is not asked again for this buffer.
-            .and_then(|_| {
-                if buf.ancestry_admitted {
-                    return Ok(());
-                }
-                ctx.admit_creation_pending(
-                    path,
-                    &self.principal,
-                    buf.pending_create,
-                    crate::ancestry_guard::CreateOrigin::VerbFrame,
-                    "verb set-bytes-at",
-                    pending_creates,
-                )?;
-                buf.ancestry_admitted = true;
-                Ok(())
-            });
-        if let Err(e) = checked {
-            return Err(object_write_error_to_ie(e));
-        }
+        let len = data.len() as u64;
         let mut candidate = buf.attrs.clone();
         data::insert_blob_ref(&mut candidate, &sha, &ct, data.len());
         if buf.pending_create && !candidate.contains_key("$owner") {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
-        data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        ctx.check_blob_storage(path, &self.principal, &buf.stored, data.len() as u64, &inflight)
-            .map_err(invoke_error_to_ie)?;
+        let gate = Creation {
+            held: true,
+            pending: pending_creates,
+            blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
+            verdict: Some(&mut buf.ancestry_checked),
+            ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
+        };
+        let checked = ctx.blob_write_gate(&buf.stored, None, &own, gate).and_then(|_| {
+            let mut write = Creation {
+                held: true,
+                creates: buf.pending_create,
+                counted: leaves_set(&buf.wrote, &buf.attrs),
+                pending: pending_creates,
+                sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
+                blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
+                verdict: Some(&mut buf.ancestry_checked),
+                ..Creation::new(path, &self.principal, CreateOrigin::VerbFrame, "verb set-bytes-at")
+            };
+            ctx.admit(ADMISSION, &mut write).map(drop)
+        });
+        checked.map_err(object_write_error_to_ie)?;
         cs.put_data_blob(&ctx.store, &sha, &data)
             .map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
         cs.stage_blob(&mut d.blob_holds, &self.principal, path, &buf.stored, data.len() as u64, &sha);
@@ -4436,7 +4404,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                     stored: attrs.clone(),
                     attrs,
@@ -4460,97 +4428,82 @@ impl HostState {
         // the ADR-0085 gate an ungoverned foreign create by a verb always
         // refuses. Re-checked authoritatively under the object lock at commit;
         // this is the early buffer-time rejection.
-        {
-            let effective = ctx.effective_object_policy(&path, &buf.stored);
-            let checked = ctx
-                .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
-                .and_then(|()| effective.require_resolved())
-                .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
-                .and_then(|()| {
-                    ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
-                        .and_then(|()| {
-                            data::check_object_write(
-                                &ctx.registry,
-                                &path,
-                                &self.principal,
-                                &buf.stored,
-                                &incoming,
-                                &effective,
-                                data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
-                            )
-                        })
-                    // The same shaping the direct write applies: a non-reader is
-                    // answered as the same write is at a free path.
-                    .map_err(|e| {
-                        ctx.hide_unreadable_buffered(
+        let effective = ctx.effective_object_policy(&path, &buf.stored);
+        let checked = ctx
+            .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
+            .and_then(|()| effective.require_resolved())
+            .map_err(|e| ctx.hidden_gate_refusal(&path, &buf.stored, &self.principal, false, e))
+            .and_then(|()| {
+                ctx.mount_own_grant_gate(&path, &buf.stored, &effective, &self.principal)
+                    .and_then(|()| {
+                        data::check_object_write(
+                            &ctx.registry,
                             &path,
-                            &effective,
                             &self.principal,
-                            &buf.attrs,
+                            &buf.stored,
                             &incoming,
-                            &data::own_writes(&buf.attrs, &buf.wrote),
-                            pending_creates,
-                            e,
+                            &effective,
+                            data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                         )
                     })
-                })
-                // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
-                // secrets-mount object; refused here, at the call (the commit-time
-                // recheck is the race backstop), so the guest sees the error rather
-                // than silently losing the invocation's write set. After the
-                // authorization gates, so a caller refused those is answered by them.
-                .and_then(|()| {
-                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
-                        Err(InvokeError::Forbidden(format!(
-                            "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
-                        )))
-                    } else {
-                        Ok(())
-                    }
-                })
-                // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
-                // AFTER the authorization gates (no existence oracle for the prefix),
-                // so the guest sees `connector-birth-ungoverned` instead of losing
-                // the write silently; the commit-time recheck is the race backstop.
-                .and_then(|()| ctx.connector_birth_check(&path, buf.stored.is_empty()))
-                // The ancestor-creation guard, at the call, after the authorization gates; a
-                // create the guard admitted once is not asked again for this buffer.
-                .and_then(|()| {
-                    if buf.ancestry_admitted {
-                        return Ok(());
-                    }
-                    ctx.admit_creation_pending(
-                        &path,
-                        &self.principal,
-                        buf.pending_create,
-                        crate::ancestry_guard::CreateOrigin::VerbFrame,
-                        "verb set-at",
-                        pending_creates,
-                    )?;
-                    buf.ancestry_admitted = true;
+                    // The same shaping the direct write applies: a non-reader is
+                    // answered as the same write is at an empty path.
+                    .map_err(|e| {
+                        let hidden = Creation {
+                            incoming: &incoming,
+                            held: true,
+                            pending: pending_creates,
+                            no_subject: check_only,
+                            verdict: Some(&mut buf.ancestry_checked),
+                            ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                        };
+                        let own = data::own_writes(&buf.attrs, &buf.wrote);
+                        ctx.hide_unreadable(&effective, &buf.attrs, &own, hidden, e)
+                    })
+            })
+            // ADR-0087: a buffered foreign `set-at` never CREATES a
+            // secrets-mount object; refused here, at the call (the commit-time
+            // recheck is the race backstop), so the guest sees the error rather
+            // than silently losing the invocation's write set. After the
+            // authorization gates, so a caller refused those is answered by them.
+            .and_then(|()| {
+                if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                    Err(InvokeError::Forbidden(format!(
+                        "'{path}' is on the secrets mount and is born only through the 'seal' verb or a data-plane write"
+                    )))
+                } else {
                     Ok(())
-                });
-            let checked = checked.and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+                }
+            })
+            // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
+            // AFTER the authorization gates (no existence oracle for the prefix),
+            // so the guest sees `connector-birth-ungoverned` instead of losing
+            // the write silently; the commit-time recheck is the race backstop.
+            .and_then(|()| ctx.connector_birth_check(&path, buf.stored.is_empty()))
+            .and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
                 None => Ok(()),
+            })
+            // At the call, after the authorization gates; sized with the `$owner` a create stamps (restact#295).
+            .and_then(|()| {
+                let mut write = Creation {
+                    held: true,
+                    creates: buf.pending_create,
+                    counted: leaves_set(&buf.wrote, &buf.attrs),
+                    pending: pending_creates,
+                    sized: Some(SizedRow {
+                        base: &buf.attrs,
+                        extra: Some((name.as_str(), &value)),
+                        stamps_owner: buf.pending_create,
+                    }),
+                    no_subject: check_only,
+                    verdict: Some(&mut buf.ancestry_checked),
+                    ..Creation::new(&path, &self.principal, CreateOrigin::VerbFrame, "verb set-at")
+                };
+                ctx.admit(ADMISSION, &mut write).map(drop)
             });
-            if let Err(e) = checked {
-                return Err(object_write_error_to_ie(e));
-            }
-        }
-        // Size caps against the candidate post-merge view.
-        let mut candidate = buf.attrs.clone();
-        candidate.insert(name.clone(), value.clone());
-        // M1b: a create also stamps `$owner` at commit; count it now.
-        if buf.pending_create && !candidate.contains_key("$owner") {
-            candidate.insert("$owner".to_string(), self.principal.label().into());
-        }
-        if let Err(e) = data::check_object_size(&candidate) {
-            return Err(invoke_error_to_ie(e));
-        }
-        if check_only {
-            return Err(no_subject_refusal());
-        }
+        drop(effective);
+        checked.map_err(object_write_error_to_ie)?;
         buf.attrs.insert(name.clone(), value);
         buf.wrote.insert(name);
         Ok(())
@@ -4601,7 +4554,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                     stored: attrs.clone(),
                     attrs,
@@ -4657,7 +4610,7 @@ impl HostState {
         // A cancelled pending create is not counted, so its cached admission (the owner-count
         // decision) is re-run when it is created again (ADR-0127 D5).
         if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
-            buf.ancestry_admitted = false;
+            buf.ancestry_checked = None;
         }
         Ok(())
     }
@@ -4819,7 +4772,7 @@ impl HostState {
                 path.to_string(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                     stored: attrs.clone(),
                     attrs,
@@ -4992,7 +4945,7 @@ impl HostState {
                 path.to_string(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
-                    ancestry_admitted: false,
+                    ancestry_checked: None,
                     deleted: false,
                     stored: attrs.clone(),
                     attrs,
@@ -5017,7 +4970,7 @@ impl HostState {
         data::drop_blob_ref(&mut buf.attrs);
         buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         if buf.pending_create && !leaves_set(&buf.wrote, &buf.attrs) {
-            buf.ancestry_admitted = false;
+            buf.ancestry_checked = None;
         }
         Ok(())
     }
