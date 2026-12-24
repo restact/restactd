@@ -3811,7 +3811,7 @@ pub(crate) struct UnknownKind {
 }
 
 impl UnknownKind {
-    // Caps on stored text in the log line; the route cap covers any route a deploy accepts.
+    // Caps on stored text in the log line; the route cap covers the default route limit. A cut text ends in `…`.
     const ROUTE_CHARS: usize = 1100;
     const VALUE_CHARS: usize = 64;
 
@@ -3834,19 +3834,25 @@ impl UnknownKind {
         if !e.to_string().starts_with(UNKNOWN_KIND) {
             return None;
         }
+        // The plain re-read can miss it: a repeated key, or a syntax error further on. Then no line is promised.
+        let Some(at) = found() else { return Some(UNKNOWN_KIND.to_string()) };
+        let capped = |s: &str, n: usize| {
+            let mut out: String = s.chars().take(n).collect();
+            if out.len() < s.len() {
+                out.push('…');
+            }
+            out
+        };
+        let route = capped(&at.route, Self::ROUTE_CHARS);
+        let value = capped(&at.value, Self::VALUE_CHARS);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "refused a deployment record: route '{}', field {}, value '{}'",
+            crate::egress::escape_field(&route),
+            at.field,
+            crate::egress::escape_field(&value)
+        );
         let target = crate::telemetry::facade::TARGET_GUEST_WASM;
-        if let Some(at) = found() {
-            let capped = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-            let route = capped(&at.route, Self::ROUTE_CHARS);
-            let value = capped(&at.value, Self::VALUE_CHARS);
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "refused a deployment record: route '{}', field {}, value '{}'",
-                crate::egress::escape_field(&route),
-                at.field,
-                crate::egress::escape_field(&value)
-            );
-        }
         Some(format!("{UNKNOWN_KIND}; the {target} log line names the record"))
     }
 }

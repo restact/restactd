@@ -262,12 +262,15 @@ fn pg_fr_boot_refuses_an_unknown_kind_and_names_the_record_on_the_guest_log_only
         let stderr = std::fs::read_to_string(&log).expect("stderr");
         let status = status.unwrap_or_else(|| panic!("failed: the host did not refuse to boot; stderr:\n{stderr}"));
         assert!(!status.success(), "failed: exit {status}; stderr:\n{stderr}");
-        assert!(stderr.contains("fatal: identity key: invalid deployments record"), "failed: refused for another reason:\n{stderr}");
+        assert!(
+            stderr.contains("fatal: identity key: invalid deployments record"),
+            "failed: refused for another reason:\n{stderr}"
+        );
         let naming: Vec<&str> = stderr.lines().filter(|l| l.contains(&rig.route) || l.contains("actoin")).collect();
         assert_eq!(naming.len(), 1, "failed: want one line naming the record; stderr:\n{stderr}");
         let line: serde_json::Value = serde_json::from_str(naming[0]).expect("a JSON log line");
         assert_eq!(line["target"], crate::telemetry::facade::TARGET_GUEST_WASM, "failed: {line}");
-        assert!(naming[0].contains(&rig.route) && naming[0].contains("actoin"), "failed: {line}");
+        assert!(naming[0].contains(&format!("route '{}', field kind, value 'actoin'", rig.route)), "failed: {line}");
         assert_eq!(raw_row(&backend, &rig.route), before, "failed: the boot changed the row");
     });
 }

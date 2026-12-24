@@ -147,7 +147,7 @@ The default log filter shows it. If `RESTACT_LOG` hides that target, add `restac
 
 Find the record by its route and set the field to `function` or `action`: in `<data-dir>/store/deployments.json` with the server stopped, or in the `record` column of the PostgreSQL `deployments` table. A field such as `history[0].kind` is an earlier version kept in the same record. Or restore from a backup.
 
-A server already running on PostgreSQL does not stop: each reconcile logs that it could not read the store, and keeps the verbs it holds until the row is fixed.
+A server already running on PostgreSQL does not stop: each reconcile logs that it could not read the store, and keeps the verbs it holds until the row is fixed. Under `RESTACT_ISOLATION=process` each call's worker reads the records itself, so calls answer `503` until then.
 
 ### Refuses to start over an authentication setting
 

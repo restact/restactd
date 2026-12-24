@@ -674,7 +674,7 @@ fn b6c6_data_dir_unknown_verb_kind_fatal_names_the_record_on_the_guest_log_only(
     assert_eq!(naming.len(), 1, "one line names the record; full stderr:\n{stderr}");
     let line: serde_json::Value = serde_json::from_str(naming[0]).expect("a JSON log line");
     assert_eq!(line["target"], "restact.guest.wasm", "{line}");
-    assert!(naming[0].contains(ROUTE) && naming[0].contains(VALUE) && naming[0].contains("kind"), "{line}");
+    assert!(naming[0].contains(&format!("route '{ROUTE}', field kind, value '{VALUE}'")), "{line}");
     assert_eq!(std::fs::read(&manifest_path).expect("read manifest"), bad, "the refused boot changed the manifest");
 }
 

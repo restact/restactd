@@ -41,8 +41,8 @@ fn events_of<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
     (out, events)
 }
 
-/// What is wrong with the refusal of `value`, stored by `bad`; empty when nothing is.
-fn refusal_faults(value: &str, bad: Value) -> Vec<String> {
+/// What is wrong with the refusal of `value`, stored in `field` of `bad`; empty when nothing is.
+fn refusal_faults(field: &str, value: &str, bad: Value) -> Vec<String> {
     let (dir, before) = manifest_of(vec![bad]);
     let (opened, events) = events_of(|| FsStore::open(dir.path()).map(drop));
     let mut faults = Vec::new();
@@ -74,13 +74,13 @@ fn refusal_faults(value: &str, bad: Value) -> Vec<String> {
     need(naming.len() == 1, format!("want one event naming the record, got {naming:?}"));
     if let [(target, line)] = naming.as_slice() {
         need(target == TARGET_GUEST_WASM, format!("named on {target}"));
-        need(line.contains(ROUTE) && line.contains("kind"), format!("route and field: {line}"));
+        need(line.contains(&format!("route '{ROUTE}', field {field}, value '")), format!("route and field: {line}"));
         need(!line.contains('\n'), format!("a raw newline: {line:?}"));
         if value.len() > 100 {
-            need(line.contains("xxxxxxxx") && !line.contains(&"x".repeat(1000)), "the value is not capped".into());
+            need(line.contains("xxxxxxxx…'") && !line.contains(&"x".repeat(1000)), "the value is not cut".into());
         } else {
             let escaped = crate::egress::escape_field(value);
-            need(line.contains(escaped.as_ref()), format!("no escaped value {escaped:?}: {line}"));
+            need(line.contains(&format!("value '{escaped}'")), format!("no escaped value {escaped:?}: {line}"));
         }
     }
     faults
@@ -92,7 +92,7 @@ fn fs_open_refuses_an_unknown_kind_and_names_the_record_on_the_guest_log_only() 
     let mut failures = Vec::new();
     for value in ["zzactoin", "Function", "", long.as_str(), "ac\nfatal forged"] {
         let shown: String = value.chars().take(20).collect();
-        for f in refusal_faults(value, record(ROUTE, value)) {
+        for f in refusal_faults("kind", value, record(ROUTE, value)) {
             failures.push(format!("{shown:?}: {}", f.chars().take(300).collect::<String>()));
         }
     }
@@ -104,8 +104,23 @@ fn fs_open_refuses_an_unknown_kind_and_names_the_record_on_the_guest_log_only() 
 fn fs_open_refuses_an_unknown_kind_in_a_history_entry() {
     let mut rec = record(ROUTE, "action");
     rec["history"] = json!([{"sha256": "h0", "kind": "zzactoin", "superseded_at_unix": 1}]);
-    let failures = refusal_faults("zzactoin", rec);
+    let failures = refusal_faults("history[0].kind", "zzactoin", rec);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A repeated key hides the bad value from the plain re-read, so no line is logged and the error promises none.
+#[test]
+fn fs_open_promises_no_log_line_when_it_cannot_name_the_record() {
+    let (dir, _) = manifest_of(Vec::new());
+    let twice = r#""kind":"zzactoin","kind":"action""#;
+    let text = record(ROUTE, "zzactoin").to_string().replace(r#""kind":"zzactoin""#, twice);
+    assert!(text.contains(twice), "control: {text}");
+    std::fs::write(dir.path().join("deployments.json"), format!("[{text}]")).unwrap();
+    let (opened, events) = events_of(|| FsStore::open(dir.path()).map(drop));
+    let e = opened.expect_err("an unknown kind is refused").to_string();
+    assert!(e.contains("neither 'function' nor 'action'"), "refused for another reason: {e}");
+    assert!(!e.contains(TARGET_GUEST_WASM) && !e.contains("zzactoin") && !e.contains(ROUTE), "{e}");
+    assert!(!events.iter().any(|(_, t)| t.contains("zzactoin") || t.contains(ROUTE)), "{events:?}");
 }
 
 /// Comparison: the rule an unknown kind follows.

@@ -149,7 +149,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 
 ### Fixed
 
-- A stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record.
+- A stored verb record whose `kind` is neither `function` nor `action`, which only a store edited outside the server can hold, is refused like any other malformed record instead of being read as an action. The error names the `restact.guest.wasm` log line that identifies the record. For embedders, `VerbKind::parse` replaces `VerbKind::from_str` and `From<&str>`.
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
 - The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
 - When a store read that a `readers:` matcher needs fails and no other matcher admits the caller, the request is answered `503` `unavailable` with `Retry-After`. It used to be answered `401` or `403`, as if the caller had no right. Listings still leave the verb out.

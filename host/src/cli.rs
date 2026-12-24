@@ -380,7 +380,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
-/// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
+/// a server or starting its telemetry; the ones that open a store log to stderr only. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
