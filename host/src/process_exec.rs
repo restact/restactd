@@ -8201,6 +8201,85 @@ mod tests {
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
     }
 
+    /// A `mark` frame as a worker writes it: type 6, the object's path. Written raw so the stub prints the wire's bytes.
+    #[cfg(unix)]
+    fn mark_wire(path: &str) -> Vec<u8> {
+        let mut v = ((path.len() + 1) as u32).to_be_bytes().to_vec();
+        v.push(6);
+        v.extend_from_slice(path.as_bytes());
+        v
+    }
+
+    /// Runs a stub worker that prints `wire` and then runs `tail`, over a store where `wk/named`, its tombstone and
+    /// `wk/unnamed` hold a worker's `pending` mark and `wk/newer` a real one. Returns the call's result and whether
+    /// each of the four is still pending; `wk/newer` must keep its exact mark.
+    #[cfg(unix)]
+    fn marks_after(wire: &[u8], tail: &str) -> (Result<Vec<u8>, InvokeError>, [bool; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = dir.path().join("wire.bin");
+        std::fs::write(&bytes, wire).unwrap();
+        let (mut pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'\n{tail}", bytes.display()));
+        pe.set_worker_timeout_ms(500);
+        pe.set_stdout_limit(4 * 1024);
+        let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+        let put = |key: &str, mark: String| {
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(crate::replay_floor::ATTR.to_string(), mark.into());
+            pe.inner.store().put_attrs(key, &attrs).unwrap();
+        };
+        let mark = |key: &str| {
+            let attrs = pe.inner.store().get_attrs(key).unwrap();
+            attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays").to_string()
+        };
+        let pending = format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX);
+        let tomb = crate::replay_floor::tombstone_key("wk/named");
+        for key in ["wk/named", tomb.as_str(), "wk/unnamed"] {
+            put(key, pending.clone());
+        }
+        let newer = format!("{epoch}:7");
+        put("wk/newer", newer.clone());
+        let r = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(mark("wk/newer"), newer, "a mark that is no longer pending is left alone");
+        (r, ["wk/named", tomb.as_str(), "wk/unnamed"].map(|k| crate::replay_floor::is_pending(&mark(k))))
+    }
+
+    /// ADR-0158 D11: a worker that ends with no usable reply has its named marks replaced, however it ended.
+    #[cfg(unix)]
+    #[test]
+    fn the_marks_a_lost_worker_named_are_replaced() {
+        let reply = |body: &[u8]| crate::frames::reply_frame(body);
+        let long = "x".repeat(8 * 1024);
+        for (what, after, tail) in [
+            ("killed at the deadline", Vec::new(), "exec sleep 30"),
+            ("closed its stdout and was killed at the deadline", Vec::new(), "exec sleep 30 >&-"),
+            ("died of a signal", Vec::new(), "kill -9 $$"),
+            ("exited with no reply", Vec::new(), "exit 0"),
+            ("an undecodable reply", reply(b"{"), "exit 0"),
+            ("an undecodable reply, then killed at the deadline", reply(b"{"), "exec sleep 30"),
+            ("a reply over the limit", reply(long.as_bytes()), "exit 0"),
+            ("an unknown frame type", vec![0, 0, 0, 1, 99], "exec sleep 30"),
+        ] {
+            let mut wire = mark_wire("wk/named");
+            wire.extend(mark_wire("wk/newer"));
+            wire.extend(after);
+            let (r, pending) = marks_after(&wire, tail);
+            assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
+            assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
+        }
+    }
+
+    /// The names are untrusted: one that is no object path replaces nothing and does not stop the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_name_that_is_no_object_path_replaces_nothing() {
+        let mut wire = mark_wire(&crate::replay_floor::tombstone_key("wk/unnamed"));
+        wire.extend(mark_wire("../wk/unnamed"));
+        wire.extend(mark_wire("wk/named"));
+        let (r, pending) = marks_after(&wire, "kill -9 $$");
+        assert!(r.is_err(), "control: the worker is lost: {r:?}");
+        assert_eq!(pending, [false, false, true]);
+    }
+
     /// A forfeit frame as a worker writes it: type 5, one big-endian u64 (the fuel a trapped frame left unmeasured).
     /// Written raw so the stub prints the bytes the wire carries, whatever the encoder is called.
     #[cfg(unix)]

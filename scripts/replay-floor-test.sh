@@ -41,6 +41,8 @@
 #       who cannot read it; in-process the earlier event reached only its then reader. Also at atomic-invocation.
 #  (12) under isolation, a resume across runs that publish nothing gets no gap.
 #  (13) control: a stream that keeps reading sees every event and no gap across a harmless policy edit.
+#  (14) under isolation, a worker killed after it stored a pending mark, so with no reply, still has the mark
+#       replaced by the parent: the object's later events are served.
 #
 # RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
 # backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
@@ -320,6 +322,29 @@ prop_events_off_cases() {
   code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
   code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/act/$t:setteam"
   on_disk '"pending' && bad "[$p] (events off) a pending mark was left" || ok "[$p] (events off) no pending mark is left"
+}
+
+# A worker killed after it stored a pending mark never replies, so the parent replaces the mark from the name the
+# worker sent first (ADR-0158 D11); otherwise the object's events stay withheld from everyone.
+lost_worker_mark_case() {
+  local p="$1" t="$1/lk" rp w='' st out
+  say "[$p] (14) a worker killed after it stored a mark leaves a real one"
+  code "[$p] deploy $p/{id}:marklost" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ obj.setAt(i, "team", "carol"); while (true) {} }' \
+    "$B/act/modules?verb=$p/%7Bid%7D:marklost&kind=action&exec=public&object=allow&lang=text/javascript&fuel=100000000000000&$WALL"
+  code "[$p] alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/act/$t"
+  on_disk '"pending' && bad "[$p] control: a pending mark is stored before the run" || ok "[$p] control: no pending mark is stored before the run"
+  curl -gs -m 60 -o /dev/null -w '%{http_code}' -H "$AH" -X POST -d "$t" "$B/act/$p/lk-inv:marklost" >"$RUN_DIR/marklost.out" 2>/dev/null &
+  rp=$!
+  for _ in $(seq 1 200); do on_disk '"pending' && { w="$(pgrep -P "$HOST" | head -1)"; break; }; sleep 0.1; done
+  [ -n "$w" ] && ok "[$p] control: the worker stored its pending mark and still runs" || bad "[$p] control: no running worker with a stored pending mark"
+  [ -n "$w" ] && kill -9 "$w"
+  wait "$rp"; st="$(cat "$RUN_DIR/marklost.out")"
+  [ "${st:-0}" -ge 500 ] && ok "[$p] control: the killed run answered an error ($st)" || bad "[$p] control: wanted a 5xx from the killed run, got '$st'"
+  on_disk '"pending' && bad "[$p] the killed worker's pending mark was left" || ok "[$p] the parent replaced the killed worker's mark"
+  pub "$AH" "$t" K1-after >/dev/null
+  out="$(sse "$AH" "$t" - hdr)"
+  has "[$p] the object's events are served again" K1-after "$out"
 }
 
 tombstone_cases() {
@@ -824,6 +849,7 @@ late_cases isolation
 own_commit_cases isolation iso
 quiet_runs_case isolation
 live_control_case isolation
+lost_worker_mark_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
 
