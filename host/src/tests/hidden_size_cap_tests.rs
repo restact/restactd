@@ -18,6 +18,7 @@ use crate::tests::object_parsed_cap_tests::records;
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_on, scratch, spec, Rig, Verb, JSON};
 use crate::wasm_exec::{check_object_size_stamped, NativeCtx, NativeHandler};
 
+#[path = "hidden_size_cap_binary_tests.rs"]
 mod binary;
 
 const PATCH_JSON: &str = "application/merge-patch+json";
