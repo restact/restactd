@@ -181,7 +181,7 @@ const V3: &str = r#"function invoke(i){ return "v3"; }"#;
 /// sentinel route on an auth-configured host (the "anonymous-on-auth-host"
 /// 401 — reached without ever authenticating for real), (2) a 404 property
 /// op (`PUT :code`) on a route nothing was ever deployed at, (3) a real
-/// deploy then a `PUT :code` on a CONCRETE instance of that pattern, and
+/// deploy then a `PUT :code` on a CONCRETE instance of that pattern (a save over the inherited verb), and
 /// (4) ~20 more distinct refused uploads. No exported lifecycle point may
 /// ever carry a sentinel or the concrete segment; the concrete-instance op
 /// must carry the deployed PATTERN; and the ~22 refused/unresolved ops must
@@ -215,9 +215,11 @@ fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
     // point must carry the PATTERN, never the concrete segment.
     const ROUTE: &str = "c9b1/{id}:touch";
     let owner = Some("c9-b1-owner");
-    assert_eq!(deploy_js(&host, owner, ROUTE, "action", V1), 201, "deploy fixture verb");
+    // Deployed without `event`: saving code over an inherited verb that holds a grant is refused.
+    let fixture = "/act/modules?verb=c9b1/%7Bid%7D:touch&kind=action&lang=text/javascript&wall_ms=30000";
+    assert_eq!(call(&host, "POST", fixture, owner, Some("text/javascript"), V1), 201, "deploy fixture verb");
     let concrete = call(&host, "PUT", "/act/c9b1/w123concrete:touch/code", owner, Some("text/javascript"), V2);
-    assert!((200..300).contains(&concrete), "PUT :code on a concrete instance: {concrete}");
+    assert_eq!(concrete, 201, "PUT :code on a concrete instance creates the saver's own definition there");
 
     // (4) ~20 more distinct refused uploads (each a DIFFERENT route
     // pattern), so a fix that merely special-cases ONE sentinel string

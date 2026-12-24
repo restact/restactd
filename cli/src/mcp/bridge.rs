@@ -8915,6 +8915,36 @@ mod http_verb_result_tests {
         assert_leads_with(&r, "the verb answered 302; Location: /act/notes/2");
     }
 
+    async fn a_non_ascii_location_is_in_the_envelope_and_the_text() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /act/caf\u{e9}\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/act/caf\u{e9}"}));
+        assert_leads_with(&r, "the verb answered 303; Location: /act/caf\u{e9}");
+    }
+
+    async fn a_location_with_control_and_bidi_characters_is_cleaned_in_the_text() {
+        let headers = "location: /act/a\u{202e}b\u{9b}c\r\n";
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, headers, b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_leads_with(&r, "the verb answered 303; Location: /act/a\u{fffd}b\u{fffd}c");
+    }
+
+    /// The same header on a verb with no `httpVerb`, and on a redirect that is a refusal.
+    async fn a_non_ascii_location_is_read_for_a_plain_verb_and_in_a_refusal() {
+        let h = host("action", "none", &PRODUCES, None, reply(302, "location: /caf\u{e9}\r\n", b"")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r)["location"], json!("/caf\u{e9}"));
+
+        let h = host("action", "none", &PRODUCES, None, reply(307, "location: /caf\u{e9}?k=q\r\n", b"")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_eq!(r.is_error, Some(true));
+        let text = texts(&r).join("\n");
+        assert!(text.contains(&format!("Location: {}/caf%C3%A9; the redirect was not followed", h.url)), "{text}");
+    }
+
     async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
         let target = "https://elsewhere.example/landing";
         let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b""))
@@ -9203,6 +9233,9 @@ mod http_verb_result_tests {
     async fn http_verb_redirect_envelopes() {
         a_granted_303_is_a_success_whose_structured_content_is_the_envelope().await;
         a_granted_302_from_a_function_is_the_same_envelope().await;
+        a_non_ascii_location_is_in_the_envelope_and_the_text().await;
+        a_location_with_control_and_bidi_characters_is_cleaned_in_the_text().await;
+        a_non_ascii_location_is_read_for_a_plain_verb_and_in_a_refusal().await;
         a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope().await;
     }
 

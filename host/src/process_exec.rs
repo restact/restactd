@@ -22,7 +22,7 @@ use crate::executors::Executor;
 use crate::failure::Failure;
 pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
-use crate::policy::{Action, Policy};
+use crate::policy::{Action, Decision, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
@@ -264,7 +264,7 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
-    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    /// The refusal of extraction, or of a policy that could not be decided, answered once the quota check has passed.
     refusal: Option<InvokeError>,
     /// The path and query a relative `Location` resolves against: the unmasked form of the worker's.
     target: String,
@@ -275,8 +275,8 @@ impl HttpRun {
     /// The declared header fields are selected only for a caller the pinned record's execute policy
     /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
     /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
-    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
-    /// the order the in-process backend uses.
+    /// one pinned record. A refusal, a policy that could not be decided among them, is held in `refusal` for
+    /// the caller to answer after the quota check, the order the in-process backend uses.
     pub(crate) fn new(
         exec: &WasmtimeExecutor,
         route: &str,
@@ -288,11 +288,14 @@ impl HttpRun {
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let exec_readers = crate::executors::ExecutorReaders(exec);
         let readers = crate::request::RequestScopedReaders(&exec_readers);
-        let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
+        let may_execute = pinned.as_ref().map(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => {
-                entry.extracted(decl, VerbKind::from_str(&p.rec.kind))
-            }
+            Some((p, decl)) if required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => match may_execute {
+                Some(Decision::Admits) => entry.extracted(decl, VerbKind::from_str(&p.rec.kind)),
+                // The worker's own check may admit, and would run without the declared fields.
+                Some(Decision::Unknown) => Err(crate::wasm_exec::undecided_error()),
+                Some(Decision::Refuses) | None => Ok(entry.unextracted()),
+            },
             _ => Ok(entry.unextracted()),
         };
         let (entry, refusal) = match selected {
@@ -2263,6 +2266,26 @@ impl Executor for ProcessExecutor {
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, media_type, deployed_by, via, hint)
     }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<crate::wasm_exec::CodeTarget>> {
+        self.inner.code_target(route)
+    }
+    fn prepare_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_override(from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Result<crate::wasm_exec::Overridden, DeployError> {
+        self.inner.commit_override(from, copy, bytes, hint)
+    }
     fn prepare_replace(
         &self,
         route: &str,
@@ -2518,7 +2541,7 @@ impl Executor for ProcessExecutor {
         // A stored-state read over committed shared-store state, not verb execution.
         self.inner.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(object_path, principal)
     }
     fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
@@ -2638,7 +2661,7 @@ impl ProcessExecutor {
             let _policy_entered = policy_span.enter();
             let exec_readers = crate::executors::ExecutorReaders(&self.inner);
             let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
-            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver).admits() {
                 may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
@@ -2683,7 +2706,8 @@ impl ProcessExecutor {
             hit.pre_run = true;
             return refuse(InvokeError::Quota(hit));
         }
-        // A declared header the request got wrong is answered after the quota check.
+        // A declared header the request got wrong, or a policy that could not be decided, is answered after
+        // the quota check.
         if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
             return refuse(refusal);
         }

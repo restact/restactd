@@ -287,6 +287,8 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/DELEG-REGISTRATION",
     "AUTHZ/DELEG-REVOKE",
     "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+    "AUTHZ/DELEG-SECRET-COMPOSE",
+    "AUTHZ/DELEG-SECRET-FACET",
     "AUTHZ/DELEG-SECRET-VALUE",
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN",
     "AUTHZ/DELEG-TRACES",
@@ -524,6 +526,12 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/CODE-02",
     "OPT/CODE-03",
     "OPT/CODE-04",
+    "OPT/CODE-OVERRIDE-01",
+    "OPT/CODE-OVERRIDE-02",
+    "OPT/CODE-OVERRIDE-03",
+    "OPT/CODE-OVERRIDE-04",
+    "OPT/CODE-OVERRIDE-05",
+    "OPT/CODE-OVERRIDE-06",
     "OPT/COMP-01",
     "OPT/COMP-02",
     "OPT/COMP-03",
@@ -621,11 +629,13 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/SECRETS-PUT-VALUE",
     "OPT/SECRETS-SEAL",
+    "OPT/SECRETS-SEAL-COMPOSE",
     "OPT/SECRETS-SEAL-DEPLOY",
     "OPT/SECRETS-SEAL-DISCOVERY",
     "OPT/SECRETS-SEAL-FACET",
     "OPT/SECRETS-SEAL-IFVERSION",
     "OPT/SECRETS-SEAL-OFF-MOUNT",
+    "OPT/SECRETS-SEAL-QUERY",
     "OPT/SECRETS-SEAL-REFUSALS",
     "OPT/SECRETS-SEAL-REGISTRATION",
     "OPT/WEBHOOK-GITHUB",
@@ -893,15 +903,18 @@ fn document_and_section_mappings() {
         assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 
-    // Delegation rows (34 AUTHZ/DELEG-* ids, three of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
+    // Delegation rows (36 AUTHZ/DELEG-* ids, four of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
-    assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
+    assert_eq!(deleg.len(), 36, "the base has 36 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
             "AUTHZ/DELEG-PROVENANCE" => "The provenance facet",
-            // The MCP draft defines these three (pinned in the mcp test below).
-            "AUTHZ/DELEG-MCP-READONLY" | "AUTHZ/DELEG-MCP-WRITE" | "AUTHZ/DELEG-MCP-REVOKE" => continue,
+            // The MCP draft defines these four (pinned in the mcp test below).
+            "AUTHZ/DELEG-MCP-READONLY"
+            | "AUTHZ/DELEG-MCP-WRITE"
+            | "AUTHZ/DELEG-MCP-REVOKE"
+            | "AUTHZ/DELEG-SECRET-FACET" => continue,
             _ => "Delegated tokens",
         };
         let r = row(id);
@@ -941,10 +954,11 @@ fn document_and_section_mappings() {
 /// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
 /// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
 /// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
-const MCP_ROWS: [(&str, &str); 12] = [
+const MCP_ROWS: [(&str, &str); 13] = [
     ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
     ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/DELEG-SECRET-FACET", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-ANON-TOOL-ERROR", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-BADTOKEN-401", "Model Context Protocol Facet"),
     ("AUTHZ/MCP-OPERATION-OWNER", "Model Context Protocol Facet"),

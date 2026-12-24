@@ -179,6 +179,26 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by, via, hint)
     }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<CodeTarget>> {
+        WasmtimeExecutor::code_target(self, route)
+    }
+    fn prepare_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<PreparedReplace> {
+        WasmtimeExecutor::prepare_override(self, from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &InheritedDefinition,
+        copy: &OverrideWrite,
+        bytes: &[u8],
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<Overridden, DeployError> {
+        WasmtimeExecutor::commit_override(self, from, copy, bytes, hint)
+    }
     fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
         WasmtimeExecutor::prepare_replace(self, route, bytes, media_type)
     }
@@ -392,7 +412,7 @@ impl Executor for WasmtimeExecutor {
     fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
         self.ctx.replay_floor(topic)
     }
-    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> crate::policy::Decision {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {

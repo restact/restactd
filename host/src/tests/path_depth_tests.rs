@@ -63,7 +63,7 @@ pub(crate) fn report(failures: Vec<String>) {
 pub(crate) struct Rig {
     pub(crate) st: Arc<AppState>,
     pub(crate) exec: Arc<WasmtimeExecutor>,
-    fault: Arc<FaultStore>,
+    pub(crate) fault: Arc<FaultStore>,
     seals: Arc<Seals>,
     pub(crate) owner: String,
     token: String,

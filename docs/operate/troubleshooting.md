@@ -394,6 +394,10 @@ Under `RESTACT_ISOLATION=process` the first form also answers a call whose worke
 
 The second form has no `Retry-After`. The store answered and has no such code, or the bytes it holds fail their content check, so a retry cannot clear it. The usual causes are an incomplete backup or copy of the data directory, a removed file, or a damaged one. The verb's owner heals it by redeploying the verb or by deleting it, on every store. An operator restores the blob from a snapshot (see [Backup and restore](storage.md#backup-and-restore)); a restart lifts the refusal, and on PostgreSQL so does the next reconcile tick.
 
+### `503` on a verb shared with `readers:`
+
+A call, a schedule or subscription create, or a `:verb` request answers `503` `unavailable` with `Retry-After: 1` and the detail `a store read needed to decide this request failed; retry`. A `readers:<path>` matcher in the verb's policy could not be checked, because the host could not read what it needs, and no other matcher admits the caller. The log has `object store error while resolving a readers: matcher for '<path>'`. Repair the store and retry. A caller whom another matcher admits, such as `owner`, is not affected.
+
 ### `503` on every request after a failed reset
 
 ```json

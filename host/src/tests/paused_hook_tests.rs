@@ -467,9 +467,8 @@ async fn paused_carried_by_props_write() {
     carried_by("props").await;
 }
 
-// 10b (restact#254 C2 review m3): a policy PUT at an INSTANCE path of a paused hook creates a
-// shadow registration; it inherits the definition's pause (fail-closed), it is not a new verb.
-async fn paused_inherited_by_an_instance_path_policy_shadow() {
+// 10b: a policy PUT at an INSTANCE path of a paused hook creates nothing there, so no unpaused copy can fire.
+async fn paused_hook_gets_no_copy_from_an_instance_path_policy_write() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
@@ -484,14 +483,13 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
             r#"{"execute":"public"}"#,
         )
         .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "instance policy write: {}", r.text);
-        let rec = fx.st.store.deployment(&inst).expect("read record").expect("the shadow has its own record");
-        assert!(rec.paused, "the shadow record is born paused");
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "instance policy write: {}", r.text);
+        assert!(fx.st.store.deployment(&inst).expect("read record").is_none(), "nothing is stored at the instance");
         let meta = fx.meta(&inst).await;
-        assert_eq!(meta["paused"], json!(true), "shadow meta shows paused: {meta}");
+        assert_eq!(meta["paused"], json!(true), "the inherited hook is still paused: {meta}");
         let obj = format!("{}/7", fx.root("pw"));
         assert_eq!(fx.create(&obj).await, StatusCode::CREATED);
-        assert!(!fx.fired("h", &obj).await, "the shadow's hook must not fire: {}", fx.hits().await);
+        assert!(!fx.fired("h", &obj).await, "the paused hook must not fire: {}", fx.hits().await);
     });
 }
 
@@ -552,7 +550,7 @@ fn paused_hook_clear_and_carry_write_cases() {
 fn paused_hook_inheritance_reload_and_new_verb_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
-        paused_inherited_by_an_instance_path_policy_shadow,
+        paused_hook_gets_no_copy_from_an_instance_path_policy_write,
         paused_survives_a_store_reload,
         paused_new_verb_is_never_paused,
     );

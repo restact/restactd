@@ -817,6 +817,14 @@ pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be
 pub(crate) const BLOB_MISSING_DETAIL: &str =
     "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
 
+/// The detail of the 503 for a `Decision::Unknown`. It names no path and no matcher.
+pub(crate) const UNDECIDED_DETAIL: &str = "a store read needed to decide this request failed; retry";
+
+/// The retryable refusal a `Decision::Unknown` answers (ADR-0108 D7).
+pub(crate) fn undecided_error() -> InvokeError {
+    InvokeError::Busy { detail: UNDECIDED_DETAIL.to_string(), retry_after_secs: 1 }
+}
+
 /// The detail of the 503 every request gets while the deployments cannot be listed: no one verb is at fault.
 pub(crate) const LIST_FAULT_DETAIL: &str = "the list of deployed verbs could not be read; retry";
 

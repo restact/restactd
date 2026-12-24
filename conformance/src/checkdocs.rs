@@ -194,6 +194,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-REGISTRATION" Delegation "Delegated tokens";
     "AUTHZ/DELEG-REVOKE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ROLLBACK-RESTAMP" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-COMPOSE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-SECRET-FACET" Mcp "Model Context Protocol Facet";
     "AUTHZ/DELEG-SECRET-VALUE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN" Delegation "Delegated tokens";
     "AUTHZ/DELEG-TRACES" Delegation "Delegated tokens";
@@ -350,6 +352,12 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/CODE-02" Core "Verb code: source and executable";
     "OPT/CODE-03" Core "Verb properties (the program itself)";
     "OPT/CODE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-01" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-02" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-03" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-04" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-05" Core "Verb properties (the program itself)";
+    "OPT/CODE-OVERRIDE-06" Core "Verb properties (the program itself)";
     "OPT/COMP-01" Core "Composition";
     "OPT/COMP-02" Core "Composition";
     "OPT/COMP-03" Core "Composition";
@@ -537,12 +545,14 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/SECRETS-BIRTH-POLICY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-PUT-VALUE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL" Connectors "The mediated secrets mount";
+    "OPT/SECRETS-SEAL-COMPOSE" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DEPLOY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-DISCOVERY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-FACET" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-IFVERSION" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-OFF-MOUNT" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-REGISTRATION" Events "Events, Triggers, and Scheduling";
+    "OPT/SECRETS-SEAL-QUERY" Connectors "The mediated secrets mount";
     "OPT/SECRETS-SEAL-REFUSALS" Connectors "The mediated secrets mount";
     "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
     "OPT/WEBHOOK-IN-FLIGHT" HttpVerbs "Replay";
