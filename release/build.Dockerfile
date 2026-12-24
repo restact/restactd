@@ -12,7 +12,7 @@
 # Build it with scripts/release/build-runners.sh (make release-runners), which passes versions.env
 # as build args and --platform linux/amd64 (the runner wasm is always the x86_64 build; the aarch64 stage builds only host binaries, natively); the ARG defaults below mirror it (scripts/check-toolchain-pin.sh keeps them equal).
 # The Rust image is a literal FROM so check-image-pins, check-toolchain-pin and Dependabot all see it.
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS runners
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS runners
 ARG CARGO_COMPONENT_VERSION=0.21.1
 ARG WASI_SDK_VERSION=24.0
 ARG WASI_SDK_SHA256_X86_64=c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5
@@ -50,7 +50,7 @@ FROM scratch AS fixtures-export
 COPY --from=fixtures /fixtures/ /
 
 # The Rust toolchain source for the linux-x86_64 and linux-aarch64 stages: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-toolchain
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS rust-toolchain
 
 # The WebAssembly runner pair (ADR-0162): cargo on the pinned toolchain, no WASI SDK or cargo-component.
 FROM rust-toolchain AS wasm-runner
@@ -63,14 +63,14 @@ COPY host/src/wasm_exec/component_count.rs ./host/src/wasm_exec/component_count.
 COPY scripts/release/wasm-runner-inner.sh /usr/local/bin/wasm-runner-inner.sh
 RUN wasm-runner-inner.sh /out/wasm-runner
 
-FROM quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7 AS linux-x86_64
+FROM quay.io/pypa/manylinux_2_28_x86_64:2026.12.24-1@sha256:bebc4d849e2a03ded5255f6ab2bc20accf34e892eb2f2e5d9d8341acf8836058 AS linux-x86_64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
 # The rust-toolchain digest is a multi-arch index, so `--platform linux/arm64` resolves the arm64 toolchain.
-FROM quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6 AS linux-aarch64
+FROM quay.io/pypa/manylinux_2_28_aarch64:2026.12.24-1@sha256:d2196af56918e44fe6bac0940fd5b8eeb5ca320fa0e451b1eb314780f7516ace AS linux-aarch64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \
