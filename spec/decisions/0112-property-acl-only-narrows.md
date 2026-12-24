@@ -122,6 +122,8 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 - **A2: a refused holder reads as absent.** The walk continues to the next holder, then to the
   declared `default`. The default belongs to the declaration, not to an ancestor, so its ACL is
   still evaluated against `O`: `O`'s `$owner` (the creator on a creating write) and `O`'s attributes.
+  One reader differs: when the host itself reads a connector or a budget for a call, a refused holder
+  refuses the call ([ADR-0094] D1, [ADR-0095]). The answer names neither the holder nor the member.
 - **A3: an inherited value is never `O`'s stored state.** It is not a `prop:` source. It does not
   make a `final` member set, does not count toward `O`'s size caps, and is never persisted.
   - A verb's snapshot keeps inherited values apart from `O`'s stored values and its own writes. A
@@ -221,3 +223,6 @@ Accepted by Christopher Byrd, 2026-12-23.
 
 restact#284; restact#407, #295; ADR-0020, ADR-0023, ADR-0031, ADR-0033, ADR-0042, ADR-0083, ADR-0111,
 ADR-0113.
+
+[ADR-0094]: 0094-mediated-outbound-call.md
+[ADR-0095]: 0095-typed-connectors-llm.md

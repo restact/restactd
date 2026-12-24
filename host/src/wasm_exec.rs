@@ -110,6 +110,7 @@ pub(crate) use data::CascadeMode;
 pub(crate) use data::Sealed;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::{check_object_size_stamped, WritePrecondition};
+pub(crate) use data::{withheld_for_log, Withheld};
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it

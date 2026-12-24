@@ -518,8 +518,8 @@ original exception, or an `Error` built from its `message`, keeps the code and t
 with it, and a message that carries a tag you wrote yourself is reported under that code, provided
 the code is a lower-kebab-case token of at most 64 bytes. Any other code, such as `Not_Found` or
 one longer than 64 bytes, is reported as `invalid-input` with its message kept. The code ends at the
-first `\u0001` after it, and anything past that is part of the message. An exception without a tag
-is reported as `script-error`.
+first `\u0001` after it, and anything past that is part of the message. An exception without a tag,
+or with one whose code has no `\u0001` after it, is reported as `script-error`.
 
 Every host-reserved code other than the four a verb may raise is asserted by the host, and a
 script that builds its tag by hand is answered `invalid-input`:
@@ -791,7 +791,9 @@ Whole-response rules:
 
 ### Scripts: `handle`
 
-A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` and returns the response:
+A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` and returns the response. In
+JavaScript a global `handle` that is not a function counts as not defined, so the host calls `invoke`. In Python
+any top-level `handle` is called, and one that cannot be called fails the call with `script-error`.
 
 | Member | Meaning |
 |---|---|

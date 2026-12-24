@@ -89,10 +89,13 @@ enum Reply {
 }
 
 fn run(w: &Work, url: &str, extra: &[&str]) -> Output {
-    let src = w.file("v.js", b"function invoke(i) { return {}; }");
+    run_file(w, url, extra, &w.file("v.js", b"function invoke(i) { return {}; }"))
+}
+
+fn run_file(w: &Work, url: &str, extra: &[&str], src: &str) -> Output {
     let mut args = vec!["deploy", "--verb", "e2e:v"];
     args.extend_from_slice(extra);
-    args.push(&src);
+    args.push(src);
     Command::new(env!("CARGO_BIN_EXE_restact"))
         .args(args)
         .env_clear()
@@ -267,6 +270,48 @@ fn runs_as_produces_and_a_schema_are_named_when_left_out() {
     assert!(!line.contains("--output-schema"), "{line}");
     let line = warned_flags(stored, &["--runs-as", "caller", "--produces", "text/plain"]);
     assert!(!line.contains("--runs-as") && !line.contains("--produces") && line.contains("--input-schema"), "{line}");
+}
+
+#[test]
+fn a_scripts_application_json_is_its_default_so_no_produces_is_named() {
+    for language in ["text/javascript", "text/x-python"] {
+        let line = warned_flags(json!({"sourceMediaType": language, "produces": "application/json"}), &[]);
+        assert_eq!(line, "", "{language}");
+        for declared in ["application/json; charset=utf-8", "Application/JSON", "application/problem+json", "text/html"]
+        {
+            let line = warned_flags(json!({"sourceMediaType": language, "produces": declared}), &[]);
+            assert!(line.contains("--produces"), "{language} {declared}: {line}");
+        }
+    }
+    let line = warned_flags(json!({"sourceMediaType": "application/wasm", "produces": "application/json"}), &[]);
+    assert!(line.contains("--produces"), "a component has no such default: {line}");
+    let http = json!({"produces": "application/json", "httpVerb": {"requestHeaders": [],
+        "produces": ["application/json", "text/csv"], "redirects": "none"}});
+    let line = warned_flags(http, &[]);
+    assert!(line.contains("--http-produces"), "an HTTP verb's further types are still named: {line}");
+    assert!(!line.contains("--produces"), "{line}");
+}
+
+/// The stored type is JSON either way; only the new code decides whether the answers keep it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_over_a_script_still_names_produces_and_a_script_does_not() {
+    let w = Work::new("component");
+    let desc = json!({"route": "e2e:v", "verb": {"name": "v", "kind": "function", "binding": "none",
+        "sourceMediaType": "text/javascript", "callGraph": [], "produces": "application/json"}});
+    let mut disco = discovery();
+    disco["service"]["acceptedSourceLanguages"] = json!(["application/wasm", "text/javascript", "text/x-python"]);
+    let h = host_with(Some(Reply::Json(desc)), disco).await;
+    let new_code = [("v.wasm", true), ("v.js", false), ("v.py", false)];
+    for (name, warned) in new_code {
+        let src = w.file(name, b"\0asm\x0d\0\x01\0");
+        let out = run_file(&w, &h.url, &["--kind", "function"], &src);
+        deployed(&out);
+        assert_eq!(warning_lines(&out).iter().any(|l| l.contains("--produces")), warned, "{name}: {out:?}");
+        let out = run_file(&w, &h.url, &["--kind", "function", "--json"], &src);
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let options = doc["warnings"][0]["options"].as_array().cloned().unwrap_or_default();
+        assert_eq!(options.contains(&json!("--produces")), warned, "{name}: {doc}");
+    }
 }
 
 #[test]
