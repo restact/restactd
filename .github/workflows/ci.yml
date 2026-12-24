@@ -52,7 +52,7 @@
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
-#   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
+#   otel                       heavy, needs gate: only what the `otel` and `openbao` features add, i.e. the lib tests only they have and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
 # few minutes against lint-test's 13 to 31, and catches most clippy failures before the 36 to 54 minutes of heavy jobs
@@ -179,12 +179,13 @@ jobs:
         with:
           python-version: '3.15.2'
       - uses: ./.github/actions/node-toolchain
+      # PyYAML for the pin guards (toolchain, actions, image), jsonschema for the x-restact validation.
+      - name: install the Python gate dependencies (hashed)
+        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
       - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
         run: make check-toolchain-pin-selftest
-      - name: install PyYAML for the actions pin guard
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: every third-party action is pinned to a commit SHA
         run: make check-actions-pinned-test
       # shellcheck is what actionlint calls over each run: block; pinned like mise.toml.
@@ -569,7 +570,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.148
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
@@ -655,7 +656,7 @@ jobs:
         with:
           tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
@@ -751,7 +752,7 @@ jobs:
         with:
           python-version: '3.15.2'
       - name: Install PyYAML
-        run: python -m pip install --quiet -r scripts/ci/requirements.txt
+        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
       - name: plugins-lint
         run: make plugins-lint
       # The range comes from the checkout's merge parents, never the event's base sha, which goes
@@ -875,9 +876,11 @@ jobs:
         # `pg_fr_` is the fenced-record cells and the isolation worker's restore read bound on PostgreSQL (restactd#1769, #1816; each makes its own scratch database).
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        # `anchor_create_race` races a creation against an anchor's delete, across two nodes too; `pg::coordinator::tests` is the shared advisory lock.
+        # `anchor_create_race` races a creation against an anchor's delete and `creation_parent_lock` against the creation of a missing parent, across two nodes too; `pg::coordinator::tests` is the shared advisory lock.
         # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race pg::coordinator::tests
+        # `path_depth_tests` runs the new-object depth limit's native-verb and data-plane cells on PostgreSQL too (the obj-probe cells need a component built later in this job).
+        # `hidden_size_cap_tests` runs the hidden object's size-cap cells on PostgreSQL too (the obj-probe cells skip here, as above).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_seal_ pg_rt_ pg_fr_ anchor_create_race creation_parent_lock path_depth_tests pg::coordinator::tests hidden_size_cap_tests
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:
@@ -915,7 +918,9 @@ jobs:
         # hook_gate_carried: the onDelete hook gate decides on the carried read set (ADR-0159 D4).
         # reg_snapshot_: the schedule loop and unrelated requests run while a registration create waits on its owner's advisory lock.
         # lent_reach_: the owner pins a record and a registration carry through the PostgreSQL store (ADR-0197).
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_
+        # elevated_delete_tests: the refused cascade and its authority on each store, two nodes too (ADR-0217).
+        # pg_worker_start_: a worker that cannot reach its database answers a store fault, a refused URL nothing.
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried reg_snapshot_ lent_reach_ elevated_delete_tests pg_worker_start_
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
@@ -985,9 +990,10 @@ jobs:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      # Only what the feature adds: the otel-only lib tests (diff of two --list runs) and the host/tests
+      # Only what the features add: the lib tests only they have (diff of two --list runs) and the host/tests
       # binaries that mention otel (any case) or are adr0100_*; everything else runs without it in host-tests.sh (restact#873).
-      - name: host tests (--features otel, narrowed, JS required)
+      # The script builds with openbao too: no other job runs those tests.
+      - name: host tests (--features otel,openbao, narrowed, JS required)
         run: scripts/ci/otel-tests.sh
       - name: cpu probe (end)
         if: always()

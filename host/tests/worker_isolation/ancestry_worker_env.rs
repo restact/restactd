@@ -3,6 +3,7 @@
 //! a valid `RESTACT_OBJECT_BINDING`, is a broken spawn: it refuses to start with one stderr line and writes
 //! nothing to stdout.
 
+use crate::kill_on_drop::SpawnOwned;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -41,7 +42,7 @@ fn worker(guard: Option<&str>, binding: Option<&str>) -> std::process::Output {
         c.env("RESTACT_OBJECT_BINDING", b);
     }
     let mut child =
-        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_owned().expect("spawn worker");
     // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
     // exit status and stderr below decide the cell.
     if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {

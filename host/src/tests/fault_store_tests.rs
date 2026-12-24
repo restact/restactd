@@ -75,6 +75,7 @@ pub(crate) struct FaultStore {
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
     corrupt_blob: Mutex<HashSet<String>>,
+    replaced_blob: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     fail_routes: std::sync::atomic::AtomicBool,
     fail_deployments: std::sync::atomic::AtomicBool,
     fail_wipe: std::sync::atomic::AtomicBool,
@@ -102,6 +103,8 @@ pub(crate) struct FaultStore {
     panic_get: Mutex<Option<String>>,
     /// `(path, hook)`: the hook runs once, right after the next `get_attrs(path)` has read, before it returns.
     after_get: Mutex<Option<(String, AfterGet)>>,
+    /// Runs on every `get_attrs`, on the calling thread, before it reads.
+    each_get: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FaultStore {
@@ -132,6 +135,7 @@ impl FaultStore {
             fail_blob: Mutex::new(HashSet::new()),
             hide_blob: Mutex::new(HashSet::new()),
             corrupt_blob: Mutex::new(HashSet::new()),
+            replaced_blob: Mutex::new(Default::default()),
             fail_routes: std::sync::atomic::AtomicBool::new(false),
             fail_deployments: std::sync::atomic::AtomicBool::new(false),
             fail_wipe: std::sync::atomic::AtomicBool::new(false),
@@ -149,6 +153,7 @@ impl FaultStore {
             query_calls: AtomicUsize::new(0),
             panic_get: Mutex::new(None),
             after_get: Mutex::new(None),
+            each_get: Mutex::new(None),
             panic_faults: std::sync::atomic::AtomicBool::new(false),
             fail_delete_registration: std::sync::atomic::AtomicBool::new(false),
             fail_grant: std::sync::atomic::AtomicBool::new(false),
@@ -200,6 +205,10 @@ impl FaultStore {
     pub(crate) fn after_next_get_attrs(&self, path: &str, f: AfterGet) {
         *self.after_get.lock().unwrap() = Some((path.to_string(), f));
     }
+    /// Run `f` on every `get_attrs` until replaced; `None` removes it.
+    pub(crate) fn on_each_get_attrs(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.each_get.lock().unwrap() = f;
+    }
     /// Arm a ONE-SHOT panic: the next `get_attrs(path)` panics instead of answering.
     pub(crate) fn panic_next_get_attrs(&self, path: &str) {
         *self.panic_get.lock().unwrap() = Some(path.to_string());
@@ -221,6 +230,10 @@ impl FaultStore {
     /// Arm: `get_blob(sha)` now returns the integrity error a blob whose stored bytes fail verification gets.
     pub(crate) fn corrupt_get_blob(&self, sha: &str) {
         self.corrupt_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `get_blob(sha)` now returns `bytes`, as a store that does not check the content address would.
+    pub(crate) fn replace_blob(&self, sha: &str, bytes: Vec<u8>) {
+        self.replaced_blob.lock().unwrap().insert(sha.to_string(), bytes);
     }
     /// Arm: `list_objects` and `object_children` now return `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
@@ -298,6 +311,8 @@ impl FaultStore {
         self.timeout_query.store(false, Ordering::SeqCst);
         self.fail_list.store(false, Ordering::SeqCst);
         self.fail_put_deployment.store(false, Ordering::SeqCst);
+        self.fail_create_registration.store(false, Ordering::SeqCst);
+        self.fail_delete_registration.store(false, Ordering::SeqCst);
         self.fail_routes.store(false, Ordering::SeqCst);
         self.fail_deployments.store(false, Ordering::SeqCst);
         self.fail_wipe.store(false, Ordering::SeqCst);
@@ -306,6 +321,7 @@ impl FaultStore {
         self.fail_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
         self.corrupt_blob.lock().unwrap().clear();
+        self.replaced_blob.lock().unwrap().clear();
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -413,6 +429,10 @@ impl Store for FaultStore {
     fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
         self.get_log.lock().unwrap().push(p.to_string());
         self.note_read("get_attrs", p);
+        let each = self.each_get.lock().unwrap().clone();
+        if let Some(f) = each {
+            f();
+        }
         if self.panic_get.lock().unwrap().as_deref() == Some(p) {
             *self.panic_get.lock().unwrap() = None;
             panic!("injected get_attrs panic");
@@ -498,6 +518,10 @@ impl Store for FaultStore {
             self.injected.fetch_add(1, Ordering::SeqCst);
             self.trip();
             return Ok(crate::store::BlobRead::Missing);
+        }
+        if let Some(b) = self.replaced_blob.lock().unwrap().get(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Ok(crate::store::BlobRead::Found(b.clone()));
         }
         let r = self.inner.get_blob_bounded(a, max);
         let hook = self.after_blob.lock().unwrap().take();

@@ -17,11 +17,12 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0111_reown_log_lines`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,7 +137,7 @@ fn wait_for(buf: &Arc<Mutex<Vec<u8>>>, ready: &dyn Fn(&str) -> bool) -> String {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
@@ -157,7 +158,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(45));

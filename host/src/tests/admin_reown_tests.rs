@@ -444,17 +444,31 @@ fn reown_off_including_advertises_credential_401_cases() {
 async fn reown_sub_token_is_403() {
     for b in backends() {
         let st = gate_state(b.store.clone(), true);
+        let ws = format!("ws{}", new_tag());
         // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
-        let mk = raw(&st, "PUT", "/act/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let mk = raw(&st, "PUT", &format!("/act/{ws}/1"), Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#)
+            .await;
         assert_eq!(mk.status, StatusCode::CREATED, "[{}] the operator owns ws/1: {}", b.name, mk.text);
-        let mint =
-            raw(&st, "POST", "/act/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#)
-                .await;
+        let mint = raw(
+            &st,
+            "POST",
+            "/act/tokens/sub",
+            Some(&token("op")),
+            Some("application/json"),
+            &format!(r#"{{"prefix":"{ws}/1"}}"#),
+        )
+        .await;
         assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
         let sub = mint.json["token"].as_str().expect("token").to_string();
-        let r =
-            raw(&st, "POST", "/admin/reown", Some(&sub), Some("application/json"), &valid_body("ws/1/a").to_string())
-                .await;
+        let r = raw(
+            &st,
+            "POST",
+            "/admin/reown",
+            Some(&sub),
+            Some("application/json"),
+            &valid_body(&format!("{ws}/1/a")).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
     }
 }
@@ -2018,11 +2032,14 @@ impl Executor for ConflictExec {
     ) -> Option<crate::registry::NativeConflict> {
         self.inner.native_write_conflict(route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        self.inner.verb_code(route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        self.inner.verb_source(route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
     }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> {
         self.inner.verb_info(route)
@@ -2098,9 +2115,6 @@ impl Executor for ConflictExec {
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
         self.inner.reown(route, from, to)
     }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        self.inner.verb_history(route)
-    }
     fn rollback(
         &self,
         route: &str,
@@ -2136,6 +2150,13 @@ impl Executor for ConflictExec {
     }
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(p, who)
+    }
+    fn object_get_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, crate::wasm_exec::InvokeError> {
+        self.inner.object_get_checked(p, who)
     }
     fn object_put(
         &self,
@@ -2227,7 +2248,7 @@ impl Executor for ConflictExec {
     ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, p: &str) -> std::result::Result<Option<String>, crate::wasm_exec::InvokeError> {
         self.inner.object_own_policy_raw(p)
     }
     fn accessor_read_advisory(

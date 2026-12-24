@@ -113,7 +113,7 @@ otherwise:
 |---|---|---|
 | `call_function`, `call_action` | Call any verb by its route, including one deployed after the client listed its tools: `call_function` a function (read-only), `call_action` an action (takes `idempotency_key`). Both take `query` for a verb that declares parameters. A route of the other kind is refused, naming the other tool. | |
 | `list_objects`, `get_object` | List and read object data (`GET /act`, `GET /act/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
-| `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
+| `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. Under strict object binding the server refuses to delete an object while it has a verb that runs as its owner or has the invoker grant; `restact_blocking_verbs` lists them, and `delete_verb` removes one. The object's other verbs are deleted with it, except with deploys off (see [Tools and limits](#tools-and-limits)). | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
 | `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's `meta` members (`route`, `verb`, `owner`, `grants`, `limits`, `sourceMediaType`, `boundVia`, `paused`), its policy and its declared data properties as `props` (`propsUnreadable` names the HTTP status when they cannot be read) and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
@@ -254,6 +254,11 @@ For `RESTACT_MCP_HOST_URL`, supply a bridge token.
   bridge that only reads and invokes. On by default.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
+  With deploys off, `delete_object` removes no verb. It reads discovery first and, on a server that advertises
+  `delete-refuse-cascade`, sends `_cascade=refuse`, so under strict object binding the server refuses to delete an object while any verb is
+  stored on it (under `implicit` the object goes and its verbs stay). Without the token it sends a plain `DELETE` to a server with `implicit` object binding (or one that
+  names no mode), which removes no verb, and sends nothing to any other. It also sends nothing when discovery cannot
+  be read.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
   `runs_as`, `invoker` and `exec` to `deploy_verb` and allows `verify: "none"` there (refused at call time
   while off). Off by default.
@@ -352,9 +357,11 @@ the token or a request body elsewhere. `call_function`, `call_action` and the to
 `HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
-error naming the status and `Location`. Only requests that
+error naming the status and the target, without userinfo, query or fragment. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
-With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
+With a bearer, a discovery `3xx` is a failure naming the status and the `Location`, which is shown
+without userinfo, query or fragment. A relative `Location` is resolved against the URL of the
+request that returned it.
 
 ## Troubleshooting
 
@@ -362,6 +369,17 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
 `--verbose` line `* target …` is the exception). stdout is the MCP connection.
 
 - **It exits 2 at startup.** A setting is invalid. The message names the variable.
+- **The log says discovery failed at startup.** The line names the cause: a redirect (configure the
+  URL it names), an HTTP status, an invalid discovery document, or an unreachable server (which includes a redirect target that did
+  not answer). The bridge
+  keeps running and tries again on the next `tools/list`.
+- **A tool or `resources/list` fails because the answer is not JSON.** Something answered `2xx` in the
+  server's place, such as a proxy's sign-in page. After a write, check what changed before sending
+  it again.
+- **A write succeeds with a note that the answer is not JSON.** `put_object`, `delete_object` and
+  `put_blob` report any `2xx` as success, and add the note, with the media type, when its body is
+  neither empty nor JSON. An accessor verb of the object may have served the write and answered in text of its own,
+  or something in between, such as a proxy, may have answered. Read the object to see what changed.
 - **Requests are anonymous although a token is set.** No server was chosen, so the bridge is using
   the default `http://127.0.0.1:8080` and held the token back. Set `RESTACT_URL` or
   `RESTACT_MCP_HOST_URL`.
@@ -371,6 +389,10 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   `call_function` or `call_action` can still call it, and the server decides whether the caller may.
 - **A tool is missing.** Check the switch for it under [Tools and limits](#tools-and-limits), then
   `host_features`: tools that need a server feature are listed only when the server advertises it.
+- **A call fails with `unexpected argument`.** A built-in tool refuses an argument its input schema
+  does not list and sends the server nothing. The message names the argument. `idempotency_key` is an
+  argument of `call_action` only, and `host` exists only with `RESTACT_MCP_HOSTS`. A tool that takes
+  no arguments ignores one named `random_string`, a filler parameter that a client may show a model.
 - **`if_match` is refused.** The server does not advertise `conditional-requests` (object data) or
   `verb-conditional-requests` (verbs), so the bridge refuses the option rather than send a write
   that would not be checked.

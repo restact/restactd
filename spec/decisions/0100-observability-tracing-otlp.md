@@ -10,6 +10,8 @@ Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): two blob
 
 Amended by [ADR-0212](0212-mcp-facet-failed-credential-is-http-401.md): in D4's note on the `/mcp` facet, `restact.auth` is a child of `http.server`, not of `restact.mcp.call_tool` (amended 2026-12-22).
 
+Amended by [ADR-0214](0214-failure-detail-for-code-writers.md): in D3, the stderr layer drops `rmcp`'s `trace` lines whatever `RESTACT_LOG` says (amended 2026-12-22).
+
 *Stage labels in code comments (`B.n`, `C.7a`, `C.7b`, `C.9`, `C.10`) name build stages, not decisions; the rules they cite are the D-sections below.*
 
 **Feature token: none, by design.** A discovery token advertises something a client can use. This
@@ -168,6 +170,14 @@ INFO ceiling, so stderr verbosity never widens or narrows export: `RESTACT_LOG=w
 INFO request spans, and `RESTACT_LOG=debug` makes DEBUG events visible on stderr but never exports
 them.
 
+*Amended 2026-12-22 ([ADR-0214](0214-failure-detail-for-code-writers.md)). Accepted by Christopher Byrd,
+2026-12-22.* One dependency is narrower than the verbatim rule. `rmcp` prints each `/mcp` message whole at
+`trace`, tool answers included, and an answer can hold a failed verb's runtime text, so the stderr layer drops
+the `trace` events of `rmcp` and of its submodules whatever `RESTACT_LOG` says. Its other levels and every other
+target are filtered as written. Dropping the lines is the only choice: `rmcp` fixes their level itself, and
+`trace` is already the lowest. D1 refuses the `log` bridge for the same kind of reason: dependencies log request
+headers there. An embedder that installs its own subscriber filters these lines itself.
+
 **One boot line, server process only**, opening `telemetry:` (neither `warning:`, which means a safety
 rule was overridden, nor `notice:`):
 
@@ -238,7 +248,7 @@ root linked to its kickoff (D8).
 | `restact.verb.route` | deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric only through D5's view | Never the concrete path. Deployer-minted and caller-extensible under `implicit` binding. |
 | `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist, one value each, chosen from the verb's source media type. |
 | `restact.invoke.depth` | `0` root, `n` composed | span | |
-| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. |
+| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. A script frame's `cpu-budget` is `fuel-exhausted` and its `memory-limit` is `memory` (ADR-0161 D9, amended 2026-12-22). |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process`/`process` | resource; metric | As a metric it is a per-point label on `restact.invoke.inflight` only. |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token`, `delegated` | span, metric | Derived from the principal's shape (`is_anonymous()`, `sub_scope`), never its id; `delegated` (changed by ADR-0109) for a request authenticated through a delegated token. `Principal` has no agent class, so there is no `agent` value. |
@@ -267,7 +277,7 @@ verb-authored strings such as an LLM `model` name (span-only if at all).
 **Never exported: a third-party crate's own `tracing` instrumentation, at any level.**
 `telemetry::export_filter()` is a TARGET allowlist, not a level floor: it admits only spans/events this
 crate's facade mints or targets under `restact.<area>`, whatever `RESTACT_LOG` says. (`rmcp` emits tool
-arguments at `debug`; a level gate would hand them to the exporter when an operator raised the level.)
+arguments at `trace`; a level gate would hand them to the exporter when an operator raised the level.)
 The `restact.` prefix alone is not enough: the reserved guest-log target `restact.guest` is excluded by
 name, ahead of the prefix rule.
 

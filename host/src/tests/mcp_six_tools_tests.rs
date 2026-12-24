@@ -605,3 +605,278 @@ async fn every_structured_result_has_one_text_item_saying_the_same() {
         same(&v, name);
     }
 }
+
+// ---- an argument a tool does not list ---------------------------------------------------------
+
+const MARKER: &str = "MARKER-value-5c1f";
+
+/// The names a tool's published schema lists.
+fn listed_arguments(tool: &Value) -> Vec<String> {
+    tool["inputSchema"]["properties"].as_object().expect("properties").keys().cloned().collect()
+}
+
+/// Placeholders for what the tool requires, so the unlisted argument is the only thing wrong.
+fn required_arguments(tool: &Value) -> serde_json::Map<String, Value> {
+    let required = tool["inputSchema"]["required"].as_array().cloned().unwrap_or_default();
+    required.iter().map(|k| (k.as_str().unwrap().to_string(), json!("x"))).collect()
+}
+
+/// The `400 invalid-input` tool error that names `tool` and `argument`; returns its `detail`.
+fn refused_argument(v: &Value, tool: &str, argument: &str) -> String {
+    let what = format!("{tool} with unlisted {argument:?}");
+    let p = problem(v, 400, "invalid-input", &what);
+    let detail = p["detail"].as_str().unwrap_or_default().to_string();
+    assert!(detail.contains(tool) && detail.contains(argument), "{what}: the detail names both: {v}");
+    assert!(!v.to_string().contains(MARKER), "{what}: the value is never echoed: {v}");
+    detail
+}
+
+/// One `tools/call` under the `2026-07-28` revision.
+async fn tool_2026(st: &Arc<AppState>, name: &str, args: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": name,
+        "arguments": args,
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }
+    }});
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{name}");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+#[tokio::test]
+async fn a_query_argument_on_a_call_tool_is_refused_and_the_verb_does_not_run() {
+    let h = host(false, false);
+    for (name, route) in [("call_function", "k:fun"), ("call_action", "k:act")] {
+        for query in [json!({"q": MARKER}), json!(MARKER), Value::Null] {
+            let args = json!({"route": route, "input": {"n": 1}, "query": query});
+            refused_argument(&tool(&h.st, None, name, args.clone()).await, name, "query");
+            refused_argument(&tool_2026(&h.st, name, args).await, name, "query");
+        }
+    }
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0), "no verb ran");
+    // Control: without the argument the same calls run under both revisions.
+    ok(&tool(&h.st, None, "call_function", json!({"route": "k:fun"})).await, "2025-11-25");
+    ok(&tool_2026(&h.st, "call_action", json!({"route": "k:act"})).await, "2026-07-28");
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (1, 1));
+}
+
+/// Driven from `tools/list`, so a tool added later is covered. Each tool is also sent the names
+/// the other tools list, so one shared set of names would not pass.
+#[tokio::test]
+async fn every_listed_tool_refuses_an_argument_its_own_schema_does_not_list() {
+    let h = host(false, false);
+    let tools = list_tools(&h.st, None).await;
+    assert!(!tools.is_empty());
+    let every: std::collections::BTreeSet<String> = tools.iter().flat_map(listed_arguments).collect();
+    for t in &tools {
+        let name = t["name"].as_str().unwrap();
+        assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
+        let listed = listed_arguments(t);
+        let unlisted = every
+            .iter()
+            .cloned()
+            .chain(["query", "arguments", "Route", "notAnArgument"].map(String::from))
+            .filter(|a| !listed.contains(a));
+        for argument in unlisted {
+            let mut args = required_arguments(t);
+            args.insert(argument.clone(), json!(MARKER));
+            refused_argument(&tool(&h.st, None, name, Value::Object(args)).await, name, &argument);
+        }
+    }
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
+}
+
+/// `list_verbs` is the one tool whose schema lists no property.
+#[tokio::test]
+async fn a_tool_with_no_property_ignores_random_string() {
+    let h = host(false, false);
+    let plain = tool(&h.st, None, "list_verbs", json!({})).await;
+    ok(&plain, "list_verbs");
+    let filled = tool(&h.st, None, "list_verbs", json!({"random_string": MARKER})).await;
+    ok(&filled, "list_verbs with random_string");
+    assert_eq!(filled, plain);
+    ok(&tool_2026(&h.st, "list_verbs", json!({"random_string": MARKER})).await, "2026-07-28");
+}
+
+#[tokio::test]
+async fn a_tool_with_no_property_refuses_every_other_name() {
+    let h = host(false, false);
+    for other in ["notAnArgument", "Random_String", "random_string2", "route"] {
+        let alone = json!({other: MARKER});
+        refused_argument(&tool(&h.st, None, "list_verbs", alone).await, "list_verbs", other);
+        let beside = json!({other: MARKER, "random_string": MARKER});
+        refused_argument(&tool(&h.st, None, "list_verbs", beside).await, "list_verbs", other);
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_takes_arguments_refuses_random_string() {
+    let h = host(false, false);
+    let mut checked = 0;
+    for t in &list_tools(&h.st, None).await {
+        if listed_arguments(t).is_empty() {
+            continue;
+        }
+        let name = t["name"].as_str().unwrap();
+        let mut args = required_arguments(t);
+        args.insert("random_string".into(), json!(MARKER));
+        refused_argument(&tool(&h.st, None, name, Value::Object(args)).await, name, "random_string");
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (0, 0));
+}
+
+/// The check comes before the route is resolved, so no other answer about the route replaces it.
+#[tokio::test]
+async fn an_unlisted_argument_is_refused_whatever_the_route_would_answer() {
+    let h = host(true, true);
+    for (name, route) in [
+        ("call_action", "nope:nope"),
+        ("call_action", "own:act"),
+        ("call_action", "ws/a/secrets/k:seal"),
+        ("call_function", "k:act"),
+    ] {
+        let v = tool(&h.st, None, name, json!({"route": route, "query": MARKER})).await;
+        refused_argument(&v, name, "query");
+    }
+}
+
+#[tokio::test]
+async fn an_unlisted_argument_beside_a_valid_write_scope_writes_nothing() {
+    let h = host(false, false);
+    let v = tool_with(
+        &h.st,
+        None,
+        &[(crate::write_scope::FIELD, "none")],
+        "call_action",
+        json!({"route": "k:act", "query": MARKER}),
+    )
+    .await;
+    refused_argument(&v, "call_action", "query");
+    assert_eq!(total(&h.runs.action), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_argument_a_tool_lists_is_accepted() {
+    let h = host(false, false);
+    for path in ["/act/texts/one", "/act/texts/two"] {
+        let (s, _, v) = request(&h.st, "PUT", path, None, &[], Some(json!({"k": 1}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let operation = start(&h.st, None, "op:done").await;
+    settled(&h.st, None, &operation).await;
+    let first = tool(&h.st, None, "list_objects", json!({"prefix": "texts/", "pageSize": 1})).await;
+    let page_token = ok(&first, "first page")["nextPageToken"].clone();
+    assert!(page_token.is_string(), "{first}");
+
+    for t in list_tools(&h.st, None).await {
+        let name = t["name"].as_str().unwrap();
+        let args: serde_json::Map<String, Value> = listed_arguments(&t)
+            .into_iter()
+            .map(|argument| {
+                let value = match argument.as_str() {
+                    "route" if name == "call_action" => json!("k:act"),
+                    "route" => json!("k:fun"),
+                    "input" => json!({"query": 1, "notAnArgument": 2}),
+                    "name" => json!(operation),
+                    "path" => json!("texts/one"),
+                    "prefix" => json!("texts/"),
+                    "pageSize" => json!(1),
+                    "pageToken" => page_token.clone(),
+                    other => panic!("{name}: add a sample value for the new argument {other}"),
+                };
+                (argument, value)
+            })
+            .collect();
+        ok(&tool(&h.st, None, name, Value::Object(args)).await, name);
+    }
+    assert_eq!((total(&h.runs.function), total(&h.runs.action)), (1, 1));
+}
+
+#[tokio::test]
+async fn empty_or_omitted_arguments_are_accepted_where_nothing_is_required() {
+    let h = host(false, false);
+    for t in list_tools(&h.st, None).await {
+        if !required_arguments(&t).is_empty() {
+            continue;
+        }
+        let name = t["name"].as_str().unwrap();
+        ok(&tool(&h.st, None, name, json!({})).await, name);
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}});
+        let (_, _, v) = request(&h.st, "POST", "/mcp", None, &[], Some(body)).await;
+        ok(&v, name);
+    }
+    // A missing required `route` stays the JSON-RPC invalid-params error.
+    for name in ["call_function", "call_action"] {
+        let v = tool(&h.st, None, name, json!({})).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+    }
+}
+
+/// The argument's name is client text too.
+#[tokio::test]
+async fn a_hostile_argument_name_is_answered_bounded_and_clean() {
+    let h = host(false, false);
+    let long = "a".repeat(100_000);
+    let control = "bad\u{1}\n\r\u{1b}[31m\u{7f}\u{85}\u{2028}end".to_string();
+    let many: serde_json::Map<String, Value> = (0..2_000).map(|i| (format!("extra{i:05}"), json!(MARKER))).collect();
+    let one = |name: &str| serde_json::Map::from_iter([(name.to_string(), json!(MARKER))]);
+    for (what, args, named) in
+        [("long", one(&long), "aaaaaaaa"), ("control", one(&control), "bad"), ("many", many, "extra0")]
+    {
+        let v = tool(&h.st, None, "list_verbs", Value::Object(args)).await;
+        let detail = refused_argument(&v, "list_verbs", named);
+        let size = v.to_string().len();
+        assert!(size < 2_048, "{what}: the answer is {size} bytes");
+        assert!(
+            !detail.chars().any(|c| c.is_control() || c == '\u{2028}'),
+            "{what}: no raw control character: {detail:?}"
+        );
+    }
+}
+
+/// Refusals that come earlier keep their place and answer.
+#[tokio::test]
+async fn earlier_refusals_win_over_an_unlisted_argument() {
+    let h = host(true, false);
+    let now = crate::store::now_unix();
+    let claims = json!({
+        "sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "", "read_only": true, "iat": now, "exp": now + 300,
+    });
+    let sub_token = crate::auth::mint_hs256(&claims, SECRET);
+    let scope = crate::write_scope::FIELD;
+    for t in list_tools(&h.st, None).await {
+        let name = t["name"].as_str().unwrap();
+        let mut args = required_arguments(&t);
+        args.insert("notAnArgument".into(), json!(MARKER));
+        let args = Value::Object(args);
+
+        let v = tool(&h.st, Some(&sub_token), name, args.clone()).await;
+        problem(&v, 403, "forbidden", name);
+
+        let bad = if name.starts_with("call_") { "bare words" } else { "none" };
+        let v = tool_with(&h.st, None, &[(scope, bad)], name, args).await;
+        let p = problem(&v, 400, "invalid-input", name);
+        assert!(!p["detail"].as_str().unwrap().contains("notAnArgument"), "{name}: the scope refusal: {v}");
+    }
+    let v = tool(&h.st, None, "no_such_tool", json!({"notAnArgument": MARKER})).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    assert!(v["error"]["message"].as_str().is_some_and(|m| m.contains("unknown tool")), "{v}");
+}

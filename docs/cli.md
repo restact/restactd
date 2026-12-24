@@ -131,6 +131,15 @@ A `201`, or a `302` from a function or a `303` from an action whose discovery en
 
 Whose error a failed call is: the verb's own only when discovery gives the verb an `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422, and the response's media type is in `httpVerb.produces`. Then stderr reads `the verb answered NNN: <body>`, with the body cut at 1024 characters and marked `(truncated)`; in `--json` the same text is the error's `message` and there is no `problem` member. Any other failure, such as a proxy's `502` or the host's own `401`, keeps its `HTTP NNN` text.
 
+A verb that trapped or raised an error it did not catch prints its `restact_code` and fixed `detail`, and, when the host sends [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message) to your token, a second line with the verb, line, column and message:
+
+```text
+restact: script-error (HTTP 422): a script raised an error that it did not handle
+  js:boom:1:49: Error: nope: x
+```
+
+With `--json` the member is in the error's `problem`. `restact mcp` passes it on in the tool error's structured content and text.
+
 When the server answers a `get` or `list` accessor deploy with a `Restact-Warning` header (its `execute` policy is narrower than the read it fronts, which does not make it a read boundary), the command prints a `warning:` line on stderr; stdout and the exit status are unchanged. With `--json`, the document gains a `warnings` array of `{"code": "accessor-read-boundary", "verb": "get"|"list", "target": "object"|"instance"}`. The redeploy warning (see `deploy`) is a second kind of object in the same array, where `verb` is the route and not an accessor name; tell them apart by `code`. Only members the client knows are kept, rebuilt from fixed text. `restact put` prints the same line for a verb policy write, such as `restact put 'notes/{id}:get/policy'`. See [HTTP API](http-api.md#deploy-a-verb).
 
 When stdout is piped or redirected, the response body goes out byte for byte, with no newline added. On a terminal, control characters are replaced, a newline is added if the body lacks one, and a binary body is refused unless you give `-o`.
@@ -144,7 +153,7 @@ restact ls objects --prefix notes/ --limit 20
 restact rm notes/x --yes
 ```
 
-`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. When the server refuses to delete an object because of verbs that run as their owner or have the invoker grant, `rm` lists them; remove each with `restact rm ROUTE:VERB`, then the object. `ls objects` needs the server to advertise `object-listing`, `--prefix` also needs `object-listing-prefix`, and `--filter` needs `object-query`; otherwise the command exits 3.
 
 ## Choosing the server
 
@@ -189,7 +198,7 @@ A token comes from `RESTACT_TOKEN` first, then from the stored token of the sele
 - The CLI refuses to send a token over plain `http://` to a host that is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`). The refusal is exit 2. A context sets `allow-plaintext = true` (or `context add --allow-plaintext`) to accept the risk for that server.
 - `credentials.toml` is refused (exit 2) when other users can read or change it, when another user owns it, or when it is a symlink.
 - When a token would be sent to a URL that came from the config file, the config file must belong to you or to root and must not be writable by group or others. Otherwise whoever can edit it could redirect your token. The refusal is exit 2 and names the `chmod` to run.
-- Redirects are not followed. A `3xx` is reported with its `Location` and exits 1.
+- Redirects are not followed, and a `3xx` exits 1. The message names the target without userinfo, query or fragment, resolved against the URL that answered, and only when it is an `http` or `https` URL. A redirect that an HTTP verb is allowed to answer is printed as sent.
 - A token is never printed. `context show` says `token: stored`, and `-v` leaves out the `Authorization` header.
 - On a grant context the access token lasts at most 15 minutes and lives only in the running process. Each exchange returns a new grant secret and retires the old one, and `restact` saves the new one before it uses the token. A lock keeps parallel commands from exchanging the same secret, because presenting a retired secret revokes the grant. A `401` on an ordinary call triggers one new exchange and one retry.
 - Once the grant has expired or been revoked, the context is marked ended and every command on it exits 4 with `the grant for context AGENT has ended; run `restact grant create AGENT` again`, without contacting the server.

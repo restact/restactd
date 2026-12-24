@@ -557,3 +557,43 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
         assert!(!leaked, "{kind}: the symlink target's bytes were copied into the snapshot");
     }
 }
+
+/// No log line may carry what a damaged index line holds (ADR-0100 D10): a write, the snapshot
+/// check and the boot open name the file and the byte only.
+#[test]
+fn a_wrongly_typed_object_index_is_reported_by_position_never_by_value() {
+    // (the damaged line's JSON, what it must not echo); each carries a right checksum
+    let cases = [
+        (r#""SENTINEL-value""#, "SENTINEL-value"),
+        (r#"{"add":[8675309867]}"#, "8675309867"),
+        (r#"{"add":["secret/SENTINEL-path",7]}"#, "SENTINEL-path"),
+        (r#"{"SENTINEL-key":["a"]}"#, "SENTINEL-key"),
+    ];
+    for (json, sentinel) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let index = root.path().join("objects.log");
+        let mut bytes = fs::read(&index).unwrap();
+        let at = bytes.len();
+        bytes.extend(format!("{:08x} {json}\n", crc32fast::hash(json.as_bytes())).into_bytes());
+        fs::write(&index, bytes).unwrap();
+        let expected = format!(
+            "{} is damaged at byte {at}; the object index cannot be read and the file was left untouched",
+            index.display()
+        );
+
+        let write = store.put_attrs("docs/new", &BTreeMap::new()).expect_err("a damaged index refuses").to_string();
+        assert!(!write.contains(sentinel), "the write error echoes the line");
+        assert!(write == expected, "the write error is not the path, the byte and the fixed sentence");
+
+        let check = verify_store_root(root.path()).expect_err("a damaged index fails the check");
+        assert!(!check.contains(sentinel), "the snapshot check echoes the line");
+        assert!(check == expected, "the check is not the path, the byte and the fixed sentence");
+
+        drop(store);
+        let open = FsStore::open(root.path()).err().expect("the boot open refuses").to_string();
+        assert!(!open.contains(sentinel), "the open refusal echoes the line");
+        assert!(open.contains(&expected), "the open refusal does not name the file and the byte");
+        assert!(open.ends_with("then start the host again"), "the open refusal lost its remedy");
+    }
+}

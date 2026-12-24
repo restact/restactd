@@ -2,7 +2,8 @@
 //! `RESTACT_DATA_DIR` set locks the directory like the binary does. Same re-exec shape as
 //! `custom_route_embedding.rs`: the test runs itself as the embedding host.
 
-use std::process::{Child, Command, Stdio};
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
@@ -27,7 +28,7 @@ fn host_child() {
 
 use drained::Log;
 struct Embedded {
-    child: Child,
+    child: KillOnDrop,
     out: Log,
     err: Log,
     out_reader: Option<std::thread::JoinHandle<()>>,
@@ -59,7 +60,7 @@ fn spawn_child(dir: &std::path::Path) -> Embedded {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let first_compile = Some(shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd)));
-    let mut child = cmd.spawn().expect("spawn embedded host");
+    let mut child = cmd.spawn_owned().expect("spawn embedded host");
     let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     Embedded { child, out, err, out_reader, err_reader, first_compile }

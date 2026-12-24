@@ -154,9 +154,19 @@ pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Ve
         .exec
         .descriptors()
         .into_iter()
-        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
-        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .filter(|vi| listed_to(&vi.requires, &vi.policy, advertised.as_deref(), principal, &readers))
         .collect()
+}
+
+/// Whether discovery lists a verb with these `requires` and this policy to `principal`.
+pub(crate) fn listed_to(
+    requires: &[String],
+    policy: &crate::policy::Policy,
+    advertised: Option<&std::collections::BTreeSet<String>>,
+    principal: &Principal,
+    readers: &dyn crate::policy::ReadersResolver,
+) -> bool {
+    requires.iter().all(|t| advertised.is_some_and(|a| a.contains(t.as_str()))) && policy.visible_to(principal, readers)
 }
 
 /// [`visible_descriptors`] plus the secrets mount's server-provided `seal`, for the callers its HTTP edge does not
@@ -403,6 +413,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `Restact-Write-Scope` request field (ADR-0187): a caller bounds every write its call tree makes as it.
         // Unconditional, with no off-switch.
         "invocation-write-scope",
+        // `DELETE /act/<obj>?_cascade=refuse` (ADR-0219): both binding modes and no off-switch, since the
+        // parameter can only refuse.
+        "delete-refuse-cascade",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -736,8 +749,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
 // the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
-    let network_access =
-        if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) { "outbound" } else { "none" };
+    let network_access = if crate::wasm_exec::declares_llm(interfaces) { "outbound" } else { "none" };
     let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
@@ -945,10 +957,9 @@ pub(crate) fn verb_descriptor_json(vi: &VerbInfo) -> serde_json::Value {
             .data_properties
             .iter()
             .map(|p| {
-                let mut v =
-                    serde_json::to_value(store::PropertyDefRecord::from_def(p)).unwrap_or(serde_json::Value::Null);
+                let mut v = serde_json::to_value(store::PropertyDefRecord::without_default(p))
+                    .unwrap_or(serde_json::Value::Null);
                 if let Some(obj) = v.as_object_mut() {
-                    obj.remove("default");
                     obj.remove("acl");
                 }
                 v
@@ -1076,7 +1087,8 @@ mod tests {
                 default: None,
                 inherit: false,
                 acl: crate::policy::PropAcl::default_acl(),
-            }],
+            }
+            .into()],
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),

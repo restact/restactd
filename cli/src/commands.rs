@@ -1004,7 +1004,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             .and_then(|d| restact::http_verb::find_verb(d, &route_key))
             .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
         if !admitted {
-            return Err(crate::client::redirect_error(reply.status, reply.location.as_deref()));
+            return Err(crate::client::redirect_error(reply.status, &reply.url, reply.location.as_deref()));
         }
     }
     warn_missing_echo(&reply, &scope);
@@ -1414,8 +1414,10 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let reply = cx.client.request("DELETE", &path, Opts { headers, ..Default::default() }).await.map_err(|e| {
         if a.path.contains(':') {
             unsupported_on_absent(e, "the verb is not there, or the server names its code differently")
-        } else {
+        } else if cx.json {
             e
+        } else {
+            list_blocking_verbs(e)
         }
     })?;
     warn_missing_echo(&reply, &scope);
@@ -1423,6 +1425,21 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
         print_json(&json!({ "removed": a.path, "status": reply.status }));
     }
     Ok(())
+}
+
+/// Append the verbs a refused object delete lists, one per line, so they can be removed first.
+/// The member is server text: any other shape adds nothing.
+fn list_blocking_verbs(mut e: CliError) -> CliError {
+    let listed: Option<Vec<String>> = e
+        .problem
+        .as_ref()
+        .and_then(|p| p.get("restact_blocking_verbs")?.as_array())
+        .and_then(|list| list.iter().map(|v| v.as_str().map(sanitize_line)).collect());
+    for verb in listed.into_iter().flatten() {
+        e.message.push_str("\n  ");
+        e.message.push_str(&verb);
+    }
+    e
 }
 
 #[cfg(test)]

@@ -10,7 +10,8 @@
 # across both executor backends (in-process and RESTACT_ISOLATION=process) and consistency levels:
 #   Group 1 (open, conditional):        ADR-0061 CAS + If-Match/If-None-Match + concurrent obj.setAtIf +
 #                                       ADR-0080 obj.path() self-path matrix;
-#   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused;
+#   Group 2 (open, atomic-invocation):  ADR-0046 discard-on-trap, read-your-writes, set-at-if refused, @x refused,
+#                                       per-verb commit in a call tree;
 #   Group 3 (HS256, conditional):       policy-inheritance flag-off, self-path runs_as=owner,
 #                                       ADR-0127 put-null-removes + object-remove (Wasm/JS/Py) + restart persistence,
 #                                       object-parity (prop: check, inherited bound get, read-set holder,
@@ -19,7 +20,8 @@
 #   Group 4 (HS256, atomic-invocation): ADR-0112 inherited values gated at holder + object-parity at atomic-invocation;
 #   Group 5 (HS256, policy-inheritance): ADR-0062 prefix-inherited policy + governed-creation gate-off +
 #                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy) +
-#                                       restactd#2183 caller access facet (?meta=access), both backends;
+#                                       restactd#2183 caller access facet (?meta=access) +
+#                                       restactd#2329 parent/child creation race, both backends;
 #   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
 #                                       consistency levels & backends);
 #   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
@@ -65,6 +67,12 @@ same_val() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — '$2' vs '$3'"; }
 differ_val() { [ "$2" != "$3" ] && ok "$1" || bad "$1 — both are '$2'"; }
 want_sub() { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac; }
 etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+# refused <desc> <name> curl-args: 400 invalid-input whose detail and errors[0] name the query parameter.
+refused() {
+  local d="$1" w="$2"; shift 2; local g c; g="$(curl -gs -w '\n%{http_code}' "$@")"; c="${g##*$'\n'}"; g="${g%$'\n'*}"
+  if [ "$c" = 400 ] && printf '%s' "$g" | jq -e --arg n "$w" --arg q "'" '.restact_code == "invalid-input" and .errors[0].source.parameter == $n and (.detail | contains($q + $n + $q))' >/dev/null 2>&1
+  then ok "$d (400 names $w)"; else bad "$d — wanted 400 naming '$w', got $c $g"; fi
+}
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; run_dir_finish "$rc"; }
@@ -148,8 +156,84 @@ ryw_holder() {
   body "[$p] the holder write is stored" '"p":"v2"' "$B/act/ryw/h"
 }
 
+# parsed_body FILE NAME COUNT: a JSON object whose member NAME is COUNT small records.
+parsed_body() { python3 -c 'import json,sys; json.dump({sys.argv[2]: [{"x":1,"y":2}] * int(sys.argv[3])}, open(sys.argv[1], "w"), separators=(",", ":"))' "$1" "$2" "$3"; }
+# restactd#2360: an object's parsed size is capped at write, on the data plane and from a verb.
+parsed_cap_matrix() {
+  local p="$1" d="$RUN_DIR/pc.$$" op
+  local PCJ='function invoke(i){ var v=Array.from({length:Number(i.split(" ")[1])},function(){return {x:1,y:2};}), op=i.split(" ")[0], me=obj.path();
+    if(op==="set") obj.set("k",v); else if(op==="setat") obj.setAt("pc/other","k",v); else obj.setAtIf("pc/cas"+v.length,"k",v,null); return "ok"; }'
+  say "[$p] parsed-size cap"
+  parsed_body "$d.under" k 18000; parsed_body "$d.over" k 50000; parsed_body "$d.a" a 22000; parsed_body "$d.b" b 22000
+  code "[$p] a PUT under the parsed-size cap is stored" 201 -X PUT -H "$JA" --data-binary "@$d.under" "$B/act/pcd/under"
+  body "[$p] a PUT over it is object-too-large" '"restact_code":"object-too-large"' -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] a PUT over it is 413" 413 -X PUT -H "$JA" --data-binary "@$d.over" "$B/act/pcd/over"
+  code "[$p] and stores nothing" 404 "$B/act/pcd/over"
+  code "[$p] the first half is stored" 201 -X PUT -H "$JA" --data-binary "@$d.a" "$B/act/pcd/merge"
+  code "[$p] a second PUT that would pass the cap is 413" 413 -X PUT -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and writes nothing" '"b":' "$B/act/pcd/merge"
+  need_js "[$p] parsed-size cap from a verb" || return 0
+  code "[$p] deploy pc/{id}:wr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$PCJ" "$B/act/modules?verb=pc/%7Bid%7D:wr&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  # PATCH reaches an object through its accessor verb, so it is held to the cap there.
+  code "[$p] deploy pcd/{id}:set" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("b",JSON.parse(i).b); return "ok"; }' "$B/act/modules?verb=pcd/%7Bid%7D:set&kind=action&lang=text/javascript&fuel=50000000000&$WALL"
+  code "[$p] a PATCH that would pass the cap is 413" 413 -X PATCH -H "$JA" --data-binary "@$d.b" "$B/act/pcd/merge"
+  nbody "[$p] and the PATCH wrote nothing" '"b":' "$B/act/pcd/merge"
+  for op in set setat cas; do
+    code "[$p] verb $op under the cap" 200 -X POST --data "$op 18000" "$B/act/pc/$op:wr"
+    code "[$p] verb $op over the cap is 413" 413 -X POST --data "$op 50000" "$B/act/pc/$op-over:wr"
+  done
+  code "[$p] a refused bound set stored nothing" 404 "$B/act/pc/set-over"
+  rm -f "$d".*
+}
+
+# cap_answer BASE PATH-SUFFIX CURL-ARGS...: status, headers but Date, and body, the object path written {p}.
+cap_answer() {
+  local path="$1"; shift
+  curl -gs -D - -H 'Expect:' "$@" "$B/$path" | tr -d '\r' | grep -iv '^date:' | sed "s|${path#act/}|{p}|g"
+}
+# restactd#2414: a write over an object cap answers a caller who may not read the object as at an absent path.
+hidden_cap_matrix() {
+  local p="hc-$1" d="$RUN_DIR/hc.$$" AH BH cap free got
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  say "[$p] a write over a cap at a hidden object"
+  parsed_body "$d.parsed" k 50000
+  python3 -c 'import json,sys; json.dump({"k": "x" * (1<<20)}, open(sys.argv[1], "w"))' "$d.bytes"
+  python3 -c 'import json,sys; json.dump({"p%d" % i: 1 for i in range(1024)}, open(sys.argv[1], "w"))' "$d.props"
+  for cap in parsed bytes props; do
+    code "[$p] seed a hidden object ($cap)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-$cap"
+    code "[$p] control: bob cannot read it ($cap)" 404 -H "$BH" "$B/act/$p/h-$cap"
+    free="$(cap_answer "act/$p/a-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    want_sub "[$p] the absent path is object-too-large ($cap)" '"restact_code":"object-too-large"' "$free"
+    got="$(cap_answer "act/$p/h-$cap" -X PUT -H "$BH" -H "$JA" --data-binary "@$d.$cap")"
+    same_val "[$p] the hidden object answers as the absent path ($cap)" "$free" "$got"
+    body "[$p] the hidden object is unchanged ($cap)" '{"a":"1"' -H "$AH" "$B/act/$p/h-$cap"
+  done
+  rm -f "$d".*
+  need_js "[$p] a verb's write over a cap at a hidden object" || return 0
+  code "[$p] deploy the writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.setAt(i,"k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-w/%7Bid%7D:wr&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  free="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/a-verb")"
+  want_sub "[$p] set-at at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+  code "[$p] seed a hidden object (verb)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p/h-verb"
+  got="$(cap_answer "act/$p-w/1:wr" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "$p/h-verb")"
+  same_val "[$p] set-at at a hidden object answers as at an absent path" "$free" "$got"
+  nbody "[$p] set-at wrote nothing" '"k":' -H "$AH" "$B/act/$p/h-verb"
+  code "[$p] deploy the bound writer" 201 -X POST -H "$AH" -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ obj.set("k",Array.from({length:50000},function(){return {x:1,y:2};})); return "ok"; }' "$B/act/modules?verb=$p-b/%7Bid%7D:set&kind=action&exec=public&lang=text/javascript&fuel=50000000000&$WALL"
+  local how method type suffix
+  for how in set PATCH; do
+    if [ "$how" = set ]; then method=POST; type='Content-Type: text/plain'; suffix=':set'
+    else method=PATCH; type='Content-Type: application/merge-patch+json'; suffix=''; fi
+    free="$(cap_answer "act/$p-b/a-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/a-$how|{p}|g")"
+    want_sub "[$p] bound $how at an absent path is object-too-large" '"restact_code":"object-too-large"' "$free"
+    code "[$p] seed a hidden object (bound $how)" 201 -X PUT -H "$AH" -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/act/$p-b/h-$how"
+    got="$(cap_answer "act/$p-b/h-$how$suffix" -X "$method" -H "$BH" -H "$type" --data-binary '{}' | sed "s|$p-b/h-$how|{p}|g")"
+    same_val "[$p] bound $how at a hidden object answers as at an absent path" "$free" "$got"
+    nbody "[$p] bound $how wrote nothing" '"k":' -H "$AH" "$B/act/$p-b/h-$how"
+  done
+}
+
 cas_and_self_path_matrix() {
   local p="$1"
+  parsed_cap_matrix "$p"
 
   say "[$p] data-plane atomic If-Match + ADR-0148 ETag"
   code "[$p] initial PUT box/1"            201 -X PUT -H "$JA" --data '{"v":"1"}' "$B/act/box/1"
@@ -318,6 +402,30 @@ TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","a
 RESV='function invoke(i){ obj.set("a","1"); try { obj.setAt("o/2","@x","v"); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 
+# Each verb of a call tree commits or discards its own writes: tree:top fails after its callee committed, tree:catch
+# survives a callee that failed, and returns its error code: a refused call would leave the same objects. Every written
+# object starts at "old", so a discarded write is read back as a value, not as a 404.
+KID='function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+KID_FAIL='function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+TOP='function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }'
+CATCH='function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }'
+composed_commit_matrix() {
+  local p="$1" o
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    code "[$p] create tree/$o" 201 -X PUT -H "$JA" --data '{"v":"old"}' "$B/act/tree/$o"
+  done
+  code "[$p] deploy tree:kid" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID" "$B/act/modules?verb=tree:kid&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:kidfail" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$KID_FAIL" "$B/act/modules?verb=tree:kidfail&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy tree:top" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$TOP" "$B/act/modules?verb=tree:top&kind=action&lang=text/javascript&calls=tree:kid&$WALL"
+  code "[$p] deploy tree:catch" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CATCH" "$B/act/modules?verb=tree:catch&kind=action&lang=text/javascript&calls=tree:kidfail&$WALL"
+  body "[$p] the caller fails after its callee committed" "after new" -X POST --data-binary 'go' "$B/act/tree:top"
+  body "[$p] the failed caller's own write is discarded" '"v":"old"' "$B/act/tree/caller-discarded"
+  body "[$p] the callee's write outlives its caller's failure" '"v":"new"' "$B/act/tree/callee-kept"
+  exact "[$p] the caller catches its callee's failure" "script-error" -X POST --data-binary 'go' "$B/act/tree:catch"
+  body "[$p] the surviving caller's write is committed" '"v":"new"' "$B/act/tree/caller-kept"
+  body "[$p] the failed callee's write is discarded" '"v":"old"' "$B/act/tree/callee-discarded"
+}
+
 atomic_open_matrix() {
   local p="$1" c g
   g="$(curl -gs "$B/.well-known/restact")"
@@ -344,6 +452,8 @@ atomic_open_matrix() {
   body "[$p] the guest sees forbidden" "forbidden" -X POST --data-binary 'go' "$B/act/resv:probe"
   body "[$p] the bound write committed" '"a":"1"' "$B/act/resv"
   code "[$p] the refused @x created no object (404)" 404 "$B/act/o/2"
+
+  composed_commit_matrix "$p"
 }
 
 # ---- Group 3 & 4 helpers: Remove (ADR-0127) + Object Parity + Atomic Inherit --------------------
@@ -840,19 +950,20 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
       { printf 'cas tp/32 kbig '; objs $((CEIL+1)); printf ' -'; } >"$IN"
       vref "[$p] probe set-at-if 65537 objects -> 422" "$B/act/tp/31:probe" --data-binary @"$IN"
     fi
-    { printf 'setj kok '; objs $((CEIL-1)); } >"$IN"
+    # The parsed-size cap is met well below the count ceiling, so the controls stay under it.
+    { printf 'setj kok '; objs 18000; } >"$IN"
     out="$(curl -gs "${AH[@]}" -X POST --data-binary @"$IN" "$B/act/tp/33:probe")"
-    [ "$out" = ok ] && ok "[$p] control: probe stores 65535 objects" || bad "[$p] control: probe wanted ok, got '${out:0:300}'"
+    [ "$out" = ok ] && ok "[$p] control: probe stores 18000 objects" || bad "[$p] control: probe wanted ok, got '${out:0:300}'"
   fi
   vref "[$p] js obj.set 65537 objects -> 422" "$B/act/ty/31:big" --data '{"k":"kbig","n":65537}'
   vref "[$p] js obj.setAt 65537 objects -> 422" "$B/act/ty/31:big" --data '{"path":"ty/32","k":"kbig","n":65537}'
   for o in tp/31 tp/32 ty/31 ty/32; do nbody "[$p] nothing named kbig on $o" '"kbig"' "${AH[@]}" "$B/act/$o"; done
-  code "[$p] js obj.set 40000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":40000}' "$B/act/ty/33:big"
-  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":40000}' "$B/act/ty/33:big")"
-  case "$c" in 413|422) ok "[$p] second 40000 objects refused (HTTP $c)";; *) bad "[$p] second 40000 wanted 413/422, got $c";; esac
+  code "[$p] js obj.set 22000 objects fits" 200 "${AH[@]}" -X POST --data '{"k":"ta","n":22000}' "$B/act/ty/33:big"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' "${AH[@]}" -X POST --data '{"k":"tb","n":22000}' "$B/act/ty/33:big")"
+  case "$c" in 413) ok "[$p] second 22000 objects refused (HTTP $c)";; *) bad "[$p] second 22000 wanted 413, got $c";; esac
   nbody "[$p] refused second property not stored" '"tb"' "${AH[@]}" "$B/act/ty/33"
-  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":65535}' "$B/act/ty/34:big")"
-  [ "$out" = ok ] && ok "[$p] control: js stores 65535 objects" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
+  out="$(curl -gs "${AH[@]}" -X POST --data '{"k":"kok","n":18000}' "$B/act/ty/34:big")"
+  [ "$out" = ok ] && ok "[$p] control: js stores 18000 objects" || bad "[$p] control: js wanted ok, got '${out:0:300}'"
 
   # (9) set-at-if for writer who may not read (conditional only)
   if [ "$cas_ok" = 1 ]; then
@@ -1314,6 +1425,61 @@ PY
   scrub_clean "[$p] legacy probe response" "$R"
 }
 
+# A private parent and another principal's object below it, created at once. One at a time the second of
+# the two is refused, so no round may leave both (restactd#2329). Judged from the stored objects.
+create_race_suite() {
+  local m="$1" out line k v rounds=100
+  say "[$m] a private parent and a child below it, created at once (restactd#2329)"
+  out="$(B="$B" T_ALICE="$(mint alice)" T_BOB="$(mint bob)" python3 -I - "$rounds" <<'PY'
+import json, os, random, sys, threading, time, urllib.error, urllib.request
+base, alice, bob = "http://" + os.environ["B"], os.environ["T_ALICE"], os.environ["T_BOB"]
+def rq(tok, method, path, body=None):
+    req = urllib.request.Request(base + "/act/" + path, method=method,
+        data=None if body is None else json.dumps(body).encode(), headers={"Authorization": "Bearer " + tok})
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+private = {"p": "1", "$policy": {"inherit": True, "read": ["owner"], "write": ["owner"], "delete": ["owner"]}}
+def owner(tok, path):
+    st, b = rq(tok, "GET", path + "?meta=policy")
+    return json.loads(b).get("owner") if st == 200 else None
+done = stray = lost = odd = 0
+for i in range(int(sys.argv[1])):
+    box = "crace%d/box" % i
+    res = {}
+    def go(name, tok, path, body):
+        time.sleep(random.random() * 0.003)
+        res[name] = rq(tok, "PUT", path, body)[0]
+    ts = [threading.Thread(target=go, args=("box", alice, box, private))]
+    ts += [threading.Thread(target=go, args=("x%d" % j, bob, box + "/x%d" % j, {"x": "1"})) for j in range(4)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    if len(res) != 5 or any(s not in (201, 404, 409) for s in res.values()):
+        odd += 1
+        continue
+    done += 1
+    has_box = owner(alice, box) == "alice"
+    # Alice sees a row below her own object; bob sees it when she has none.
+    rows = sum("bob" in (owner(alice, box + "/x%d" % j), owner(bob, box + "/x%d" % j)) for j in range(4))
+    if has_box and rows:
+        stray += 1
+    # A 201 is stored, and a round stores the parent or at least one child.
+    if (res["box"] == 201) != has_box or sum(res["x%d" % j] == 201 for j in range(4)) != rows or not (has_box or rows):
+        lost += 1
+print("done=%d stray=%d lost=%d odd=%d" % (done, stray, lost, odd))
+PY
+)"
+  line="${out##*$'\n'}"
+  for k in "done=$rounds" "stray=0" "lost=0" "odd=0"; do
+    v=" $line "
+    case "$v" in *" $k "*) ok "[$m] creation race: $k";; *) bad "[$m] creation race: wanted $k, got '$line'";; esac
+  done
+}
+
 # ---- Group 6 helpers: Governed Creation (ADR-0085) + Verb Write on Unreadable Object ------------
 governed_creation_suite() {
   local m="$1" AH BH CH
@@ -1436,6 +1602,65 @@ access_facet_suite() {
   case "$hd" in *$'\nrestact-write-scope:'*) bad "[$m] an unscoped answer carries the scope field";; *) ok "[$m] an unscoped answer carries no scope field";; esac
 }
 
+# object_query_suite <label>: an object path takes no query parameter it did not name (ADR-0216).
+object_query_suite() {
+  local m="$1" AH BH q v a b
+  AH=(-H "Authorization: Bearer $(mint alice)")
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  local own='{"read":["owner"],"write":["owner"],"delete":["owner"]}' pub='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  say "[$m] query parameters on object paths"
+  code "[$m] alice creates oq/hidden" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$own}" "$B/act/oq/hidden"
+  code "[$m] alice creates oq/readable" 201 -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pub}" "$B/act/oq/readable"
+  refused "[$m] GET refuses zz" zz "${AH[@]}" "$B/act/oq/readable?zz=1"
+  code "[$m] HEAD refuses zz too" 400 -I "${AH[@]}" "$B/act/oq/readable?zz=1"
+  code "[$m] an empty query is accepted" 200 "${AH[@]}" "$B/act/oq/readable?&"
+  for q in input=x read_mask=a prefix=a/ raw=1 after=1 scope=subtree; do
+    refused "[$m] GET refuses $q" "${q%=*}" "${AH[@]}" "$B/act/oq/readable?$q"
+  done
+  # A non-reader cannot tell a hidden object from an absent one.
+  a="$(curl -gs -w '\n%{http_code}' "${BH[@]}" "$B/act/oq/hidden?zz=1")"; b="$(curl -gs -w '\n%{http_code}' "${BH[@]}" "$B/act/oq/absent?zz=1")"
+  [ "${a//oq\/hidden/oq\/X}" = "${b//oq\/absent/oq\/X}" ] && ok "[$m] hidden and absent answer alike" || bad "[$m] hidden and absent differ: '$a' vs '$b'"
+  want_sub "[$m] ... and it is the 404" $'\n404' "$a"
+  refused "[$m] a non-writer PUT of the hidden object" zz -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oq/hidden?zz=1"
+  refused "[$m] a create by the same request" zz -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oq/fresh?zz=1"
+  code "[$m] the refused create stored nothing" 404 "${BH[@]}" "$B/act/oq/fresh"
+  for q in zz=1 meta=policy; do
+    refused "[$m] the owner's PUT refuses $q" "${q%=*}" -X PUT "${AH[@]}" -H "$JA" -d '{"k":"changed"}' "$B/act/oq/hidden?$q"
+  done
+  body "[$m] the refused writes left the object" '"k":"v"' "${AH[@]}" "$B/act/oq/hidden"
+  refused "[$m] DELETE refuses zz" zz -X DELETE "${AH[@]}" "$B/act/oq/hidden?zz=1"
+  code "[$m] the object remains" 200 "${AH[@]}" "$B/act/oq/hidden"
+  # Restore what an accepted DELETE would have removed, so the later cells answer for themselves.
+  curl -s -o /dev/null -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$own}" "$B/act/oq/hidden"
+  code "[$m] a stranger's DELETE of the hidden object stays 404" 404 -X DELETE "${BH[@]}" "$B/act/oq/hidden?zz=1"
+  refused "[$m] a stale If-Match does not outrank the parameter" zz -X PUT "${AH[@]}" -H 'If-Match: "nope"' -H "$JA" -d '{"k":"w"}' "$B/act/oq/hidden?zz=1"
+  code "[$m] PATCH with no accessor stays 405" 405 -X PATCH "${AH[@]}" -d x "$B/act/oq/hidden?zz=1"
+  for v in GET PUT PATCH POST DELETE; do
+    for q in access_token=sekrit access%5Ftoken=sekrit _x=1 %5Fx=1; do
+      a="$(curl -gs -w '\n%{http_code}' -X "$v" "${AH[@]}" -H "$JA" -d '{}' "$B/act/oq/readable?$q")"
+      case "$a" in *sekrit*) bad "[$m] $v $q echoes the value: $a";; *$'\n400') ok "[$m] $v $q is 400";; *) bad "[$m] $v $q: wanted 400, got $a";; esac
+    done
+  done
+  curl -s -o /dev/null -X PUT "${AH[@]}" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pub}" "$B/act/oq/readable"
+  code "[$m] an anonymous write stays 401" 401 -X PUT -H "$JA" -d '{}' "$B/act/oq/hidden?zz=1"
+  refused "[$m] meta=access takes no raw" raw "${AH[@]}" "$B/act/oq/readable?meta=access&raw=1"
+  code "[$m] meta=policy takes raw" 200 "${AH[@]}" "$B/act/oq/readable?meta=policy&raw=1"
+  refused "[$m] meta=policy takes no zz" zz "${BH[@]}" "$B/act/oq/hidden?meta=policy&zz=1"
+  refused "[$m] a stream refuses zz" zz -m 5 "${AH[@]}" -H 'Accept: text/event-stream' "$B/act/oq/readable?zz=1"
+  code "[$m] a stream takes scope" 200 -m 1 "${AH[@]}" -H 'Accept: text/event-stream' "$B/act/oq/readable?scope=subtree"
+}
+
+# object_query_governed <label>: a parameter never turns a refused create into another answer (ADR-0216).
+object_query_governed() {
+  local m="$1" BH a b
+  BH=(-H "Authorization: Bearer $(mint bob)")
+  say "[$m] query parameters under governed creation"
+  a="$(curl -gs -w '\n%{http_code}' -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oqg/absent")"
+  b="$(curl -gs -w '\n%{http_code}' -X PUT "${BH[@]}" -H "$JA" -d '{"k":"w"}' "$B/act/oqg/absent?zz=1")"
+  want_sub "[$m] control: the create is refused 403" $'\n403' "$a"
+  same_val "[$m] the refused create answers alike with a parameter" "$a" "$b"
+}
+
 tokens() {
   ALICE_H=(-H "Authorization: Bearer $(mint alice)")
   BOB_H=(-H "Authorization: Bearer $(mint bob)")
@@ -1485,6 +1710,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
       differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
     fi
     remove_matrix "inproc"
+    hidden_cap_matrix "inproc"
     # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
     code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/act/persist/p"
     code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/act/persist/p"
@@ -1496,6 +1722,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
     remove_matrix "isolation"
+    hidden_cap_matrix "isolation"
     object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
   fi
 }
@@ -1518,7 +1745,9 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
     policy_inheritance_suite "in-process"
     nested_anchor_suite "in-process"
     access_facet_suite "inproc"
+    object_query_suite "inproc"
     live_create_delete_suite "in-process"
+    create_race_suite "in-process"
     # governed creation off (inheritance on, gate off)
     nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
     code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/act/zzz/never/seen"
@@ -1527,8 +1756,10 @@ group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
     nested_anchor_suite "isolation"
     live_create_delete_suite "isolation"
+    create_race_suite "isolation"
     identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
     access_facet_suite "isolation"
+    object_query_suite "isolation"
   fi
 }
 
@@ -1537,9 +1768,11 @@ group_6() { # HS256 + governed creation: governed-creation + unreadable-write, b
   for lvl in conditional atomic-invocation; do
     if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl"; then
       [ "$lvl" = conditional ] && governed_creation_suite "in-process"
+      [ "$lvl" = conditional ] && object_query_governed "in-process"
       atomic_write_leg "inproc+$lvl"
     fi
     if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" RESTACT_ISOLATION=process; then
+      [ "$lvl" = conditional ] && object_query_governed "isolation"
       atomic_write_leg "isolation+$lvl"
     fi
   done

@@ -55,7 +55,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
   `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
   declared in `request_headers`, and only the query parameters it declared in `request_query` (`verb-http-query`).
-- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks.
+- **Query on any verb call.** A name other than `input` that the verb did not declare is `400` and the verb does not run; `access_token`, a `_` name and `?input=` on an action are `400` too; an HTTP verb's `*` in `request_query` accepts and drops the rest. The refusal comes after the execute, kind and quota checks. Object paths follow the same rule (below).
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed, or with `verb-relative-location` a relative reference (the host sends it
   resolved to a path). Resolve it against the request URL; a client never auto-follows.
@@ -68,7 +68,11 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `conflict` code the status names.
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN". The facet checks a presented
-  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result.
+  credential on every `POST /mcp`: a bad or expired one is an HTTP `401`, not a tool result. Send
+  `Mcp-Session-Id` and `MCP-Protocol-Version` at most once each: a repeat is a `400`. An argument a built-in tool's
+  schema does not list is refused and nothing runs: a `400` `invalid-input` tool error at `/mcp`, JSON-RPC `-32602` from the
+  bridge. `idempotency_key` is an argument of the bridge's `call_action` only. A tool that takes no arguments ignores
+  `random_string`.
 - **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409` `request-in-flight` (`Retry-After: 1`); an unconfirmable key, binding or owner read `503` + `Retry-After: 1`; a full replay guard `503` with no `Retry-After` (the detail names the variable to raise); a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `requestQuery`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
@@ -80,7 +84,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 |---|---|---|
 | Write object data | `PUT /act/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /act/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs |
+| Delete object | `DELETE /act/<obj>` | under `strict` binding cascades to anchored verbs; `409` `object-binding` while one runs as its owner or has the invoker grant; `?_cascade=refuse` (feature `delete-refuse-cascade`) refuses while any verb would go |
 | Binary value | `PUT /act/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`); any verb removes one with `remove-bytes`; a verb deletes an object with `delete`/`delete-at` (`object-delete`) |
 | List objects | `GET /act?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /act?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
@@ -90,6 +94,9 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 | SSE event stream | `GET /act/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
+- A query name the request does not take is `400`. Plain `GET`/`PUT`/`DELETE` take none; `?meta=policy` takes `raw` too;
+  a stream takes `scope` and `after`; the listing takes `prefix`, `pageSize`, `pageToken`, `filter`, `readMask`/`read_mask`;
+  an accessor takes `input` (function only) and its `request_query` names (`*` drops the rest). Never `access_token` or `_` names, except `_cascade=refuse` on `DELETE` (check the feature token first).
 - The first writer becomes `$owner`. By default anyone can read and only
   the owner can write or delete. Undeclared properties follow the effective
   object policy. Set `$policy.read` to keep data private.
@@ -99,7 +106,7 @@ Rules that bite:
 - A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked. A member (or property) named `$serde_json::private::RawValue` is `400 invalid-input` in every JSON body the host parses, `/mcp` included.
 - A data-plane write body must carry a media type: a non-empty `PUT` with no, a blank or a malformed `Content-Type` (or more than one) → `415`, except on a path an `:update` accessor serves, which gets the body unparsed. A body-inspecting proxy in front must read bodies the same way (decoded JSON escapes, repeated names refused); see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - Without an accessor, `POST` and `PATCH` return `405`. A successful `DELETE` returns `204`.
-- Per-object caps: ~1024 properties / 1 MiB (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
+- Per-object caps: ~1024 properties / 1 MiB / 24 MiB once parsed (`413` beyond); a JSON document over ~1M values or ~65k non-empty objects is `400`.
 
 ## Management plane (feature `code-management`)
 
@@ -159,10 +166,10 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 
 ## Browser calls from another origin
 Only on a host that lists the page's origin (`RESTACT_CORS_ALLOW_ORIGIN`). A script may send `Authorization`,
-`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope` and `Last-Event-ID`, and
-read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on refusals too. A field tied to a
-feature is listed only while the feature is advertised. A verb's declared request headers are not allowed cross-origin.
-A preflight to a `Host` the server does not serve gets `403`, like any request.
+`Content-Type`, `If-Match`, `If-None-Match`, `Idempotency-Key`, `Prefer`, `Restact-Write-Scope`, `Last-Event-ID` and
+`MCP-Protocol-Version`, and read `ETag`, `Location`, `Retry-After`, `Link`, `Allow` and `WWW-Authenticate`, on
+refusals too. A field tied to a feature is listed only while the feature is advertised. A verb's declared request
+headers are not allowed cross-origin. A preflight to a `Host` the server does not serve gets `403`, like any request.
 
 ## Discovery & health
 

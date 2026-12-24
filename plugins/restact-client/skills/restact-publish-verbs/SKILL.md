@@ -105,8 +105,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the
-   syntax error; a runtime exception surfaces as `script-error` with the
-   message in the problem `detail` (your debugging channel).
+   syntax error; a runtime exception surfaces as `script-error`, with its
+   message and position in `restact_failure` when you may replace the verb.
 5. **Set policy if needed** — a new verb is owner-only on hosts advertising
    `verb-private-default` (older hosts: public-read/public-execute/owner-write);
    `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:

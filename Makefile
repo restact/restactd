@@ -168,11 +168,11 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the otel-only lib tests and otel integration binaries (scripts/ci/otel-tests.sh)
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, only the lib tests the otel and openbao features add and their integration binaries (scripts/ci/otel-tests.sh)
 	scripts/ci/otel-tests.sh
 
 .PHONY: openapi-validate
-openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
+openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs PyYAML + jsonschema: install commands in the header of scripts/ci/requirements.txt)
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
@@ -746,6 +746,10 @@ suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: 
 .PHONY: egress-test
 egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
 	./scripts/egress-test.sh
+
+.PHONY: llm-test
+llm-test: build ## The llm capability against a stub provider on loopback: dropped content, joined text, stop reason, the missing grant; in-process, needs both runners
+	./scripts/llm-test.sh
 
 .PHONY: native-test
 native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)

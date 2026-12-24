@@ -175,6 +175,12 @@ pub(crate) fn effective_llm_grant(kind: VerbKind, imports: &[String], grant_llm:
     declares_llm(imports) && grant_llm && kind != VerbKind::Function
 }
 
+/// The effective `event` grant: `held` (declared, and imported by the code) and never for a `function`, which
+/// may not publish. The stored declaration is unchanged, so a redeploy as an action gets it back.
+pub(crate) fn effective_event_grant(kind: VerbKind, held: bool) -> bool {
+    held && kind != VerbKind::Function
+}
+
 /// Validate any `*:<verbName>` compose patterns in the declared call list
 /// (ADR-0043). A token starting with `*` must be exactly the supported
 /// whole-path wildcard form, and a `function` may not declare one at all —
@@ -615,7 +621,7 @@ impl WasmtimeExecutor {
         if declares_llm(&imports) && !crate::egress::llm_connector_available(self.ctx.egress_config()) {
             let bad = imports
                 .iter()
-                .find(|i| i.starts_with("rest-act:plugin/llm"))
+                .find(|i| is_interface(i, "rest-act:plugin/llm"))
                 .cloned()
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
@@ -637,8 +643,9 @@ impl WasmtimeExecutor {
             }
             // The imports do not make a verb an HTTP one; its deployment does.
             if opts.http.is_none() {
-                return Err(DeployError::InvalidInput(format!(
-                    "the component imports {bad} but is deployed without the http parameter (http=true)"
+                return Err(DeployError::InvalidInput(InputRefusal::new(
+                    ParamCause::Always("http"),
+                    format!("the component imports {bad} but is deployed without the http parameter (http=true)"),
                 )));
             }
         }
@@ -656,7 +663,7 @@ impl WasmtimeExecutor {
         use wasmtime::component::types::ComponentItem;
         let engine = &self.ctx.engine;
         component.component_type().imports(engine).find_map(|(name, item)| {
-            if name.split('@').next() != Some("rest-act:plugin/object") {
+            if !is_interface(name, "rest-act:plugin/object") {
                 return None;
             }
             let ComponentItem::ComponentInstance(inst) = item.ty else { return None };
@@ -762,7 +769,7 @@ impl WasmtimeExecutor {
         // above (ADR-0095) already refuses a `function` that imports llm.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        let granted_event = declares_event(&imports) && grant_event;
+        let granted_event = effective_event_grant(kind, declares_event(&imports) && grant_event);
         let granted_llm = effective_llm_grant(kind, &imports, grant_llm);
         crate::http_verb::check_record(
             route,
@@ -791,6 +798,7 @@ impl WasmtimeExecutor {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
                 return Err(DeployError::Unavailable(
                     "the verb's record could not be read from the store; retry".into(),
+                    Retry::Invited,
                 ));
             }
         };
@@ -871,10 +879,10 @@ impl WasmtimeExecutor {
         }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         if let Some(wasm) = wasm {
-            self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+            self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
         }
         crate::http_verb::stamp_record(&mut rec);
-        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_deployment(&rec).map_err(|e| DeployError::store(&e))?;
 
         // We linked the component to validate it; warm the lazy pre-cache with the result so
         // the first invocation after deploy doesn't recompile (PERF-C2).
@@ -916,7 +924,7 @@ impl WasmtimeExecutor {
                 description,
                 requires,
                 schemas,
-                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),
@@ -988,6 +996,7 @@ impl WasmtimeExecutor {
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             own: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
+            failed_children: Default::default(),
             data: None,
             request: None,
         };
@@ -1158,7 +1167,7 @@ impl WasmtimeExecutor {
         // `event` import. The current prebuilt runners predate it, so source
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
-        let granted_event = declares_event(&runtime.imports) && grant_event;
+        let granted_event = effective_event_grant(kind, declares_event(&runtime.imports) && grant_event);
         // `llm` (ADR-0095): D4's purity rule is an effective-grant gate here, not a deploy-time
         // refusal (see `effective_llm_grant`). The connector check is NOT here: it applies where a
         // grant is declared (the upload handler, bootstrap seeding), so a policy or code re-save
@@ -1178,7 +1187,7 @@ impl WasmtimeExecutor {
         // Store the source (content-addressed) only once the record is accepted; the
         // executable is the shared runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::store(&e))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -1194,6 +1203,7 @@ impl WasmtimeExecutor {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
                 return Err(DeployError::Unavailable(
                     "the verb's record could not be read from the store; retry".into(),
+                    Retry::Invited,
                 ));
             }
         };
@@ -1273,7 +1283,7 @@ impl WasmtimeExecutor {
         }
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         crate::http_verb::stamp_record(&mut rec);
-        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_deployment(&rec).map_err(|e| DeployError::store(&e))?;
 
         let (object_path, verb) = split_route(route);
         let gone = self.ctx.registry.insert(
@@ -1306,7 +1316,7 @@ impl WasmtimeExecutor {
                 description,
                 requires,
                 schemas,
-                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                data_properties: prior_props.iter().map(|p| Arc::new(p.to_def())).collect(),
                 runs_as_owner,
                 invoker_grant,
                 owner_authored: rec.owner_authored(),
@@ -1363,7 +1373,7 @@ impl WasmtimeExecutor {
         let imports = match known {
             Some(imports) => {
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
-                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
                 // Already pinned (a reset keeps pins): the pin gains this language.
                 if let Some(pre) = self.ctx.cached(&sha256) {
                     self.ctx.pin_loaded(&sha256, pre, 0, media_type);
@@ -1377,7 +1387,7 @@ impl WasmtimeExecutor {
                 // Refuse a runner that does not link before anything is stored; then warm the
                 // lazy pre-cache so the first script invocation doesn't compile.
                 let pre = self.link_check(&component, &imports)?;
-                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::store(&e))?;
                 if let Some(pre) = pre {
                     self.ctx.pin_loaded(&sha256, pre, charge, media_type);
                 }
@@ -1407,6 +1417,10 @@ fn validation_failure(e: InvokeError) -> DeployError {
         }
         InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
         InvokeError::Internal(m) => DeployError::Internal(m),
+        // Validation runs none of the script, and the uploader wrote it, so the engine's text may go back.
+        InvokeError::VerbFailed(f) => {
+            DeployError::InvalidSource(format!("source rejected during validation: {}: {}", f.code(), f.log_text()))
+        }
         e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
     }
 }

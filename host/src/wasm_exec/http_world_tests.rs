@@ -267,10 +267,12 @@ fn non_http_script_call_traps(route: &str, src: &str, want_in_message: &str) {
     exec.deploy_source(route, src.as_bytes(), o).expect("deploy");
     let alice = Principal { subject: Some("alice".into()), ..Default::default() };
     let err = exec.invoke(route, Some(VerbKind::Action), &alice, Vec::new()).expect_err("the call ends the invocation");
-    let (status, code, message) = crate::http_util::invoke_error_parts(err);
-    assert_eq!(status.as_u16(), 500, "{code}: {message}");
-    assert_eq!(code, "trap", "{message}");
-    assert!(message.contains(want_in_message), "{message}");
+    let super::InvokeError::VerbFailed(failure) = &err else { panic!("not a failed verb: {err:?}") };
+    let member = failure.member().expect("the runtime's message is kept").to_string();
+    assert!(member.contains(want_in_message), "{member}");
+    let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+    assert_eq!(status.as_u16(), 500, "{code}: {detail}");
+    assert_eq!((code.as_str(), detail.as_str()), ("trap", crate::failure::TRAP_DETAIL));
 }
 
 #[test]

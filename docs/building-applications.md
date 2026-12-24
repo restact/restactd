@@ -272,7 +272,8 @@ maps to an `application/problem+json` response with the status you chose and the
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
+construction. `object_get` and `object_get_blob` answer `Ok(None)` for an absent or unreadable object, and an
+`InvocationError` `unavailable` (answer `503`) when the store cannot be read. `query_objects` takes the `GET /act` listing prefix grammar: any other prefix returns
 `PageTokenError::PrefixRefused` before anything is read, with the listing's text and never the prefix, and the
 route maps it to its own status. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
@@ -288,7 +289,9 @@ hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` 
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
 storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
 seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one ASCII media type with
-`invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
+`invalid-input`; an empty one is stored as `application/octet-stream`. A `$policy` given to `object_put` is
+the policy's JSON text and follows the data plane's rules: an unknown member, a bad shape or an unknown
+subject matcher is `invalid-input` and nothing is stored, and a valid one is stored in canonical form. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/act` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer
@@ -395,6 +398,10 @@ This is the general seam (`text/html`, `application/json`, `application/activity
 representation's *document shape* is yours. A type the host cannot send as written (a non-ASCII
 parameter, say) is served as `application/octet-stream` and as an attachment, since nothing vouches
 for what the verb meant.
+
+When a function reads `Accept`, its `200` and `304` carry `Vary: Authorization, Accept` and its `ETag`
+covers the content type as well as the bytes, so a cache keeps the representations apart. Under
+`RESTACT_ISOLATION=process` a native verb is not given `Accept`.
 
 ### Run as the caller
 

@@ -54,11 +54,13 @@ JS `request.apiRoot()` / Python `request.api_root()` return the API root's path 
 `Location` may also be a relative reference (feature `verb-relative-location`): resolved against the request URL (the route, no query, in a composed/hook/accessor/facet frame) and sent as the resolved path (`orders/17` from `/act/orders:place` is sent `/act/orders/17`); a first segment holding `:` needs `./` (`./orders:view`); a result that leaves the origin or begins `//` is refused; the value is at most 2048 bytes.
 Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`. A verb that composes such a verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
 Any other key (e.g. `statusCode`, or a JS symbol key), a refused status or header, or an undeclared content type is
-`500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
+`500 invalid-verb-response` (the detail names the rule, never your value), unless the call then traps, runs
+out of CPU or memory, or does not catch a `cpu-budget` or `memory-limit` error, which answers as that does.
+A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
 `303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
 discards the verb's writes, hooks and events; the body is still sent. `request.query(name)`/`request.queryAll(name)` (Python `query_all`) read only the parameters declared in `request_query` (first value or null / every value in order; undeclared = `invalid-input`). `request.header` reads only the names
-declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
+declared in `request_headers`. An accessor's `request_query` also decides which query names a bare-object request may carry (a `:list` that pages declares `pageSize,pageToken`). An HTTP verb composes functions only and cannot call `set-at-if`.
 
 ## Text in, and the object-value trap
 
@@ -77,7 +79,7 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too, and so is a write that would create an object with more than 32 path segments. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
@@ -153,10 +155,10 @@ scales to dozens of verbs sharing one helper file).
 - **Deploy time**: the source is parse-checked; a syntax error is rejected
   `422` (`restact_code: invalid-source`) with the engine's message + line —
   you never get a `201` that fails at first invoke.
-- **Invoke time**: an uncaught exception surfaces as `script-error`, with the
-  exception message (and source location) in the problem `detail`. That text is
-  **caller-visible** — never put secrets in error messages; do use it as your
-  debugging channel.
+- **Invoke time**: an uncaught exception is `422` `script-error` with a fixed
+  `detail`. The message and source position are in the `restact_failure` member,
+  sent only to a caller who may replace the verb's code (that is your debugging
+  channel). Never put secrets in error messages: the host log keeps those of failed hooks and firings.
 - A JS verb that exhausts the runner's 24 MiB heap answers `507` `memory-limit`
   (uncatchable: a script that catches or absorbs the failure and returns still gets `507`; an `InternalError` is
   uncatchable too and answers `422` unless a swallowing builtin such as a `Promise` executor absorbs it). Recursing past the runner's

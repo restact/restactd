@@ -10,7 +10,8 @@
 //! WasmtimeExecutor::set_artifact_channel(&mut self, boot_key: CacheKey, ask: Arc<ArtifactAsk>)
 //! ```
 //!
-//! `ask(sha, fp)` is what the worker sends as `{kind: "artifact", sha, fp}` (`fp` is its engine's fingerprint);
+//! `ask(sha, fp)` is what the worker sends as `{kind: "artifact", sha, fp, left_ms}` (`fp` is its engine's fingerprint,
+//! `left_ms` its time left, which the closure adds);
 //! the production closure is `frames::ask` over stdio. A channel error is the worker's exit, not a verb error;
 //! the one cell whose stand-in returns one checks the executor still fails cleanly. With the channel set, `pre_for_sha_linked` takes neither the compile child path
 //! nor the in-process one, and `compile()` and deploys answer an error.

@@ -20,6 +20,8 @@ ADR-0143, ADR-0147, ADR-0151, ADR-0152, ADR-0159, ADR-0161, ADR-0162, ADR-0187.
 `wit/` gains four functions in `interface object`. This is additive under ADR-0116 and was approved by Nathan Byrd on
 2026-12-19. The x-restact `featureToken` enum gains `object-delete`, approved by Nathan Byrd on 2026-12-20.
 
+Amended by [ADR-0217](0217-an-object-delete-does-not-remove-an-elevated-verb.md): `object-binding` answers `409`, not `422`.
+
 ## Context
 
 A verb could set, remove and write binary values through the `object` capability (ADR-0023, ADR-0127, #227). It could
@@ -58,14 +60,14 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
     implementation.
   - The runs-as principal is the frame's (the caller, or the owner under `runs_as=owner`).
 - **D3. A verb never removes a verb.**
-  - Under `strict`, the delete is refused `object-binding` (422, see below), and nothing is deleted, when the set a data-plane
+  - Under `strict`, the delete is refused `object-binding` (`409`, ADR-0217), and nothing is deleted, when the set a data-plane
     `DELETE` would cascade to is non-empty. That set is the stored definitions anchored at the object:
     `registry::anchored_at(store.deployments_anchored_under(p), p)`, read under the object lock.
   - This holds whatever the caller's authority over those verbs. Natives never count, as they never cascade.
   - The detail is fixed and names no verb.
   - Under `implicit`, the data plane does not cascade, and the verb delete leaves verbs as the data plane does.
-  - `object-binding` keeps its 422 `CODES` row on this branch, so a verb that propagates the refusal answers 422. The
-    Objects draft says 409; moving the row is restactd#2278 (https://github.com/restact/restactd/issues/2278).
+  - The `CODES` row of `object-binding` is `409`, as the Objects draft says, so a verb that propagates the refusal
+    answers `409` (amended 2026-12-22, ADR-0217).
 - **D4. Check order.** Each step answers as the data plane's equivalent:
   1. the `object` grant (`forbidden`), then function purity (`forbidden-side-effect`);
   2. for `delete-at`: the path cap, then addressability (`forbidden` for empty, `@`, or a secrets-mount path, ruled 2026-12-20);
@@ -130,11 +132,11 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - In a worker, the captured `onDelete` carries its encoded pre-delete read set. The parent accepts an unmarked
     `onDelete` from a worker and decodes the set fail-closed (`deny_all`).
   - A tombstone written in a worker is a `pending` mark (ADR-0158 D11) that the parent replaces.
-  - The host's own worker `onDelete` is never dropped (ADR-0143 D2): withheld, over budget or with a bad read set, it
-    is recorded with a deny-all read set and one gap. A gap on a deleted topic reaches only principals the delete's
-    read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
-    ADR-0156 D8). A run's own `pending` mark still withholds its events, so children-then-anchor under isolation
-    tells readers with a gap, not live events.
+  - The host's own worker `onDelete` is never dropped (ADR-0143 D2): over budget, with a bad read set or in a reply
+    whose events are not allowed, it is recorded with a deny-all read set and one gap. A gap on a deleted topic
+    reaches only principals the delete's read set admits (extends ADR-0159 D4 to the gap). The worker's own post-delete `onCreate` is kept (refines
+    ADR-0156 D8). A run's own `pending` mark withholds its other events, not its `onDelete` (ADR-0158, amended
+    2026-12-23).
   - `RESTACT_OBJECT_BINDING` reaches a worker as its resolved value, and a worker without a valid one refuses to
     start.
 - **D11. Native verbs.** `object-binding` joins `HOST_TRACKED_CODES`, so a native verb cannot forge it.
@@ -150,7 +152,8 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - **ADR-0127.** The reserved-tombstone refusal exempts the three blob keys tombstoned together by `remove-bytes`.
 - **ADR-0157.** A binary-value removal publishes `onChange` like a binary write.
 - **ADR-0158.** D11's pending marks cover a tombstone written in a worker, and the host's own worker `onDelete` is
-  never dropped: it is recorded with a deny-all read set and one gap when withheld.
+  never dropped: it is recorded with a deny-all read set and one gap when it is over budget, its read set is bad or
+  the reply's events are not allowed.
 - **ADR-0199.** D6's "No verb capability deletes an object today" no longer holds. The verb delete calls the same
   body, so D1-D4 apply to it unchanged, and the governing-anchor check counts creates pending in the same atomic
   frame. A discarded set holding a delete answers 409.
@@ -189,7 +192,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - Under `strict`, a verb cannot delete the object it is bound to by an exact or anchored definition. It can delete
   records reached through a pattern, e.g. `notes/42` under `notes/{id}:archive`.
 - A verb cannot delete and re-create an object in one invocation.
-- `object-binding` keeps answering 422; the 409 the draft names is restactd#2278.
+- `object-binding` answers `409` (amended 2026-12-22, ADR-0217).
 - The atomic batch gains deletes on every store, a store-trait change carried by every wrapper.
 - `wit/` changed, so the wasm-runner calibration is folded once by the coordinator on an integration branch;
   `check-calibration-inputs` stays red on this change until then.
@@ -217,8 +220,12 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - Replay stays safe through the pending tombstone and ADR-0143's `onCreate` bound, but a live subscriber can miss
     the `onDelete`.
   - Worker-made property writes already carry the same class of loss.
-  - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus), and `worker_stdout_limit` does not count lifecycle events.
-- **A run's own pending marks withhold its own `onDelete` events** (ADR-0158 D11): children-then-anchor under isolation tells readers with a gap, not live events. An exemption is offered in restactd#2294 (https://github.com/restact/restactd/issues/2294).
+  - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus).
+- **A worker's reply has one size limit.** It has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of lifecycle events beside
+  the run's other output. Where the whole reply would still pass the limit, the worker keeps every `onDelete` boundary
+  first and fills in read sets and bodies in capture order. A boundary that lost its read set signals a gap that reaches
+  nobody, as a missing set does (D10), and an `onCreate` or `onChange` that does not fit is dropped. A run whose bare
+  boundaries alone do not fit still fails after its deletes.
 - **Native commits and the ADR-0152 ledger.** The native commit path settles no in-flight ledger entry: restactd#2291 (https://github.com/restact/restactd/issues/2291).
 - **Test gap.** No test covers the ADR-0152 put-back after a bound delete committed and a later shared merge failed: restactd#2295 (https://github.com/restact/restactd/issues/2295).
 - **ABI goldens.** The cargo-component goldens drift on WASI clock imports; `obj-remove-probe`'s was trimmed by hand: restactd#2292 (https://github.com/restact/restactd/issues/2292).
@@ -235,4 +242,4 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
 - restactd#2234.
 - ADR-0030, ADR-0046, ADR-0127, ADR-0157, ADR-0158, ADR-0199 (amended); ADR-0023, ADR-0116, ADR-0147, ADR-0161,
   ADR-0187 (related).
-- restactd#2278 (object-binding 422 vs 409), restactd#2262.
+- restactd#2262.

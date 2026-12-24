@@ -28,6 +28,7 @@
 
 use crate::bloat_log::bloat_log;
 use crate::drained;
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -35,7 +36,7 @@ use crate::shared_compile_cache;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -147,7 +148,7 @@ fn base_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command 
     c
 }
 
-fn wait_out(child: Child, limit: u64) -> Out {
+fn wait_out(child: KillOnDrop, limit: u64) -> Out {
     let pid = child.id();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
@@ -171,7 +172,7 @@ fn wait_out(child: Child, limit: u64) -> Out {
 }
 
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
-    wait_out(base_cmd(args, dir, env).spawn().expect("spawn restactd"), 180)
+    wait_out(base_cmd(args, dir, env).spawn_owned().expect("spawn restactd"), 180)
 }
 
 /// `restactd reown --from F --to T --path P <extra...>` on `dir`.
@@ -203,7 +204,7 @@ fn pty_cmdline(args: &[&str]) -> String {
 
 /// Run on a pseudo-terminal (util-linux `script`), so stdin and stderr are a terminal. The
 /// terminal merges stdout and stderr: everything lands in `Out::stdout`, CR removed.
-fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Child {
+fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> KillOnDrop {
     let mut c = Command::new("script");
     c.args(["-qefc", &pty_cmdline(args), "/dev/null"])
         .stdin(Stdio::piped())
@@ -216,7 +217,7 @@ fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Child {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.spawn().expect("spawn script (util-linux)")
+    c.spawn_owned().expect("spawn script (util-linux)")
 }
 
 fn run_pty(args: &[&str], dir: &Path, env: &[(&str, &str)], input: &str) -> Out {
@@ -245,7 +246,7 @@ fn text(log: &Log) -> String {
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     stderr: Log,
 }
@@ -330,7 +331,7 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
         cmd.env(k, v);
     }
     let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut child = cmd.spawn_owned().expect("spawn restactd");
     let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -739,7 +740,7 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
         &[],
     );
     c.stdin(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_owned().unwrap();
     // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
     if let Err(e) = child.stdin.take().unwrap().write_all(b"y\n") {
         assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to reown's stdin: {e}");
@@ -1191,24 +1192,15 @@ fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_i
         }
     };
     assert!(busy(), "control: a held guard locks the directory");
-    // Kills and reaps the child even when an assertion below panics.
-    struct Reap(std::process::Child);
-    impl Drop for Reap {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
-    let child = Command::new("sleep")
+    let mut child = Command::new("sleep")
         .arg("60")
         .stdin(Stdio::from(guard.0.try_clone().unwrap()))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_owned()
         .expect("spawn sleep");
-    let mut child = Reap(child);
-    assert!(child.0.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    assert!(child.try_wait().unwrap().is_none(), "the child that holds the copy is running");
     drop(guard);
     assert!(!busy(), "the dropped guard left the directory locked: a child holds a copy of its descriptor");
 }
@@ -1496,7 +1488,7 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
     // A dry run: nothing to roll back, nothing audited.
     let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--dry-run"];
     a.extend_from_slice(GO);
-    let dry = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    let dry = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn_owned().expect("spawn restactd"), 180);
     assert_eq!(dry.code, 1, "{}", dry.dump());
     assert!(dry.stderr.contains("cannot write to stdout"), "{}", dry.dump());
     assert!(!dry.stderr.contains("panicked"), "{}", dry.dump());
@@ -1506,7 +1498,7 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
     // A real move: the first item commits, then the write fails.
     let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree"];
     a.extend_from_slice(GO);
-    let real = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    let real = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn_owned().expect("spawn restactd"), 180);
     assert_eq!(real.code, 1, "{}", real.dump());
     assert!(real.stderr.contains("cannot write to stdout"), "{}", real.dump());
     assert!(!real.stderr.contains("panicked"), "{}", real.dump());

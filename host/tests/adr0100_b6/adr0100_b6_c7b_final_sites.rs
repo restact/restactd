@@ -187,13 +187,14 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::site_pin;
 
 use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,7 +270,7 @@ fn has_json_message(stderr: &str, expected: &str) -> bool {
 }
 
 struct HostProc {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Arc<Mutex<Vec<u8>>>,
     out: Arc<Mutex<Vec<u8>>>,
@@ -299,7 +300,7 @@ impl HostProc {
             cmd.env(k, v);
         }
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         // I-4: read the OS-chosen port off the boot line instead of

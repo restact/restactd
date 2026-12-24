@@ -1,6 +1,6 @@
 //! ADR-0164 D4: the compile slots of one isolating host, as lock files under its instance directory of the
 //! compile-cache root. The kernel frees a dead holder's lock, so a killed process never strands a slot.
-//! std opens files close-on-exec, so a compile child inherits none.
+//! std opens files close-on-exec, so a compile child inherits none past its exec.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,10 +19,18 @@ pub struct SlotFiles {
     slots: usize,
 }
 
-/// One held slot; dropping it closes the descriptor and so frees the lock.
+/// One held slot; dropping it frees the lock.
 #[derive(Debug)]
 pub struct SlotGuard {
-    _file: File,
+    file: File,
+}
+
+/// Unlocks rather than only closing: a child forked before its exec holds a copy of the open file
+/// description, and the slot would stay taken until that copy closes.
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 impl SlotFiles {
@@ -39,7 +47,7 @@ impl SlotFiles {
                 Err(_) => continue,
             };
             if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
-                return Some(SlotGuard { _file: file });
+                return Some(SlotGuard { file });
             }
         }
         None
@@ -74,5 +82,23 @@ impl SlotFiles {
             }
             tokio::time::sleep(POLL.min(left)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_slot_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = SlotFiles::new(dir.path().to_path_buf(), 1);
+        let slot = slots.try_acquire().expect("a fresh slot is free");
+        // What a child forked before its exec holds: the same open file description.
+        let copy = slot.file.try_clone().unwrap();
+        assert!(slots.try_acquire().is_none(), "control: a held slot is taken");
+        drop(slot);
+        assert!(slots.try_acquire().is_some(), "the copy kept the dropped slot");
+        drop(copy);
     }
 }

@@ -129,6 +129,28 @@ gate_checks() {
   esac
 }
 
+# refuse_cascade_checks <mode> — a DELETE with `?_cascade=refuse` removes no verb: refused while one is bound
+# under strict, and the object goes alone under implicit (ADR-0219).
+refuse_cascade_checks() {
+  local m="$1" u="$B/act/rcobj"
+  body "[$m] discovery advertises delete-refuse-cascade" '"delete-refuse-cascade"' -X GET "$B/.well-known/restact"
+  code "[$m] create rcobj" 201 -X PUT -H "$JA" -d '{"k":"v"}' "$u"
+  code "[$m] deploy rcobj:do" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=rcobj:do&kind=action&$WALL"
+  if [ "$m" = strict ]; then
+    code  "[$m] DELETE refusing the cascade -> 409" 409 -X DELETE "$u?_cascade=refuse"
+    body  "[$m] ... listing the verb" '"restact_blocking_verbs":["rcobj:do"]' -X DELETE "$u?_cascade=refuse"
+    nbody "[$m] ... not as an elevated verb" 'as its owner' -X DELETE "$u?_cascade=refuse"
+    code  "[$m] the object stays" 200 "$u"
+    code  "[$m] the verb stays" 200 "$u:do/code"
+    code  "[$m] delete the verb" 204 -X DELETE "$u:do/code"
+    code  "[$m] then the refusing DELETE succeeds" 204 -X DELETE "$u?_cascade=refuse"
+  else
+    code "[$m] DELETE refusing the cascade -> 204" 204 -X DELETE "$u?_cascade=refuse"
+    code "[$m] the verb stays" 200 "$u:do/code"
+  fi
+  code "[$m] the object is gone" 404 "$u"
+}
+
 # core_smoke <mode> — mode-agnostic "the rest still works" checks. Pre-creates the
 # verb's backing object so the deploy also passes under strict.
 core_smoke() {
@@ -230,6 +252,72 @@ cascade_manage_gate() {
   code "[$L] the object is still there after the refusal" 200 -H "$AH" -X GET "$B/act/cm/obj"
   code "[$L] alice's DELETE cascades"                  204 -H "$AH" -X DELETE "$B/act/cm/obj"
   code "[$L] the verb is gone after alice's cascade"   404 -H "$AH" -X GET "$B/act/cm/obj:v/code"
+  stop_host
+}
+
+# elevated_delete_gate <label> [extra KEY=VAL env...] — a cascade never takes a verb that runs as its owner or
+# has the invoker grant (ADR-0217): 409 listing them, nothing removed. The cascade also needs the authority
+# a direct `DELETE :verb/code` needs, and its refusal names no verb the caller cannot discover.
+elevated_delete_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
+  local AH BH etag r st
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  local M="$B/act/modules?kind=action&$WALL&verb="
+  dep() { code "$1" 201 -H "$2" -X POST --data-binary @"$DEMO" "$M$3"; }
+  local LIST='"restact_blocking_verbs":["ed/obj/{id}:archive","ed/obj:purge"]'
+  code "[$L] alice creates ed/obj" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/obj"
+  dep "[$L] deploy ed/obj:purge runs_as=owner" "$AH" 'ed/obj:purge&runs_as=owner'
+  dep "[$L] deploy the ed/obj/{id}:archive invoker verb" "$AH" 'ed/obj/{id}:archive&invoker=1'
+  dep "[$L] deploy the ordinary ed/obj:count" "$AH" 'ed/obj:count'
+  etag="$(curl -gs -o /dev/null -D - -H "$AH" "$B/act/ed/obj" | tr -d '\r' | grep -i '^etag:')"
+  r="$(curl -gs -w '\n%{http_code}' -H "$AH" -X DELETE "$B/act/ed/obj")"; st="${r##*$'\n'}"
+  [ "$st" = 409 ] && ok "[$L] DELETE ed/obj is refused 409" || bad "[$L] DELETE ed/obj — wanted 409, got $st"
+  case "$r" in *'"restact_code":"object-binding"'*) ok "[$L] ... object-binding";; *) bad "[$L] no object-binding code: $r";; esac
+  case "$r" in *"$LIST"*) ok "[$L] ... listing the two elevated verbs, sorted";; *) bad "[$L] wrong list: $r";; esac
+  case "$r" in *'ed/obj:count'*) bad "[$L] the ordinary verb is listed: $r";; *) ok "[$L] ... not the ordinary one";; esac
+  body "[$L] the object is unchanged" "$etag" -o /dev/null -D - -H "$AH" -X GET "$B/act/ed/obj"
+  code "[$L] the elevated verb stands" 200 -H "$AH" -X GET "$B/act/ed/obj:purge/code"
+  code "[$L] the ordinary verb stands" 200 -H "$AH" -X GET "$B/act/ed/obj:count/code"
+  code "[$L] a stale If-Match is decided first" 412 -H "$AH" -H 'If-Match: "stale"' -X DELETE "$B/act/ed/obj"
+  code "[$L] teardown: delete the pattern verb" 204 -H "$AH" -X DELETE "$B/act/ed/obj/%7Bid%7D:archive/code"
+  code "[$L] teardown: delete ed/obj:purge" 204 -H "$AH" -X DELETE "$B/act/ed/obj:purge/code"
+  code "[$L] then the object deletes" 204 -H "$AH" -X DELETE "$B/act/ed/obj"
+  code "[$L] ... taking the ordinary verb" 404 -H "$AH" -X GET "$B/act/ed/obj:count/code"
+
+  # The anchor rule answers only once no elevated verb is left.
+  local AN='{"t":"a","$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates the anchor ed/an" 201 -H "$AH" -X PUT -H "$JA" -d "$AN" "$B/act/ed/an"
+  code "[$L] alice creates ed/an/kid" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/an/kid"
+  dep "[$L] deploy ed/an:purge runs_as=owner" "$AH" 'ed/an:purge&runs_as=owner'
+  body "[$L] object-binding comes before governing-anchor" '"restact_code":"object-binding"' -H "$AH" -X DELETE "$B/act/ed/an"
+  code "[$L] delete ed/an:purge" 204 -H "$AH" -X DELETE "$B/act/ed/an:purge/code"
+  body "[$L] then governing-anchor" '"restact_code":"governing-anchor"' -H "$AH" -X DELETE "$B/act/ed/an"
+
+  # An owner the object's write list leaves out may not remove a verb directly, so not by cascade either.
+  code "[$L] alice creates ed/closed" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/closed"
+  dep "[$L] deploy ed/closed:v" "$AH" 'ed/closed:v'
+  code "[$L] alice narrows write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d '{"$policy":{"write":["role:editor"],"delete":["owner"]}}' "$B/act/ed/closed"
+  code "[$L] premise: the direct verb delete is 403" 403 -H "$AH" -X DELETE "$B/act/ed/closed:v/code"
+  code "[$L] the cascade is 403 too" 403 -H "$AH" -X DELETE "$B/act/ed/closed"
+  code "[$L] the verb survives" 200 -H "$AH" -X GET "$B/act/ed/closed:v/code"
+
+  # Another principal's verbs on alice's object, bound while the host was implicit.
+  code "[$L] alice creates ed/shared" 201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/act/ed/shared"
+  KEEP_DATA=1 start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  dep "[$L] bob binds ed/shared:ahidden" "$BH" 'ed/shared:ahidden&runs_as=owner'
+  code "[$L] ... and hides it" 204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"],"execute":["owner"]}' "$B/act/ed/shared:ahidden/policy"
+  dep "[$L] bob binds ed/shared:zshown" "$BH" 'ed/shared:zshown'
+  code "[$L] ... and lets others run it" 204 -H "$BH" -X PUT -H "$JA" -d '{"read":["owner"],"execute":["public"]}' "$B/act/ed/shared:zshown/policy"
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  body "[$L] premise: alice's discovery lists the shown verb" '"ed/shared:zshown"' -H "$AH" -X GET "$B/.well-known/restact"
+  nbody "[$L] premise: alice's discovery omits the hidden verb" 'ed/shared:ahidden' -H "$AH" -X GET "$B/.well-known/restact"
+  r="$(curl -gs -w '\n%{http_code}' -H "$AH" -X DELETE "$B/act/ed/shared")"; st="${r##*$'\n'}"
+  [ "$st" = 403 ] && ok "[$L] another's verbs refuse 403, before the elevated rule" || bad "[$L] wanted 403, got $st"
+  case "$r" in *ahidden*) bad "[$L] the hidden verb is named: $r";; *) ok "[$L] the hidden verb is not named";; esac
+  case "$r" in *'ed/shared:zshown'*) ok "[$L] the discoverable one is named";; *) bad "[$L] no discoverable verb named: $r";; esac
+  case "$r" in *restact_blocking_verbs*) bad "[$L] a 403 carries the list: $r";; *) ok "[$L] ... with no list";; esac
   stop_host
 }
 
@@ -708,6 +796,7 @@ for mode in implicit strict; do
   start_host "$mode" || continue
   gate_checks "$mode"
   core_smoke "$mode"
+  refuse_cascade_checks "$mode"
 done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
@@ -774,6 +863,10 @@ fi
 say "Object-delete cascade needs manage on each bound verb"
 cascade_manage_gate "cascade-manage"
 
+say "Object-delete cascade over elevated verbs, both executors (ADR-0217)"
+elevated_delete_gate "elevated"
+elevated_delete_gate "elevated/iso" RESTACT_ISOLATION=process
+
 say "Parity: verb-execution legs under process isolation (ADR-0019)"
 for mode in implicit strict; do
   say "Mode: $mode (process isolation)"
@@ -781,6 +874,7 @@ for mode in implicit strict; do
   grep -q 'per-request worker process' "$LOG" && ok "[$mode/iso] worker isolation enabled" || bad "[$mode/iso] isolation not enabled (see $LOG)"
   gate_checks "$mode"
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
+  refuse_cascade_checks "$mode"
 done
 
 # The gate itself runs parent-side, but these two legs dispatch a verb (fresh_key_gate invokes

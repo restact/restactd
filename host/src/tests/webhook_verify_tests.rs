@@ -95,7 +95,7 @@ fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
 // ---- a counting secrets backend -------------------------------------------------------------------
 
 #[derive(Default)]
-struct Counting {
+pub(crate) struct Counting {
     map: Mutex<HashMap<String, Vec<u8>>>,
     resolves: AtomicUsize,
 }
@@ -180,7 +180,7 @@ fn json_bytes(v: &Value) -> Vec<u8> {
 }
 
 impl Rig {
-    fn open(o: Opts) -> Option<Rig> {
+    pub(crate) fn open(o: Opts) -> Option<Rig> {
         let js = runner()?;
         let dir = tempfile::tempdir().expect("tempdir");
         let fs: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).expect("store"));
@@ -1130,7 +1130,75 @@ async fn a_delivery_flight_commits_fault_action_cases() {
         a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing,
         an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing,
         a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted,
+        a_store_fault_reading_the_reference_is_audited_secret_unavailable,
     );
+}
+
+/// A worker that cannot start its executor ran nothing, so the delivery is `503` with `Retry-After`, its claim is
+/// released and the sender's redelivery runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_to_a_worker_that_cannot_start_is_released_and_redelivered() {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    let make = Box::new(move |dir: &Path| {
+        let p = dir.join("counted-worker.sh");
+        let text =
+            format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), real.display());
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    });
+    let Some(rig) = Rig::open(Opts { worker: Some((make, 30_000)), ..Opts::new(Be::Proc) }) else { return };
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let body = br#"{"d":1}"#;
+    let key = crate::store::fs_store_root(rig.dir.path()).join("page-token.key");
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).expect("the key is where the test removes it");
+
+    let before = rig.spawns();
+    let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(rig.spawns(), before + 1, "the delivery reached a worker: the fault is the worker's");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.header("retry-after"), Some("1"), "{:?}", r.headers);
+    assert_eq!(rig.held("alice"), 0, "the claim was released");
+
+    std::fs::rename(&aside, &key).unwrap();
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "nothing ran");
+    let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(again.status, StatusCode::OK, "the same delivery is accepted: {}", again.text);
+    assert!(again.header("restact-webhook-replay").is_none(), "it ran, it is not a replay: {:?}", again.headers);
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "one commit");
+}
+
+/// A store fault on the reference read is audited `secret-unavailable`, not `secret-denied`; the delivery is the
+/// same `503`, takes no claim and runs nothing.
+async fn a_store_fault_reading_the_reference_is_audited_secret_unavailable() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
+        let fault = rig.fault.clone().expect("the rig wraps its store");
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        // The deploy check resolved the key once.
+        let before = rig.resolves();
+        fault.fail_get_attrs(&g.reference);
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(fault.injected() >= 1, "[{be:?}] the fault fired");
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {}", r.text);
+        assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
+        let lines: Vec<String> = audit_lines(&layer).into_iter().filter(|l| l.contains(&g.route)).collect();
+        let want = format!("webhook-audit: reason=secret-unavailable scheme=github route={}", g.route);
+        assert_eq!(lines, vec![want], "[{be:?}]");
+        assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim was taken");
+        assert_eq!(rig.resolves(), before, "[{be:?}] no key lookup");
+        fault.heal();
+        assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verb did not run");
+        let healed = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(healed.status, StatusCode::OK, "[{be:?}] control: {}", healed.text);
+    }
 }
 
 /// D17: step 5 (the reference read, before any MAC) is reachable by an anonymous sender holding only a

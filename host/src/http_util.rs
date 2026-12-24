@@ -82,11 +82,19 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         InvokeError::BadParameter { parameter, .. } => Some(parameter.clone()),
         _ => None,
     };
+    let blocking = match &e {
+        InvokeError::BlockedByVerbs { verbs, .. } => Some(verbs.clone()),
+        _ => None,
+    };
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
-    let mut resp = match parameter {
-        Some(p) => problem_with_parameter(status, &code, detail, verb, &p),
-        None => problem(status, &code, detail, verb),
+    let mut resp = match blocking {
+        Some(verbs) => {
+            let mut body = problem_value(status, &code, detail, verb);
+            body["restact_blocking_verbs"] = serde_json::json!(verbs);
+            problem_response(status, &body)
+        }
+        None => problem_naming(status, &code, detail, verb, parameter.as_deref()),
     };
     if retry_hint {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -131,6 +139,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // sub-invocation's host failure, its code is reserved — honor the
         // matching status; application codes fall back to 422.
         Guest { code, message } => (restact_status(&code), code, message),
+        ScriptLimit { limit, detail } => (restact_status(limit.code()), limit.code().into(), detail),
         MethodMismatch(k) => (
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed".into(),
@@ -146,7 +155,13 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         BadRequest(m) | BadParameter { detail: m, .. } => (StatusCode::BAD_REQUEST, "invalid-input".into(), m),
         // A worker's reply takes the table's status for its code, never the wire's own number (ADR-0147).
         Remote { code, detail, .. } => (restact_status(&code), code, detail),
-        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+        // Only a fault of the host's own reaches here: a guest's trap is a `VerbFailed`.
+        Trap(m) => {
+            crate::failure::log_host_fault(&m);
+            (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), crate::failure::host_fault_detail(&m).into())
+        }
+        // ADR-0214: the fixed sentence; what the runtime said never reaches `detail`.
+        VerbFailed(failure) => (restact_status(failure.code()), failure.code().into(), failure.detail().into()),
         // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
         // never a fallback to storing the value. `unavailable` is minted under
         // the frozen draft §Errors table's own extension point ("Additional
@@ -159,6 +174,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // creating-write rule): the status comes from the ONE table below,
         // exactly as it does for a guest-propagated reserved code.
         Refused { code, detail } => (restact_status(&code), code, detail),
+        BlockedByVerbs { detail, .. } => (restact_status("object-binding"), "object-binding".into(), detail),
     }
 }
 
@@ -196,6 +212,7 @@ const REGISTERED_CODES: &[&str] = &[
     "invalid-input",
     "delegation-bound",
     "trap",
+    "script-error",
     "application-error",
     // The `llm` discovery codes the draft registers.
     "connector-kind-mismatch",
@@ -247,6 +264,10 @@ const HOST_SIDE_CODES: &[&str] = &["route-error"];
 /// `application-error`. Only these fixed strings are ever returned,
 /// so no guest-chosen text can reach a stored record.
 pub(crate) fn registration_error_code(e: InvokeError) -> &'static str {
+    // The firing already logged it; mapping a host fault through the HTTP table would log it again.
+    if matches!(e, InvokeError::Trap(_)) {
+        return "trap";
+    }
     let (_, code, _detail) = invoke_error_parts(e);
     if let Some(c) = REGISTERED_CODES.iter().find(|c| **c == code) {
         c
@@ -323,6 +344,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("budget-ungoverned", 403, false),
     ("budget-exhausted", 429, false),
     ("trap", 500, false),
+    ("script-error", 422, false),
     ("internal", 500, false),
     ("invalid-input", 422, true),
     ("application-error", 422, false),
@@ -331,7 +353,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("invalid-component", 422, false),
     ("invalid-filter", 422, false),
     ("invalid-source", 422, false),
-    ("object-binding", 422, false),
+    ("object-binding", 409, false),
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),
@@ -386,19 +408,43 @@ pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb
 
 /// A `400 invalid-input` for a query parameter the call may not carry, naming it as the problem's source.
 pub(crate) fn query_param_problem(verb: &str, r: &crate::query_params::QueryRefusal) -> Response {
-    problem_with_parameter(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, &r.parameter)
+    problem_naming(StatusCode::BAD_REQUEST, "invalid-input", r.detail.clone(), verb, Some(&r.parameter))
 }
 
-/// [`problem`] with an `errors[]` member whose `source.parameter` is `parameter` (core, "Query parameters").
-fn problem_with_parameter(status: StatusCode, code: &str, detail: String, verb: &str, parameter: &str) -> Response {
+/// [`problem`], with an `errors[]` member naming the query parameter at fault when there is one (core, "Query
+/// parameters").
+pub(crate) fn problem_naming(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    verb: &str,
+    parameter: Option<&str>,
+) -> Response {
     let mut body = problem_value(status, code, detail, verb);
-    body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    if let Some(parameter) = parameter {
+        body["errors"] = serde_json::json!([{ "source": { "parameter": parameter } }]);
+    }
     problem_response(status, &body)
 }
 
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
     problem_response(status, &problem_value(status, code, detail, verb))
+}
+
+/// The problem for a failed verb, carrying its `restact_failure` member. No cache keeps it: the member is
+/// for this caller alone (ADR-0214).
+pub(crate) fn failed_verb_problem(
+    verb: &str,
+    failure: &crate::failure::Failure,
+    member: serde_json::Value,
+) -> Response {
+    let status = restact_status(failure.code());
+    let mut body = problem_value(status, failure.code(), failure.detail().into(), verb);
+    body["restact_failure"] = member;
+    let mut resp = problem_response(status, &body);
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 /// The Problem Details response for `body`, with the headers its status carries.
@@ -703,6 +749,153 @@ mod tests {
         assert!(!HOST_SIDE_CODES.contains(&"quota-exceeded"), "quota-exceeded is not a host-side code");
     }
 
+    mod rust_source {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/rust_source.rs"));
+    }
+
+    /// Every `.rs` file under `src/`, by path from it, but the test modules kept in files of their own.
+    fn production_sources(root: &std::path::Path, dir: &std::path::Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() && name != "tests" {
+                out.extend(production_sources(root, &path));
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let from_root = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((from_root, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// `src` without its comments and without any `#[cfg(test)]` item; literals stay. An item ends at its
+    /// `;` or at the brace that closes its body; a field, arm or expression also ends at a `,`.
+    fn without_test_items(src: &str) -> String {
+        const ATTR: &str = "#[cfg(test)]";
+        // The same length in characters: brackets are matched where comments and literals are blank.
+        let code: Vec<char> = rust_source::blank_source(src, false).chars().collect();
+        let mut kept: Vec<char> = rust_source::blank_source(src, true).chars().collect();
+        let starts = |at: usize, s: &str| s.chars().enumerate().all(|(n, c)| code.get(at + n) == Some(&c));
+        let mut i = 0;
+        while i < code.len() {
+            if !starts(i, ATTR) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + ATTR.len();
+            // Further attributes belong to the same item.
+            loop {
+                while code.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                if !starts(j, "#[") {
+                    break;
+                }
+                let mut depth = 0;
+                while j < code.len() {
+                    depth += i32::from(code[j] == '[') - i32::from(code[j] == ']');
+                    j += 1;
+                    if depth == 0 && code[j - 1] == ']' {
+                        break;
+                    }
+                }
+            }
+            // The item's first word past its visibility and qualifiers: a declaration's commas are inside it.
+            let rest: String = code[j..].iter().take(100).collect();
+            let declaration = rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .find(|w| !["", "pub", "crate", "super", "self", "in", "unsafe", "async", "extern"].contains(w))
+                .is_some_and(|w| {
+                    ["mod", "use", "fn", "struct", "enum", "trait", "impl", "type", "const", "static", "let"]
+                        .contains(&w)
+                });
+            let mut depth = 0;
+            let mut ended = false;
+            while j < code.len() && !ended {
+                match code[j] {
+                    '{' | '(' | '[' => depth += 1,
+                    // The enclosing item's closer: a last field or arm with no comma.
+                    '}' | ')' | ']' if depth == 0 => {
+                        ended = true;
+                        break;
+                    }
+                    c @ ('}' | ')' | ']') => {
+                        depth -= 1;
+                        ended = depth == 0 && c == '}';
+                    }
+                    ';' => ended = depth == 0,
+                    ',' => ended = depth == 0 && !declaration,
+                    _ => {}
+                }
+                j += 1;
+            }
+            // Misread brackets would hide all that follows from the scan.
+            assert!(
+                ended,
+                "the test item at line {} has no end: {:?}",
+                1 + kept[..i].iter().filter(|c| **c == '\n').count(),
+                rest.lines().next()
+            );
+            for c in &mut kept[i..j] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+            i = j;
+        }
+        kept.into_iter().collect()
+    }
+
+    #[test]
+    fn the_scan_skips_each_test_item_and_keeps_what_follows() {
+        let src = r##"
+#[cfg(test)]
+mod elsewhere;
+#[cfg(test)]
+use crate::{hidden_use, other};
+fn a() { ie("kept-a") }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inline {
+    // an unmatched } in a comment
+    /* and { one /* nested */ here */
+    fn t<'a>(x: &'a str) { let _ = ("}", r#"}"#, '}', '\'', ie("hidden-mod")); }
+    const Q: [char; 2] = ['\'','{'];
+    const B: &[u8] = br#"a " } b"#;
+}
+fn b() { ie("kept-below-inline-module") }
+struct S {
+    #[cfg(test)]
+    probe: Option<u8>,
+    kept: u8,
+}
+impl S {
+    #[cfg(test)]
+    pub(crate) fn seam<A, B>(&self) where A: Copy, B: Copy { ie("hidden-fn") }
+    fn c(&self) { ie("kept-c") }
+}
+fn d() {
+    let _ = S {
+        #[cfg(test)]
+        probe: None
+    };
+    ie("kept-d")
+}
+#[cfg(test)]
+static HOOK: [u8; 2] = [0; 2];
+const E: &str = "#[cfg(test)]";
+fn f() { ie("kept-f") }
+"##;
+        let kept = without_test_items(src);
+        for m in ["kept-a", "kept-below-inline-module", "kept: u8", "kept-c", "kept-d", "kept-f"] {
+            assert!(kept.contains(m), "{m} was skipped:\n{kept}");
+        }
+        for h in ["elsewhere", "hidden_use", "hidden-mod", "probe", "hidden-fn", "HOOK"] {
+            assert!(!kept.contains(h), "{h} is test code:\n{kept}");
+        }
+    }
+
     /// Every code string the host mints (`problem(`, `ie(`, `Refused { code:`) has a row, so a code
     /// minted only at the HTTP layer cannot be forged by a verb.
     #[test]
@@ -715,36 +908,16 @@ mod tests {
             (!lit.is_empty() && lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
                 .then(|| lit.to_string())
         }
-        let sources: &[(&str, &str)] = &[
-            ("http_util.rs", include_str!("http_util.rs")),
-            ("wasm_exec.rs", include_str!("wasm_exec.rs")),
-            ("lib.rs", include_str!("lib.rs")),
-            ("boot.rs", include_str!("boot.rs")),
-            ("custom_routes.rs", include_str!("custom_routes.rs")),
-            ("demo.rs", include_str!("demo.rs")),
-            ("edge_auth.rs", include_str!("edge_auth.rs")),
-            ("sse.rs", include_str!("sse.rs")),
-            ("worker.rs", include_str!("worker.rs")),
-            ("server.rs", include_str!("server.rs")),
-            ("server/access_log.rs", include_str!("server/access_log.rs")),
-            ("server/dispatch.rs", include_str!("server/dispatch.rs")),
-            ("server/middleware.rs", include_str!("server/middleware.rs")),
-            ("server/router.rs", include_str!("server/router.rs")),
-            ("server/serve.rs", include_str!("server/serve.rs")),
-            ("invoke.rs", include_str!("invoke.rs")),
-            ("management.rs", include_str!("management.rs")),
-            ("data_plane.rs", include_str!("data_plane.rs")),
-            ("registrations.rs", include_str!("registrations.rs")),
-            ("egress.rs", include_str!("egress.rs")),
-            ("wasm_exec/data.rs", include_str!("wasm_exec/data.rs")),
-            ("wasm_exec/native.rs", include_str!("wasm_exec/native.rs")),
-            ("object_list.rs", include_str!("object_list.rs")),
-            ("mcp_facet.rs", include_str!("mcp_facet.rs")),
-        ];
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources = production_sources(&src_dir, &src_dir);
+        // A walk that lost its way would pass having read nothing.
+        for expected in ["lib.rs", "sse.rs", "wasm_exec/data.rs", "server/dispatch.rs"] {
+            assert!(sources.iter().any(|(n, _)| n == expected), "{expected} is not scanned");
+        }
         let mut checked = 0;
-        for (name, src) in sources {
-            // Production code only: the unit tests below the module marker mint test-only codes.
-            let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for (name, src) in &sources {
+            // Production code only: test items mint test-only codes.
+            let src = &without_test_items(src);
             for opener in ["problem(", "ie(", "Refused { code: ", "Refused {code: "] {
                 for (at, _) in src.match_indices(opener) {
                     let after = at + opener.len();
@@ -761,7 +934,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 50, "the scan found only {checked} literals");
+        assert!(checked > 300, "the scan found only {checked} literals");
     }
 
     #[test]

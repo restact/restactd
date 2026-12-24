@@ -1215,8 +1215,7 @@ mod atomic {
             assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
             let err = res.expect_err("the commit refuses");
             let (status, _, restact_code, _) = answer(&home, err).await;
-            // The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
-            assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
+            assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "[{n}]");
             assert!(fx.exists(&p), "[{n}] the delete was not applied");
             assert_eq!(fx.members(&q).await, json!({"b":"1"}), "[{n}] the write beside it was not applied");
             assert_eq!(fx.count(&p, "onDelete"), 0, "[{n}] no onDelete");
@@ -1590,7 +1589,7 @@ async fn od_implicit_delete_leaves_verbs() {
 }
 
 /// A verb that returns the refusal as its own error keeps the code (the host minted it in the tree, so it is
-/// attested). The draft's error table gives object-binding 409; this host answers 422 pending a maintainer ruling.
+/// attested).
 async fn od_verb_propagated_object_binding_keeps_code() {
     let fx = Fx::new(Arc::new(crate::store::MemStore::new()), Cfg::implicit().strict()).await;
     let o = fx.p("pb");
@@ -1599,7 +1598,7 @@ async fn od_verb_propagated_object_binding_keeps_code() {
     let err =
         fx.try_run("alice", "run", &fx.home(), &format!("propdelat {o}")).expect_err("the verb ends with the refusal");
     let (status, retry, restact_code, detail) = answer(&fx.home(), err).await;
-    assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "{detail}");
+    assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "{detail}");
     assert_eq!(retry, None, "not retryable");
     assert!(fx.exists(&o), "nothing removed");
 }
@@ -1634,7 +1633,7 @@ async fn od_conditional_commit_time_refusal_fails_the_invocation() {
         assert!(fx.deployed(&route), "[{n}] the intercept fired: the verb was deployed during the hold");
         let err = res.expect_err("the commit refuses");
         let (status, _, restact_code, _) = answer(&o, err).await;
-        assert_eq!((status, restact_code.as_str()), (422, "object-binding"), "[{n}]");
+        assert_eq!((status, restact_code.as_str()), (409, "object-binding"), "[{n}]");
         assert!(fx.exists(&o), "[{n}] the delete was not applied");
         assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] and the buffered write was dropped");
         assert_eq!(fx.count(&o, "onDelete"), 0, "[{n}] no onDelete");
@@ -2084,22 +2083,25 @@ async fn orb_remove_bytes_reader_without_write_forbidden() {
 async fn orb_remove_bytes_releases_blob() {
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        let mut fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        // The charge counts what an owner holds in the whole store, so another test's "alice" would move it.
+        let who = unique_owner("rb5o");
+        fx.alice = token(&who);
         let (a, twin) = (fx.p("rb5-a"), fx.p("rb5-twin"));
         let bytes = format!("unique-{}", uniq("rb5"));
-        let baseline = fx.held_bytes("alice");
+        let baseline = fx.held_bytes(&who);
         fx.seed_blob(&a, &bytes).await;
         let sha = fx.blob_sha(&a).expect("a blob");
-        let one = fx.held_bytes("alice");
+        let one = fx.held_bytes(&who);
         assert!(one > baseline && fx.blob_present(&sha), "[{n}] control: the PUT charged and stored the bytes");
         fx.seed_blob(&twin, &bytes).await;
-        assert_eq!(fx.run("alice", "run", &a, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run(&who, "run", &a, "rmb"), ["ok"], "[{n}]");
         let _ = fx.st.store.reclaim_unreferenced_blobs();
         assert!(fx.blob_present(&sha), "[{n}] another object still holds the blob: it must not be reclaimed");
-        assert_eq!(fx.run("alice", "run", &twin, "rmb"), ["ok"], "[{n}]");
+        assert_eq!(fx.run(&who, "run", &twin, "rmb"), ["ok"], "[{n}]");
         let _ = fx.st.store.reclaim_unreferenced_blobs();
         assert!(!fx.blob_present(&sha), "[{n}] the last reference is gone: the blob is reclaimed");
-        assert_eq!(fx.held_bytes("alice"), baseline, "[{n}] the storage charge is back to its baseline");
+        assert_eq!(fx.held_bytes(&who), baseline, "[{n}] the storage charge is back to its baseline");
     }
 }
 
@@ -2217,6 +2219,8 @@ impl Fx {
     }
     fn deploy_probe_at(&self, route: &str, wasm: &[u8]) {
         let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+        // No case tests the wall, and the default 2 s has run out in a full run on PostgreSQL.
+        o.limits.wall_clock_ms = 30_000;
         o.policy = crate::policy::Policy::default_for("alice");
         o.deployed_by = Some("alice".to_string());
         self.exec
@@ -2294,17 +2298,20 @@ async fn orb_setb_then_rmb_same_frame() {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
             let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
-            let fx = Fx::new(b.store.clone(), cfg).await;
+            let mut fx = Fx::new(b.store.clone(), cfg).await;
+            // The charge counts what an owner holds in the whole store, so another test's "alice" would move it.
+            let who = unique_owner("rb11o");
+            fx.alice = token(&who);
             fx.deploy_probe(&wasm);
             let o = fx.p("rb11");
             fx.seed(&o, json!({"a":"1"})).await;
             let text = format!("same-frame-{}", uniq("rb11"));
-            let baseline = fx.held_bytes("alice");
-            let out = fx.run("alice", "wrun", &o, &format!("setb text/plain {text}\nrmb\ngetb"));
+            let baseline = fx.held_bytes(&who);
+            let out = fx.run(&who, "wrun", &o, &format!("setb text/plain {text}\nrmb\ngetb"));
             assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] {out:?}");
             assert!(!fx.has_blob_keys(&o), "[{n}] no blob reference committed");
             assert!(!fx.blob_present(&crate::store::sha256_hex(text.as_bytes())), "[{n}] and no blob stored");
-            assert_eq!(fx.held_bytes("alice"), baseline, "[{n}] the charge is as it was");
+            assert_eq!(fx.held_bytes(&who), baseline, "[{n}] the charge is as it was");
         }
     }
 }
@@ -2333,13 +2340,15 @@ fn unique_owner(tag: &str) -> String {
     format!("alice{}", uniq(tag).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase())
 }
 
+/// 70 bytes no other test or run stores: a blob is content-addressed across the whole store.
 fn blob70(c: char) -> String {
-    format!("{}{}", c, "z".repeat(69))
+    format!("{:z<70}", uniq(&c.to_string()))
 }
 
 /// Deploy the probe at route with a declared call list.
 fn deploy_probe_calling(fx: &Fx, route: &str, wasm: &[u8], calls: &[&str]) {
     let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+    o.limits.wall_clock_ms = 30_000;
     o.policy = crate::policy::Policy::default_for("alice");
     o.deployed_by = Some("alice".to_string());
     o.allowed_calls = calls.iter().map(|c| c.to_string()).collect();
@@ -2868,7 +2877,9 @@ async fn orb_rmbat_hidden_object_at_storage_cap_is_not_found() {
         for b in crate::tests::storage_quota_tests::backends(100) {
             let n = format!("{} atomic={atomic}", b.name);
             let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
-            let fx = Fx::new(b.store.clone(), cfg).await;
+            let mut fx = Fx::new(b.store.clone(), cfg).await;
+            // The cap counts what an owner holds in the whole store, so a shared "alice" fills up.
+            fx.alice = token(&unique_owner("i3h"));
             let who = unique_owner("i3s");
             let tok = token(&who);
             let (hidden, free, own) = (fx.p("i3s-hidden"), fx.p("i3s-free"), fx.p("i3s-own"));
@@ -2918,6 +2929,108 @@ async fn orb_remove_bytes_of_committed_blob_stays_pinned() {
     }
 }
 
+/// The two kinds of child that must settle the tree's in-flight blob ledger alike: (label, verb).
+const LEDGER_CHILDREN: [(&str, &str); 2] = [("wasm", "wrun2"), ("native", "run")];
+
+/// The ledger does not depend on which kind of verb removes the blob: bytes the tree committed stay charged to it
+/// after a child's delete or remove-bytes (ADR-0152 D3), so the tree's next 70 bytes do not fit under a 100-byte cap,
+/// and they fit again once the tree has ended.
+async fn orb_native_removal_of_committed_blob_stays_pinned() {
+    let Some(wasm) = have_probe() else { return };
+    let mut admitted: Vec<String> = Vec::new();
+    for atomic in [false, true] {
+        for b in crate::tests::storage_quota_tests::backends(100) {
+            let cfg = if atomic { Cfg::implicit().atomic() } else { Cfg::implicit() };
+            let fx = Fx::new(b.store.clone(), cfg).await;
+            deploy_probe_calling(&fx, &format!("{}/{{id}}:wrun", fx.root), &wasm, &["*:wrun2", "*:run"]);
+            deploy_probe_calling(&fx, &format!("{}/{{id}}:wrun2", fx.root), &wasm, &[]);
+            for (kind, child) in LEDGER_CHILDREN {
+                for (i, op) in ["del", "rmb", "delat", "rmbat"].into_iter().enumerate() {
+                    let n = format!("{} atomic={atomic} {kind} {op}", b.name);
+                    let owner = unique_owner("nl");
+                    let at = |what: &str| fx.p(&format!("nl-{kind}{i}-{what}"));
+                    let (home, p, q, third) = (at("home"), at("p"), at("q"), at("third"));
+                    for path in [&home, &p, &q, &third] {
+                        fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+                    }
+                    // The bound forms run on P itself, the foreign ones on Q.
+                    let removal =
+                        if op.ends_with("at") { format!("{q}:{child} {op} {p}") } else { format!("{p}:{child} {op}") };
+                    let (first, second) = (blob70('a'), blob70('b'));
+                    let write = format!("setbat {third} text/plain {second}");
+                    let ops = format!("call {p}:wrun2 setb text/plain {first}\ncall {removal}\n{write}");
+                    let out = fx.run(&owner, "wrun", &home, &ops);
+                    assert_eq!((out[0].as_str(), out[1].as_str()), ("ok", "ok"), "[{n}] control: {out:?}");
+                    assert!(!fx.has_blob_keys(&p), "[{n}] control: the removal took effect");
+                    assert_eq!(fx.exists(&p), op.starts_with("rmb"), "[{n}] control: only a delete removes the object");
+                    if kind == "wasm" {
+                        assert_eq!(code(&out[2]), "quota", "[{n}] control: 70 pinned + 70 > 100: {out:?}");
+                    } else if code(&out[2]) != "quota" {
+                        admitted.push(format!("[{n}] {}", out[2]));
+                    }
+                    let out = fx.run(&owner, "wrun", &home, &write);
+                    assert_eq!(out, ["ok"], "[{n}] the bytes are free once the tree has ended: {out:?}");
+                }
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "after a native child's removal the tree's next 70 bytes must be refused quota, as after a wasm child's:\n{}",
+        admitted.join("\n")
+    );
+}
+
+/// A bound delete or remove-bytes that committed keeps the blob charged to the tree even when the same frame's
+/// shared merge then fails (conditional commits are not one write set), whichever kind of verb the child is.
+async fn orb_bound_removal_then_failed_shared_merge_stays_pinned(kind: &str, child: &str, op: &str) {
+    let Some(wasm) = have_probe() else { return };
+    for b in crate::tests::storage_quota_tests::backends(100) {
+        let n = format!("{} {kind} {op}", b.name);
+        let fx = Fx::new(b.store.clone(), Cfg::implicit()).await;
+        deploy_probe_calling(&fx, &format!("{}/{{id}}:wrun", fx.root), &wasm, &["*:wrun2", "*:run"]);
+        // The native `sh/{id}:run` declares the shared `cnt`, which every verb on the pattern reaches.
+        deploy_probe_calling(&fx, &format!("{}/sh/{{id}}:wrun2", fx.root), &wasm, &[]);
+        let owner = unique_owner("sm");
+        let (home, p, third) = (fx.p("sm-home"), fx.p("sh/p"), fx.p("sm-third"));
+        for path in [&home, &p, &third] {
+            fx.seed_raw(path, &owner, json!({"a":"1"}), OPEN);
+        }
+        let shared = format!("@shared/{}/sh/{{id}}", fx.root);
+        fx.fault.fail_put_attrs(&shared);
+        let before = fx.fault.injected();
+        let (first, second) = (blob70('a'), blob70('b'));
+        let out = fx.run(
+            &owner,
+            "wrun",
+            &home,
+            &format!(
+                "call {p}:wrun2 setb text/plain {first}\ncall {p}:{child} set cnt 7;;{op}\n\
+                 setbat {third} text/plain {second}"
+            ),
+        );
+        assert_eq!(fx.fault.injected(), before + 1, "[{n}] the shared put failed exactly once: {out:?}");
+        assert_eq!(out[0], "ok", "[{n}] control: {out:?}");
+        assert_eq!(code(&out[1]), "unavailable", "[{n}] the child fails on its shared merge: {out:?}");
+        assert!(!fx.has_blob_keys(&p), "[{n}] control: the removal had committed");
+        assert_eq!(fx.exists(&p), op == "rmb", "[{n}] control: only a delete removes the object");
+        assert_eq!(code(&out[2]), "quota", "[{n}] the committed bytes stay pinned: 70 + 70 > 100: {out:?}");
+        fx.fault.heal();
+    }
+}
+
+async fn orb_wasm_removal_then_failed_shared_merge_stays_pinned() {
+    for op in ["del", "rmb"] {
+        orb_bound_removal_then_failed_shared_merge_stays_pinned("wasm", "wrun2", op).await
+    }
+}
+
+async fn orb_native_removal_then_failed_shared_merge_stays_pinned() {
+    for op in ["del", "rmb"] {
+        orb_bound_removal_then_failed_shared_merge_stays_pinned("native", "run", op).await
+    }
+}
+
 /// remove-bytes and remove-bytes-at answer on a reserved delegation path and on a secrets-mount path as set-bytes
 /// and set-bytes-at do there, whether or not an object is stored, and change nothing.
 async fn orb_remove_bytes_on_reserved_paths_answers_as_set_bytes() {
@@ -2950,6 +3063,9 @@ fn orb_review_cases() {
         orb_rmbat_hidden_object_at_object_cap_is_not_found,
         orb_rmbat_hidden_object_at_storage_cap_is_not_found,
         orb_remove_bytes_of_committed_blob_stays_pinned,
+        orb_native_removal_of_committed_blob_stays_pinned,
+        orb_wasm_removal_then_failed_shared_merge_stays_pinned,
+        orb_native_removal_then_failed_shared_merge_stays_pinned,
         orb_remove_bytes_on_reserved_paths_answers_as_set_bytes,
     );
 }

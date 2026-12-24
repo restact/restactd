@@ -50,25 +50,31 @@ impl CapSet {
     }
 }
 
+/// Is `import` the interface `name`? Matched whole, less any `@version`, so a longer name is refused as the unknown
+/// interface it is.
+pub(crate) fn is_interface(import: &str, name: &str) -> bool {
+    import.split('@').next() == Some(name)
+}
+
 /// Does this import set declare the (gated) compose capability?
 pub(crate) fn declares_compose(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/compose"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/compose"))
 }
 
 /// Does this import set declare the (gated) object-data capability (ADR-0023)?
 pub(crate) fn declares_data(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/object"))
 }
 
 /// Does this import set declare the (gated) event-publish capability (ADR-0039)?
 pub(crate) fn declares_event(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/event"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/event"))
 }
 
 /// Does this import set declare the (gated) `llm` typed-connector capability
 /// (ADR-0095 D1/D3)?
 pub(crate) fn declares_llm(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
+    imports.iter().any(|i| is_interface(i, "rest-act:plugin/llm"))
 }
 
 /// The gated capabilities an import set declares, by grant flag (ADR-0205).
@@ -92,7 +98,7 @@ pub(crate) fn held_grants(rec: &crate::store::DeploymentRecord) -> crate::regist
 
 /// Is this one import the HTTP `request` or `response` interface?
 pub(crate) fn is_http_import(import: &str) -> bool {
-    import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")
+    is_interface(import, "rest-act:plugin/request") || is_interface(import, "rest-act:plugin/response")
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
@@ -104,6 +110,27 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// event topic, so this is the topic cap (`events::MAX_TOPIC_BYTES`); the store's index keys
 /// stay well inside their limits at this length.
 pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
+
+/// The most segments a NEW object's path may have; each segment is a level the ancestor walks read.
+/// An object already stored deeper stays usable, and rows that are not objects are not held to it.
+pub const MAX_NEW_OBJECT_SEGMENTS: usize = 32;
+
+pub(crate) fn past_new_object_depth(path: &str) -> bool {
+    path.split('/').nth(MAX_NEW_OBJECT_SEGMENTS).is_some()
+}
+
+/// The `invalid-input` detail for a new object past the limit. Names the limit, never the path.
+pub(crate) fn new_object_depth_detail() -> String {
+    format!("a new object's path may have at most {MAX_NEW_OBJECT_SEGMENTS} segments")
+}
+
+/// Call only where nothing is stored at `path`, before the first ancestor or policy walk.
+pub(crate) fn refuse_new_object_depth(path: &str) -> std::result::Result<(), InvokeError> {
+    if past_new_object_depth(path) {
+        return Err(InvokeError::BadRequest(new_object_depth_detail()));
+    }
+    Ok(())
+}
 
 /// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
 pub(crate) fn path_cap_detail() -> String {
@@ -246,6 +273,25 @@ pub fn is_hook_name(verb: &str) -> bool {
     verb.strip_prefix("on").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
 }
 
+/// Whether a refusal invites the caller to send the request again. A 503 carries `Retry-After` only when the
+/// repeat is safe and can succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    Invited,
+    Withheld,
+}
+
+impl Retry {
+    /// `InvalidData` is the store's verdict on what it holds (a damaged manifest), which only a restore clears.
+    pub(crate) fn of(e: &std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Retry::Withheld
+        } else {
+            Retry::Invited
+        }
+    }
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -254,12 +300,12 @@ pub enum DeployError {
     /// The component imports an interface outside the allow-list.
     DisallowedImport(String),
     /// The durable store could not persist the module or record.
-    Io(String),
+    Io(String, Retry),
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
     /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
-    Unavailable(String),
+    Unavailable(String, Retry),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -277,7 +323,7 @@ pub enum DeployError {
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
     /// A record whose HTTP shape breaks an invariant (ADR-0161 D9, D22) → 400.
-    InvalidInput(String),
+    InvalidInput(InputRefusal),
     /// A `function` declared a call edge to a (currently-deployed) action, which
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
@@ -296,6 +342,56 @@ pub enum DeployError {
     QueueFull(String),
     /// The compile outlived the request's deadline → 504 `timeout`.
     CompileTimeout(String),
+}
+
+/// Which query parameter of an upload a refusal comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamCause {
+    /// This one, carried or not: the request has to state it.
+    Always(&'static str),
+    /// The first of these the request carries, in the order the detail names them. With none carried, the value at
+    /// fault is one kept from the stored verb, so the refusal names no parameter.
+    Sent(&'static [&'static str]),
+}
+
+impl ParamCause {
+    /// No one parameter is at fault.
+    pub(crate) const NONE: ParamCause = ParamCause::Sent(&[]);
+
+    /// The parameter to name, where `sent` says whether the request carries one.
+    pub(crate) fn name(self, sent: impl Fn(&str) -> bool) -> Option<&'static str> {
+        match self {
+            ParamCause::Always(name) => Some(name),
+            ParamCause::Sent(names) => names.iter().copied().find(|n| sent(n)),
+        }
+    }
+}
+
+/// A refused input: the problem `detail` and the parameter at fault. It reads as its detail.
+#[derive(Debug)]
+pub struct InputRefusal {
+    pub detail: String,
+    pub cause: ParamCause,
+}
+
+impl InputRefusal {
+    pub(crate) fn new(cause: ParamCause, detail: impl Into<String>) -> Self {
+        InputRefusal { detail: detail.into(), cause }
+    }
+}
+
+impl std::ops::Deref for InputRefusal {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Display for InputRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
 }
 
 /// Why a trusted runner could not be registered: the deploy error, plus the compile limit that ended its compile
@@ -361,6 +457,22 @@ pub(crate) fn forbidden_interface_detail(name: &str) -> String {
 }
 
 impl DeployError {
+    /// The error for a refused store call.
+    pub(crate) fn store(e: &std::io::Error) -> Self {
+        DeployError::Io(e.to_string(), Retry::of(e))
+    }
+
+    /// The upload parameter this refusal comes from, for a deploy's answer.
+    pub(crate) fn param_cause(&self) -> ParamCause {
+        match self {
+            DeployError::InvalidAccessor(_) => ParamCause::Sent(&["verb"]),
+            DeployError::InvalidCallGraph(_) => ParamCause::Sent(&["calls"]),
+            DeployError::UnsupportedLanguage(_) => ParamCause::Sent(&["lang"]),
+            DeployError::InvalidInput(r) => r.cause,
+            _ => ParamCause::NONE,
+        }
+    }
+
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
     /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
@@ -386,9 +498,9 @@ impl std::fmt::Display for DeployError {
                 let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
                 write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
             }
-            DeployError::Io(m) => write!(f, "store error: {m}"),
+            DeployError::Io(m, _) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
-            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            DeployError::Unavailable(m, _) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
@@ -705,6 +817,14 @@ pub(crate) const STORE_FAULT_DETAIL: &str = "the verb's stored code could not be
 pub(crate) const BLOB_MISSING_DETAIL: &str =
     "the verb's stored code is missing or damaged; an operator must restore it, or its owner must redeploy it";
 
+/// The detail of the 503 every request gets while the deployments cannot be listed: no one verb is at fault.
+pub(crate) const LIST_FAULT_DETAIL: &str = "the list of deployed verbs could not be read; retry";
+
+/// The refusal over an unreadable deployment list (ADR-0016).
+pub(crate) fn list_fault_error() -> InvokeError {
+    InvokeError::Busy { detail: LIST_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
+}
+
 /// The refusal a fenced verb answers: a failed read is retryable, a missing blob needs an operator.
 pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError {
     match fault {
@@ -712,6 +832,31 @@ pub(crate) fn code_fault_error(fault: crate::registry::CodeFault) -> InvokeError
             InvokeError::Busy { detail: STORE_FAULT_DETAIL.to_string(), retry_after_secs: 1 }
         }
         crate::registry::CodeFault::Missing => InvokeError::Unavailable(BLOB_MISSING_DETAIL.to_string()),
+    }
+}
+
+/// The limit a script frame stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptLimit {
+    Cpu,
+    Memory,
+}
+
+impl ScriptLimit {
+    /// Ask only of a script frame's code: a compiled or native frame's codes are the verb's own.
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
+        match code {
+            "cpu-budget" => Some(Self::Cpu),
+            "memory-limit" => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu-budget",
+            Self::Memory => "memory-limit",
+        }
     }
 }
 
@@ -743,6 +888,9 @@ pub enum InvokeError {
     BadParameter { parameter: String, detail: String },
     /// The guest returned a structured error.
     Guest { code: String, message: String },
+    /// A script frame's `cpu-budget` or `memory-limit`, answered as the guest code it came as. Its runner refuses
+    /// a script's forgery of either, and one it passes on means the call tree hit a limit too (ADR-0161 D9).
+    ScriptLimit { limit: ScriptLimit, detail: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
     MethodMismatch(VerbKind),
     /// The (anonymous) caller lacks credentials for a protected verb → 401.
@@ -788,6 +936,10 @@ pub enum InvokeError {
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
     Internal(String),
+    /// An object delete would remove a verb that runs as its owner or has the invoker grant (ADR-0217) → `409
+    /// object-binding`. `verbs` is the sorted, bounded list the problem body carries as `restact_blocking_verbs`;
+    /// only the data plane's delete mints it, so it never crosses the worker wire.
+    BlockedByVerbs { detail: String, verbs: Vec<String> },
     /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
     /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
@@ -797,6 +949,9 @@ pub enum InvokeError {
     /// way, so a host rule with its own registered code does not need a bespoke
     /// variant per rule.
     Refused { code: String, detail: String },
+    /// A verb stopped with a trap, or a script raised an error it did not handle (ADR-0214).
+    /// `Trap` is only the host's own fault.
+    VerbFailed(Box<crate::failure::Failure>),
 }
 
 impl std::fmt::Display for InvokeError {
@@ -810,6 +965,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::NotFound => write!(f, "not found"),
             InvokeError::VerbNotDeployed => write!(f, "no verb deployed"),
             InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
+            InvokeError::ScriptLimit { limit, detail } => write!(f, "{}: {detail}", limit.code()),
             InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
             InvokeError::Unauthorized => write!(f, "authentication required"),
             InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
@@ -825,7 +981,19 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
+            InvokeError::BlockedByVerbs { detail, .. } => write!(f, "object-binding: {detail}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
+            InvokeError::VerbFailed(failure) => failure.fmt(f),
+        }
+    }
+}
+
+impl InvokeError {
+    /// The text for the operator's log, which alone may hold what the runtime said.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            InvokeError::VerbFailed(failure) => format!("{}: {}", failure.code(), failure.log_text()),
+            other => other.to_string(),
         }
     }
 }
@@ -1015,6 +1183,16 @@ mod tests {
     }
 
     #[test]
+    fn is_http_import_matches_the_interface_name_exactly() {
+        for yes in ["rest-act:plugin/request", "rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.2.0"] {
+            assert!(is_http_import(yes), "{yes}");
+        }
+        for no in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/request-log"] {
+            assert!(!is_http_import(no), "{no}");
+        }
+    }
+
+    #[test]
     fn declares_compose_detects_capability() {
         assert!(declares_compose(&["rest-act:plugin/compose@0.1.0".to_string()]));
         assert!(declares_compose(&["rest-act:plugin/host".to_string(), "rest-act:plugin/compose".to_string(),]));
@@ -1044,6 +1222,38 @@ mod tests {
         let parent_no_llm = CapSet { compose: true, data: true, event: true, llm: false };
         let child_has_llm = CapSet::all();
         assert!(!parent_no_llm.intersect(child_has_llm).llm);
+    }
+
+    /// A capability check matches the whole interface name, less any `@version`.
+    fn assert_whole_name(check: fn(&[String]) -> bool, name: &str, look_alikes: &[&str]) {
+        for version in ["", "@0.1.0"] {
+            let yes = format!("rest-act:plugin/{name}{version}");
+            assert!(check(std::slice::from_ref(&yes)), "{yes}");
+            for other in look_alikes {
+                let no = format!("rest-act:plugin/{other}{version}");
+                assert!(!check(std::slice::from_ref(&no)), "{no}");
+            }
+        }
+    }
+
+    #[test]
+    fn declares_compose_matches_the_whole_name() {
+        assert_whole_name(declares_compose, "compose", &["composex"]);
+    }
+
+    #[test]
+    fn declares_data_matches_the_whole_name() {
+        assert_whole_name(declares_data, "object", &["objects", "object-store"]);
+    }
+
+    #[test]
+    fn declares_event_matches_the_whole_name() {
+        assert_whole_name(declares_event, "event", &["events"]);
+    }
+
+    #[test]
+    fn declares_llm_matches_the_whole_name() {
+        assert_whole_name(declares_llm, "llm", &["llms"]);
     }
 
     #[test]

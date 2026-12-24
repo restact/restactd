@@ -2,6 +2,7 @@
 //! builder names, for the boot probe and every compile alike. A binary that never answers the probe refuses boot;
 //! the stock `restactd` boots. The test re-executes itself as the embedding host, which cannot be its own child.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,7 @@ fn drain(mut s: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>
     (log, h)
 }
 
-fn spawn(pick: &str) -> std::process::Child {
+fn spawn(pick: &str) -> KillOnDrop {
     Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "compile_child_exe_1386::host_child", "--nocapture", "--test-threads=1"])
         .env("CHILD_EXE_PICK", pick)
@@ -57,7 +58,7 @@ fn spawn(pick: &str) -> std::process::Child {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_owned()
         .expect("spawn the embedding host")
 }
 

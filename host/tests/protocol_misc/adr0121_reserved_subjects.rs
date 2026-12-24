@@ -16,9 +16,10 @@
 //!
 //! Run with `umask 022 && cargo test -p restactd --test protocol_misc -- adr0121_reserved_subjects::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -89,7 +90,7 @@ fn base_cmd(data: &std::path::Path, isolation: bool, env: &[(&str, &str)]) -> Co
 }
 
 struct Host {
-    child: Child,
+    child: KillOnDrop,
     base: String,
     err: Log,
     err_reader: Option<std::thread::JoinHandle<()>>,
@@ -99,7 +100,7 @@ struct Host {
 impl Host {
     fn start(isolation: bool, env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
-        let mut child = base_cmd(data.path(), isolation, env).spawn().expect("spawn restactd");
+        let mut child = base_cmd(data.path(), isolation, env).spawn_owned().expect("spawn restactd");
         let (out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
         let (err, err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
@@ -396,7 +397,7 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
 /// a host that comes up instead fails the test.
 fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
     let data = private_tempdir::private_tempdir();
-    let mut child = base_cmd(data.path(), false, env).spawn().expect("spawn");
+    let mut child = base_cmd(data.path(), false, env).spawn_owned().expect("spawn");
     let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(30);

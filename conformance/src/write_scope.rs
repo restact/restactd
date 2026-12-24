@@ -196,15 +196,6 @@ fn deny_then_allow(
     landed()
 }
 
-/// As `props_exposed`, read as the verb's owner, since a `props` read follows the verb's read policy.
-fn props_owned(c: &Client, owner: &str, route_q: &str) -> Result<(), String> {
-    let got = call(c, owner, "GET", &format!("/act/{route_q}/props"), None, None, None)?;
-    if got.status == 200 {
-        return Ok(());
-    }
-    Err(format!("{UNAVAILABLE}the server does not expose props for a deployed verb (GET answered {})", got.status))
-}
-
 fn gate_js(r: &mut Runner, has_js: bool, id: &'static str) -> bool {
     if has_js {
         true
@@ -522,7 +513,7 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         r.run("OPT/WSCOPE-SHARED", opt, |c| {
             let probe = fixture("RESTACT_FIX_OBJPROBE")?;
             deploy_wasm(c, &b, "wssh/%7Bid%7D:act", "action", &probe, "")?;
-            props_owned(c, &b, "wssh/%7Bid%7D:act")?;
+            crate::props_exposed_as(c, &b, "wssh/%7Bid%7D:act", &["PUT"])?;
             let decl =
                 r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = [("authorization", b.as_str()), ("content-type", "application/json")];
@@ -737,10 +728,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             "",
             "ws400//adr",
             ":act",
+            "ws400/%2A",
+            "ws400/%2a",
+            "ws400/%7Bid%7D",
         ] {
             bad_value(c, "ws400/adr", "a member a client cannot address", &format!("\"{v}\""))?;
         }
-        Ok(())
+        // A member is decoded once, so this one names the literal segment `%2A`.
+        let members = list(&["ws400/once", "ws400/%252A"]);
+        let r = act(c, &a, "ws400:act", "setat ws400/once k v", Some(&members))?;
+        ok2xx(&r, "a member that decodes once to a literal segment (\"ws400/%252A\")")
     });
     // A request that cannot run a verb as the caller has no rule for the field, so it is refused, never ignored.
     r.run("OPT/WSCOPE-400-ROUTE", opt, |c| {

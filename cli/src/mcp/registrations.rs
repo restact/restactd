@@ -117,9 +117,13 @@ async fn discover(host: &HostClient, bearer: Option<&str>) -> Result<Result<Disc
 
 /// A host reply as the tool result: `ok` builds the success from the body.
 fn finish(
+    (method, path, empty_ok): (&str, &str, bool),
     outcome: anyhow::Result<Invocation>,
     ok: impl FnOnce(Value) -> CallToolResult,
 ) -> Result<CallToolResult, McpError> {
+    if let Some(result) = tools::not_json_error(method, path, empty_ok, &outcome) {
+        return Ok(result);
+    }
     match outcome {
         Ok(Invocation::Ok { body, .. }) => Ok(ok(body)),
         Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
@@ -160,9 +164,8 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, "`schedules` feature"));
             }
             let body = json!({"target": target, "intervalSeconds": interval});
-            finish(call.registry_request(reqwest::Method::POST, "/act/schedules", Some(&body)).await, |b| {
-                created("schedule", b)
-            })
+            let reply = call.registry_request(reqwest::Method::POST, "/act/schedules", Some(&body)).await;
+            finish(("POST", "/act/schedules", false), reply, |b| created("schedule", b))
         }
         crate::mcp::admin_tools::CREATE_SUBSCRIPTION => {
             let args: CreateSubscriptionArgs = deserialize_args(arguments, name)?;
@@ -197,10 +200,9 @@ pub(crate) async fn call(
                     "`verb-subscriptions` feature (`event-subscriptions` is the SSE stream, not registration)",
                 ));
             }
-            finish(
-                call.registry_request(reqwest::Method::POST, "/act/subscriptions", Some(&Value::Object(body))).await,
-                |b| created("subscription", b),
-            )
+            let body = Value::Object(body);
+            let reply = call.registry_request(reqwest::Method::POST, "/act/subscriptions", Some(&body)).await;
+            finish(("POST", "/act/subscriptions", false), reply, |b| created("subscription", b))
         }
         crate::mcp::admin_tools::LIST_REGISTRATIONS => {
             let doc = match discover(host, bearer).await? {
@@ -212,7 +214,12 @@ pub(crate) async fn call(
                 if !doc.service.has_feature(token) {
                     continue;
                 }
-                match call.registry_request(reqwest::Method::GET, &format!("/act/{key}"), None).await {
+                let path = format!("/act/{key}");
+                let reply = call.registry_request(reqwest::Method::GET, &path, None).await;
+                if let Some(result) = tools::not_json_error("GET", &path, false, &reply) {
+                    return Ok(result);
+                }
+                match reply {
                     Ok(Invocation::Ok { body, .. }) => {
                         // The host wraps the list under its own key; tolerate a bare array.
                         let list = body.get(key).cloned().unwrap_or(body);
@@ -253,15 +260,14 @@ pub(crate) async fn call(
                 return Ok(missing_feature(name, &format!("`{token}` feature")));
             }
             let id = args.id;
-            finish(
-                call.registry_request(reqwest::Method::DELETE, &format!("/act/{collection}/{id}"), None).await,
-                |_| {
-                    let mut result =
-                        CallToolResult::success(vec![ContentBlock::text(format!("Deleted {collection} {id}."))]);
-                    result.structured_content = Some(json!({"id": id, "deleted": true}));
-                    result
-                },
-            )
+            let path = format!("/act/{collection}/{id}");
+            let reply = call.registry_request(reqwest::Method::DELETE, &path, None).await;
+            finish(("DELETE", &path, true), reply, |_| {
+                let mut result =
+                    CallToolResult::success(vec![ContentBlock::text(format!("Deleted {collection} {id}."))]);
+                result.structured_content = Some(json!({"id": id, "deleted": true}));
+                result
+            })
         }
         crate::mcp::admin_tools::GET_OPERATION => {
             let args: OperationArgs = deserialize_args(arguments, name)?;
@@ -273,10 +279,9 @@ pub(crate) async fn call(
             if !doc.service.has_feature(ASYNC_OPERATIONS) {
                 return Ok(missing_feature(name, "`async-operations` feature"));
             }
-            finish(
-                call.registry_request(reqwest::Method::GET, &format!("/operations/{id}"), None).await,
-                tools::json_success_result,
-            )
+            let path = format!("/operations/{id}");
+            let reply = call.registry_request(reqwest::Method::GET, &path, None).await;
+            finish(("GET", &path, false), reply, tools::json_success_result)
         }
         _ => Ok(crate::mcp::admin_tools::not_implemented(name)),
     }

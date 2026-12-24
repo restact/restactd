@@ -76,6 +76,10 @@ impl NativeCtx {
         ie("internal", e.to_string())
     }
 
+    pub(super) fn failed_children(&mut self) -> &mut crate::failure::ChildFailures {
+        &mut self.inner.failed_children
+    }
+
     pub(super) fn keyless_fault(&self) -> bool {
         self.keyless_fault.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -664,7 +668,7 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
         policy: spec.policy,
         granted_compose: spec.granted_compose,
         granted_data: spec.granted_data,
-        granted_event: spec.granted_event,
+        granted_event: effective_event_grant(spec.kind, spec.granted_event),
         granted_llm: spec.granted_llm,
         declared: DeclaredGrants {
             compose: spec.granted_compose,
@@ -683,7 +687,7 @@ fn native_definition(route: &str, spec: NativeVerbSpec, handler: NativeHandler) 
         description: None,
         requires: Vec::new(),
         schemas: Default::default(),
-        data_properties: spec.data_properties,
+        data_properties: spec.data_properties.into_iter().map(std::sync::Arc::new).collect(),
         runs_as_owner: spec.runs_as_owner,
         invoker_grant: spec.invoker_grant,
         elevated: None,

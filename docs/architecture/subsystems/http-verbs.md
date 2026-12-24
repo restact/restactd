@@ -101,6 +101,10 @@ record by `management::resolve_verify`, inside the verb's critical section:
   refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
 - `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
   closures: the deployer's own read of the reference and the backend's resolve.
+- Each deploy refusal type carries the parameter that caused it, set where the rule knows it, and
+  `http_util::problem_naming` renders `errors[0].source.parameter` for deploys and verb calls. A value kept
+  from the stored verb is named only through a parameter the request sent, except the `exec` that `verify`
+  needs. `:verb` writes and the data plane render the same refusals without it.
 
 The deploy response carries `warnings` (always) and the effective `http`.
 
@@ -293,7 +297,7 @@ and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pai
 the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
 ceiling no longer holds.
 
-Declared query parameters (ADR-0207) follow the same pattern with one more layer. `query_params.rs` parses the raw query once (`ParsedQuery`, repeats kept in order) and `admit` decides: `input` on a function, a declared name kept, `*` drops the rest, anything else (and `access_token`, a `_` name, `input` on an action) refused as `InvokeError::BadParameter` (`400`, `errors[0].source.parameter`). The request-only names are refused at the top of the invocation arm in `dispatch.rs`; every verb-dependent refusal runs after execute, kind and quota through `Executor::query_refusal` in the blocking hop of each path that can answer without running the verb (plain call, the keyed claim hop before the claim and replay, the async start, the verify-gated pipeline before the replay claim), and `HttpEntry::extracted` admits again against the pinned record. A route or accessor entry carries the declared pairs only (`WireHttpEntry.query`); the worker never sees the raw query. `HttpFrame::call_query`/`call_query_all` answer from `FrameRules.request_query`, and only the root frame holds pairs. A bare-path accessor entry selects its declared names and drops the rest until restactd#2255.
+Declared query parameters (ADR-0207) follow the same pattern with one more layer. `query_params.rs` parses the raw query once (`ParsedQuery`, repeats kept in order) and `admit` decides: `input` on a function, a declared name kept, `*` drops the rest, anything else (and `access_token`, a `_` name, `input` on an action) refused as `InvokeError::BadParameter` (`400`, `errors[0].source.parameter`). The request-only names are refused at the top of the invocation arm in `dispatch.rs`; every verb-dependent refusal runs after execute, kind and quota through `Executor::query_refusal` in the blocking hop of each path that can answer without running the verb (plain call, the keyed claim hop before the claim and replay, the async start, the verify-gated pipeline before the replay claim), and `HttpEntry::extracted` admits again against the pinned record. A route or accessor entry carries the declared pairs only (`WireHttpEntry.query`); the worker never sees the raw query. `HttpFrame::call_query`/`call_query_all` answer from `FrameRules.request_query`, and only the root frame holds pairs. An accessor entry is admitted the same way.
 
 The `/mcp` facet's `call_function` and `call_action` are the second caller: they build an `HttpEntry` of the facet kind, with no request
 header fields, and `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs`

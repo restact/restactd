@@ -62,6 +62,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     (
         "wasm_exec/data.rs",
         "",
+        "let who = crate::egress::escape_field(principal.label());",
+        1,
+        "operator warn line (tracing) only, never returned: an object delete refused over an elevated verb",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
         "None if current.is_empty() => Some(principal.label().to_string())",
         1,
         "$owner stamp on create",
@@ -131,6 +138,20 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "self.storage_over_cap(object_path, principal.label()",
         1,
         "storage-cap key; the refusal is a fixed quota hit",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "check_object_size_stamped(&staged, Some((name, value)), Some(principal.label()))",
+        1,
+        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
+    ),
+    (
+        "wasm_exec/data.rs",
+        "",
+        "check_object_size_stamped(&created, None, Some(principal.label()))",
+        1,
+        "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
     ),
 ];
 

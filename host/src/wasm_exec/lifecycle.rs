@@ -555,7 +555,7 @@ impl WasmtimeExecutor {
     /// not list the deployments (the client's retry starts a fresh worker), or a node whose failed reset could not
     /// list what was left (its next reconcile lifts it).
     pub(crate) fn restore_refusal(&self) -> Option<InvokeError> {
-        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(|| code_fault_error(CodeFault::ReadError))
+        self.restore_fault.load(std::sync::atomic::Ordering::SeqCst).then(list_fault_error)
     }
 
     /// [`restore_refusal`](Self::restore_refusal) as a `Result`, for the object primitives that can carry it.
@@ -1088,13 +1088,14 @@ impl WasmtimeExecutor {
         let held = held_grants(rec);
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
-        let granted_event = rec.granted_event && declares_event(&imports);
+        let granted_event =
+            effective_event_grant(VerbKind::from_str(&rec.kind), rec.granted_event && declares_event(&imports));
         // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
         let granted_llm = effective_llm_grant(VerbKind::from_str(&rec.kind), &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
-        let data_properties: Vec<PropertyDef> = rec
+        let data_properties: Vec<std::sync::Arc<PropertyDef>> = rec
             .data_properties
             .iter()
             .filter(|p| {
@@ -1109,7 +1110,7 @@ impl WasmtimeExecutor {
                 }
                 !reserved
             })
-            .map(|p| p.to_def())
+            .map(|p| std::sync::Arc::new(p.to_def()))
             .collect();
         let (object_path, verb) = split_route(&rec.route);
         let gone = self.ctx.registry.insert(
@@ -1199,6 +1200,11 @@ impl WasmtimeExecutor {
     /// Whether any authentication is configured: the anonymous key's share of the loaded-component bound.
     pub(crate) fn set_loaded_auth(&self, auth: bool) {
         self.ctx.pre_cache.lock_safe().set_auth(auth);
+    }
+
+    /// The most a loaded component may be charged on this host.
+    pub(crate) fn census_ceiling(&self) -> u64 {
+        self.ctx.census.ceiling
     }
 
     /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
@@ -1317,7 +1323,7 @@ pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> Deploy
     match f.class.deploy_status() {
         400 => DeployError::invalid_component("", &f.detail),
         500 => DeployError::Internal(f.detail),
-        _ => DeployError::Unavailable(f.detail),
+        _ => DeployError::Unavailable(f.detail, Retry::Invited),
     }
 }
 
@@ -1338,12 +1344,16 @@ pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
 }
 
-/// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
-pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
+/// The 503 detail for a stored record this node cannot load.
+const UNLOADABLE_DETAIL: &str = "the stored verb cannot be loaded on this node; an operator must repair it";
+
+/// The refusal for a failed registry refresh: a record this node cannot load is lasting, a read error is not.
+pub(crate) fn refresh_failure(e: &std::io::Error) -> InvokeError {
     if is_unloadable(e) {
-        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+        InvokeError::Unavailable(UNLOADABLE_DETAIL.to_string())
     } else {
-        "the verb registry could not be refreshed from the store; retry".to_string()
+        let detail = "the verb registry could not be refreshed from the store; retry".to_string();
+        InvokeError::Busy { detail, retry_after_secs: 1 }
     }
 }
 

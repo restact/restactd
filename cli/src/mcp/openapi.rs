@@ -40,7 +40,7 @@ use rmcp::model::JsonObject;
 use serde_json::{Map, Value};
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
-use restact::host::HostClient;
+use restact::host::{DiscoveryHttpFailure, DiscoveryTooLarge, HostClient};
 use restact::output::sanitize_line;
 
 /// The two schemas (if any) an OpenAPI document contributes for one REST:ACT route.
@@ -683,6 +683,29 @@ pub async fn resolve_from_discovery(
     None
 }
 
+/// Why discovery failed, for the log: no body text, and no error text that could quote one.
+fn discovery_failure_reason(err: &anyhow::Error) -> String {
+    if let Some(failure) = err.downcast_ref::<DiscoveryHttpFailure>() {
+        let status = failure.status.as_u16();
+        return match &failure.location {
+            Some(to) => format!("discovery answered HTTP {status}, a redirect to {to}"),
+            None => format!("discovery answered HTTP {status}"),
+        };
+    }
+    if err.is::<serde_json::Error>() {
+        return "the discovery document is not valid".to_string();
+    }
+    if err.is::<DiscoveryTooLarge>() {
+        return "the discovery document is too large".to_string();
+    }
+    // A redirect the client's own policy refused: its cause is that policy's text, which names an origin.
+    let refused = err.downcast_ref::<reqwest::Error>().filter(|e| e.is_redirect());
+    match refused.and_then(std::error::Error::source) {
+        Some(why) => sanitize_line(&why.to_string()),
+        None => "host unreachable".to_string(),
+    }
+}
+
 /// The full per-host resolution chain (module doc), run once at startup by `main.rs`
 /// for each configured host. `env_value` is that host's own resolved
 /// `RESTACT_MCP_OPENAPI[_<NAME>]`, if any (`HostConfig.openapi`); when set, this is the
@@ -708,10 +731,11 @@ pub async fn resolve(
 
     let discovery_doc = match host.with_bearer(None).discover().await {
         Ok(doc) => doc,
-        Err(_) => {
+        Err(err) => {
             eprintln!(
-                "restact mcp: host '{host_name}' OpenAPI document source: none yet (host \
-                 unreachable at startup — will retry on the first successful tools/list)"
+                "restact mcp: host '{host_name}' OpenAPI document source: none yet ({} at startup — will \
+                 retry on the first successful tools/list)",
+                discovery_failure_reason(&err)
             );
             return Ok(None);
         }

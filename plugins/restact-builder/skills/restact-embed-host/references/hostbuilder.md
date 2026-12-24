@@ -132,7 +132,8 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
+public default. A `$policy` given to `object_put` is JSON text judged by the data plane's rules: an invalid one is
+`invalid-input` and nothing is stored, a valid one is stored canonical. The fallible methods (`object_get`, `object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`); the two reads answer `Ok(None)` for an absent or unreadable object and `unavailable` when the store cannot be read, and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
 A `(path, method)` collision with a built-in route panics at startup. The host serves no website
 (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free for an embedder; an
@@ -149,7 +150,9 @@ unrouted path answers the host's one 404.
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
   `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
   type the host cannot send as written (a non-ASCII parameter) is served as
-  `application/octet-stream`, as an attachment.
+  `application/octet-stream`, as an attachment. A function that reads `accept()` answers with
+  `Vary: Authorization, Accept` and an `ETag` that covers the content type; under process isolation a
+  native verb is not given `Accept`.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

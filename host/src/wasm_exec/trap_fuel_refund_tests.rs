@@ -166,7 +166,10 @@ fn a_trap_after_a_call_free_loop_is_charged_at_least_what_the_loop_burned() {
             let (result, charged) = run(&rig, &r);
             assert!(result.is_err(), "{n} the verb traps: {result:?}");
             if be == Be::InProc {
-                assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
+                assert!(
+                    matches!(result, Err(InvokeError::VerbFailed(ref f)) if f.code() == "trap"),
+                    "{n} a trap, not a fuel or wall stop: {result:?}"
+                );
             }
             assert!(
                 charged >= MIN_BURNED,
@@ -238,7 +241,10 @@ fn an_instant_trap_at_a_huge_grant_is_charged_far_less_than_the_grant() {
         let (result, charged) = run(&rig, &r);
         assert!(result.is_err(), "{n} the verb traps: {result:?}");
         if be == Be::InProc {
-            assert!(matches!(result, Err(InvokeError::Trap(_))), "{n} a trap, not a fuel or wall stop: {result:?}");
+            assert!(
+                matches!(result, Err(InvokeError::VerbFailed(ref f)) if f.code() == "trap"),
+                "{n} a trap, not a fuel or wall stop: {result:?}"
+            );
         }
         assert!(
             charged < GRANT / 2,
@@ -482,7 +488,7 @@ fn a_parent_that_traps_after_catching_trapping_children_is_not_charged_their_tim
         assert!(result.is_err(), "{n} the parent traps after the children: {result:?}");
         if be == Be::InProc {
             assert!(
-                matches!(result, Err(InvokeError::Trap(_))),
+                matches!(result, Err(InvokeError::VerbFailed(ref f)) if f.code() == "trap"),
                 "{n} the parent's own trap, not a fuel or wall stop: {result:?}"
             );
         }
@@ -688,7 +694,7 @@ fn a_hook_run_inside_a_frame_is_not_part_of_the_frames_forfeit() {
         deploy(&rig, &writer, &write_then_trap_guest(&object), Limits { fuel: GRANT, ..limits() }, None, true);
         let (result, charged) = run(&rig, &writer);
         assert!(
-            matches!(&result, Err(InvokeError::Trap(_))) || be != Be::InProc,
+            matches!(&result, Err(InvokeError::VerbFailed(f)) if f.code() == "trap") || be != Be::InProc,
             "{n} the writer traps after its write: {result:?}"
         );
         let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
@@ -752,7 +758,10 @@ fn a_hook_that_traps_inside_a_request_reports_nothing() {
     crate::frames::tests_forfeits::start();
     let (result, _charged) = run(&rig, &writer);
     let reported = crate::frames::tests_forfeits::take();
-    assert!(matches!(&result, Err(InvokeError::Trap(_))), "the writer traps after its write: {result:?}");
+    assert!(
+        matches!(&result, Err(InvokeError::VerbFailed(f)) if f.code() == "trap"),
+        "the writer traps after its write: {result:?}"
+    );
     let hook_charged = rig.quotas.account_usage(&CostAccount::principal("bob")).0;
     assert!(
         hook_charged > GRANT / 2,

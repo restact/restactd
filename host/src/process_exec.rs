@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
+use crate::failure::Failure;
+pub(crate) use crate::failure::WireFailure;
 use crate::phase_timing::{self, Side};
 use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
@@ -493,12 +495,46 @@ pub struct WireResponse {
     /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unknown_outcome: bool,
-    /// The worker refused the request because stored code or the deployment list could not be read (ADR-0016).
-    /// Set only by the worker host's own restore and fence checks, never from a verb's reply or an error text;
-    /// the parent answers with its own detail and `Retry-After`, as it does for `superseded`. The verb never
-    /// ran, so nothing was committed.
+    /// The worker refused the request because it could not start on the store, or could not read stored code or
+    /// the deployment list (ADR-0016). Set only by the worker host's own start, restore and fence checks, never
+    /// from a verb's reply or an error text; the parent answers with its own detail and `Retry-After`, as it does
+    /// for `superseded`. The verb never ran, so nothing was committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_fault: Option<StoreFaultKind>,
+    /// Seconds for `Retry-After` when the call ended in the host's own [`InvokeError::Busy`]. Set only from the
+    /// worker host's typed error, never from a verb's code or text, so no verb can add the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_retry_after: Option<u64>,
+    /// The failed frame, when a verb failed to run. Set by the worker's host code from its typed error,
+    /// and checked again by the parent (ADR-0214).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WireFailure>,
+}
+
+impl WireResponse {
+    /// The reply of a worker that ran nothing over a store fault; the parent answers in its own words.
+    pub(crate) fn store_fault(kind: StoreFaultKind) -> Self {
+        WireResponse {
+            ok: false,
+            output_b64: None,
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: 0,
+            events: Vec::new(),
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: Some(kind),
+            busy_retry_after: None,
+            failure: None,
+        }
+    }
 }
 
 /// Why a worker refused a request over the store (see [`WireResponse::store_fault`]).
@@ -509,6 +545,20 @@ pub enum StoreFaultKind {
     ReadError,
     /// The code blob is absent: needs an operator.
     Missing,
+    /// The deployments could not be listed: retryable, and about no one verb.
+    ListError,
+}
+
+impl StoreFaultKind {
+    /// The parent's own answer to what a worker reported.
+    fn refusal(self) -> InvokeError {
+        use crate::registry::CodeFault;
+        match self {
+            Self::ReadError => crate::wasm_exec::code_fault_error(CodeFault::ReadError),
+            Self::Missing => crate::wasm_exec::code_fault_error(CodeFault::Missing),
+            Self::ListError => crate::wasm_exec::list_fault_error(),
+        }
+    }
 }
 
 impl From<crate::registry::CodeFault> for StoreFaultKind {
@@ -516,15 +566,6 @@ impl From<crate::registry::CodeFault> for StoreFaultKind {
         match f {
             crate::registry::CodeFault::ReadError => Self::ReadError,
             crate::registry::CodeFault::Missing => Self::Missing,
-        }
-    }
-}
-
-impl From<StoreFaultKind> for crate::registry::CodeFault {
-    fn from(k: StoreFaultKind) -> Self {
-        match k {
-            StoreFaultKind::ReadError => Self::ReadError,
-            StoreFaultKind::Missing => Self::Missing,
         }
     }
 }
@@ -819,22 +860,114 @@ pub struct ProcessExecutor {
     engine_fp_hex: String,
     /// The fingerprint-mismatch warning is logged once per executor.
     warned_fp_mismatch: std::sync::atomic::AtomicBool,
+    /// Variables this executor's workers are handed, so a test sets them for one executor and not for the test
+    /// process.
+    #[cfg(test)]
+    worker_env: Vec<(&'static str, usize)>,
     /// Every worker pid this executor spawned, so a test can signal its own worker: a non-dumpable worker's
     /// `/proc/<pid>/environ` is unreadable, so nothing else tells it apart from a concurrent test's.
     #[cfg(test)]
     spawned_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
+/// [`worker_stdout_limit`] at this process's settings. A worker reads the same three variables as its parent, all on
+/// its allowlist, so both get the same number.
+pub(crate) fn reply_limit() -> usize {
+    worker_stdout_limit(
+        crate::wasm_exec::max_verb_memory_bytes(),
+        crate::events::ring_max_bytes(),
+        crate::events::total_max_bytes(),
+    )
+}
+
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
-/// encoded), the events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
-/// bounded error code and detail, and a fixed allowance for the rest of the envelope.
-fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -> usize {
+/// encoded), the guest's events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
+/// host's lifecycle events, the bounded error code, detail and failed frame, and a fixed allowance for the rest
+/// of the envelope.
+fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize, lifecycle_bytes: usize) -> usize {
     (max_verb_memory_bytes / 3)
         .saturating_add(1)
         .saturating_mul(4)
         .saturating_add(event_total_bytes.saturating_mul(6))
+        // The parent's lifecycle budget as encoded bytes, plus a comma per event, each over 28 bytes long, so the
+        // largest output still leaves a worker room for it.
+        .saturating_add(lifecycle_bytes)
+        .saturating_add(lifecycle_bytes / 28)
         .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
+        .saturating_add(crate::failure::WIRE_FAILURE_MAX_BYTES.saturating_mul(6))
         .saturating_add(1024 * 1024)
+}
+
+/// The reply as sent. Only one over `limit` bytes has its host lifecycle events reduced, by the excess;
+/// one that cannot fit even with every boundary bare stays over the limit.
+pub(crate) fn fit_reply(reply: &mut WireResponse, limit: usize) -> serde_json::Result<Vec<u8>> {
+    let json = serde_json::to_vec(reply)?;
+    let over = json.len().saturating_sub(limit);
+    if over == 0 {
+        return Ok(json);
+    }
+    drop(json);
+    let held = reply.events.iter().filter(|e| !e.3).try_fold(0, |n, e| json_len(e).map(|len| n + len))?;
+    reply.events = bound_lifecycle_events(std::mem::take(&mut reply.events), held.saturating_sub(over));
+    serde_json::to_vec(reply)
+}
+
+/// The length of `v` as JSON, counted without building it.
+fn json_len(v: &impl serde::Serialize) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, v).map(|()| n.0)
+}
+
+/// Holds the host's lifecycle events to `budget` bytes of JSON, in capture order. Every deletion boundary stays, bare
+/// if need be, so the parent can still signal its gap (ADR-0159); other lifecycle events that do not fit are left out.
+pub(crate) fn bound_lifecycle_events(
+    mut events: Vec<crate::events::CapturedEvent>,
+    budget: usize,
+) -> Vec<crate::events::CapturedEvent> {
+    use crate::events::CapturedEvent;
+    let boundary = |e: &CapturedEvent| !e.3 && e.1 == "onDelete";
+    let len = |e: &CapturedEvent| json_len(e).unwrap_or(usize::MAX);
+    let bare_len = |e: &CapturedEvent| json_len(&(&e.0, &e.1, "", e.3, None::<&str>)).unwrap_or(usize::MAX);
+    // Every bare boundary's room is taken first, so an earlier event cannot use a later boundary's.
+    let reserved = events.iter().filter(|e| boundary(e)).map(bare_len).fold(0, usize::saturating_add);
+    let mut spare = budget.saturating_sub(reserved);
+    let (mut reduced, mut left_out) = (0usize, 0usize);
+    events.retain_mut(|e| {
+        if e.3 {
+            return true;
+        }
+        let is_boundary = boundary(e);
+        let cost = len(e).saturating_sub(if is_boundary { bare_len(e) } else { 0 });
+        if cost <= spare {
+            spare -= cost;
+            true
+        } else if is_boundary {
+            e.2 = String::new();
+            e.4 = None;
+            reduced += 1;
+            true
+        } else {
+            left_out += 1;
+            false
+        }
+    });
+    if reduced > 0 || left_out > 0 {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: a worker reply was over its limit: {reduced} deletions lost their read set, {left_out} other events were left out"
+        );
+    }
+    events
 }
 
 impl ProcessExecutor {
@@ -864,8 +997,7 @@ impl ProcessExecutor {
         inner.set_warm_on_deploy(false);
         let loaded_bound = inner.loaded_bound();
         let worker_timeout_ms = worker_timeout_ms_from_env();
-        let stdout_limit =
-            worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
+        let stdout_limit = reply_limit();
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
         // here. Production never seeds here: `open_server` creates the seed at boot and workers only load it.
         #[cfg(test)]
@@ -885,6 +1017,8 @@ impl ProcessExecutor {
             artifact,
             engine_fp_hex,
             warned_fp_mismatch: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            worker_env: Vec::new(),
             #[cfg(test)]
             spawned_pids: std::sync::Arc::default(),
         })
@@ -966,6 +1100,11 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_lifecycle_limit(&mut self, limit: usize) {
         self.lifecycle_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worker_env(&mut self, name: &'static str, value: usize) {
+        self.worker_env.push((name, value));
     }
 
     /// Override the worker kill deadline (test-only), so a timeout can be forced.
@@ -1061,6 +1200,10 @@ impl ProcessExecutor {
         if self.inner.atomic_invocation() {
             cmd.env("RESTACT_CONSISTENCY", "atomic-invocation");
         }
+        #[cfg(test)]
+        for (name, value) in &self.worker_env {
+            cmd.env(name, value.to_string());
+        }
         cmd.env("RESTACT_WORKER", "1")
             // ADR-0109 D12: the worker cannot see the signing secret, so it is told the parent's computed
             // liveness and never re-derives it from the switch alone. The `RESTACT_WORKER` re-exec returns
@@ -1086,7 +1229,7 @@ impl ProcessExecutor {
             cmd.env(crate::boot::WORKER_DUMPABLE, "1");
         }
         // The store is the parent's decision: a filesystem parent hands over its directory and, the URL not
-        // being on its allowlist, never the URL (or `build_worker_executor` would open PostgreSQL instead).
+        // being on its allowlist, never the URL (or `worker_store_location` would open PostgreSQL instead).
         // A PostgreSQL parent's worker takes the URL from the allowlist above.
         if let Some(dir) = &self.data_dir {
             cmd.env("RESTACT_DATA_DIR", dir);
@@ -1195,6 +1338,7 @@ impl ProcessExecutor {
         let member =
             |name: &str| body.get(name).and_then(|v| v.as_str()).filter(|s| crate::compile_cache::bound::is_hex64(s));
         let (Some(sha), Some(fp)) = (member("sha"), member("fp")) else { return fault() };
+        let Some(left_ms) = body.get("left_ms").and_then(serde_json::Value::as_u64) else { return fault() };
         if fp != self.engine_fp_hex {
             // Once per executor: a worker of another engine would otherwise log on every ask.
             if !self.warned_fp_mismatch.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1226,6 +1370,8 @@ impl ProcessExecutor {
         }
         let class = if asked.insert(sha.to_string()) { AskClass::First } else { AskClass::Reload };
         let deadline = crate::wasm_exec::request_deadline().map_or(deadline_at, |d| d.min(deadline_at));
+        // The worker is untrusted: its time left can only bring the deadline closer.
+        let deadline = Instant::now().checked_add(Duration::from_millis(left_ms)).map_or(deadline, |d| d.min(deadline));
         let store = self.inner.store();
         // A component past the upload cap is never held: the store bounds the read itself. A store error
         // answers missing, which the worker maps like the in-process `Trap` for an unreadable blob; the warn is the
@@ -1305,24 +1451,20 @@ impl ProcessExecutor {
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
         // unwiped copy of the key behind in a freed buffer.
         let req_json = {
-            struct Count(usize);
-            impl std::io::Write for Count {
-                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                    self.0 += b.len();
-                    Ok(b.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let mut n = Count(0);
-            let sized = serde_json::to_writer(&mut n, &req).map(|_| {
-                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n.0));
+            let sized = json_len(&req).map(|n| {
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n));
                 (serde_json::to_writer(&mut *buf, &req), buf)
             });
             match sized {
                 Ok((Ok(()), buf)) => buf,
-                Ok((Err(e), _)) | Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None),
+                Ok((Err(e), _)) | Err(e) => {
+                    return (
+                        Err(not_started(format!("serialize worker request: {e}"))),
+                        0,
+                        WorkerExit::SpawnFailed,
+                        None,
+                    )
+                }
             }
         };
         // A request the worker would refuse for its size never spawns one.
@@ -1345,7 +1487,7 @@ impl ProcessExecutor {
         let spawn_phase = phase_timing::stamp();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
+            Err(e) => return (Err(not_started(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed, None),
         };
         let spawned = spawn_phase.map(|s| s.stop());
         let worker_pid = child.id();
@@ -1377,7 +1519,7 @@ impl ProcessExecutor {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started("worker stdio unavailable".into())), 0, WorkerExit::SpawnFailed, None);
         };
 
         // The request goes out as one `request` frame on a helper thread, so a worker that never reads it
@@ -1394,7 +1536,7 @@ impl ProcessExecutor {
         if let Err(e) = writer {
             let _ = child.kill();
             let _ = child.wait();
-            return (Err(host_err(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
+            return (Err(not_started(format!("spawn request writer: {e}"))), 0, WorkerExit::SpawnFailed, None);
         }
         let stdin = match wrx.recv_timeout(deadline_at.saturating_duration_since(Instant::now())) {
             Ok((stdin, res)) => {
@@ -1474,7 +1616,7 @@ impl ProcessExecutor {
                             let _ = child.kill();
                             let _ = child.wait();
                             crate::request::mark_unknown_outcome();
-                            return (Err(host_err(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
+                            return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                         }
                     }
                 }
@@ -1538,7 +1680,7 @@ impl ProcessExecutor {
                         #[cfg(not(unix))]
                         let killed_by_signal = false;
                         let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                        (Err(host_err(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
+                        (Err(no_reply(format!("worker exchange: {other}; stderr was inherited"))), 0, exit, None)
                     }
                 };
             }
@@ -1571,16 +1713,16 @@ impl ProcessExecutor {
                 let killed_by_signal = false;
                 crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
-                return (Err(host_err(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
+                return (Err(no_reply(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
             }
         };
         if resp.unknown_outcome {
             crate::request::mark_unknown_outcome();
         }
         // The worker could not read the store and ran nothing. The answer, detail and `Retry-After` are the
-        // parent's own, the ones the in-process executor gives a fenced verb.
+        // parent's own, the ones the in-process executor gives for the same fault.
         if let Some(kind) = resp.store_fault {
-            return (Err(crate::wasm_exec::code_fault_error(kind.into())), 0, WorkerExit::Ok, None);
+            return (Err(kind.refusal()), 0, WorkerExit::Ok, None);
         }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
@@ -1679,17 +1821,13 @@ impl ProcessExecutor {
         for crate::events::CapturedEvent(topic, name, data, by_verb, read_set) in worker_events {
             // The host's own `onDelete` is the deletion boundary (ADR-0143 D2, ADR-0156 D8): it is always
             // recorded, because the object is already gone and a missing boundary lets a re-creation replay the
-            // earlier owner's history. A verdict or a budget that would withhold it narrows its read set to
-            // admit no one instead (ADR-0159).
+            // earlier owner's history. A budget or a read set that would withhold it narrows the set to admit no
+            // one instead (ADR-0159).
             if !*by_verb && name == "onDelete" && crate::is_addressable_object_path(topic) {
                 let set_len = read_set.as_deref().map_or(0, str::len);
                 lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len() + set_len);
-                // The run's own pending commit holds this event back like any other change (ADR-0158 D11), and a
-                // path's own tombstone governs its descendants, not its own topic (D4).
-                let withheld = !matches!(
-                    verdicts.get(topic),
-                    Some(crate::replay_floor::LateVerdict::Deliver | crate::replay_floor::LateVerdict::Deleted)
-                );
+                // No floor verdict here: the carried set, taken under the delete lock, alone says who is told
+                // (ADR-0158 D7).
                 let in_budget = data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
                     && lifecycle <= self.lifecycle_limit;
                 // A set that is absent, oversized or undecodable admits no one (ADR-0159); the worker is not
@@ -1701,19 +1839,22 @@ impl ProcessExecutor {
                     .map(std::sync::Arc::new)
                     // A reply the parent does not trust to speak for the run has no say over who is told.
                     .filter(|_| events_allowed);
-                let narrowed = withheld || !in_budget || decoded.is_none();
+                let narrowed = !in_budget || decoded.is_none();
                 let set = match &decoded {
                     Some(d) if !narrowed => d.clone(),
                     _ => std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all()),
                 };
-                let payload = if data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len()) {
+                // An empty body is one the worker left out to fit its reply.
+                let payload = if !data.is_empty()
+                    && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                {
                     data.clone()
                 } else {
                     serde_json::json!({ "event": "onDelete", "object": topic }).to_string()
                 };
                 let seq = bus.publish_worker_delete(topic, &payload, set);
                 own_delete.insert(topic.as_str(), (seq != 0).then_some(seq));
-                // The object is gone, so the gap's readers are those the delete's own read set admits.
+                // The object is gone, so the gap's readers are those the delete's own read set admits: with no set, none.
                 if narrowed && delete_gapped.insert(topic.as_str()) {
                     bus.signal_topic_gap_to(topic, decoded);
                 }
@@ -1829,8 +1970,8 @@ impl ProcessExecutor {
         }
         // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
         // it cannot read this bus's counter. Date exactly the objects it reports. The mark is read after the
-        // commit, so it bounds every event accepted before it; the run's own events on those topics were
-        // already dropped above.
+        // commit, so it bounds every event accepted before it; the run's own events on those topics, its
+        // `onDelete` aside, were already dropped above.
         for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
             self.inner.replace_pending_replay_floor(path);
         }
@@ -1870,19 +2011,46 @@ impl ProcessExecutor {
                     .and_then(WireOutcomeTag::to_invoke_outcome)
                     .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
             );
-            (
-                Err(InvokeError::Remote {
-                    status: resp.status.unwrap_or(500),
-                    code: resp.code.unwrap_or_else(|| "internal".to_string()),
-                    detail: resp.detail.unwrap_or_default(),
-                    over_limit: false,
-                }),
-                consumed,
-                WorkerExit::Ok,
-                wire_outcome,
-            )
+            // Only the worker's own code cuts these, so the parent cuts them again.
+            let code = truncate_to(resp.code.unwrap_or_else(|| "internal".to_string()), WORKER_CODE_MAX_BYTES);
+            // ADR-0214: only the typed value rebuilds a failed verb, so later code sees what it sees
+            // in-process. A reply that refused or cut short the run has none.
+            let failure = resp
+                .failure
+                .filter(|_| !resp.superseded && resp.outcome != Some(WireOutcomeTag::Timeout))
+                .and_then(|wire| Failure::from_wire(wire, &code));
+            let err = match failure {
+                Some(failure) => InvokeError::VerbFailed(Box::new(failure)),
+                None => {
+                    let detail = truncate_to(resp.detail.unwrap_or_default(), WORKER_DETAIL_MAX_BYTES);
+                    let detail = crate::failure::worker_detail(&code, detail, self.inner.census_ceiling());
+                    match busy_from_wire(resp.busy_retry_after, &code) {
+                        Some(retry_after_secs) => InvokeError::Busy { detail, retry_after_secs },
+                        None => {
+                            InvokeError::Remote { status: resp.status.unwrap_or(500), code, detail, over_limit: false }
+                        }
+                    }
+                }
+            };
+            (Err(err), consumed, WorkerExit::Ok, wire_outcome)
         }
     }
+}
+
+/// The longest `Retry-After` a worker's reply may ask for: the host's own compile refusals name at most a minute.
+const BUSY_RETRY_MAX_SECS: u64 = 60;
+
+/// The retry time a worker sends with its host's own [`InvokeError::Busy`] (ADR-0164 D4).
+pub(crate) fn busy_to_wire(e: &InvokeError) -> Option<u64> {
+    match e {
+        InvokeError::Busy { retry_after_secs, .. } => Some(*retry_after_secs),
+        _ => None,
+    }
+}
+
+/// The retry time the parent serves for it, or none when the reply's code is not a busy host's.
+fn busy_from_wire(secs: Option<u64>, code: &str) -> Option<u64> {
+    secs.filter(|_| code == "unavailable").map(|s| s.clamp(1, BUSY_RETRY_MAX_SECS))
 }
 
 /// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
@@ -1914,6 +2082,24 @@ pub(crate) fn truncate_to(mut s: String, max: usize) -> String {
 
 fn host_err(detail: String) -> InvokeError {
     InvokeError::Remote { status: 500, code: "internal".to_string(), detail, over_limit: false }
+}
+
+/// What a caller reads when no worker ran the call, or one gave no reply the parent could use.
+const WORKER_NOT_STARTED_DETAIL: &str = "the host could not start a worker for this call";
+const WORKER_NO_REPLY_DETAIL: &str = "the worker running this call gave no usable reply; the call may have run";
+
+/// `why` holds the operating system's words, so it goes to the operator's log alone.
+fn not_started(why: String) -> InvokeError {
+    let why = crate::failure::log_safe(&why);
+    tracing::error!(target: crate::telemetry::facade::TARGET_WORKER, "{why}");
+    host_err(WORKER_NOT_STARTED_DETAIL.to_string())
+}
+
+/// `why` may quote the worker, which runs guest code, so its line is never exported (ADR-0100 rule 8).
+fn no_reply(why: String) -> InvokeError {
+    let why = crate::failure::log_safe(&why);
+    tracing::error!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{why}");
+    host_err(WORKER_NO_REPLY_DETAIL.to_string())
 }
 
 /// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
@@ -2038,11 +2224,14 @@ impl Executor for ProcessExecutor {
     ) -> Option<crate::registry::NativeConflict> {
         self.inner.native_write_conflict(route, write)
     }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
-        self.inner.verb_code(route)
+    fn try_verb_code(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+        self.inner.try_verb_code(route)
     }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
-        self.inner.verb_source(route)
+    fn try_verb_source(&self, route: &str) -> std::io::Result<Option<(Vec<u8>, String, String)>> {
+        self.inner.try_verb_source(route)
+    }
+    fn try_verb_history(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.inner.try_verb_history(route)
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
@@ -2148,9 +2337,6 @@ impl Executor for ProcessExecutor {
     ) -> Option<Result<crate::executors::ReownVerbOutcome, DeployError>> {
         self.inner.reown(route, from, to)
     }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
-        self.inner.verb_history(route)
-    }
     fn rollback(
         &self,
         route: &str,
@@ -2201,8 +2387,16 @@ impl Executor for ProcessExecutor {
     }
     // The object data plane is parent-side state (the registry + store live in
     // the parent), so it delegates to `inner` rather than a worker.
+    #[cfg(test)]
     fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         self.inner.object_get(object_path, principal)
+    }
+    fn object_get_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
+        self.inner.object_get_checked(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process
@@ -2292,7 +2486,7 @@ impl Executor for ProcessExecutor {
     fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
         self.inner.quota_debit_egress(tenant, bytes, wall_ms)
     }
-    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+    fn object_own_policy_raw(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like
         // `object_directly_readable` below.
@@ -2429,107 +2623,69 @@ impl ProcessExecutor {
         account: &CostAccount,
         mut http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
-        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
-        // seam — under process isolation THIS impl IS that seam (the
-        // wasmtime backend's own `invoke` never runs for a process-isolated
-        // request), so it gets its own span rather than sharing the
-        // in-process backend's. `None` (an undeployed route) leaves this
-        // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `Remote{status:404,"verb-not-deployed"}` (ADR-0138
-        // D7) needs no route/kind/tier fields to report. Short-circuiting here, as
-        // `WasmtimeExecutor::invoke` does, was rejected: the worker's answer is the contract
-        // `worker_invocation_round_trips_through_real_host_binary` pins, and the worker still
-        // spawns for an undeployed route, its own `restact.worker{exit=ok}` span sitting under
-        // `restact.auth` with no `restact.invoke` sibling.
-        let info = self.inner.verb_info(route);
-        // ADR-0100 D4: mirror
-        // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
-        // under process isolation too — the SAME observability-only
-        // re-evaluation of the SAME route/principal (real enforcement still
-        // runs inside the worker; the eventual `Err` this function returns is
-        // unaffected). Entered only long enough for `invoke_span` below to
-        // pick it up as parent, exactly like the wasmtime backend.
-        let policy = self.inner.verb_policy(route);
-        let mut may_execute = true;
-        let policy_span = policy.as_ref().map(|_| crate::telemetry::facade::policy_span());
-        let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
-        if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
+        // The in-process order (ADR-0138 D7): the registry's own refusal, the route, the method, the quota.
+        if let Some(e) = self.inner.restore_refusal() {
+            return Err(e);
+        }
+        // An absent route has no span, and no worker is spawned for it.
+        let (dv, route_pattern) = self.inner.resolve_call(route)?;
+        // ADR-0100 D4: `WasmtimeExecutor::invoke`'s `restact.policy` pre-check and `restact.invoke` span, which
+        // this seam takes under process isolation. Observability only: the worker enforces the policy.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
+        let mut may_execute = false;
+        let span = {
+            let _policy_entered = policy_span.enter();
             let exec_readers = crate::executors::ExecutorReaders(&self.inner);
             let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
-            if policy.allows(Action::Execute, principal, &readers_resolver) {
-                crate::telemetry::facade::record_policy_allow(policy_span);
+            if dv.policy.allows(Action::Execute, principal, &readers_resolver) {
+                may_execute = true;
+                crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
-                may_execute = false;
                 crate::telemetry::facade::record_policy_deny(
-                    policy_span,
+                    &policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
                 );
             }
-        }
-        let isolated_caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
-        let metric_labels = info.as_ref().map(|i| {
-            (
-                i.route.clone(),
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
-                isolated_caller_kind,
-            )
-        });
-        let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
-                &i.route,
-                i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(&i.source_media_type),
+                &route_pattern,
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                isolated_caller_kind,
+                caller_kind,
             )
-        });
-        drop(_policy_entered);
-        let _entered = span.as_ref().map(tracing::Span::enter);
+        };
+        let _entered = span.enter();
         let metric_start = std::time::Instant::now();
+        let verb_kind = dv.kind.as_str();
+        let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
+        let record_outcome = |outcome: crate::telemetry::facade::InvokeOutcome| {
+            crate::telemetry::facade::record_invoke_outcome(&span, outcome);
+            crate::telemetry::facade::record_invoke_duration_metric(
+                &route_pattern,
+                verb_kind,
+                verb_tier,
+                outcome,
+                caller_kind,
+                metric_start.elapsed().as_secs_f64(),
+            );
+        };
+        let refuse = |e: InvokeError| {
+            let result = Err(e);
+            record_outcome(crate::telemetry::facade::invoke_outcome(&result));
+            result
+        };
+        if required.is_some_and(|k| k != dv.kind) {
+            return refuse(InvokeError::MethodMismatch(dv.kind));
+        }
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
-            let result = Err(InvokeError::Quota(hit));
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(InvokeError::Quota(hit));
         }
-        // A declared header the request got wrong is answered after the quota check and recorded like any
-        // other refusal, the order and the telemetry the in-process backend has.
+        // A declared header the request got wrong is answered after the quota check.
         if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
-            let result = Err(refusal);
-            if let Some(span) = &span {
-                crate::telemetry::facade::record_invoke_outcome(
-                    span,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                );
-            }
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    crate::telemetry::facade::invoke_outcome(&result),
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-            }
-            return result;
+            return refuse(refusal);
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
@@ -2541,20 +2697,17 @@ impl ProcessExecutor {
             Some(e) => (Err(e), 0, None),
             None => self.run_in_worker(route, required, principal, input, http),
         };
-        // ADR-0138 D7: the parent never takes a worker's word over its own registry. A worker's
-        // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
-        // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
+        // ADR-0138 D7: the parent never takes a worker's word over its own registry, which resolved the route.
+        // A call racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
         let result = match result {
-            Err(InvokeError::Remote { code, detail, .. })
-                if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() =>
-            {
+            Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) => {
                 Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false })
             }
             other => other,
         };
         // A kill reports no usage: charge the root limit plus the forfeits read before it (ADR-0180). The span and
         // fuel metric record `consumed_fuel`, which on a kill is that forfeit sum, as in-process.
-        let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
+        let charged_fuel = charged_fuel(&result, consumed_fuel, Some(dv.limits.fuel));
         self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
@@ -2567,33 +2720,11 @@ impl ProcessExecutor {
             }
             other => other,
         };
-        if let Some(span) = &span {
-            // Record the WORKER's own native
-            // classification when it sent one — computed in-process, on the
-            // fully-typed error, before it was ever flattened to the `code`
-            // string a guest could otherwise steer. Falls back to re-deriving
-            // one from `code` only for the host-side failure paths that never
-            // reached a worker to classify anything (spawn/decode/timeout/…)
-            // — `code` there is always a HOST-minted sentinel
-            // (`host_err`'s `"internal"`, or none at all for `Timeout`),
-            // never one a guest chose: a guest-chosen `code` only ever
-            // reaches THIS fallback through a `wire_outcome` that is already
-            // `Some(..)`, which means it never reaches this fallback at all.
-            let outcome = wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
-            crate::telemetry::facade::record_invoke_outcome(span, outcome);
-            crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
-            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
-                crate::telemetry::facade::record_invoke_duration_metric(
-                    route,
-                    kind,
-                    tier,
-                    outcome,
-                    caller_kind,
-                    metric_start.elapsed().as_secs_f64(),
-                );
-                crate::telemetry::facade::record_invoke_fuel_metric(route, kind, consumed_fuel);
-            }
-        }
+        // The worker's classification was made on the typed error, before it became a `code` a guest could
+        // choose. Only host-side failures that reached no worker are re-derived here.
+        record_outcome(wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result)));
+        crate::telemetry::facade::record_invoke_fuel(&span, consumed_fuel);
+        crate::telemetry::facade::record_invoke_fuel_metric(&route_pattern, verb_kind, consumed_fuel);
         result
     }
 }
@@ -3514,7 +3645,7 @@ mod tests {
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
         // restact#411: cargo test's per-package env would flip ring's fingerprint.
-        crate::tests::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        crate::tests::require_artifact::prepare_nested_cargo(&mut cmd);
         cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
@@ -3744,24 +3875,86 @@ mod tests {
                 pe.invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec()).expect_err("memory bomb");
             assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
 
-            // A method mismatch (function required on an action) → Remote 405.
+            // A method mismatch (function required on an action) is the parent's own answer.
             let err = pe
                 .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
                 .expect_err("method mismatch");
-            assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+            assert!(matches!(err, InvokeError::MethodMismatch(VerbKind::Action)), "got {err:?}");
 
-            // An unknown route → Remote 404.
+            // So is an unknown route.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("unknown route");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "got {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "got {err:?}");
+        }
+        /// Route, then method, then quota, on both backends (ADR-0138 D7): an over-quota caller still
+        /// learns that a route is absent or takes another method.
+        fn route_and_method_are_judged_before_the_quota_on_both_backends() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let (action, function) = (Some(VerbKind::Action), Some(VerbKind::Function));
+            let cases: [(&str, &str, Option<VerbKind>, &str); 7] = [
+                ("absent route", "no:such", action, "absent"),
+                ("absent route, no method", "no:such", None, "absent"),
+                ("unaddressable object", "a/../b:act", action, "not-found"),
+                ("function call on an action", "mq:act", function, "takes-action"),
+                ("action call on a function", "mq:fn", action, "takes-function"),
+                ("right action", "mq:act", action, "run"),
+                ("right function", "mq:fn", function, "run"),
+            ];
+            let anon = Principal::anonymous();
+            let mut wrong = Vec::new();
+            for (isolated, over) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let mut inner = WasmtimeExecutor::new(store).unwrap();
+                if over {
+                    inner.set_quotas(None, Some(0));
+                }
+                let exec: Box<dyn Executor> = if isolated {
+                    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                    pe.set_confinement(None);
+                    pe.with_test_compile_child();
+                    pe.set_exe(host.clone());
+                    Box::new(pe)
+                } else {
+                    Box::new(inner)
+                };
+                exec.deploy("mq:act", &demo, opts()).expect("deploy action");
+                exec.deploy("mq:fn", &demo, DeployOptions { kind: VerbKind::Function, ..opts() })
+                    .expect("deploy function");
+                for (name, route, required, want) in cases {
+                    let want = if want == "run" && over { "quota" } else { want };
+                    let got = exec.invoke(route, required, &anon, b"echo hi".to_vec());
+                    let answered = match &got {
+                        Ok(_) => "run",
+                        Err(InvokeError::VerbNotDeployed) => "absent",
+                        Err(InvokeError::NotFound) => "not-found",
+                        Err(InvokeError::MethodMismatch(VerbKind::Action)) => "takes-action",
+                        Err(InvokeError::MethodMismatch(VerbKind::Function)) => "takes-function",
+                        Err(InvokeError::Quota(_)) => "quota",
+                        Err(_) => "other",
+                    };
+                    if answered != want {
+                        wrong.push(format!(
+                            "[isolated={isolated} over={over}] {name}: want {want}, got {:?}",
+                            got.map(|_| "run")
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
         crate::tests::test_support::run_cases!(
             management_and_data_planes_delegate_to_inner,
             worker_refuses_a_verb_requiring_an_unadvertised_feature,
             a_worker_of_an_executor_without_a_confinement_decision_refuses,
             worker_invocation_round_trips_through_real_host_binary,
+            route_and_method_are_judged_before_the_quota_on_both_backends,
         );
     }
 
@@ -3856,13 +4049,60 @@ mod tests {
         }
     }
 
+    /// A function's publish is `forbidden-side-effect` whatever its `event` grant; an action without the grant
+    /// is `forbidden`. The same on both backends.
+    #[test]
+    fn a_functions_publish_is_a_side_effect_refusal_on_both_backends() {
+        let Some(runner) = js_runner_bytes() else {
+            require_llm_test_artifacts_or_skip("js runner not built");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let src = br#"function invoke(i){ publish("pf/t","ping","{}"); return "published"; }"#;
+        let anon = Principal::anonymous();
+        let mut wrong = Vec::new();
+        for isolated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let exec: Box<dyn Executor> = if isolated {
+                let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+                pe.set_confinement(None);
+                pe.with_test_compile_child();
+                pe.set_exe(host.clone());
+                Box::new(pe)
+            } else {
+                Box::new(inner)
+            };
+            exec.register_script_runtime("text/javascript", &runner).expect("register js runner");
+            for (route, kind, grant_event, want) in [
+                ("pf/a:fn", VerbKind::Function, true, "forbidden-side-effect"),
+                ("pf/b:fn", VerbKind::Function, false, "forbidden-side-effect"),
+                ("pf/c:act", VerbKind::Action, false, "forbidden"),
+            ] {
+                exec.deploy_source(route, src, DeployOptions { kind, grant_event, ..js_llm_opts() }).expect("deploy");
+                let code = match exec.invoke(route, Some(kind), &anon, Vec::new()) {
+                    Ok(_) => "ran".to_string(),
+                    Err(InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. }) => code,
+                    Err(e) => format!("{e:?}"),
+                };
+                if code != want {
+                    wrong.push(format!("[isolated={isolated}] {route} grant={grant_event}: want {want}, got {code}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn a_workers_verb_cases() {
-        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
-        /// taken only when the parent's own registry also resolves nothing for the route. A route the
-        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
-        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
-        fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        /// The parent resolves the route before it starts a worker, so a worker that then finds no verb raced a
+        /// deploy or a delete. The caller gets the fail-closed `not-found`: the parent never takes a worker's
+        /// word over its own registry (ADR-0138 D7).
+        fn a_workers_verb_not_deployed_is_answered_not_found() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
@@ -3880,12 +4120,9 @@ mod tests {
             pe.set_exe(host);
             let anon = Principal::anonymous();
 
-            // The intercept fired: the worker speaks the code when neither side resolves the route.
+            // A route the parent does not resolve is answered by the parent.
             let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
-            assert!(
-                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-                "both agree the route is absent: {err:?}"
-            );
+            assert!(matches!(err, InvokeError::VerbNotDeployed), "the route is absent: {err:?}");
 
             // Deployed through the parent, then removed from the store behind its back: the worker finds
             // nothing, the parent's registry still resolves the route.
@@ -4149,7 +4386,7 @@ mod tests {
             );
         }
         crate::tests::test_support::run_cases!(
-            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_workers_verb_not_deployed_is_answered_not_found,
             a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
             readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
             llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
@@ -4409,6 +4646,12 @@ mod tests {
             })
         };
         pe.set_worker_timeout_ms(6_000);
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()))
+        };
+        tracing::callsite::rebuild_interest_cache();
         let err = pe
             .invoke(
                 "pw/tmp:spin",
@@ -4421,9 +4664,11 @@ mod tests {
         watcher.join().unwrap();
         // A SIGKILLed worker writes no reply frame, so the exchange breaks: not the deadline's `Timeout`.
         assert!(
-            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail.starts_with("worker exchange: frame i/o")),
+            matches!(&err, InvokeError::Remote { status: 500, detail, .. } if detail == WORKER_NO_REPLY_DETAIL),
             "the worker must die by the kill, not its own deadline: got {err:?}"
         );
+        let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+        assert!(lines.iter().any(|m| m.starts_with("worker exchange: frame i/o")), "{lines:?}");
         let planted = worker_tmp
             .lock()
             .unwrap()
@@ -4580,6 +4825,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4654,6 +4900,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             pe.set_exe(std::path::PathBuf::from("/bin/echo"));
@@ -4695,6 +4942,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
             let nonexistent = dir.path().join("no-such-restactd-binary");
@@ -4720,6 +4968,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
             let inner = WasmtimeExecutor::new(store).unwrap();
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
             pe.set_confinement(None);
 
@@ -5025,7 +5274,7 @@ mod tests {
                 let err = pe
                     .invoke("wrk:throws", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
                     .expect_err("an uncaught script throw must not report success");
-                assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "script-error"), "got {err:?}");
+                assert!(matches!(&err, InvokeError::VerbFailed(f) if f.code() == "script-error"), "got {err:?}");
             });
             assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
             assert_eq!(
@@ -5361,6 +5610,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -5389,6 +5639,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store).unwrap();
         inner.set_quotas(None, Some(0));
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         let err = pe
@@ -5435,6 +5686,343 @@ mod tests {
         assert_eq!(ran_produces_of(&pe, "rp:echo").as_deref(), Some("text/plain"));
     }
 
+    // ---- ADR-0214: what the parent accepts as a failed frame from a worker's reply ----
+
+    #[cfg(unix)]
+    const R14_MARK: &str = "leak-r14";
+
+    #[cfg(unix)]
+    fn wire_failure(kind: &str) -> WireFailure {
+        WireFailure {
+            kind: kind.into(),
+            message: format!("Error: {R14_MARK}"),
+            position: Some((8, Some(10))),
+            frames: vec![(Some("invoke".into()), 8, Some(10))],
+            route: "pantry/{id}:recount".into(),
+            code_sha: "ab".repeat(32),
+            lent: true,
+            owner: "alice".into(),
+            log_text: format!("Error: {R14_MARK}\n    at invoke (eval_script:8:10)\n"),
+        }
+    }
+
+    /// An error reply as a worker writes one. Its `detail` carries the marker, which no parent may serve.
+    #[cfg(unix)]
+    fn failed_reply(code: &str, failure: Option<WireFailure>) -> WireResponse {
+        WireResponse {
+            ok: false,
+            output_b64: None,
+            status: Some(if code == "trap" { 500 } else { 422 }),
+            code: Some(code.into()),
+            detail: Some(format!("detail {R14_MARK}")),
+            consumed_fuel: 1,
+            events: Vec::new(),
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            busy_retry_after: None,
+            failure,
+        }
+    }
+
+    #[cfg(unix)]
+    fn invoke_stub(reply: &WireResponse) -> Result<Vec<u8>, InvokeError> {
+        let (pe, _dir) = stub_worker(&serde_json::to_string(reply).unwrap());
+        pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+    }
+
+    /// Nothing of the reply's text reaches a caller or a print of the error.
+    #[cfg(unix)]
+    fn assert_no_worker_text(e: InvokeError, ctx: &str) {
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains(R14_MARK), "{ctx}: printed: {shown}");
+        if let InvokeError::VerbFailed(f) = &e {
+            let held = f.snapshot().to_string();
+            assert!(!held.contains(R14_MARK), "{ctx}: the failure was taken: {held}");
+        }
+        let (_, code, detail) = crate::http_util::invoke_error_parts(e);
+        assert!(!detail.contains(R14_MARK), "{ctx}: {code}: {detail}");
+    }
+
+    /// A busy host's answer keeps its `Retry-After` across the worker reply, and a verb's own `unavailable` gains none.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_reply_carries_the_retry_time_of_a_busy_host_only() {
+        for (code, status, typed, want) in [
+            ("unavailable", 503, Some(7), Some("7")),
+            ("unavailable", 503, Some(0), Some("1")),
+            ("unavailable", 503, Some(u64::MAX), Some("60")),
+            ("unavailable", 503, None, None),
+            ("internal", 500, Some(7), None),
+        ] {
+            let mut reply = failed_reply(code, None);
+            reply.status = Some(status);
+            reply.busy_retry_after = typed;
+            let err = invoke_stub(&reply).expect_err("an error reply");
+            let resp = crate::http_util::invoke_error_to_problem("any:thing", err);
+            assert_eq!(resp.status().as_u16(), status, "{code} {typed:?}");
+            let got = resp.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+            assert_eq!(got, want, "{code} {typed:?}");
+        }
+    }
+
+    /// A worker that could not list the deployments says so by kind, and the parent answers in its own words.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_could_not_list_deployments_is_answered_about_the_list() {
+        let mut reply = serde_json::to_value(failed_reply("unavailable", None)).unwrap();
+        reply["store_fault"] = "list-error".into();
+        reply["detail"] = R14_MARK.into();
+        let (pe, _dir) = stub_worker(&reply.to_string());
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a store fault");
+        assert!(matches!(err, InvokeError::Busy { retry_after_secs: 1, .. }), "Retry-After: 1: {err:?}");
+        let (status, code, detail) = crate::http_util::invoke_error_parts(err);
+        assert_eq!(
+            (status.as_u16(), code.as_str(), detail.as_str()),
+            (503, "unavailable", "the list of deployed verbs could not be read; retry")
+        );
+    }
+
+    #[test]
+    fn only_a_busy_host_sends_a_retry_time_from_a_worker() {
+        let detail = || "the host is busy compiling; retry later".to_string();
+        assert_eq!(busy_to_wire(&InvokeError::Busy { detail: detail(), retry_after_secs: 7 }), Some(7));
+        assert_eq!(busy_to_wire(&InvokeError::Guest { code: "unavailable".into(), message: detail() }), None);
+        assert_eq!(busy_to_wire(&InvokeError::Unavailable(detail())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typed_failure_in_a_worker_reply_is_rebuilt_as_a_failed_verb() {
+        for (kind, detail) in
+            [("trap", crate::failure::TRAP_DETAIL), ("script-error", crate::failure::SCRIPT_ERROR_DETAIL)]
+        {
+            let err = invoke_stub(&failed_reply(kind, Some(wire_failure(kind)))).expect_err("an error reply");
+            let InvokeError::VerbFailed(f) = err else { panic!("{kind}: want VerbFailed, got {err:?}") };
+            let got = f.snapshot();
+            assert_eq!(got["kind"], kind);
+            assert_eq!(got["message"], format!("Error: {R14_MARK}"), "{got}");
+            assert_eq!(got["position"], serde_json::json!([8, 10]), "{got}");
+            assert_eq!(got["frames"], serde_json::json!([["invoke", 8, 10]]), "{got}");
+            assert_eq!(got["route"], "pantry/{id}:recount", "{got}");
+            assert_eq!(got["code_sha"], "ab".repeat(32), "{got}");
+            assert_eq!(got["lent"], true, "a lent frame must stay lent across the boundary: {got}");
+            assert!(got["log_text"].as_str().unwrap().contains("eval_script:8:10"), "{got}");
+            assert_eq!(f.detail(), detail);
+            assert!(!format!("{f} {f:?}").contains(R14_MARK));
+        }
+    }
+
+    /// The parent bounds every field again: a worker's bounds are not the parent's.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_bounds_a_worker_failure_again() {
+        let mut wf = wire_failure("script-error");
+        wf.message = format!("\0{}", "m".repeat(20_000));
+        wf.log_text = "l".repeat(20_000);
+        wf.frames = vec![(Some("n".repeat(1000)), 1, Some(1)); 200];
+        let err = invoke_stub(&failed_reply("script-error", Some(wf))).expect_err("an error reply");
+        let InvokeError::VerbFailed(f) = err else { panic!("want VerbFailed, got {err:?}") };
+        let got = f.snapshot();
+        let (message, log) = (got["message"].as_str().unwrap(), got["log_text"].as_str().unwrap());
+        assert!(message.len() <= 4096 && !message.contains('\0'), "message of {} bytes", message.len());
+        assert!(log.len() <= 4096, "log text of {} bytes", log.len());
+        let frames = got["frames"].as_array().unwrap();
+        assert!(frames.len() <= 32, "{} frames", frames.len());
+        assert!(frames.iter().all(|f| f[0].as_str().unwrap().len() <= 128), "a frame name over the bound");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_the_reply_does_not_support_is_not_taken() {
+        // The kind and the reply's code disagree, either way round.
+        for (code, kind) in [("script-error", "trap"), ("trap", "script-error"), ("forbidden", "trap")] {
+            let e = invoke_stub(&failed_reply(code, Some(wire_failure(kind)))).expect_err("an error reply");
+            if code == "forbidden" {
+                assert!(!matches!(e, InvokeError::VerbFailed(_)), "{code}/{kind}: {e:?}");
+            } else {
+                assert_no_worker_text(e, &format!("{code}/{kind}"));
+            }
+        }
+        // No failure at all: the sentence is this process's, never the worker's detail.
+        for code in ["trap", "script-error"] {
+            let e = invoke_stub(&failed_reply(code, None)).expect_err("an error reply");
+            assert_no_worker_text(e, code);
+        }
+        // A kind no failure has.
+        let e = invoke_stub(&failed_reply("script-error", Some(wire_failure("other")))).expect_err("an error reply");
+        assert_no_worker_text(e, "unknown kind");
+
+        let mut superseded = failed_reply("script-error", Some(wire_failure("script-error")));
+        superseded.superseded = true;
+        assert_no_worker_text(invoke_stub(&superseded).expect_err("superseded"), "superseded");
+
+        let mut fault = failed_reply("script-error", Some(wire_failure("script-error")));
+        fault.store_fault = Some(StoreFaultKind::from(crate::registry::CodeFault::Missing));
+        assert_no_worker_text(invoke_stub(&fault).expect_err("a store fault"), "store fault");
+
+        let mut timeout = failed_reply("script-error", Some(wire_failure("script-error")));
+        timeout.outcome = Some(WireOutcomeTag::Timeout);
+        assert_no_worker_text(invoke_stub(&timeout).expect_err("a timeout"), "timeout outcome");
+
+        let mut ok = failed_reply("script-error", Some(wire_failure("script-error")));
+        (ok.ok, ok.output_b64) = (true, Some(b64(b"fine")));
+        assert_eq!(invoke_stub(&ok).expect("a success carries no failure"), b"fine");
+    }
+
+    /// A forged reply for a verb that failed to run carries no words of the worker's, with a detail or
+    /// without one. The one exception is the host's own component-ceiling refusal.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_detail_for_a_failed_verb_is_replaced_by_the_parent() {
+        for (code, sentence) in
+            [("trap", crate::failure::TRAP_DETAIL), ("script-error", crate::failure::SCRIPT_ERROR_DETAIL)]
+        {
+            for detail in [Some(format!("forged {R14_MARK}")), None] {
+                let mut reply = failed_reply(code, None);
+                reply.detail = detail;
+                let (_, got, said) = crate::http_util::invoke_error_parts(invoke_stub(&reply).expect_err("error"));
+                assert_eq!((got.as_str(), said.as_str()), (code, sentence));
+            }
+        }
+        // The one kept sentence is the host's component-ceiling refusal, with the parent's own number (ADR-0168 D8).
+        use crate::wasm_exec::component_charge::{ceiling_detail, CEILING};
+        for claimed in [1, 1 << 20, u64::MAX] {
+            let mut reply = failed_reply("trap", None);
+            reply.detail = Some(ceiling_detail(claimed));
+            let (_, _, said) = crate::http_util::invoke_error_parts(invoke_stub(&reply).expect_err("error"));
+            assert_eq!(said, ceiling_detail(CEILING), "the worker claimed {claimed}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workers_code_and_detail_are_cut_by_the_parent() {
+        let mut reply = failed_reply("forbidden", None);
+        reply.code = Some("c".repeat(10_000));
+        reply.detail = Some("d".repeat(100_000));
+        let err = invoke_stub(&reply).expect_err("an error reply");
+        let InvokeError::Remote { code, detail, .. } = err else { panic!("want Remote, got {err:?}") };
+        assert_eq!((code.len(), detail.len()), (WORKER_CODE_MAX_BYTES, WORKER_DETAIL_MAX_BYTES));
+    }
+
+    /// A route or a hash the parent cannot take is dropped whole, and a line or column of 0 is no position.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_drops_a_workers_route_hash_or_position_that_cannot_be() {
+        let taken = |wf: WireFailure| {
+            let err = invoke_stub(&failed_reply("script-error", Some(wf))).expect_err("an error reply");
+            let InvokeError::VerbFailed(f) = err else { panic!("want VerbFailed, got {err:?}") };
+            f.snapshot()
+        };
+        let nul = |s: &str| s.replace('.', "\0");
+        for (route, code_sha) in [("r".repeat(20_000), "a".repeat(65)), (nul("a.b"), nul("c.d"))] {
+            let mut wf = wire_failure("script-error");
+            (wf.route, wf.code_sha) = (route, code_sha);
+            wf.position = Some((0, Some(3)));
+            wf.frames = vec![(Some("zero".into()), 0, Some(1)), (Some("kept".into()), 2, Some(0))];
+            let got = taken(wf);
+            assert_eq!(got["route"], "", "{got}");
+            assert_eq!(got["code_sha"], "", "{got}");
+            assert_eq!(got["position"], serde_json::Value::Null, "{got}");
+            assert_eq!(got["frames"], serde_json::json!([["kept", 2, null]]), "{got}");
+        }
+        let mut wf = wire_failure("script-error");
+        wf.position = Some((8, Some(0)));
+        assert_eq!(taken(wf)["position"], serde_json::json!([8, null]));
+    }
+
+    /// An exchange with the worker that failed is the host's fault: the caller reads a sentence of its
+    /// own, with no operating-system or decoder text and nothing the worker wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_worker_exchange_names_nothing_to_the_caller() {
+        fn check(what: &str, sentence: &str, r: Result<Vec<u8>, InvokeError>) {
+            let (status, code, detail) = crate::http_util::invoke_error_parts(r.expect_err(what));
+            assert_eq!((status.as_u16(), code.as_str()), (500, "internal"), "{what}: {detail}");
+            assert_eq!(detail, sentence, "{what}: the caller acts on whether the call may have run");
+            for banned in [R14_MARK, "stderr", "os error", "No such file", "decode", "line 1"] {
+                assert!(!detail.contains(banned), "{what}: `{banned}` in {detail:?}");
+            }
+        }
+        let invoke =
+            |pe: &ProcessExecutor| pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        // A decoder quotes the value it could not read.
+        let (pe, _dir) = stub_worker(&format!(r#"{{"ok":"{R14_MARK}"}}"#));
+        check("an undecodable reply", WORKER_NO_REPLY_DETAIL, invoke(&pe));
+        let (pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exit 3");
+        check("a worker that exits with no reply", WORKER_NO_REPLY_DETAIL, invoke(&pe));
+        let (mut pe, dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exit 0");
+        pe.set_exe(dir.path().join("absent"));
+        check("a worker that cannot be spawned", WORKER_NOT_STARTED_DETAIL, invoke(&pe));
+    }
+
+    /// A decoder quotes what it could not read, so its line is kept off the exported targets (ADR-0100
+    /// rule 8), bounded and on one line.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_that_quotes_the_worker_is_bounded_escaped_and_never_exported() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        // An unknown variant is quoted raw by the decoder, unlike a mistyped string.
+        let long = "x".repeat(100_000);
+        let hostile = format!("{R14_MARK}\nforged-second-line\x1b\u{202e}{long}");
+        let (pe, _dir) = stub_worker(&serde_json::json!({"ok": false, "store_fault": hostile}).to_string());
+        pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new()).expect_err("undecodable");
+        let events = logs.events();
+        let quoting: Vec<_> =
+            events.iter().filter(|e| e.fields.get("message").is_some_and(|m| m.contains(R14_MARK))).collect();
+        assert_eq!(quoting.len(), 1, "one line quotes the worker");
+        let line = &quoting[0].fields["message"];
+        assert!(quoting[0].target.starts_with("restact.guest."), "target {}", quoting[0].target);
+        assert!(line.contains("forged-second-line"), "the operator reads the text: {line:.300}");
+        assert!(!line.contains(['\n', '\x1b', '\u{202e}']), "unescaped: {line:.300}");
+        assert!(line.len() <= 4096 + 512, "an unbounded line of {} bytes", line.len());
+    }
+
+    /// The real worker sends what it holds: the message, position, and the route of the frame that
+    /// failed, which for a passed-on error is the callee.
+    #[test]
+    fn an_isolated_verb_failure_reaches_the_parent_typed() {
+        let Some(js_runner) = js_runner_bytes() else {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let opts = || js_opts_with_policy(Policy::default_for("anonymous"));
+        pe.deploy_source("wrk:inner", b"function invoke(i){ throw new Error('leak-wrk'); }", opts()).expect("inner");
+        let mut outer = opts();
+        outer.grant_compose = true;
+        outer.allowed_calls = HashSet::from(["wrk:inner".to_string()]);
+        pe.deploy_source("wrk:outer", b"function invoke(i){ return compose('wrk:inner', ''); }", outer).expect("outer");
+
+        for route in ["wrk:inner", "wrk:outer"] {
+            let err = pe
+                .invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("an uncaught throw");
+            let InvokeError::VerbFailed(f) = err else { panic!("{route}: want VerbFailed, got {err:?}") };
+            let got = f.snapshot();
+            assert_eq!(got["message"], "Error: leak-wrk", "{route}: {got}");
+            assert_eq!(got["route"], "wrk:inner", "{route}: the failed frame is the callee: {got}");
+            assert_eq!(got["position"][0], 1, "{route}: {got}");
+            assert!(!got["code_sha"].as_str().unwrap().is_empty(), "{route}: {got}");
+        }
+    }
+
     // ---- restact#645: what the parent accepts from a worker's reply is bounded ----
 
     /// A stub worker that ignores stdin and prints the canned `reply`, wired to a fresh executor.
@@ -5455,6 +6043,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -5656,6 +6245,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6030,6 +6620,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
         inner.event_bus().set_transport(pg.event_transport.clone());
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, None).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -6160,6 +6751,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -6234,6 +6826,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
             inner.event_bus().set_transport(pg.event_transport.clone());
+            crate::tests::test_support::register_stub_route(&inner, "any:thing");
             let mut pe = ProcessExecutor::new(inner, None).unwrap();
             pe.set_confinement(None);
             pe.set_exe(script);
@@ -6592,28 +7185,224 @@ mod tests {
             let bus = pe.inner.event_bus();
             assert!(bus.deletion_floor("wk/anc/x") > 0, "the child's deletion floor did not advance");
             assert!(bus.deletion_floor("wk/anc") > 0, "the anchor's deletion floor did not advance");
-            assert!(ex.iter().any(|e| e.name == "onDelete"), "the child's onDelete was not recorded live: {ex:?}");
-            assert!(!admits_alice(&ex), "a withheld onDelete admitted a subscriber on the child: {ex:?}");
-            assert!(ex.iter().any(|e| e.floor_gap), "the child's readers were not told: {ex:?}");
-            // The child is gone, so its gap reaches only those the delete's own read set admits.
-            let gap = ex.iter().find(|e| e.floor_gap).expect("the child's gap");
-            let set = gap.pre_delete_read.as_deref().expect("a gap on a deleted topic carries the delete's read set");
-            assert!(set.admits(&alice()), "the gap's read set refuses a reader of the deleted child: {gap:?}");
-            assert!(
-                !set.admits(&Principal { subject: Some("bob".into()), ..Default::default() }),
-                "the gap's read set admits a principal who could not read the deleted child"
+            only_its_reader_is_handed_the_delete("the child", &ex);
+            only_its_reader_is_handed_the_delete("the anchor", &ea);
+        }
+        fn bob() -> Principal {
+            Principal { subject: Some("bob".into()), ..Default::default() }
+        }
+        /// One onDelete, for the readers its set names (alice) and nobody else, and no gap.
+        fn only_its_reader_is_handed_the_delete(what: &str, evs: &[crate::events::Event]) {
+            let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
+            assert_eq!(del.len(), 1, "{what}: {evs:?}");
+            let set = del[0].pre_delete_read.as_deref().expect("the onDelete carries a read set");
+            assert!(set.admits(&alice()), "{what}: the onDelete was withheld from its reader: {evs:?}");
+            assert!(!set.admits(&bob()), "{what}: a principal the carried set does not name is admitted");
+            assert!(!set.admits(&Principal::anonymous()), "{what}: anonymous is admitted");
+            assert!(!evs.iter().any(|e| e.floor_gap), "{what}: a gap was sent beside a delivered onDelete: {evs:?}");
+        }
+        /// A pending replay-floor tombstone at `anchor`, as a worker's delete of a marked anchor stores it: every
+        /// descendant topic is withheld.
+        fn pend_tombstone(pe: &ProcessExecutor, anchor: &str) {
+            let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(
+                crate::replay_floor::ATTR.to_string(),
+                format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into(),
             );
-            assert!(
-                admits_alice(&ea),
-                "the anchor's own onDelete is governed by no tombstone of its own path and must reach its reader: {ea:?}"
-            );
+            pe.inner.store().put_attrs(&crate::replay_floor::tombstone_key(anchor), &attrs).unwrap();
         }
         /// odi_children_then_anchor_records_both_boundaries: a run that deletes a child and then its marked anchor
-        /// holds the child's onDelete back behind the run's own pending anchor mark with a gap (ADR-0158 amendment,
-        /// D11), records both boundaries (ADR-0143 D2, ADR-0156 D8), and delivers the anchor's own onDelete, which
-        /// its own tombstone does not govern (ADR-0158 D4).
+        /// records both boundaries (ADR-0143 D2, ADR-0156 D8), and each onDelete goes to the readers it carries,
+        /// the child's too although the run's own pending anchor mark holds that topic's floor (ADR-0158 D7).
         fn odi_children_then_anchor_records_both_boundaries() {
             check_children_then_anchor(true);
+        }
+        /// The subscription loop's tap sees the child's onDelete with its read set, so a subscribed verb is fired.
+        fn odi_a_childs_ondelete_reaches_the_global_tap() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set.encode()]]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let mut seen = Vec::new();
+            while let Ok(ev) = tap.try_recv() {
+                seen.push(ev);
+            }
+            only_its_reader_is_handed_the_delete("the tap", &seen);
+        }
+        /// A change another principal makes during the run moves the floor; the run's onDelete is still decided by
+        /// its carried set.
+        fn odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([["wk/pol", "onDelete", "{}", false, set.encode()]]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            only_its_reader_is_handed_the_delete("the moved topic", &live_events(&mut rx));
+        }
+        /// Only the onDelete passes a moved floor: what the run published on the same topic before and after it,
+        /// by the host or by the verb, stays withheld even from a reader admitted since, with one plain gap.
+        fn odi_the_runs_other_events_stay_withheld_beside_its_ondelete() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "note", "{\"m\":\"PRE\"}", true],
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()],
+                ["wk/pol", "onCreate", "{}", false],
+                ["wk/pol", "note", "{\"m\":\"POST\"}", true]
+            ]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let (_, mut rx) = pe.inner.event_bus().subscribe("wk/pol", 0);
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no mark committed");
+            let live = live_events(&mut rx);
+            assert!(
+                live.iter().all(|e| e.name == "onDelete" || e.name == "gap"),
+                "a withheld event reached a live subscriber: {live:?}"
+            );
+            let plain = live.iter().filter(|e| e.floor_gap && e.pre_delete_read.is_none()).count();
+            assert_eq!(plain, 1, "one gap for the withheld events: {live:?}");
+            while let Ok(ev) = tap.try_recv() {
+                assert!(ev.name == "onDelete", "a withheld event reached the tap: {ev:?}");
+            }
+            let replay = replay_names(&pe, "wk/pol");
+            assert!(replay.iter().all(|n| n == "onDelete"), "a withheld event was retained: {replay:?}");
+        }
+        /// A failed sequence reservation dates the run at 0 (ADR-0158 D7): every marked topic withholds the run's
+        /// other events, and its onDelete still goes to the readers it carries.
+        fn odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails() {
+            type Published = (String, Option<(bool, bool)>);
+            struct Reserving {
+                reserved: Option<u64>,
+                asked: Arc<std::sync::atomic::AtomicBool>,
+                log: Arc<std::sync::Mutex<Vec<Published>>>,
+            }
+            impl crate::events::EventTransport for Reserving {
+                fn publish(&self, _t: &str, n: &str, _d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    let readers = p.map(|s| (s.admits(&alice()), s.admits(&bob())));
+                    self.log.lock().unwrap().push((n.to_string(), readers));
+                    20
+                }
+                fn reserve_seq(&self) -> Option<u64> {
+                    self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.reserved
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 5))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
+            }
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "onChange", "{}", false],
+                ["wk/pol", "onDelete", "{}", false, set.encode()]
+            ]));
+            // With a reservation past the mark the onChange goes out too, so only the failure can withhold it.
+            for reserved in [Some(9), None] {
+                let (pe, _dir) = stub_worker(&reply);
+                let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let bus = pe.inner.event_bus();
+                bus.set_transport(Arc::new(Reserving { reserved, asked: asked.clone(), log: log.clone() }));
+                let mut attrs = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut attrs, &bus.replay_mark().expect("the transport's mark"));
+                pe.inner.store().put_attrs("wk/pol", &attrs).unwrap();
+                let (_, mut rx) = bus.subscribe("wk/pol", 0);
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no reservation");
+                let got = log.lock().unwrap().clone();
+                let delete = ("onDelete".to_string(), Some((true, false)));
+                let gaps = live_events(&mut rx).iter().filter(|e| e.floor_gap).count();
+                if reserved.is_some() {
+                    assert_eq!(got, [("onChange".to_string(), None), delete], "control: a reserved run");
+                    assert_eq!(gaps, 0, "control: a reserved run");
+                } else {
+                    assert_eq!(got, [delete], "an undated run");
+                    assert_eq!(gaps, 1, "one gap for the withheld onChange");
+                }
+            }
+        }
+        /// Neither a verb's own event named onDelete nor a host onDelete on a topic no object can have gets past a
+        /// floor: the name alone decides nothing.
+        fn odi_only_the_hosts_ondelete_of_an_object_passes_a_floor() {
+            let set = the_set("alice");
+            let reply = events_reply(serde_json::json!([
+                ["wk/anc/verb", "onDelete", "{}", true, set.encode()],
+                ["wk/anc/@sys/x", "onDelete", "{}", false, set.encode()],
+                ["wk/anc/say", "say", "{}", true]
+            ]));
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.inner.set_policy_inheritance(true);
+            pend_tombstone(&pe, "wk/anc");
+            let mut tap = pe.inner.event_bus().tap_subscribe();
+            let topics = ["wk/anc/verb", "wk/anc/@sys/x", "wk/anc/say"];
+            let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                let live = live_events(rx);
+                assert!(live.iter().all(|e| e.name == "gap"), "{t}: published: {live:?}");
+                assert!(replay_names(&pe, t).is_empty(), "{t}: retained");
+            }
+            let tapped = tap.try_recv();
+            assert!(tapped.is_err(), "published to the tap: {tapped:?}");
+            assert!(pe.inner.event_bus().deletion_floor("wk/anc/verb") == 0, "a verb's onDelete recorded a boundary");
+        }
+        /// A missing, undecodable or oversized read set admits no one and sends one gap, whether or not the floor
+        /// holds the topic.
+        fn odi_a_bad_read_set_admits_no_one_with_one_gap() {
+            let huge = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub(
+                "a".repeat(crate::events::max_event_data_bytes() + 1024),
+            )]);
+            let topics = ["wk/anc/absent", "wk/anc/junk", "wk/anc/huge"];
+            for floored in [false, true] {
+                let reply = events_reply(serde_json::json!([
+                    [topics[0], "onDelete", "{}", false],
+                    [topics[1], "onDelete", "{}", false, "{not a set"],
+                    [topics[2], "onDelete", "{}", false, huge.encode()]
+                ]));
+                let (mut pe, _dir) = stub_worker(&reply);
+                pe.inner.set_policy_inheritance(true);
+                if floored {
+                    pend_tombstone(&pe, "wk/anc");
+                }
+                let mut rxs: Vec<_> = topics.iter().map(|t| pe.inner.event_bus().subscribe(t, 0).1).collect();
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+                for (t, rx) in topics.iter().zip(rxs.iter_mut()) {
+                    let evs = live_events(rx);
+                    assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "{t} floored={floored}: {evs:?}");
+                    assert_eq!(evs.iter().filter(|e| e.name == "onDelete").count(), 1, "{t} floored={floored}");
+                    for e in &evs {
+                        let admitted = e
+                            .pre_delete_read
+                            .as_deref()
+                            .is_some_and(|s| s.admits(&alice()) || s.admits(&Principal::anonymous()));
+                        assert!(!admitted, "{t} floored={floored}: a bad set admitted someone: {e:?}");
+                    }
+                }
+            }
         }
         /// odi_children_then_anchor_with_an_unreported_pending_mark: the same outcome when the pending mark at the
         /// anchor path is not in the worker's report.
@@ -6657,7 +7446,7 @@ mod tests {
             assert!(evs.iter().any(|e| e.name == "onDelete"), "the onDelete was dropped: {evs:?}");
             assert!(!admits_alice(&evs), "an onDelete past the total must admit no one");
             assert!(pe.inner.event_bus().deletion_floor("wk/ov/del") > 0, "no boundary was recorded");
-            assert!(evs.iter().any(|e| e.floor_gap), "narrowing to deny-all signalled no gap: {evs:?}");
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "narrowing to deny-all sends one gap: {evs:?}");
         }
         /// odi_unmarked_ondelete_on_a_non_addressable_topic_is_refused: the host's own onDelete names an object, so
         /// a topic no object can have is not forwarded even unmarked.
@@ -6757,13 +7546,16 @@ mod tests {
             assert_eq!(got, vec!["wk/own/t:onDelete", "wk/own/u:onCreate"], "got {got:?}");
         }
         /// odi_recreated_topic_still_gets_a_plain_gap: a run that deletes and re-creates a withheld path tells the
-        /// new object's readers, whom the old delete's read set does not name, with a gap of their own.
+        /// new object's readers, whom the old delete's read set does not name, with a gap of their own, also when the
+        /// old delete sent its own gap for a set it could not read.
         fn odi_recreated_topic_still_gets_a_plain_gap() {
-            let set = the_set("alice");
-            let events = serde_json::json!([
-                ["wk/anc/x", "onDelete", "{}", false, set.encode()],
-                ["wk/anc/x", "onCreate", "{}", false]
-            ]);
+            for set in [the_set("alice").encode().to_string(), "{not a set".to_string()] {
+                recreated_topic_gets_a_plain_gap(&set);
+            }
+        }
+        fn recreated_topic_gets_a_plain_gap(set: &str) {
+            let events =
+                serde_json::json!([["wk/anc/x", "onDelete", "{}", false, set], ["wk/anc/x", "onCreate", "{}", false]]);
             let reply = serde_json::json!({
                 "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": ["wk/anc"]
             });
@@ -6844,6 +7636,7 @@ mod tests {
                 assert!(replay_names(&pe, t).is_empty(), "{t}: another event of a refused reply was forwarded");
             }
             let evs = live_events(&mut rx);
+            assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "one gap for the narrowed delete: {evs:?}");
             let del: Vec<_> = evs.iter().filter(|e| e.name == "onDelete").collect();
             assert_eq!(del.len(), 1, "{evs:?}");
             let got = del[0].pre_delete_read.as_deref().expect("with a set");
@@ -6853,6 +7646,12 @@ mod tests {
             odi_http_breach_still_records_the_delete_boundary,
             odi_recreated_topic_still_gets_a_plain_gap,
             odi_children_then_anchor_records_both_boundaries,
+            odi_a_childs_ondelete_reaches_the_global_tap,
+            odi_own_ondelete_is_delivered_past_a_floor_moved_by_another_change,
+            odi_own_ondelete_is_delivered_when_the_sequence_reservation_fails,
+            odi_the_runs_other_events_stay_withheld_beside_its_ondelete,
+            odi_only_the_hosts_ondelete_of_an_object_passes_a_floor,
+            odi_a_bad_read_set_admits_no_one_with_one_gap,
             odi_ondelete_boundary_survives_another_delete_during_the_run,
             odi_ondelete_is_not_dropped_by_the_lifecycle_total,
             odi_children_then_anchor_with_an_unreported_pending_mark,
@@ -6956,6 +7755,427 @@ mod tests {
             a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing,
             the_parent_stops_reading_a_worker_that_never_stops_writing,
         );
+    }
+
+    // ---- the lifecycle events of one reply are bounded by the worker ----
+
+    /// The bytes of encoded lifecycle events one reply may carry.
+    fn lifecycle_budget() -> usize {
+        crate::events::total_max_bytes()
+    }
+
+    fn lifecycle(topic: &str, name: &str, data: &str, set: Option<String>) -> crate::events::CapturedEvent {
+        crate::events::CapturedEvent(topic.into(), name.into(), data.into(), false, set)
+    }
+
+    fn bare_delete(topic: &str) -> crate::events::CapturedEvent {
+        lifecycle(topic, "onDelete", "", None)
+    }
+
+    fn encoded(e: &crate::events::CapturedEvent) -> usize {
+        serde_json::to_string(e).unwrap().len()
+    }
+
+    fn encoded_total(events: &[crate::events::CapturedEvent]) -> usize {
+        events.iter().map(encoded).sum()
+    }
+
+    fn a_set(len: usize) -> String {
+        crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub("s".repeat(len))])
+            .encode()
+            .to_string()
+    }
+
+    #[test]
+    fn the_stdout_limit_has_room_for_a_maximal_lifecycle_load() {
+        let (memory, ring, budget) = (1024 * 1024, 64 * 1024, lifecycle_budget());
+        let mut events = vec![crate::events::CapturedEvent("t".into(), "e".into(), "\u{1}".repeat(ring), true, None)];
+        let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
+        let fits = (budget - encoded(&bare_delete(""))) / encoded(&one);
+        events.extend(std::iter::repeat_n(one.clone(), fits));
+        let rest = budget - fits * encoded(&one) - encoded(&bare_delete(""));
+        events.push(bare_delete(&"p".repeat(rest)));
+        assert_eq!(encoded_total(&events[1..]), budget, "control: the lifecycle load is maximal");
+        let resp = WireResponse {
+            ok: true,
+            output_b64: Some(b64(&vec![0u8; memory])),
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: u64::MAX,
+            events,
+            pending_marks: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            busy_retry_after: None,
+            failure: None,
+        };
+        let wire = serde_json::to_vec(&resp).unwrap().len();
+        let limit = worker_stdout_limit(memory, ring, budget);
+        assert!(wire < limit, "a worker-bounded reply of {wire} bytes against the limit of {limit}");
+        // The budget counts encoded bytes already, so it is added once and not scaled for escaping.
+        let empty = worker_stdout_limit(0, 0, budget);
+        assert!(empty < budget + 4 * 1024 * 1024, "{empty}");
+    }
+
+    #[test]
+    fn the_reply_lifecycle_bounding_cases() {
+        fn events_within_the_budget_are_left_alone() {
+            let events = vec![
+                lifecycle("a/1", "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(100))),
+                lifecycle("a/2", "onCreate", r#"{"event":"onCreate"}"#, None),
+                lifecycle("a/3", "onChange", r#"{"event":"onChange"}"#, None),
+            ];
+            let total = encoded_total(&events);
+            assert_eq!(bound_lifecycle_events(events.clone(), total), events);
+        }
+        fn a_delete_past_the_budget_keeps_its_boundary_and_loses_data_and_read_set() {
+            let data = r#"{"event":"onDelete"}"#;
+            let events: Vec<_> =
+                (0..3).map(|i| lifecycle(&format!("a/{i}"), "onDelete", data, Some(a_set(1000)))).collect();
+            let bare: usize = (0..3).map(|i| encoded(&bare_delete(&format!("a/{i}")))).sum();
+            // Room for every boundary and one full one.
+            let budget = bare + encoded(&events[0]);
+            let out = bound_lifecycle_events(events.clone(), budget);
+            assert!(encoded_total(&out) <= budget, "{} bytes against {budget}", encoded_total(&out));
+            assert_eq!(out, vec![events[0].clone(), bare_delete("a/1"), bare_delete("a/2")]);
+        }
+        fn a_large_read_set_is_given_up_before_a_later_boundary() {
+            let events: Vec<_> =
+                (0..20).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(5000)))).collect();
+            let bare: Vec<_> = (0..20).map(|i| bare_delete(&format!("a/{i}"))).collect();
+            assert_eq!(bound_lifecycle_events(events, encoded_total(&bare) + 100), bare);
+        }
+        fn bare_boundaries_are_never_left_out() {
+            let events: Vec<_> =
+                (0..5).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(10)))).collect();
+            let out = bound_lifecycle_events(events, 0);
+            assert_eq!(out, (0..5).map(|i| bare_delete(&format!("a/{i}"))).collect::<Vec<_>>());
+        }
+        fn a_create_or_change_past_the_budget_is_left_out() {
+            let big = "d".repeat(500);
+            for name in ["onCreate", "onChange"] {
+                let small = lifecycle("a/small", "onChange", "{}", None);
+                let later = lifecycle("a/later", name, &big, None);
+                // The later boundary's room is held back from the event before it.
+                let events = vec![small.clone(), later.clone(), bare_delete("a/gone")];
+                let budget = encoded(&small) + encoded(&later) + encoded(&bare_delete("a/gone")) - 1;
+                let out = bound_lifecycle_events(events, budget);
+                assert_eq!(out, vec![small, bare_delete("a/gone")], "{name}");
+            }
+        }
+        fn guest_events_are_neither_reduced_nor_counted() {
+            let guest =
+                |name: &str| crate::events::CapturedEvent("g".into(), name.into(), "v".repeat(4000), true, None);
+            let host = lifecycle("a/1", "onChange", "{}", None);
+            let events = vec![guest("say"), guest("onDelete"), host.clone()];
+            assert_eq!(bound_lifecycle_events(events.clone(), encoded(&host)), events);
+            assert_eq!(bound_lifecycle_events(events, 0), vec![guest("say"), guest("onDelete")]);
+        }
+        crate::tests::test_support::run_cases!(
+            events_within_the_budget_are_left_alone,
+            a_delete_past_the_budget_keeps_its_boundary_and_loses_data_and_read_set,
+            a_large_read_set_is_given_up_before_a_later_boundary,
+            bare_boundaries_are_never_left_out,
+            a_create_or_change_past_the_budget_is_left_out,
+            guest_events_are_neither_reduced_nor_counted,
+        );
+    }
+
+    fn a_reply(output: usize, events: Vec<crate::events::CapturedEvent>) -> WireResponse {
+        WireResponse {
+            ok: true,
+            output_b64: Some(b64(&vec![0u8; output])),
+            status: None,
+            code: None,
+            detail: None,
+            consumed_fuel: u64::MAX,
+            events,
+            pending_marks: (0..50).map(|i| format!("marked/{i}")).collect(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+            ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
+            store_fault: None,
+            busy_retry_after: None,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn the_reply_fitting_cases() {
+        fn a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget() {
+            let one = lifecycle("big/x", "onDelete", "{}", Some(a_set(60_000)));
+            let events = vec![one; lifecycle_budget() / 60_000 + 10];
+            assert!(encoded_total(&events) > lifecycle_budget(), "control: past the parent's budget");
+            let mut reply = a_reply(16, events.clone());
+            let whole = serde_json::to_vec(&reply).unwrap();
+            assert!(fit_reply(&mut reply, whole.len()).unwrap() == whole);
+            assert!(reply.events == events, "a reply at the limit keeps every read set");
+        }
+        fn a_reply_over_the_limit_is_reduced_just_enough_to_fit() {
+            let guest = crate::events::CapturedEvent("g".into(), "say".into(), "v".repeat(4000), true, None);
+            let mut events = vec![guest.clone(), lifecycle("a/new", "onCreate", "{}", None)];
+            events.extend(
+                (0..40).map(|i| lifecycle(&format!("a/{i}"), "onDelete", r#"{"event":"onDelete"}"#, Some(a_set(5000)))),
+            );
+            let full = events.last().map(encoded).unwrap();
+            let mut reply = a_reply(3000, events.clone());
+            let limit = serde_json::to_vec(&reply).unwrap().len() / 2;
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent == serde_json::to_vec(&reply).unwrap(), "what is sent is the reduced reply");
+            let len = sent.len();
+            assert!(len <= limit, "{len} bytes against {limit}");
+            assert!(len + full + 100 > limit, "no more is given up than it takes: {len} bytes against {limit}");
+            assert_eq!(reply.events[0], guest);
+            let boundaries = |e: &[crate::events::CapturedEvent]| -> Vec<String> {
+                e.iter().filter(|e| e.1 == "onDelete").map(|e| e.0.clone()).collect()
+            };
+            assert_eq!(boundaries(&reply.events), boundaries(&events), "every boundary is kept");
+        }
+        fn a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over() {
+            let events: Vec<_> = (0..20)
+                .map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(500))))
+                .chain([lifecycle("a/new", "onCreate", "{}", None)])
+                .collect();
+            let bare: Vec<_> = (0..20).map(|i| bare_delete(&format!("a/{i}"))).collect();
+            let floor = serde_json::to_vec(&a_reply(16, bare.clone())).unwrap().len();
+            for limit in [floor - 1, 0] {
+                let mut reply = a_reply(16, events.clone());
+                let sent = fit_reply(&mut reply, limit).unwrap();
+                assert_eq!(reply.events, bare);
+                // Over the limit, so the parent refuses it.
+                assert!(sent.len() > limit, "{} bytes against {limit}", sent.len());
+            }
+        }
+        fn the_rest_of_the_reply_counts_toward_the_limit() {
+            let events: Vec<_> =
+                (0..10).map(|i| lifecycle(&format!("a/{i}"), "onDelete", "{}", Some(a_set(1000)))).collect();
+            let mut reply = a_reply(16, events.clone());
+            reply.pending_marks = (0..200).map(|i| format!("marked/{i:0>100}")).collect();
+            let marks = serde_json::to_vec(&reply.pending_marks).unwrap().len();
+            let excess = 3 * encoded(&events[0]);
+            assert!(marks > 4 * excess, "control: a size without the marks would be under the limit");
+            let limit = serde_json::to_vec(&reply).unwrap().len() - excess;
+            let sent = fit_reply(&mut reply, limit).unwrap();
+            assert!(sent.len() <= limit, "{} bytes against {limit}", sent.len());
+            assert_eq!(reply.pending_marks.len(), 200);
+        }
+        crate::tests::test_support::run_cases!(
+            a_reply_that_fits_is_not_reduced_even_past_the_lifecycle_budget,
+            a_reply_over_the_limit_is_reduced_just_enough_to_fit,
+            a_reply_that_cannot_fit_keeps_every_boundary_and_stays_over,
+            the_rest_of_the_reply_counts_toward_the_limit,
+        );
+    }
+
+    /// A boundary the worker reduced reaches subscribers with the usual body, to no reader, with one gap.
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_rebuilds_the_body_of_a_reduced_ondelete() {
+        let reply = events_reply(serde_json::json!([["wk/red", "onDelete", "", false, null]]));
+        let (pe, _dir) = stub_worker(&reply);
+        let (_, mut rx) = pe.inner.event_bus().subscribe("wk/red", 0);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let evs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(evs.iter().filter(|e| e.floor_gap).count(), 1, "{evs:?}");
+        let ev = evs.iter().find(|e| e.name == "onDelete").expect("the boundary is published");
+        let body: serde_json::Value = serde_json::from_str(&ev.data)
+            .unwrap_or_else(|e| panic!("the onDelete body is not JSON ({e}): {:?}", ev.data));
+        assert_eq!(body, serde_json::json!({ "event": "onDelete", "object": "wk/red" }));
+        let set = ev.pre_delete_read.as_deref().expect("a read set");
+        assert!(!set.admits(&Principal::anonymous()), "a reduced boundary admits no one");
+    }
+
+    /// A real worker deletes objects whose read policies make a large reply: every boundary arrives, and the
+    /// deleted object's readers hear of it unless the reply itself could not carry their read set.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_deletes_many_objects_with_large_read_policies_answers_like_in_process() {
+        use crate::executors::Executor;
+        type Published = (String, String, String, Option<bool>);
+        /// Records every publish with whether its read set admits the one reader. Live receivers cannot: the
+        /// window charges a read set many times over and would evict most of this run before the test reads it.
+        struct Recorder {
+            reader: Principal,
+            log: Arc<std::sync::Mutex<Vec<Published>>>,
+        }
+        impl crate::events::EventTransport for Recorder {
+            fn publish(&self, t: &str, n: &str, d: &str, p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                let mut log = self.log.lock().unwrap();
+                log.push((t.into(), n.into(), d.into(), p.map(|s| s.admits(&self.reader))));
+                log.len() as u64
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, bool) {
+                (Vec::new(), false)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 0))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        const N: usize = 300;
+        // The lifecycle budget of the second isolated host: the deletes pass it, and the reply still fits its limit.
+        const SMALL: usize = 16 * 1024 * 1024;
+        // The third host's limit is low enough that the reply cannot carry every read set.
+        const LOW_MEMORY_MB: usize = 4;
+        const LOW_RING: usize = 256 * 1024;
+        const LOW_TOTAL: usize = 4 * 1024 * 1024;
+        let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+        let Ok(probe) = std::fs::read(probe) else {
+            crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_remove_probe.wasm",
+            );
+            return;
+        };
+        let bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+        // One reader whose name makes each boundary about 62 KiB, under the per-event data cap.
+        let reader = "r".repeat(62_000);
+        let may_read = Principal { subject: Some(reader.clone()), ..Default::default() };
+        let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+        const {
+            assert!(N * 62_000 > SMALL, "control: the deletes pass the small budget");
+            assert!(N * 63_000 < crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES, "control: and not the default");
+        };
+        let stranger = Principal { subject: Some("mallory".into()), ..Default::default() };
+        let policy = format!(r#"{{"read":["owner","sub:{reader}"],"write":["owner"],"delete":["owner"]}}"#);
+        // Each delete's event is its read set, over 62,000 bytes, and a little more: the whole run is at least
+        // `N * 62_000` bytes of reply.
+        let low_limit = worker_stdout_limit(LOW_MEMORY_MB * 1024 * 1024, LOW_RING, LOW_TOTAL);
+        assert!(N * 62_000 > low_limit + low_limit / 4, "control: the reply passes {low_limit} by a quarter");
+
+        let dirs: [_; 4] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let open = |d: &tempfile::TempDir| Arc::new(FsStore::open(crate::store::fs_store_root(d.path())).unwrap());
+        let mut inproc = WasmtimeExecutor::new(open(&dirs[0])).unwrap();
+        inproc.set_events_enabled(true);
+        let isolated = |dir: &tempfile::TempDir| {
+            let mut inner = WasmtimeExecutor::new(open(dir)).unwrap();
+            inner.set_events_enabled(true);
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            open(dir).page_token_key(&[7u8; 32]).unwrap();
+            pe.with_test_compile_child();
+            pe.set_exe(bin.clone());
+            pe.set_worker_timeout_ms(120_000);
+            pe
+        };
+        let pe = isolated(&dirs[1]);
+        let mut past_budget = isolated(&dirs[2]);
+        past_budget.set_lifecycle_limit(SMALL);
+        past_budget.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", SMALL);
+        past_budget.set_stdout_limit(worker_stdout_limit(
+            crate::wasm_exec::max_verb_memory_bytes(),
+            crate::events::ring_max_bytes(),
+            SMALL,
+        ));
+        // The parent keeps its default budget here, so only the worker's reduction narrows anything.
+        let mut past_limit = isolated(&dirs[3]);
+        past_limit.set_worker_env("RESTACT_MAX_VERB_MEMORY_MB", LOW_MEMORY_MB);
+        past_limit.set_worker_env("RESTACT_EVENT_RING_MAX_BYTES", LOW_RING);
+        past_limit.set_worker_env("RESTACT_EVENT_TOTAL_MAX_BYTES", LOW_TOTAL);
+        past_limit.set_stdout_limit(low_limit);
+
+        let mut answers = Vec::new();
+        for (backend, exec, bus, dir) in [
+            ("in-process", &inproc as &dyn Executor, inproc.event_bus(), &dirs[0]),
+            ("process-isolation", &pe as &dyn Executor, pe.inner.event_bus(), &dirs[1]),
+            ("past the budget", &past_budget as &dyn Executor, past_budget.inner.event_bus(), &dirs[2]),
+            ("past the reply limit", &past_limit as &dyn Executor, past_limit.inner.event_bus(), &dirs[3]),
+        ] {
+            let store = open(dir);
+            let log: Arc<std::sync::Mutex<Vec<Published>>> = Arc::default();
+            bus.set_transport(Arc::new(Recorder { reader: may_read.clone(), log: log.clone() }));
+            let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, true, true);
+            o.policy = crate::policy::Policy::default_for("alice");
+            o.deployed_by = Some("alice".to_string());
+            o.limits.fuel = 10_000_000_000;
+            o.limits.wall_clock_ms = 60_000;
+            exec.deploy("big/{id}:wrun", &probe, o).unwrap_or_else(|e| panic!("{backend}: deploy: {e:?}"));
+
+            // A run that succeeds, and one that fails after its deletes committed.
+            for (batch, tail) in [("ok", ""), ("err", "fail\n")] {
+                let paths: Vec<String> = (0..N).map(|i| format!("big/{batch}{i:04}")).collect();
+                for p in paths.iter().chain([&format!("big/home{batch}")]) {
+                    let mut attrs = crate::store::Attrs::new();
+                    attrs.insert("$owner".into(), "alice".into());
+                    attrs.insert("$policy".into(), policy.clone().into());
+                    store.put_attrs(p, &attrs).expect("seed");
+                }
+                let mut rxs: Vec<_> = paths.iter().map(|p| bus.subscribe(p, 0).1).collect();
+                let ops: String = paths.iter().map(|p| format!("delat {p}\n")).collect::<String>() + tail;
+                let out =
+                    exec.invoke(&format!("big/home{batch}:wrun"), Some(VerbKind::Action), &alice, ops.into_bytes());
+                let answer = match out {
+                    Ok(o) => String::from_utf8_lossy(&o).into_owned(),
+                    Err(e) => {
+                        let (status, code, detail) = crate::http_util::invoke_error_parts(e);
+                        format!("{status} {code} {detail}")
+                    }
+                };
+                let left = paths.iter().filter(|p| !store.get_attrs(p).expect("read").is_empty()).count();
+                assert_eq!(left, 0, "{backend}/{batch}: control: every object was deleted; answer: {answer}");
+
+                let published = std::mem::take(&mut *log.lock().unwrap());
+                let deletes: std::collections::HashMap<&str, (&str, Option<bool>)> = published
+                    .iter()
+                    .filter(|p| p.1 == "onDelete")
+                    .map(|p| (p.0.as_str(), (p.2.as_str(), p.3)))
+                    .collect();
+                let missing = paths.iter().filter(|p| !deletes.contains_key(p.as_str())).count();
+                assert_eq!(missing, 0, "{backend}/{batch}: onDelete events lost; answer: {answer}");
+                // `told` counts the gaps the deleted object's reader may see.
+                let (mut admitted, mut told) = (0, 0);
+                for (p, rx) in paths.iter().zip(&mut rxs) {
+                    let (data, admits) = deletes[p.as_str()];
+                    let body: serde_json::Value = serde_json::from_str(data).expect("a JSON body");
+                    assert_eq!((&body["event"], &body["object"]), (&"onDelete".into(), &p.as_str().into()));
+                    let admits = admits.expect("a read set");
+                    admitted += usize::from(admits);
+                    let gaps: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| e.floor_gap).collect();
+                    assert_eq!(gaps.len(), usize::from(!admits), "{backend}/{batch}: {p}: one gap iff narrowed");
+                    for gap in &gaps {
+                        let gate = |who| crate::registrations::event_read_gate(exec, gap, who);
+                        told += usize::from(gate(&may_read).is_ok());
+                        assert!(gate(&stranger).is_err(), "{backend}/{batch}: {p}: a stranger is told");
+                    }
+                }
+                let counts = format!("{backend}/{batch}: {admitted} admitted and {told} told of {N}");
+                match backend {
+                    "past the budget" => {
+                        assert!(admitted > N / 2 && admitted < N, "{counts}");
+                        assert_eq!(told, N - admitted, "{counts}: every former reader hears of the gap");
+                    }
+                    "past the reply limit" => {
+                        assert!(admitted < N && admitted * 63_000 > low_limit * 3 / 4, "{counts}");
+                        assert_eq!(told, 0, "{counts}: a read set the reply could not carry tells no one");
+                    }
+                    _ => assert_eq!(admitted, N, "{counts}"),
+                }
+                answers.push((batch, answer));
+            }
+        }
+        let (inproc_answers, iso_answers) = answers.split_at(2);
+        for iso in iso_answers.chunks(2) {
+            assert_eq!(iso, inproc_answers, "the call answers as in process");
+        }
     }
 
     #[test]
@@ -7168,18 +8388,53 @@ mod tests {
                 superseded: false,
                 unknown_outcome: false,
                 store_fault: None,
+                busy_retry_after: None,
+                failure: Some(WireFailure {
+                    kind: "script-error".into(),
+                    message: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
+                    position: Some((u32::MAX, Some(u32::MAX))),
+                    frames: vec![(Some("\u{1}".repeat(128)), u32::MAX, Some(u32::MAX)); 32],
+                    route: "r".repeat(1024),
+                    code_sha: "0".repeat(64),
+                    lent: true,
+                    owner: "\u{1}".repeat(4096),
+                    log_text: "\u{1}".repeat(WORKER_DETAIL_MAX_BYTES),
+                }),
             };
             let wire = serde_json::to_vec(&resp).unwrap().len();
-            assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+            assert!(wire < worker_stdout_limit(0, 0, 0), "{wire} bytes of reply against the limit");
+        }
+        /// The fixed allowance must not be what lets a maximal failed frame fit: it pays for punctuation only.
+        fn the_stdout_limit_has_room_for_a_maximal_failed_frame() {
+            use crate::failure::{CODE_SHA_MAX_BYTES, FRAMES_MAX, NAME_MAX_BYTES, ROUTE_MAX_BYTES, TEXT_MAX_BYTES};
+            let worst = |n: usize| "\x01".repeat(n);
+            let failure = WireFailure {
+                kind: "script-error".into(),
+                message: worst(TEXT_MAX_BYTES),
+                position: Some((u32::MAX, Some(u32::MAX))),
+                frames: vec![(Some(worst(NAME_MAX_BYTES)), u32::MAX, Some(u32::MAX)); FRAMES_MAX],
+                route: worst(ROUTE_MAX_BYTES),
+                code_sha: worst(CODE_SHA_MAX_BYTES),
+                lent: true,
+                owner: worst(crate::failure::OWNER_MAX_BYTES),
+                log_text: worst(TEXT_MAX_BYTES),
+            };
+            let reply = serde_json::json!({
+                "code": worst(WORKER_CODE_MAX_BYTES), "detail": worst(WORKER_DETAIL_MAX_BYTES), "failure": failure,
+            });
+            let wire = serde_json::to_vec(&reply).unwrap().len();
+            let (allowance, punctuation) = (1024 * 1024, 16 * 1024);
+            assert!(wire + allowance <= worker_stdout_limit(0, 0, 0) + punctuation, "{wire} bytes of reply");
         }
         fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
-            let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
+            let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024, 0);
             assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
             assert!(l < 1024 * 1024 * 1024, "{l}");
         }
         crate::tests::test_support::run_cases!(
             an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary,
             the_stdout_limit_covers_a_maximal_error_reply,
+            the_stdout_limit_has_room_for_a_maximal_failed_frame,
             the_stdout_limit_covers_the_output_the_events_and_an_envelope,
         );
     }
@@ -7202,6 +8457,7 @@ mod tests {
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
         let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
         inner.set_quotas(Some(500), None);
+        crate::tests::test_support::register_stub_route(&inner, "any:thing");
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(script);
@@ -8158,7 +9414,7 @@ mod tests {
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
         ("seed.rs", "the serving parent's startup seeding: it reads RESTACT_SEED_DIRS and writes the seeds; a worker finds them in the store"),
-        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules"),
+        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules, and the `$policy` rule its write core shares reads no variable"),
     ];
 
     /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.

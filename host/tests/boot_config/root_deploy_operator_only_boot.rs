@@ -10,13 +10,14 @@
 //!
 //! Run with `cargo test -p restactd --test boot_config -- root_deploy_operator_only_boot::`.
 
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,7 +57,7 @@ fn spawn(
     auth: bool,
     binding: Option<&str>,
     isolation: Option<&str>,
-) -> (Child, shared_compile_cache::FirstCompile) {
+) -> (KillOnDrop, shared_compile_cache::FirstCompile) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     if runner_path().exists() {
         c.env("RESTACT_JS_RUNNER_WASM", runner_path());
@@ -85,7 +86,7 @@ fn spawn(
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let warm = shared_compile_cache::first_compile_lock(&c, &shared_compile_cache::env_runners(&c));
-    (c.spawn().expect("spawn restactd"), warm)
+    (c.spawn_owned().expect("spawn restactd"), warm)
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
@@ -104,7 +105,7 @@ fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandl
 }
 
 /// Kills the host on drop, so a failing assertion cannot leak a process holding the cargo lock.
-struct Guard(Child, Vec<std::thread::JoinHandle<()>>);
+struct Guard(KillOnDrop, Vec<std::thread::JoinHandle<()>>);
 
 impl Drop for Guard {
     fn drop(&mut self) {

@@ -201,6 +201,10 @@ updates:
     patterns: ["*"]
     cooldown:
       default-days: 3
+    ignore:
+      # A PostgreSQL major needs our own edits: another volume mount, a data upgrade and every pinned copy.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
 
   # --- Python: the CI gate dependencies (scripts/ci/requirements.txt); weekly-tooling
   - package-ecosystem: "pip"

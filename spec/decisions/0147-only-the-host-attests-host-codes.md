@@ -11,6 +11,9 @@ summary: >-
 
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise. The script runners mint `invalid-verb-response` for a `handle` return that breaks ADR-0161 D16 and honour it as one of their own codes.
 
+Amended by [ADR-0214](0214-failure-detail-for-code-writers.md) on 2026-12-22: `trap` and `script-error` are host codes,
+attested by how the frame ended, and the script runners count `script-error` among the codes they mint.
+
 Accepted 2026-11-05 by Chris Byrd on restactd#975, from that review's finding F1. Generalises the
 `delegation-bound`, `verb-unlinkable` and `verb-not-deployed` gates ([ADR-0138](0138-verb-not-deployed-error.md))
 to every reserved code. No `wit/` change: the code stays a string in `invocation-error`.
@@ -31,12 +34,13 @@ answer a caller as if the host had refused the request.
   attempted code. A code the registry does not reserve stays the verb's own.
 - A host-attested refusal keeps its status and headers. The host records every error it hands a
   guest, and every refusal a native verb or a script runner raises, in the request tree's record
-  (`TreeRefusals`). A native's `quota`, `timeout` and `request-in-flight` are not recorded (ADR-0052's amendment). A
+  (`TreeRefusals`). A native's `quota`, `timeout` and `request-in-flight` ([ADR-0052](0052-native-verbs-and-embedding-api.md)'s
+  amendment) and `object-binding` ([ADR-0208](0208-verb-side-object-delete.md) D11) are not recorded. A
   guest-returned code is honoured only when the record holds it, and then with the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
   forgery never reaches its caller.
 - The JS and Python runners honour a hand-built tag for the codes they mint themselves
-  (`cpu-budget`, `memory-limit`, `internal` and `invalid-verb-response`, which a runner mints when a
-  script's `handle` return breaks ADR-0161 D16) only when they raised that exact message,
+  (`cpu-budget`, `memory-limit`, `internal`, `invalid-verb-response`, which a runner mints when a
+  script's `handle` return breaks ADR-0161 D16, and `script-error`) only when they raised that exact message,
   and answer a forged one `invalid-input` naming it; a runner-raised code from a script frame is
   recorded as the host's.
 - Under process isolation the worker runs the same gate, and the parent takes the status from the

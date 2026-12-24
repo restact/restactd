@@ -46,6 +46,9 @@ pub(crate) mod component_charge_w1_tests;
 /// ADR-0213: the CORS lists against a pinned copy of the header field registry.
 #[cfg(test)]
 pub(crate) mod cors_registry_tests;
+/// Query parameters on an object path and on `GET /act` (ADR-0216).
+#[cfg(test)]
+pub(crate) mod data_plane_query_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
@@ -54,6 +57,9 @@ pub(crate) mod idem_lost_worker_tests;
 pub(crate) mod inflight_share_tests;
 #[cfg(test)]
 pub(crate) mod install_layout_tests;
+/// restactd#2117: a guest verb's late error is a timeout.
+#[cfg(test)]
+pub(crate) mod late_guest_error_tests;
 #[cfg(test)]
 pub(crate) mod limit_env_tests;
 /// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
@@ -163,6 +169,18 @@ pub(crate) mod delegation_stamp_tests;
 /// The egress and llm refusals carry registered codes.
 #[cfg(test)]
 pub(crate) mod egress_codes_tests;
+#[cfg(test)]
+pub(crate) mod failure_authority_tests;
+#[cfg(test)]
+pub(crate) mod failure_detail_tests;
+#[cfg(test)]
+pub(crate) mod failure_facet_tests;
+#[cfg(test)]
+pub(crate) mod failure_operation_tests;
+#[cfg(test)]
+pub(crate) mod failure_parse_tests;
+#[cfg(test)]
+pub(crate) mod failure_refresh_tests;
 /// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
 pub(crate) mod fault_codes_tests;
@@ -251,9 +269,15 @@ pub(crate) mod put_null_tests;
 // ADR-0148: the object ETag covers $owner and $policy (restactd#252).
 #[cfg(test)]
 pub(crate) mod etag_policy_tests;
+// `PUT <verb>/code`: the size ceiling, the media type of a replaced script, and `If-Match`.
+#[cfg(test)]
+pub(crate) mod code_put_tests;
 // restactd#2234: object.delete / delete-at / remove-bytes / remove-bytes-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_delete_tests;
+// A cascading object DELETE over an elevated verb, and the authority the cascade needs (ADR-0217).
+#[cfg(test)]
+pub(crate) mod elevated_delete_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 pub(crate) mod object_remove_tests;
@@ -274,6 +298,9 @@ pub(crate) mod anchor_delete_tests;
 // restactd#2262: a creation below a marked anchor and the anchor's delete take turns.
 #[cfg(test)]
 pub(crate) mod anchor_create_race_tests;
+// restactd#2329: a creation holds its missing parents against their creation.
+#[cfg(test)]
+pub(crate) mod creation_parent_lock_tests;
 #[cfg(test)]
 pub(crate) mod ijson_tests;
 #[cfg(test)]
@@ -282,6 +309,8 @@ pub(crate) mod secret_seal_authz_tests;
 pub(crate) mod secret_seal_registry_tests;
 #[cfg(test)]
 pub(crate) mod secret_seal_tests;
+#[cfg(test)]
+pub(crate) mod secret_slot_grant_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_path_tests;
 // ADR-0149: a deploy under an accessor name carries the accessor-name notice.
@@ -292,8 +321,14 @@ pub(crate) mod accessor_name_warning_tests;
 pub(crate) mod blob_gc_tests;
 #[cfg(test)]
 pub(crate) mod cron_tests;
+/// The parsed size of a verb's declarations is capped when they are written (restactd#2360).
+#[cfg(test)]
+mod declaration_cap_tests;
 #[cfg(test)]
 pub(crate) mod dot_segment_tests;
+/// restactd#2414: a write over an object cap answers a non-reader as at an absent path.
+#[cfg(test)]
+mod hidden_size_cap_tests;
 /// A document's value and non-empty-object counts are bounded.
 #[cfg(test)]
 pub(crate) mod json_ceiling_tests;
@@ -314,9 +349,20 @@ pub(crate) mod nul_refusal_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 pub(crate) mod object_count_tests;
+/// The parsed size of an object is capped when it is written (restactd#2360).
+#[cfg(test)]
+pub(crate) mod object_parsed_cap_tests;
+#[cfg(test)]
+mod object_parsed_limit_tests;
+/// The parsed-size estimate agrees with resident memory (restactd#2360).
+#[cfg(test)]
+mod parsed_memory_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+/// restactd#2334: creating an object deeper than 32 segments is refused, on every channel.
+#[cfg(test)]
+pub(crate) mod path_depth_tests;
 #[cfg(test)]
 pub(crate) mod route_query_prefix_tests;
 // restact#1017: a data-plane PUT that creates answers 201, a replace 204.
@@ -373,6 +419,10 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A deploy refusal caused by one query parameter names it in `errors[]`.
+#[cfg(test)]
+pub(crate) mod deploy_refusal_parameter_tests;
+
 // A declared call's kind is recorded at the caller's write; the `calls` parse.
 #[cfg(test)]
 pub(crate) mod call_edge_kind_tests;
@@ -385,6 +435,9 @@ pub(crate) mod declared_grants_1947_tests;
 #[cfg(test)]
 mod explicit_allow_2252_tests;
 mod request_in_flight_tests;
+// A representation chosen by `Accept`: `Vary` and the validator (draft §Caching and conditional requests).
+#[cfg(test)]
+mod vary_accept_tests;
 
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
@@ -466,6 +519,9 @@ pub(crate) mod wasm_threads_tests;
 /// A damaged object index under process isolation: the worker still opens.
 #[cfg(test)]
 pub(crate) mod worker_damaged_index_tests;
+/// A worker that cannot open the store answers a store fault; a broken spawn, or one without its write locks, does not.
+#[cfg(all(test, unix))]
+pub(crate) mod worker_start_failure_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -558,6 +614,16 @@ pub(crate) mod fs_object_log_tests;
 // Characterisation of the upload and PUT refusals the seeding validators share (ADR-0193 D15).
 #[cfg(test)]
 pub(crate) mod write_rules_char_tests;
+// The write core's `$policy` rule, as an embedder's route meets it.
+#[cfg(test)]
+pub(crate) mod policy_core_tests;
 // The seed apply's order, ownership, hashing and log targets (ADR-0193 D3, D7, D12).
 #[cfg(test)]
 pub(crate) mod seed_apply_tests;
+
+/// `Allow` on a verb path names the methods the path serves.
+#[cfg(test)]
+mod allow_head_tests;
+/// A policy write refused for its stored code answers as a deploy does, not as a store fault.
+#[cfg(test)]
+mod policy_write_graph_tests;

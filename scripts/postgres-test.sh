@@ -511,6 +511,36 @@ else
   bad "async op LIST/CANCEL: no op id captured in test 4"
 fi
 
+# 7. A failed operation's text (ADR-0214) is stored with the operation and tested on the node that reads it,
+# which never ran the verb. Needs the JS runner.
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
+else
+  curl -sf -m 30 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ throw new Error("pg-op-runtime-text"); }' \
+    "$A/act/modules?verb=pgfail:run&kind=action&lang=text/javascript&exec=public&wall_ms=30000" || bad "deploy pgfail:run"
+  fop=$(curl -gs -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' --data-binary x "$A/act/pgfail:run" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("name") or "")' 2>/dev/null)
+  fop_member() { # <node> -> the message of the operation's member, if it has one
+    curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/$fop" \
+      | python3 -c 'import sys,json; o=json.load(sys.stdin); print("done", (o["error"].get("restact_failure") or {}).get("message") or "")' 2>/dev/null
+  }
+  for _ in $(seq 1 100); do case "$(fop_member "$A")" in done*) break ;; esac; sleep 0.1; done
+  got=$(fop_member "$B")
+  case "$got" in *pg-op-runtime-text*) ok "node B shows the owner the failed operation's text" ;; *) bad "node B: no member on the failed operation: $got" ;; esac
+  got=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c 'import sys,json
+print(*[o["error"].get("restact_failure",{}).get("message","") for o in json.load(sys.stdin)["operations"] if o["name"]==sys.argv[1]])' "$fop" 2>/dev/null)
+  case "$got" in *pg-op-runtime-text*) ok "node B's listing carries it too" ;; *) bad "node B listing: no member: $got" ;; esac
+  n=$(pg_sql "SELECT count(*) FROM operations WHERE id='${fop#operations/}' AND failure::text LIKE '%pg-op-runtime-text%' AND error::text NOT LIKE '%pg-op-runtime-text%'")
+  [ "$n" = 1 ] && ok "the text is stored beside the problem, not in it" || bad "stored operation row: $n"
+  # Replaced on node B: node A stops describing it.
+  curl -sf -m 30 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ return 1; }' "$B/act/pgfail:run/code" || bad "replace pgfail:run on B"
+  got=$(fop_member "$A")
+  [ "$got" = "done " ] && ok "code replaced on B: node A shows no member" || bad "after replacement on B, A answered: $got"
+fi
+
 # ============================================================================
 say "Phase B: cluster-wide quota (cap=5; uses subject 'charlie')"
 truncate_all
@@ -833,6 +863,38 @@ vaultb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/act/vault/1")
 if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep -q '"holder":"alice"'; then
   ok "atomic commit: both keys committed together, visible on B (bank=$bankb vault=$vaultb)"
 else bad "atomic commit: bank=$bankb vault=$vaultb (want gold:10 + holder:alice)"; fi
+
+# Each verb of a call tree commits or discards its own writes, on both executor backends: calls on A, reads on B.
+# tree:catch returns the code it caught, since a refused call would leave the same objects as a callee that failed.
+tree_deploy() { # tree_deploy LABEL VERB SOURCE [EXTRA_QUERY]
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$3" \
+    "$A/act/modules?verb=$2&kind=action&lang=text/javascript&$WALL${4:-}"
+  setup_ok "[$1] Phase E setup: deploy $2" || exit 2
+}
+tree_reads() { # tree_reads LABEL WHAT OBJECT WANT
+  local g; g=$(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/act/$3")
+  case "$g" in *"\"v\":\"$4\""*) ok "[$1] $2";; *) bad "[$1] $2: $3 is '$g' (want v:$4)";; esac
+}
+for mode in "" "RESTACT_ISOLATION=process"; do
+  lbl="${mode:-in-process}"
+  if [ -n "$mode" ]; then truncate_all; start_two "$mode" RESTACT_CONSISTENCY=atomic-invocation || exit 2; fi
+  for o in caller-discarded callee-kept caller-kept callee-discarded; do
+    hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{"v":"old"}' "$A/act/tree/$o"
+    setup_ok "[$lbl] Phase E setup: create tree/$o" || exit 2
+  done
+  tree_deploy "$lbl" tree:kid 'function invoke(i){ obj.setAt("tree/callee-kept","v","new"); return "ok"; }'
+  tree_deploy "$lbl" tree:kidfail 'function invoke(i){ obj.setAt("tree/callee-discarded","v","new"); throw new Error("callee"); }'
+  tree_deploy "$lbl" tree:top 'function invoke(i){ obj.setAt("tree/caller-discarded","v","new"); compose("tree:kid",""); throw new Error("after " + obj.getAt("tree/callee-kept","v")); }' '&calls=tree:kid'
+  tree_deploy "$lbl" tree:catch 'function invoke(i){ obj.setAt("tree/caller-kept","v","new"); try { compose("tree:kidfail",""); return "no-error"; } catch(e){ return String(e.message).split("\x01")[2]; } }' '&calls=tree:kidfail'
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:top"
+  case "$HBODY" in *"after new"*) ok "[$lbl] the caller fails after its callee committed";; *) bad "[$lbl] tree:top: curl=$HRC HTTP $HCODE body='$HBODY'";; esac
+  tree_reads "$lbl" "the failed caller's own write is discarded" tree/caller-discarded old
+  tree_reads "$lbl" "the callee's write outlives its caller's failure" tree/callee-kept new
+  hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'go' "$A/act/tree:catch"
+  [ "$HBODY" = script-error ] && ok "[$lbl] the caller catches its callee's failure" || bad "[$lbl] tree:catch: curl=$HRC HTTP $HCODE body='$HBODY'"
+  tree_reads "$lbl" "the surviving caller's write is committed" tree/caller-kept new
+  tree_reads "$lbl" "the failed callee's write is discarded" tree/callee-discarded old
+done
 
 # ============================================================================
 # Phase F: DB-aware readiness probe (review 4B-H3). /readyz pings the store (SELECT 1 on
@@ -1891,6 +1953,44 @@ for r in 1 2 3 4 5 6; do
 done
 [ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
   || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+
+# A swap beside the bound object's pending creation: the pending one holds a slot, and a swap on the bound
+# object itself does not take a second.
+if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  RSW='function invoke(i){ obj.set("k","v"); try { obj.setAtIf("'"$RTAG"'/sw-to/" + i,"k","s",undefined); return "swapped"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  ROWN='function invoke(i){ if (i.indexOf("set-") === 0) obj.set("k","v"); obj.setAtIf(obj.path(),"q","s",undefined); return "swapped"; }'
+  for v in go own; do
+    case "$v" in go) src="$RSW" ;; own) src="$ROWN" ;; esac
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$src" \
+      "$A/act/modules?verb=$RTAG/sw/%7Bid%7D:$v&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+    setup_ok "R: deploy $RTAG/sw/{id}:$v"
+  done
+  rsw_call() { # rsw_call <label> <subject> <id>:<verb> <input> <want-output>
+    hreq -X POST -H "Authorization: Bearer $(mint "$2")" --data-binary "$4" "$A/act/$RTAG/sw/$3"
+    [ "$HCODE" = 200 ] && case "$HBODY" in *"$5"*) ok "R: $1"; return ;; esac
+    bad "R: $1: HTTP $HCODE body='$HBODY' (want 200 $5)"
+  }
+  rsw_has() { # rsw_has <label> <subject> <path> <want-member>
+    hreq -H "Authorization: Bearer $(mint "$2")" "$A/act/$RTAG/$3"
+    case "$HBODY" in *"$4"*) ok "R: $1" ;; *) bad "R: $1: HTTP $HCODE body='$HBODY' (want $4)" ;; esac
+  }
+  # Each subject holds two of its three slots first.
+  for s in c s n; do
+    for n in 1 2; do
+      c=$(rput "$A" "sw$s$RTAG" "$RTAG/held/$s$n"); [ "$c" = 201 ] && ok "R: swap subject $s holds object $n" || bad "R: swap subject $s, object $n: HTTP $c"
+    done
+  done
+  rsw_call "one slot left: a swap creating a second object is refused at the call" "swc$RTAG" c:go c caught:quota
+  c=$(code_of -H "Authorization: Bearer $(mint "swc$RTAG")" "$A/act/$RTAG/sw-to/c")
+  [ "$c" = 404 ] && ok "R: ... the swap stored nothing" || bad "R: the refused swap left an object (HTTP $c)"
+  rsw_has "... and the bound object is stored" "swc$RTAG" sw/c '"k":"v"'
+  rsw_call "one slot left: set then a swap on the bound object is admitted" "sws$RTAG" s:own set- swapped
+  rsw_has "... the swapped member is stored" "sws$RTAG" sw/s '"q":"s"'
+  rsw_has "... and the set one" "sws$RTAG" sw/s '"k":"v"'
+  rsw_call "one slot left: a swap alone creates the bound object" "swn$RTAG" n:own swap swapped
+  rsw_has "... which is stored" "swn$RTAG" sw/n '"q":"s"'
+elif [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+else echo "  (skip) JS runner not built: the swap cells of phase R"; fi
 stop_hosts
 
 # ============================================================================
@@ -2087,7 +2187,7 @@ print($2)" 2>/dev/null; }
       && ok "T: the failing schedule shows lastOutcome=error on $n" || bad "T: node $n shows lastOutcome '$POLL_GOT' for the failing schedule"
   done
   code=$(tjson "$A/act/schedules/$tsch" "v['lastError']['code']")
-  case "$code" in application-error|trap) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
+  case "$code" in script-error) ok "T: lastError.code is from the fixed vocabulary ($code)";; *) bad "T: lastError.code is '$code'";; esac
   f1=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']"); sleep 4; f2=$(tjson "$A/act/schedules/$tsch" "v['consecutiveFailures']")
   d=$((f2 - f1))
   [ "$d" -ge 2 ] && [ "$d" -le 6 ] && ok "T: the streak counted once per firing cluster-wide ($f1 -> $f2 over 4s at a 1s interval)" \

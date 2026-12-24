@@ -6,6 +6,7 @@ pub(crate) mod stub;
 
 mod binding_default;
 mod dot_segments;
+mod draft_rule_checks;
 mod prefix_checks;
 mod runner_contract;
 mod setup_fixtures;

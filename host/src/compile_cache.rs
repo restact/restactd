@@ -1342,6 +1342,7 @@ pub(crate) struct BoundSeams {
     pause: Mutex<Option<Arc<StageGate>>>,
     abandon: AtomicU64,
     abandoned: AtomicU64,
+    lock_polls: AtomicU64,
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
     holds: Mutex<Vec<Duration>>,
@@ -1397,6 +1398,15 @@ impl BoundSeams {
 
     pub(crate) fn budget(&self) -> Option<Duration> {
         *self.budget.lock_safe()
+    }
+
+    /// Counted each time a taker finds the bound lock held and sleeps before it tries again.
+    pub(crate) fn record_lock_poll(&self) {
+        self.lock_polls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_polls(&self) -> u64 {
+        self.lock_polls.load(Ordering::SeqCst)
     }
 
     /// A parking point between the reserve and the bulk write: the writer calls `pass()` on `gate`
@@ -1473,6 +1483,10 @@ pub type HitPause = StageGate;
 
 #[cfg(test)]
 impl StageGate {
+    /// The longest a held gate parks a thread, so a test that panics does not leave it parked for good. A wait for
+    /// the gate must be well under it.
+    pub const MAX_HOLD: Duration = Duration::from_secs(120);
+
     pub fn new() -> Arc<Self> {
         Arc::new(StageGate { held: AtomicBool::new(false), entered: std::sync::atomic::AtomicUsize::new(0) })
     }
@@ -1491,7 +1505,7 @@ impl StageGate {
 
     pub(crate) fn pass(&self) {
         self.entered.fetch_add(1, Ordering::SeqCst);
-        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let end = std::time::Instant::now() + Self::MAX_HOLD;
         while self.held.load(Ordering::SeqCst) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }

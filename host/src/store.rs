@@ -651,12 +651,17 @@ impl PropertyDefRecord {
     }
 
     pub fn from_def(d: &PropertyDef) -> Self {
+        Self { default: d.default.clone(), ..Self::without_default(d) }
+    }
+
+    /// [`PropertyDefRecord::from_def`] for a surface that shows no `default`, so none is copied.
+    pub(crate) fn without_default(d: &PropertyDef) -> Self {
         Self {
             name: d.name.clone(),
             scope: d.scope.as_str().to_string(),
             final_: d.final_,
             ty: d.ty.clone(),
-            default: d.default.clone(),
+            default: None,
             inherit: d.inherit,
             acl: AclRecord { read: render_subjects(&d.acl.read), write: render_subjects(&d.acl.write) },
         }
@@ -758,19 +763,42 @@ impl ObjectPolicyRecord {
     }
 }
 
+/// Parses of a stored `$policy` on this thread, so a test can bound what one lookup costs.
+/// Any new place that parses one calls `note`.
+#[cfg(test)]
+pub(crate) mod policy_parses {
+    thread_local!(static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    pub(crate) fn note() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        COUNT.with(std::cell::Cell::get)
+    }
+}
+
+/// One parse of a stored `$policy` string: `None` when it is not a well-formed
+/// [`ObjectPolicyRecord`], else its `inherit` marker (ADR-0062).
+pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
+    #[cfg(test)]
+    policy_parses::note();
+    serde_json::from_str::<ObjectPolicyRecord>(raw).ok().map(|r| r.inherit)
+}
+
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
 /// (`"inherit": true`, ADR-0062) — the resolver's ancestor-walk predicate. A
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
-    serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.inherit).unwrap_or(false)
+    object_policy_inherit_marker(raw) == Some(true)
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
 /// An unparseable value is "cannot evaluate": the object plane resolves it to
 /// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
-    serde_json::from_str::<ObjectPolicyRecord>(raw).is_ok()
+    object_policy_inherit_marker(raw).is_some()
 }
 
 /// The object's effective policy from its attribute map: parse the reserved
@@ -782,6 +810,8 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
     match attrs.get("$policy") {
         Some(serde_json::Value::String(raw)) => {
+            #[cfg(test)]
+            policy_parses::note();
             serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.to_policy()).unwrap_or_default()
         }
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
@@ -3572,6 +3602,11 @@ pub struct FsStore {
 // reads as damage is read again under the shared flock before it is refused. A damaged file is never
 // rewritten: the operator repairs or restores it.
 
+/// Where a parse failed, without serde's own text: a type error there quotes the offending value.
+fn parse_position(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
+}
+
 /// The set read from `objects.log`, and the `index_gen` value it was read at (`None`: read it again).
 #[derive(Default)]
 struct IndexView {
@@ -3787,13 +3822,11 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(path: &Path, kind: &s
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{kind} manifest at {} is corrupt ({:?} error at line {} column {}); \
+                    "{kind} manifest at {} is corrupt ({}); \
                      refusing to load — restore {kind} from a backup, or move the file aside \
                      to start with no {kind}",
                     path.display(),
-                    e.classify(),
-                    e.line(),
-                    e.column(),
+                    parse_position(&e),
                 ),
             )
         }),
@@ -8450,6 +8483,12 @@ mod tests {
             let r: PropertyDefRecord = serde_json::from_str(r#"{"name":"x","scope":"instance"}"#).unwrap();
             assert!(!r.inherit);
         }
+        fn a_stored_declaration_loads_leniently() {
+            // The request parser is strict; loading a stored record is not.
+            let r: PropertyDefRecord =
+                serde_json::from_str(r#"{"name":"x","acl":{"read":["owner"]},"later":1}"#).unwrap();
+            assert_eq!((r.scope.as_str(), r.acl.read.len(), r.acl.write.len()), ("instance", 1, 0));
+        }
         fn object_policy_record_parses_and_fails_closed() {
             // A full, valid policy resolves to its matchers.
             let rec: ObjectPolicyRecord =
@@ -8513,6 +8552,7 @@ mod tests {
         crate::tests::test_support::run_cases!(
             property_def_record_round_trips_through_def,
             inherit_defaults_false_in_older_manifests,
+            a_stored_declaration_loads_leniently,
             object_policy_record_parses_and_fails_closed,
             inherit_marker_parse_and_round_trip_compat,
         );

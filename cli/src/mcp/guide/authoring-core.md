@@ -74,9 +74,9 @@ A verb's return value becomes the tool result:
   should return JSON (an object, array or JSON text). A verb that returns text sets `produces=text/plain`.
 - An **object, array, number or boolean** return value is JSON-stringified.
 - **`null`/`undefined`** (or no return at all) produces an empty body.
-- An **uncaught error**'s message becomes the RFC 9457 problem `detail` your MCP tool
-  call sees as a tool error — treat a verb's thrown error text as caller-visible, never
-  a place to put secrets. A secret value on the secrets mount is not written by a tool: a
+- An **uncaught error** is a `422` `script-error` tool error with a fixed `detail`. The runtime's
+  message and source position are in `restact_failure`, sent only to a caller who may replace the
+  verb's code. Error text also reaches the host's log, so never put secrets in it. A secret value on the secrets mount is not written by a tool: a
   person sets it with `restact call <path>:seal -` (stdin) or over HTTP, outside your context.
 
 ## HTTP verbs: your own status, `Location` and header fields

@@ -23,7 +23,7 @@ try:
     import yaml
     from jsonschema import Draft202012Validator
 except ImportError as exc:  # pragma: no cover
-    sys.exit(f"missing dependency: {exc} (pip install -r scripts/ci/requirements.txt)")
+    sys.exit(f"missing dependency: {exc} (install commands: header of scripts/ci/requirements.txt)")
 
 OPENAPI_DIR = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = OPENAPI_DIR / "x-restact-extension.schema.json"
@@ -153,11 +153,18 @@ def _webhook_without_secrets(doc: dict) -> None:
     doc["info"]["x-restact"]["features"].remove("secrets-management")
 
 
-def _webhook_without_http_handler(doc: dict) -> None:
-    features = doc["info"]["x-restact"]["features"]
-    features.remove("verb-http-handler")
-    # verb-http-query needs the handler too, so it goes: only the webhook rule may refuse the document.
-    features.remove("verb-http-query")
+NEED_HTTP_HANDLER = ("webhook-verification", "verb-http-query", "verb-relative-location", "request-api-root")
+
+
+def _without_http_handler(token: str):
+    """Drop verb-http-handler and every other token that needs it, so only the rule for `token` may refuse."""
+
+    def mutate(doc: dict) -> None:
+        features = doc["info"]["x-restact"]["features"]
+        for gone in ("verb-http-handler", *(t for t in NEED_HTTP_HANDLER if t != token)):
+            features.remove(gone)
+
+    return mutate
 
 
 def _query_underscore(doc: dict) -> None:
@@ -180,11 +187,6 @@ def _query_duplicate(doc: dict) -> None:
     _verb(doc, "page")["httpVerb"]["requestQuery"] = ["tag", "tag"]
 
 
-def _query_without_http_handler(doc: dict) -> None:
-    doc["info"]["x-restact"]["features"].remove("verb-http-handler")
-    doc["info"]["x-restact"]["features"].remove("webhook-verification")
-
-
 # (name, mutation, token the refusal message must name). Naming the mutated
 # token keeps a case from passing for an unrelated reason, such as the schema
 # not knowing `httpVerb` at all.
@@ -205,13 +207,15 @@ HTTP_REFUSALS = (
     ("duplicate header name", _duplicate_header, "has non-unique elements"),
     ("scheme outside the registry grammar", _bad_scheme, "'GitHub' does not match"),
     ("webhook-verification without secrets-management", _webhook_without_secrets, "does not contain items matching the given schema"),
-    ("webhook-verification without verb-http-handler", _webhook_without_http_handler, "does not contain items matching the given schema"),
+    ("webhook-verification without verb-http-handler", _without_http_handler("webhook-verification"), "'webhook-verification'"),
     ("requestQuery name starting with _", _query_underscore, "'_x' does not match"),
     ("requestQuery name input", _query_input, "'input' does not match"),
     ("requestQuery name access_token", _query_access_token, "'access_token' does not match"),
     ("requestQuery with 18 entries", _query_too_many, "is too long"),
     ("duplicate requestQuery name", _query_duplicate, "has non-unique elements"),
-    ("verb-http-query without verb-http-handler", _query_without_http_handler, "'verb-http-query'"),
+    ("verb-http-query without verb-http-handler", _without_http_handler("verb-http-query"), "'verb-http-query'"),
+    ("verb-relative-location without verb-http-handler", _without_http_handler("verb-relative-location"), "'verb-relative-location'"),
+    ("request-api-root without verb-http-handler", _without_http_handler("request-api-root"), "'request-api-root'"),
 )
 
 
@@ -230,17 +234,18 @@ def check_http_fixture(validator: Draft202012Validator) -> bool:
         doc = copy.deepcopy(base)
         mutate(doc)
         # Match the whole message: a "contains" error lists every feature token before the text it is checked for.
+        # That list also names tokens the error is not about, so a second error could stand in for the rule under test.
         msgs = [e.message for e in validator.iter_errors(doc)]
         if not base_ok:
             # Refused only because the baseline already is; proves nothing.
             print(f"FAIL refused: {name}")
             fail("unproven: the valid fixture is itself refused")
             ok = False
-        elif any(token in m for m in msgs):
+        elif len(msgs) == 1 and token in msgs[0]:
             print(f"OK   refused: {name}")
         else:
             print(f"FAIL refused: {name}")
-            fail(f"no error names '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
+            fail(f"want one error, naming '{token}'; errors: {[m[:160] for m in msgs[:3]] or 'none (accepted)'}")
             ok = False
     return ok
 

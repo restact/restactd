@@ -1369,6 +1369,12 @@ fn no_lock(_: &str, body: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::R
     body()
 }
 
+/// Removes the tombstones other tests left on a database they share, so a sweep's count is the test's own.
+fn clear_tombstones(s: &dyn Store) {
+    let none = fixed(crate::events::Retained::new(vec![]));
+    crate::replay_floor::sweep_tombstones_locked(s, &none, &no_lock).expect("clear tombstones");
+}
+
 /// A gather that always yields `r`.
 fn fixed(r: crate::events::Retained) -> impl Fn() -> std::io::Result<crate::events::Retained> {
     move || Ok(r.clone())
@@ -1405,6 +1411,7 @@ async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = &b.store;
+        clear_tombstones(&**s);
         seed(&**s, "@replay-floor/sw/gone", Some("cur:10"));
         seed(&**s, "@replay-floor/sw/live", Some("cur:11"));
         seed(&**s, "@replay-floor/sw/above", Some("cur:3"));
@@ -1506,6 +1513,7 @@ async fn the_sweep_rereads_a_tombstone_under_the_lock() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let s = b.store.clone();
+        clear_tombstones(&*s);
         seed(&*s, "@replay-floor/rr/a", Some("cur:3"));
         let r = crate::events::Retained::new(vec![src(Some("cur"), &[])]);
         let s2 = s.clone();

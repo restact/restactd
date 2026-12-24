@@ -369,6 +369,45 @@ async fn a_guests_own_code_is_stored_as_application_error_and_its_text_is_stored
     );
 }
 
+/// A script that throws is recorded under the host's `script-error`, with no text (ADR-0214).
+#[tokio::test]
+async fn a_throwing_script_target_is_recorded_as_script_error_with_no_text() {
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if !runner.exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js_runner.wasm");
+        return;
+    }
+    let mut fx = Fx::new();
+    crate::bootstrap::bootstrap_js_runner(&fx.st, &runner.to_string_lossy());
+    crate::discovery::refresh_advertised_features(&fx.st);
+    let uri = "/act/modules?verb=outc/script:act&kind=action&lang=text/javascript&exec=public&wall_ms=30000";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("host", "localhost")
+        .header("content-type", "text/javascript")
+        .body(Body::from(format!("function invoke(i){{ throw new Error(\"{GUEST_MSG}\"); }}")))
+        .unwrap();
+    let resp = crate::build_router(fx.st.clone(), Vec::new()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "deploy");
+    let sch = fx.schedule("outc/script:act");
+    let topic = "@host/outc-script";
+    let sub = fx.subscription("outc/script:act", topic);
+
+    assert_eq!(fx.sweep_at(1000).await, 1);
+    assert_eq!(fx.deliver(topic, 1).await, 1);
+    for (kind, id) in [("schedule", &sch), ("subscription", &sub)] {
+        let v = fx.get(kind, id).await;
+        assert_error(&v, "script-error", 1);
+        let mut members: Vec<&str> =
+            v["lastError"].as_object().expect("lastError").keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["at", "code"], "{v}");
+        assert!(!json_text(&v).contains(GUEST_MSG), "{v}");
+    }
+}
+
 #[tokio::test]
 async fn a_reserved_code_a_guest_propagates_keeps_its_code() {
     let mut fx = Fx::new();
@@ -1007,4 +1046,17 @@ async fn a_repeated_identical_skip_keeps_the_first_time_and_writes_nothing() {
     assert_eq!(fx.get("schedule", &id).await["lastError"]["at"], 100);
     record_outcome(&fx.st, &id, 300, "skipped", Some("delegation-bound"));
     assert_eq!(fx.store.puts(), puts + 1, "a different skip writes");
+}
+
+/// A firing logs its failure once, from the firing itself; reading the outcome's code logs nothing.
+#[test]
+fn reading_a_firings_outcome_code_logs_no_second_line() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let fault = crate::wasm_exec::InvokeError::Trap("leak-twice".to_string());
+    assert_eq!(crate::registrations::outcome_of_error(fault), ("error", "trap"));
+    let lines: Vec<String> = logs.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(lines.is_empty(), "a second line for one failure: {lines:?}");
 }

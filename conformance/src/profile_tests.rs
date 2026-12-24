@@ -62,6 +62,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
             "Refusing a caller who may not read",
             "Verb code: source and executable",
             "Verb declaration (deployment profile)",
+            "The reference upload",
             "Capability Model",
             "The guest contract (WIT)",
             "Caller Identity",
@@ -241,9 +242,17 @@ const LEGACY_IDS: &[&str] = &[
     "AUTHZ/ANON-401",
     "AUTHZ/ASYNC-OWNER",
     "AUTHZ/BADTOKEN-401",
+    "AUTHZ/DATAPLANE-QUERY",
+    "OPT/ACCESSOR-QUERY-01",
+    "OPT/DATAPLANE-QUERY-01",
+    "OPT/DATAPLANE-QUERY-02",
+    "OPT/DATAPLANE-QUERY-03",
+    "OPT/OBJLIST-QUERY-01",
     "AUTHZ/BORN-PRIVATE",
     "AUTHZ/CAS-NONREADER",
     "AUTHZ/CASCADE-FAILCLOSED",
+    "AUTHZ/CASCADE-PARITY",
+    "AUTHZ/CASCADE-REFUSE-PARITY",
     "AUTHZ/COND-VERB-AUTHZ-FIRST",
     "AUTHZ/COND-VERB-CODE",
     "AUTHZ/COND-VERB-FACETS",
@@ -455,6 +464,8 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/QUERY-04",
     "CORE/RES-01",
     "CORE/RES-02",
+    "CORE/WILDCARD-NAME-01",
+    "OPT/WILDCARD-PROP-01",
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
@@ -562,11 +573,17 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FAILDETAIL-ASYNC",
+    "OPT/FAILDETAIL-COMPOSED",
+    "OPT/FAILDETAIL-JS",
+    "OPT/FAILDETAIL-PY",
+    "OPT/FAILDETAIL-TRAP",
     "OPT/FNCOND-ACCESSOR-01",
     "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
+    "OPT/HOOK-CHAIN-BOUND",
     "OPT/HOOKNAME-01",
     "OPT/HTTPV-ABSENT",
     "OPT/HTTPV-API-ROOT",
@@ -599,6 +616,8 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
     "OPT/IDEM-IN-FLIGHT",
+    "OPT/IDEM-ASYNC",
+    "OPT/DEPLOY-UNKNOWN-PARAM",
     "OPT/SECRETS-BIRTH-POLICY",
     "OPT/SECRETS-PUT-VALUE",
     "OPT/SECRETS-SEAL",
@@ -635,8 +654,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/OBJACCESS-INHERIT-01",
     "OPT/OBJACCESS-SCOPE-01",
     "OPT/OBJACCESS-GRANT-01",
+    "OPT/DELETE-REFUSE-CASCADE",
     "OPT/OBJBIND-01",
     "OPT/OBJBIND-CASCADE",
+    "OPT/OBJBIND-ELEVATED-DELETE",
     "OPT/OBJBIND-GATE",
     "OPT/OBJBIND-LEADING-WILDCARD",
     "OPT/OBJDELETE-01",
@@ -726,7 +747,9 @@ fn runner_source() -> String {
     match src.split_once("#[cfg(test)]\nmod tests") {
         // The groups in their own files register ids at their call sites like any other.
         Some((head, _)) => {
-            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs")].join("\n").replace("\r\n", "\n")
+            [head, include_str!("write_scope.rs"), include_str!("guest_contract.rs"), include_str!("failure_detail.rs")]
+                .join("\n")
+                .replace("\r\n", "\n")
         }
         None => panic!("the test module marker moved; update runner_source"),
     }

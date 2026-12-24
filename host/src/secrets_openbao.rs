@@ -313,12 +313,20 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // so `ping()` validates network reachability + token validity without
         // assuming anything about how narrowly the token's policy is scoped to
         // the configured mount.
-        let resp = self
-            .agent
-            .get(&self.dial_url(format!("{}/v1/auth/token/lookup-self", self.base_url))?)
-            .header("X-Vault-Token", self.token.as_str())
-            .call()
-            .map_err(|e| map_ureq_err(e, &self.base_url))?;
+        let url = format!("{}/v1/auth/token/lookup-self", self.base_url);
+        let resp =
+            self.agent.get(&self.dial_url(url.clone())?).header("X-Vault-Token", self.token.as_str()).call().map_err(
+                |e| match e {
+                    ureq::Error::StatusCode(_) => map_ureq_err(e, &self.base_url),
+                    // A refused connection's text does not name the address. Only the operator reads this one, so it
+                    // can; `map_ureq_err` also feeds a 503 `detail` any caller can read, so it must not.
+                    other => io::Error::other(format!(
+                        "openbao: {}: {}",
+                        crate::telemetry::redact_secrets_url(&url),
+                        crate::telemetry::redact_secrets_url_in(&other.to_string(), &self.base_url)
+                    )),
+                },
+            )?;
         require_status(&resp, &[200], "the boot ping")
     }
 
@@ -409,26 +417,31 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
     Ok(token)
 }
 
+/// The rustls error behind a failed handshake: ureq hands it on inside the I/O error of the read that met it.
+fn rustls_error(e: &ureq::Error) -> Option<&rustls::Error> {
+    match e {
+        ureq::Error::Rustls(e) => Some(e),
+        ureq::Error::Io(e) => e.get_ref()?.downcast_ref(),
+        _ => None,
+    }
+}
+
 /// Map a `ureq` error from a live OpenBao call to an `io::Error` fit to reach
 /// stderr AND, via `InvokeError::Unavailable`, an HTTP 503 `detail` seen by
 /// any caller. ADR-0100 D10:
-/// - a `Status` error's response BODY is operator/OpenBao-controlled content
+/// - a status error's response BODY is operator/OpenBao-controlled content
 ///   (e.g. a policy-engine error naming an internal path) that this adapter
 ///   has no business echoing to an arbitrary invoker; replaced with the HTTP
 ///   status code plus a short FIXED class, never the body text itself.
-/// - a `Transport` error's `Display` reproduces the exact request URL it was
-///   given, verbatim -- `base_url` is `self.base_url`, so any userinfo it
-///   carries is scrubbed the same way `redact_url_in` scrubs a JWKS fetch
-///   error in `oidc.rs`.
-///
-/// ADR-0100 hardening fix round 1 (I-1 defence in depth, 2026-09-28):
-/// `redact_secrets_url_in`, not plain `redact_url_in`, so a query string or
-/// fragment riding along the dialed URL never reaches this line either --
-/// `redact_url_in` alone stops the userinfo but leaves the query/fragment
-/// untouched, and this is the ONE Transport-arm call site, reached from the
-/// boot-check fatal (`secrets.rs`) and an anonymous caller's runtime 503
-/// `detail` alike.
+/// - a certificate for another host makes rustls name both hosts, so that one
+///   gets a fixed text.
+/// - any other error may quote a URL, so the userinfo, query and fragment of
+///   one are removed.
 fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
+    use rustls::CertificateError::{NotValidForName, NotValidForNameContext};
+    if let Some(rustls::Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) = rustls_error(&e) {
+        return io::Error::other("openbao: the certificate is not valid for the configured host");
+    }
     match e {
         ureq::Error::StatusCode(code) => {
             io::Error::other(format!("openbao: status={code} ({})", openbao_status_class(code)))
@@ -585,6 +598,27 @@ mod tests {
         assert!(!msg.contains("SENTINELPW"), "userinfo leaked: {msg:?}");
         assert!(!msg.contains("SENTINELQ"), "query token leaked: {msg:?}");
         assert!(!msg.contains("SENTINELF"), "fragment leaked: {msg:?}");
+    }
+
+    /// rustls names the dialed host when the certificate is for another; a caller may read this text.
+    #[test]
+    fn map_ureq_err_never_names_the_host_of_a_certificate_mismatch() {
+        // A real handshake failure carries the rustls error the mapping looks for.
+        let origin = TlsListener::start("localhost");
+        let agent: ureq::Agent = crate::ureq_tls::agent_config().proxy(None).build().into();
+        let real = agent.get(&format!("https://localhost:{}/", origin.port)).call().expect_err("self-signed");
+        assert!(rustls_error(&real).is_some(), "a handshake failure is not recognised: {real:?}");
+
+        let mismatch = rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext {
+            expected: rustls::pki_types::ServerName::try_from("vault.internal").unwrap(),
+            presented: vec!["DnsName(\"other.internal\")".into()],
+        });
+        for e in [ureq::Error::Rustls(mismatch.clone()), ureq::Error::Io(io::Error::other(mismatch))] {
+            assert!(e.to_string().contains("vault.internal"), "control: rustls names the host");
+            let text = map_ureq_err(e, "https://vault.internal:8200").to_string();
+            assert!(!text.contains("internal"), "a host name reached the mapped error: {text}");
+            assert_eq!(text, "openbao: the certificate is not valid for the configured host");
+        }
     }
 
     /// restact#1045: the test agents in this module must go direct. ureq 3 reads `*_PROXY` by

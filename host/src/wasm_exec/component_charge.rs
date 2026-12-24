@@ -733,6 +733,12 @@ pub(crate) fn ceiling_detail(ceiling: u64) -> String {
     format!("the compiled component needs more memory to keep loaded than this host allows ({ceiling} bytes)")
 }
 
+/// True for [`ceiling_detail`]'s sentence at any ceiling.
+pub(crate) fn is_ceiling_detail(text: &str) -> bool {
+    let ceiling = text.rsplit_once('(').and_then(|(_, rest)| rest.strip_suffix(" bytes)")?.parse().ok());
+    ceiling.is_some_and(|n| ceiling_detail(n) == text)
+}
+
 /// The refusal text for a charge over the ceiling; [`charged_bytes`] reads the number back.
 fn over_ceiling(charged: u64, ceiling: u64) -> String {
     format!("charged {charged} bytes, over the ceiling of {ceiling}")

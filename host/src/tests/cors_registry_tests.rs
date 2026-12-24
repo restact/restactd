@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "http://localhost:8090";
 
-/// `registries/cors-header-fields.md` at restact/restact commit 366b36c60: (field, binding token; `None` is every).
+/// `registries/cors-header-fields.md` at restact/restact commit bff40dbe7: (field, binding token; `None` is every).
 const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("authorization", None),
     ("content-type", None),
@@ -19,6 +19,7 @@ const REQUEST_ROWS: &[(&str, Option<&str>)] = &[
     ("prefer", None),
     ("restact-write-scope", Some("invocation-write-scope")),
     ("last-event-id", Some("event-subscriptions")),
+    ("mcp-protocol-version", Some("mcp-facet")),
 ];
 const RESPONSE_ROWS: &[(&str, Option<&str>)] = &[
     ("etag", None),
@@ -42,6 +43,7 @@ const TOKENS: &[&str] = &[
     "targeted-invalidation",
     "verb-http-handler",
     "webhook-verification",
+    "mcp-facet",
 ];
 
 /// A feature set that binds every row, for the layer's other tests.

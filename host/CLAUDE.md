@@ -58,6 +58,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094 A1: a native route that could name a principal could spend any principal's credential).
   The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
   **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
+  What a failed verb's runtime said lives in **`failure.rs`** and reaches a response only through `management::may_replace_code`; never copy it into a `detail`, a record or a stored `error` (ADR-0214).
   RFC 9457 error mapping, the shared `404` for an unrouted path and the `/healthz` handler are in **`http_util.rs`** (the host serves no website, ADR-0194),
   and startup wiring (runner registration, then the `RESTACT_SEED_DIRS` apply) in **`bootstrap.rs`**; **`seed.rs`** plans and applies the seed manifests (ADR-0193).
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
@@ -94,8 +95,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   resolution step (`NotFound` for an unaddressable object part, `VerbNotDeployed` when no definition
   resolves); `invoke_core` mints the variant for its own route only and rewrites a `verb-not-deployed`
   from the verb that ran to `not-found`, at every frame, so no verb can tell its caller the route it was
-  invoked on is empty; the isolation parent accepts a worker's code only when its own registry also
-  resolves nothing. A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
+  invoked on is empty; the isolation parent resolves the route and checks the method before it spawns, and
+  answers any `verb-not-deployed` from a worker as `not-found`. A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
   `runsAs`) executes with its OWNER's subject-only authority (setuid-style; the switch is in
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
   the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Below that switch, below a hook's root and in a registration firing a frame runs on lent authority: `invoke_core_resolved` refuses a non-native verb that does not switch itself unless `DeployedVerb.code_writer` (from the record's `code_full_authority` and `code_written_delegated`) says its owner wrote the code with full authority (ADR-0196: `503 unavailable`, or `403 delegation-bound` only when the record says the owner wrote it under a delegation; the three fixed details `LENT_NOT_OWNER_DETAIL`, `LENT_DELEGATED_DETAIL` and `LENT_REACH_DETAIL` in `wasm_exec.rs` say which condition applies and how long the refusal lasts, and name no route or verb; the docs say how to find the verb), before the switch, with `CallerCtx.lent`/`hook_root` carrying the origin and `WireRequest.firing` the firing across to a worker. Before that check, a lent frame also refuses (`503 unavailable`) a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`DeploymentRecord.call_owners`, written beside `action_calls` and kept the same way; a firing's root is pinned by `RegistrationRecord.target_owner`, carried to a worker as `WireRequest.firing_target_owner`), so a shadow or a `*:` pattern never runs a stranger's code on lent authority (ADR-0197). Then the
@@ -110,7 +111,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
-  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The lock a write takes on its governing anchor, in two passes, is
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The locks a write takes in two passes, on its governing anchor and, for a creation, on its missing parents (folded past 4 segments), are
   `wasm_exec/governor_hold.rs` (ADR-0209). The compiled-unit count and
   instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`

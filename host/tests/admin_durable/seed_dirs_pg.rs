@@ -8,6 +8,7 @@
 //! Needs the JS runner. Run: `cargo test -p restactd --features postgres --test admin_durable -- seed_dirs_pg::`.
 
 #![cfg(feature = "postgres")]
+use crate::kill_on_drop::{KillOnDrop, SpawnOwned};
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -15,7 +16,7 @@ use crate::shared_compile_cache;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,7 +72,7 @@ fn text(l: &Log) -> String {
 }
 
 struct Node {
-    child: Child,
+    child: KillOnDrop,
     stdout: Log,
     stderr: Log,
     base: Option<String>,
@@ -112,7 +113,7 @@ impl Node {
         // one test cannot both wait on it. A warm cache leaves the spawns concurrent.
         let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let cold = warm.holds_lock();
-        let mut child = cmd.spawn().expect("spawn restactd");
+        let mut child = cmd.spawn_owned().expect("spawn restactd");
         let stdout = reader(child.stdout.take().unwrap());
         let stderr = reader(child.stderr.take().unwrap());
         let mut node = Node { child, stdout, stderr, base: None };

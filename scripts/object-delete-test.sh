@@ -9,10 +9,13 @@
 #   in-process, implicit binding, conditional | in-process, strict binding, conditional |
 #   in-process, implicit binding, atomic-invocation | RESTACT_ISOLATION=process, implicit | process, strict |
 #   process, implicit, atomic-invocation |
-#   PostgreSQL (when RESTACT_DATABASE_URL, an admin URL, is set; each leg gets a fresh database).
+#   PostgreSQL, in process and isolated (when RESTACT_DATABASE_URL, an admin URL, is set; a fresh database per leg).
 # Sections per leg: discovery; delete-at and bound delete (success, 404, 403); trap-after-delete per
 # consistency level; write-after-delete conflict; strict binding refusal and pattern-record delete; governing
 # anchor; one onDelete event and one onDelete hook run; remove-bytes (content type flips, no-op ETag).
+# Blob-ledger legs (ADR-0152 D3, under a 100-byte RESTACT_QUOTA_STORAGE_BYTES, with RESTACT_DEMO_NATIVE=1): a blob the
+# invocation tree committed stays charged to it after a wasm or a native child removes it, and after a child whose
+# delete committed and whose shared write then failed.
 # The Wasm cells need examples/obj-remove-probe (scripts/build-examples.sh); the hook cell needs the JS runner.
 set -u
 
@@ -98,6 +101,8 @@ if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS
 
 # probe TOKEN OBJECT OPS: run the Wasm probe's script on OBJECT as TOKEN's subject (one command per line).
 probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/act/$2:wrun"; }
+# wait_line PATTERN FILE: up to 3 s; the cell that reads the file reports a line that never came.
+wait_line() { for _ in $(seq 1 30); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 put() { curl -gs -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $1" -H "$JA" -d "$3" "$B/act/$2"; }
 OPEN='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
 PUBREAD='"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}'
@@ -206,39 +211,40 @@ delete_matrix() {
   eq "[$p] children then anchor all delete" "ok${NL}ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/cta/k1${NL}delat $p/cta/k2${NL}delat $p/cta")"
   wait "$sse_k1" "$sse_k2" 2>/dev/null
   for k in k1 k2; do
-    case "$p" in
-      iso*)
-        # The run's own pending anchor mark holds the child's onDelete back (ADR-0158): readers get a gap, never the event.
-        eq "[$p] a subscriber on $k is handed no live onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
-        eq "[$p] ...and is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-$k.txt")" ;;
-      *)
-        eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")" ;;
-    esac
+    eq "[$p] a subscriber on $k sees exactly one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-$k.txt")"
+    eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-$k.txt")"
   done
   case "$p" in
-    iso*)
+    iso*|pg-iso*)
       put "$A" "$p/cta" '{"k":"again","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' >/dev/null
       put "$A" "$p/cta/k1" '{"k":"again"}' >/dev/null
       replay="$(curl -gsN -m 3 -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/act/$p/cta/k1" 2>/dev/null || true)"
       hasnt "[$p] a re-creator's replay holds nothing of the deleted incarnation" "event: onDelete" "$replay"
-
-      # The gap on a deleted child reaches only those its delete's read set admits: bob lost read before the delete.
-      say "[$p] a gap on a deleted child skips a reader who lost access"
-      put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
-      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-      curl -gsN -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
-      sse_ga=$!
-      curl -gsN -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 6 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
-      sse_gb=$!
-      sleep 1
-      put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
-      eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
-      wait "$sse_ga" "$sse_gb" 2>/dev/null
-      eq "[$p] the intercept fired: the owner's stream is told with one gap" "1" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-ga.txt")"
-      eq "[$p] a reader who lost access gets no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-gb.txt")"
-      eq "[$p] ...and no onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-gb.txt")"
       ;;
   esac
+
+  # A deleted child's onDelete reaches only those its delete's read set admits: bob lost read before the delete.
+  say "[$p] a deleted child's onDelete skips a reader who lost access"
+  put "$A" "$p/gcta" '{"k":"v",'"$ANCHOR"'}' >/dev/null
+  put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  curl -gsN -D "$RUN_DIR/sse-$p-ga.hdr" -H "Authorization: Bearer $A" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-ga.txt" 2>/dev/null &
+  sse_ga=$!
+  curl -gsN -D "$RUN_DIR/sse-$p-gb.hdr" -H "Authorization: Bearer $B2" -H 'Accept: text/event-stream' --max-time 10 "$B/act/$p/gcta/k3" >"$RUN_DIR/sse-$p-gb.txt" 2>/dev/null &
+  sse_gb=$!
+  # The response headers follow the subscribe, so an event published after them reaches the stream.
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-ga.hdr"
+  wait_line '^HTTP/.* 200' "$RUN_DIR/sse-$p-gb.hdr"
+  put "$A" "$p/gcta/k3" '{"k":"w","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  # Delivered before the policy narrows, or the read gate withholds it.
+  wait_line '^event: onChange' "$RUN_DIR/sse-$p-gb.txt"
+  put "$A" "$p/gcta/k3" '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' >/dev/null
+  eq "[$p] child then anchor delete" "ok${NL}ok" "$(probe "$A" "$p/home" "delat $p/gcta/k3${NL}delat $p/gcta")"
+  wait "$sse_ga" "$sse_gb" 2>/dev/null
+  eq "[$p] the owner's stream sees one onDelete" "1" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-ga.txt")"
+  eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-ga.txt")"
+  eq "[$p] control: the other reader's stream was live" "1" "$(grep -c '^event: onChange' "$RUN_DIR/sse-$p-gb.txt")"
+  eq "[$p] a reader who lost access gets no onDelete" "0" "$(grep -c '^event: onDelete' "$RUN_DIR/sse-$p-gb.txt")"
+  eq "[$p] ...and no gap" "0" "$(grep -c '^event: gap' "$RUN_DIR/sse-$p-gb.txt")"
 
   if [ "$HAVE_JS" = 1 ]; then
     say "[$p] onDelete hook fires once"
@@ -310,6 +316,74 @@ kill_switch_verb_checks() {
   stop_host
 }
 
+# ledger_probe TOKEN OBJECT: as probe, with the script on stdin (a script may be larger than one argument).
+ledger_probe() { curl -gs -X POST -H "Authorization: Bearer $1" -H 'Content-Type: text/plain' --data-binary @- "$B/act/$2:wrun"; }
+
+# ledger_checks LABEL LEVEL ENV...: the tree's in-flight blob ledger over HTTP. Every script commits 70 bytes in a
+# child, removes them in a second child and writes 70 more: 70 still pinned + 70 > 100, so the last line is quota.
+ledger_checks() {
+  local p="$1" level="$2" A out x op child fill70 fsize_kib=256; shift 2
+  local BASE=(RESTACT_CONSISTENCY="$level" RESTACT_OBJECT_BINDING=implicit RESTACT_DEMO_NATIVE=1 RESTACT_QUOTA_STORAGE_BYTES=100)
+  A="$(mint alice)"
+  local AH=(-H "Authorization: Bearer $A")
+  fill70="$(printf 'z%.0s' $(seq 1 69))"
+  say "=== leg: $p (blob ledger, $level) ==="
+  start_host "${BASE[@]}" "$@" || return 1
+  code "[$p] seed root led" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/led"
+  code "[$p] deploy the parent led/{id}:wrun" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+    "$B/act/modules?verb=led/%7Bid%7D:wrun&kind=action&exec=public&object=allow&calls=*:wrun2,*:act&$WALL"
+  # late/{id} carries the demo native `act`; the wasm child beside it writes the bytes and is the control.
+  for x in led late; do
+    code "[$p] deploy the child $x/{id}:wrun2" 201 "${AH[@]}" -X POST -H 'Content-Type: application/wasm' --data-binary @"$RM_PROBE" \
+      "$B/act/modules?verb=$x/%7Bid%7D:wrun2&kind=action&exec=public&object=allow&$WALL"
+  done
+  for x in led/home led/third led/s1; do
+    code "[$p] seed $x" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$x"
+  done
+
+  for op in "wasm del" "native delete" "wasm rmb" "native remove_bytes"; do
+    child="${op%% *}"; op="${op#* }"; x="late/$child-$op"
+    code "[$p] seed $x" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"x":"1",'"$OPEN"'}' "$B/act/$x"
+    if [ "$child" = native ]; then out="call $x:act {\"op\":\"$op\"}"; else out="call $x:wrun2 $op"; fi
+    out="$(probe "$A" led/home "call $x:wrun2 setb text/plain a$fill70${NL}$out${NL}setbat led/third text/plain b$fill70")"
+    eq "[$p] control: the child committed 70 bytes ($child $op)" "ok" "$(printf '%s\n' "$out" | sed -n 1p)"
+    if [ "$child" = native ]; then
+      eq "[$p] control: the $child child's $op succeeded" '{"done":true}' "$(printf '%s\n' "$out" | sed -n 2p)"
+    else
+      eq "[$p] control: the $child child's $op succeeded" "ok" "$(printf '%s\n' "$out" | sed -n 2p)"
+    fi
+    case "$op" in
+      del*) code "[$p] control: $x is gone" 404 "${AH[@]}" "$B/act/$x" ;;
+      *) has "[$p] control: $x serves JSON again" "application/json" "$(ctype_of "${AH[@]}" "$B/act/$x")" ;;
+    esac
+    has "[$p] bytes the tree committed stay charged after a $child $op" "ERR:quota" "$(printf '%s\n' "$out" | sed -n 3p)"
+    # A wrongly admitted write must not weigh on the next cell.
+    eq "[$p] cleanup: led/third holds no bytes" "ok" "$(probe "$A" led/home "rmbat led/third")"
+  done
+
+  if [ "$level" = conditional ] && [[ "$*" == *RESTACT_DATABASE_URL=* ]]; then
+    skip "[$p] delete then failed shared write: the fault is a file-size limit, which PostgreSQL rows do not meet"
+  elif [ "$level" = conditional ]; then
+    say "[$p] a bound delete commits, then the same frame's shared write fails"
+    code "[$p] led/{id}:wrun2 declares the shared cnt" 204 "${AH[@]}" -X PUT -H "$JA" \
+      -d '{"dataProperties":[{"name":"cnt","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}' "$B/act/led/%7Bid%7D:wrun2/props"
+    # A file-size limit fails only the write of the big shared row: the delete and the small rows fit, and unlike an
+    # unwritable directory it holds for root too. SIGXFSZ is ignored so the write returns an error.
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    restart_keep "${BASE[@]}" "$@" bash -c 'trap "" XFSZ; ulimit -f "$1" || exit 1; exec "$2"' fsize "$fsize_kib" || return 1
+    out="$( { printf 'call led/s1:wrun2 setb text/plain a%s\ncall led/s1:wrun2 set cnt ' "$fill70"
+              head -c $((fsize_kib * 1024 + 65536)) /dev/zero | tr '\0' 'v'
+              printf ';;del\nsetbat led/third text/plain b%s' "$fill70"; } | ledger_probe "$A" led/home)"
+    eq "[$p] control: the child committed 70 bytes" "ok" "$(printf '%s\n' "$out" | sed -n 1p | cut -c1-200)"
+    has "[$p] the child fails on its shared write" "ERR:unavailable" "$(printf '%s\n' "$out" | sed -n 2p | cut -c1-200)"
+    if grep -q "object-data persist failed for '@shared/led/{id}'" "$LOG"; then ok "[$p] the fault fired on the shared row"
+    else bad "[$p] no failed write of the shared row in $LOG"; fi
+    code "[$p] control: the delete had committed" 404 "${AH[@]}" "$B/act/led/s1"
+    has "[$p] the committed bytes stay charged after the failed merge" "ERR:quota" "$(printf '%s\n' "$out" | sed -n 3p | cut -c1-200)"
+  fi
+  stop_host
+}
+
 run_leg() { # run_leg LABEL LEVEL BINDING ENV...
   local label="$1" level="$2" binding="$3"; shift 3
   say "=== leg: $label ==="
@@ -326,10 +400,18 @@ run_leg "iso-strict"       conditional        strict   RESTACT_ISOLATION=process
 run_leg "iso-atomic"       atomic-invocation  implicit RESTACT_ISOLATION=process
 kill_switch_verb_checks "kill-inproc"
 kill_switch_verb_checks "kill-iso" RESTACT_ISOLATION=process
+ledger_checks "ledger-inproc"        conditional
+ledger_checks "ledger-inproc-atomic" atomic-invocation
+ledger_checks "ledger-iso"           conditional       RESTACT_ISOLATION=process
+ledger_checks "ledger-iso-atomic"    atomic-invocation RESTACT_ISOLATION=process
 if [ -n "$PG_ADMIN_URL" ]; then
   pg_fresh_db || { echo "create database failed"; exit 2; }
   # The server may offer no TLS: the loopback opt-out is the host's own switch for that.
   run_leg "pg-implicit" conditional implicit RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
+  pg_fresh_db || { echo "create database failed"; exit 2; }
+  run_leg "pg-iso" conditional implicit RESTACT_ISOLATION=process RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
+  pg_fresh_db || { echo "create database failed"; exit 2; }
+  ledger_checks "ledger-pg" conditional RESTACT_PG_ALLOW_PLAINTEXT=1 RESTACT_DATABASE_URL="$PG_URL"
 else
   skip "PostgreSQL leg: RESTACT_DATABASE_URL is not set"
 fi

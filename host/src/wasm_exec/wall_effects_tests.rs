@@ -280,16 +280,16 @@ fn bound_set_bytes_after_the_wall_stores_no_blob() {
     assert!(st.wall.refused(), "the refusal must be remembered so a caught error still ends the frame as a timeout");
 }
 
-/// The return check: a frame refused a call for starting past its wall ends a timeout even when the guest
-/// caught the refusal and returned its own error, but only then, and only once the wall has passed.
+/// The return check: past its wall a frame's own result, success or guest error, is a timeout whether or
+/// not a call was refused; a limit keeps its code.
 #[test]
-fn a_guest_error_after_a_refusal_past_the_wall_is_a_timeout() {
+fn a_guest_error_past_the_wall_is_a_timeout() {
     let guest = || Err(InvokeError::Guest { code: "mine".into(), message: "caught".into() });
     let mut wall = WallGuard { deadline: Instant::now().checked_sub(Duration::from_secs(1)), ..Default::default() };
 
     assert!(
-        matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Guest { .. })),
-        "a guest error with no refusal keeps its code"
+        matches!(settle_at_wall(guest(), &wall), Err(InvokeError::Timeout)),
+        "a guest error with no refusal is a timeout"
     );
     wall.refused.store(true, std::sync::atomic::Ordering::Release);
     assert!(

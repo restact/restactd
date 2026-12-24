@@ -7,6 +7,8 @@ pub(crate) mod batch;
 pub(crate) mod bound_port;
 #[path = "../common/drained.rs"]
 pub(crate) mod drained;
+#[path = "../common/kill_on_drop.rs"]
+pub(crate) mod kill_on_drop;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../common/seal.rs"]
@@ -24,6 +26,7 @@ mod adr0100_b6_c6_lib_boot;
 mod adr0100_b6_c7a_secrets_bootstrap;
 mod adr0100_b6_c7b_final_sites;
 mod adr0100_b6_sec_log_hygiene;
+mod adr0100_rmcp_trace;
 mod adr0100_span_stderr_unchanged;
 mod adr0100_telemetry_boot;
 mod seed_log;

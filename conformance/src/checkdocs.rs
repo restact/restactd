@@ -158,6 +158,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
     "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
+    "AUTHZ/CASCADE-PARITY" Objects "Object Binding";
+    "AUTHZ/CASCADE-REFUSE-PARITY" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-FACETS" Objects "Conditional verb management";
@@ -208,6 +210,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/MCP-BADTOKEN-401" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-OPERATION-OWNER" Mcp "Model Context Protocol Facet";
     "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
+    "AUTHZ/DATAPLANE-QUERY" Core "Refusing a caller who may not read";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
@@ -287,6 +290,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/QINPUT-02" Core "Verb invocation (the bare verb)";
     "CORE/RES-01" Core "Verb Resolution and Inheritance";
     "CORE/RES-02" Core "Verb Resolution and Inheritance";
+    "CORE/WILDCARD-NAME-01" Core "Grammar";
+    "OPT/WILDCARD-PROP-01" Core "Grammar";
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
@@ -367,6 +372,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/BINARY-COND-02" Objects "Relationship to REST:ACT";
     "OPT/DATAPLANE-CREATE-201" Core "Object data (the noun)";
     "OPT/DATAPLANE-CREATE-201-BLOB" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-01" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-02" Core "Object data (the noun)";
+    "OPT/DATAPLANE-QUERY-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-02" Core "Object data (the noun)";
     "OPT/DATAPLANE-03" Core "Object data (the noun)";
     "OPT/DATAPLANE-04" Core "Object data (the noun)";
@@ -473,12 +481,18 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/WSCOPE-ECHO" Core "Invocation write scope";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FAILDETAIL-ASYNC" Core "Errors";
+    "OPT/FAILDETAIL-COMPOSED" Core "Errors";
+    "OPT/FAILDETAIL-JS" Core "Errors";
+    "OPT/FAILDETAIL-PY" Core "Errors";
+    "OPT/FAILDETAIL-TRAP" Core "Errors";
     "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
     "OPT/HOOK-BINARY" Objects "Binary values";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HOOK-CHAIN-BOUND" Events "Events, Triggers, and Scheduling";
     "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
     "OPT/HTTPV-API-ROOT" HttpVerbs "Request access";
     "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
@@ -510,6 +524,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/IDEM-IN-FLIGHT" Core "HTTP Method Semantics";
+    "OPT/IDEM-ASYNC" Core "HTTP Method Semantics";
+    "OPT/DEPLOY-UNKNOWN-PARAM" Core "The reference upload";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
     "OPT/LEADSLASH-MCP" Mcp "Model Context Protocol Facet";
     "OPT/LEADSLASH-TOPIC" Events "Publishing events";
@@ -546,8 +562,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJACCESS-INHERIT-01" Core "Native representation";
     "OPT/OBJACCESS-SCOPE-01" Core "Native representation";
     "OPT/OBJACCESS-GRANT-01" Core "Native representation";
+    "OPT/DELETE-REFUSE-CASCADE" Objects "Object Binding";
     "OPT/OBJBIND-01" Objects "Object Binding";
     "OPT/OBJBIND-CASCADE" Objects "Object Binding";
+    "OPT/OBJBIND-ELEVATED-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-GATE" Objects "Object Binding";
     "OPT/OBJBIND-IMPLICIT-DELETE" Objects "Object Binding";
     "OPT/OBJBIND-LEADING-WILDCARD" Objects "Object Binding";
@@ -559,6 +577,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OBJDELETE-PATTERN" Objects "Object Data Access";
     "OPT/OBJDELETE-READ" Objects "Object Data Access";
     "OPT/OBJDELETE-STRICT" Objects "Object Data Access";
+    "OPT/OBJLIST-QUERY-01" Objects "Object collection listing";
     "OPT/OBJLIST-01" Objects "Object collection listing";
     "OPT/OBJLIST-PREFIX-01" Objects "Object collection listing";
     "OPT/OBJLIST-TOKEN-01" Objects "Object collection listing";
@@ -596,6 +615,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/ACCESSOR-QUERY-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";

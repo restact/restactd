@@ -24,7 +24,8 @@ and deployment options for all three languages.
 - By default a verb acts as its caller. With `runs_as=owner`, the host checks the caller's
   permission to invoke the verb, then uses the owner's subject alone for the verb's work.
   See [Identity and authority](concepts/identity-and-authority.md#running-as-the-owner).
-- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+- A verb that runs past its wall-clock limit ends with `504` `timeout`, whether it then returns a result or an
+  error. A host call the verb starts after the limit
   takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
   `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
   caught and answered.
@@ -206,6 +207,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
+  A write that would create an object with more than 32 path segments is `invalid-input` too, as
+  from every other way of creating one.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL. Given the bound object's own concrete path
   (what `path()` returns), a name this invocation wrote or removed answers from its own buffer, as `get`
@@ -239,7 +242,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   object by the principal the verb runs as: `not-found` where nothing is stored (and for a caller who may not read it), `forbidden`
   without the `delete` list's authority, over a secrets-mount path or an `@` segment, and `409` `governing-anchor` where a marked
   anchor still governs a stored object below it. A verb never removes a verb: under strict object binding a delete of an object that a
-  definition is anchored to is refused `object-binding` (`422`), whatever the caller's authority over that verb, and nothing is deleted.
+  definition is anchored to is refused `object-binding` (`409`), whatever the caller's authority over that verb, and nothing is deleted.
   Under `implicit` binding the delete leaves verbs as the data plane does. `delete()` is held until the verb returns, but is decided at
   the call too, so the verb can handle the refusal; a refusal at commit fails the invocation and commits none of its writes.
   `delete-at` commits at the call, or joins the write set under `atomic-invocation` and in an HTTP verb. After a delete, `get`, `get-at`,
@@ -460,7 +463,8 @@ optional: it is present only when the host was started with the runner
 A source upload is syntax-checked at deploy by a compile-only parse; a script that does not parse is
 rejected up front with `422` (`restact_code: invalid-source`), carrying the engine's message, rather
 than a `201` that only fails at first invoke. Runtime errors (reference errors, thrown values) still
-surface at invoke as `script-error`.
+surface at invoke as `script-error`; [Errors](reference/errors.md#a-failed-verbs-runtime-message) says
+where to read them.
 
 ### Distinguishing host errors (both scripting tiers)
 
@@ -556,10 +560,10 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   accept binary input, author the verb in Rust.
 - `invoke` may be `async`. Queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`) run to completion inside the call,
   and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
-- A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
-  whose message text (including any QuickJS source location) is returned in the RFC 9457
-  `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
-  caller-visible.
+- An uncaught exception is a `422` `script-error` with a fixed `detail`. Its message and source
+  position are in [`restact_failure`](reference/errors.md#a-failed-verbs-runtime-message), sent only to
+  a caller who may replace the verb's code. When a lifecycle hook, a schedule or a
+  subscription firing fails they go to the host's log too, so don't put secrets in error messages. To tell every caller something, return an error with a code the verb may raise.
 - The source is parsed on every invoke. There is no persistent bytecode cache; each invocation
   re-evaluates the stored script. Keep hot scripts small.
 - The runner is trusted (TCB). Every JS verb shares the one runner component, so a script's
@@ -663,9 +667,8 @@ The Python tier is interpreted, so the same properties as the JS tier apply:
   unchanged, a `str` passes through, a `dict`/`list`/number/`bool` is JSON-serialized, and `None` is
   an empty body. The [Python guide](guides/python.md#a-function-you-can-call-with-get) lists what
   other values become. To accept binary input, author the verb in Rust.
-- A raised error's message reaches the caller. An uncaught exception surfaces as a `script-error`
-  whose message text is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
-  and treat a script's diagnostics as caller-visible.
+- An uncaught exception is a `422` `script-error` with a fixed `detail`, and its message and line are
+  in `restact_failure` under the same rule as in JavaScript.
 - The source is parsed on every invoke. There is no persistent cache; each
   invocation re-evaluates the stored script. Keep hot scripts small.
 - The runner is trusted (TCB). Every Python verb shares the one monty runner component, so a
@@ -688,7 +691,7 @@ component that imports `request` or `response` is refused `403` `disallowed-impo
 | Parameter | Meaning |
 |---|---|
 | `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery; the operator widens it with [`RESTACT_VERB_HTTP_REQUEST_HEADERS`](configuration.md). A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
-| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
+| `request_query` | Query parameters the verb reads (feature `verb-http-query`, offered with `verb-http-handler`): a comma list of at most 16 names, each 1 to 64 of `A-Z a-z 0-9 . _ ~ -`, case-sensitive, never `input`, `access_token` or a name that starts with `_`. `*` as an entry makes the verb accept and drop every parameter it did not declare (it still cannot read them). A verb that declares none, and has no `*`, is refused a call that carries any parameter but `input`. An accessor also answers requests to the bare object path, so its `request_query` decides what such a request may carry; a `:list` that pages declares `pageSize,pageToken`. Refused with `verify` (a signature covers the body, not the query), and an accessor may not name `meta`, `raw`, `scope` or `after`. |
 | `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
 | `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). Accessor verbs take only `none`. |
 
@@ -708,7 +711,8 @@ The request body is the verb's input, as for any verb. Two more reads exist:
   action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
   request started, such as a composed call or a hook, sees `GET` or `POST` by its kind. In a JavaScript or
   Python verb deployed without `http=true`, calling it ends the call `500` `trap`. A verb that composes such a
-  verb receives `trap` from `compose` and may catch it; the trap ends only the callee.
+  verb receives `trap` from `compose` and may catch it; the trap ends only the callee. The message that names
+  the call and `http=true` is in [`restact_failure.message`](reference/errors.md#a-failed-verbs-runtime-message).
 - `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
   request does not carry it. A name that was not declared is an error (`invalid-input`) that names
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
@@ -768,7 +772,9 @@ Whole-response rules:
   reference against the URL a request to its own route would have: the route with its characters percent-encoded
   and no query. A `Location` set there is checked and sent as it is in the root frame.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
-  field, never the value you gave. The first refusal sticks, even when the script catches it.
+  field, never the value you gave. The first refusal sticks, even when the script catches it. A trap of
+  the call itself or a resource limit still wins: a call that then runs out of CPU or memory, or does not catch a limit error such
+  as an oversized `getBytes`, answers `429` `cpu-budget` or `507` `memory-limit`.
 - A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
   events. The body is still sent, so a `404` can say why.
 
@@ -949,7 +955,9 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor's `request_query`
+  also decides which [query parameters](http-api.md#query-parameters-on-an-object-path) such a request may carry:
+  declare `pageSize,pageToken` on a `:list` that pages. An accessor is not a
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
   object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
   answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.

@@ -1327,7 +1327,7 @@ run_operation_round() {
     refused_as params 'operations/' && ok "get_operation refuses name '$name'" || bad "get_operation accepted name '$name': $BODY"
   done
   m9r_call get_operation '{"id":"op-1"}'
-  refused_as params 'name' && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
+  refused_as params "unexpected argument 'id'" && ok "get_operation refuses the old id member" || bad "get_operation accepted id: $BODY"
   mcp_stop
   stop_host
   section_done run_operation_round
@@ -1384,12 +1384,94 @@ m9r_run_gating_round() {
   section_done m9r_run_gating_round
 }
 
+run_elevated_delete_round() {
+  say "A refused delete_object lists the verbs to remove first; delete_verb then delete_object succeed (ADR-0217)"
+  start_host "$HOSTENV" RESTACT_OBJECT_BINDING=strict || { bad "start_host failed to start"; return 0; }
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"k":"v"}' "$BASE/act/elev")
+  [ "$RC" = "201" ] || bad "seed of elev failed (RC=$RC)"
+  local spec
+  for spec in 'elev:purge&runs_as=owner' 'elev:who&invoker=1'; do
+    RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+      --data-binary 'function invoke(i){return 1}' "$BASE/act/modules?kind=action&lang=text/javascript&verb=$spec")
+    [ "$RC" = "201" ] || bad "seed of $spec failed (RC=$RC)"
+  done
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
+
+  call delete_object '{"path":"elev"}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true
+      and .result.structuredContent.restact_blocking_verbs == ["elev:purge","elev:who"]' >/dev/null 2>&1; then
+    ok "delete_object's refusal carries restact_blocking_verbs in the structured result"
+  else
+    bad "delete_object should be refused with the two verbs listed: $BODY"
+  fi
+  req GET "$BASE/act/elev"
+  [ "$RC" = "200" ] && ok "the object survives the refusal" || bad "elev is gone or unreadable (RC=$RC)"
+  local v
+  for v in purge who; do
+    call delete_verb '{"object":"elev","verb":"'"$v"'"}'
+    tool_ok && ok "delete_verb removes the listed elev:$v" || bad "delete_verb elev:$v failed: $BODY"
+  done
+  call delete_object '{"path":"elev"}'
+  tool_ok && ok "delete_object then succeeds" || bad "delete_object after teardown failed: $BODY"
+
+  mcp_stop
+  stop_host
+  section_done run_elevated_delete_round
+}
+
+run_deploys_off_delete_round() {
+  say "With deploys off, delete_object is refused while a verb is stored on the object (ADR-0219)"
+  start_host "$HOSTENV" RESTACT_OBJECT_BINDING=strict || { bad "start_host failed to start"; return 0; }
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"k":"v"}' "$BASE/act/kept")
+  [ "$RC" = "201" ] || bad "seed of kept failed (RC=$RC)"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){return 1}' "$BASE/act/modules?kind=action&lang=text/javascript&verb=kept:note")
+  [ "$RC" = "201" ] || bad "seed of kept:note failed (RC=$RC)"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=false
+
+  mcp_req tools/list '{}'
+  has_tool delete_object && ! has_tool delete_verb \
+    && ok "with deploys off delete_object is listed and delete_verb is not" \
+    || bad "deploys-off listing wrong: $(tool_names)"
+
+  call delete_object '{"path":"kept"}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true
+      and .result.structuredContent.restact_blocking_verbs == ["kept:note"]
+      and ([.result.content[].text // ""] | join(" ") | contains("Do not delete the verbs another way"))' >/dev/null 2>&1; then
+    ok "delete_object is a tool error naming the stored verb, and says not to delete it another way"
+  else
+    bad "delete_object should be refused naming kept:note: $BODY"
+  fi
+  req GET "$BASE/act/kept"
+  [ "$RC" = "200" ] && ok "the object survives the refusal" || bad "kept is gone or unreadable (RC=$RC)"
+  req GET "$BASE/.well-known/restact"
+  if printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("kept:note") != null' >/dev/null 2>&1; then
+    ok "the verb survives the refusal"
+  else
+    bad "kept:note was removed by a delete_object with deploys off"
+  fi
+
+  # A person removes the verb; the bridge has no tool for it here.
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X DELETE "$BASE/act/kept:note/code")
+  is_2xx || echo "note: removing kept:note answered $RC"
+  call delete_object '{"path":"kept"}'
+  tool_ok && ok "delete_object succeeds once no verb is stored on the object" || bad "delete_object without verbs failed: $BODY"
+  req GET "$BASE/act/kept"
+  [ "$RC" = "404" ] && ok "the object is gone" || bad "kept still answers (RC=$RC)"
+
+  mcp_stop
+  stop_host
+  section_done run_deploys_off_delete_round
+}
+
 run_schedule_round
 run_subscription_round
 run_operation_round
 m9r_run_gating_round
+run_elevated_delete_round
+run_deploys_off_delete_round
 
 force_stop_host
-MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
-MCP_EXPECT_ROWS=167
+MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round run_elevated_delete_round run_deploys_off_delete_round"
+MCP_EXPECT_ROWS=178
 summary

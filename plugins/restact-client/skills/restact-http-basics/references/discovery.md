@@ -70,6 +70,7 @@ owner-only, `403` for others).
 | `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` and `remove-bytes` |
 | `object-delete` | verb `delete` / `delete-at` |
 | `object-binding` | the coupled verb↔object mode (`strict`) is in effect (see `objectBinding`) |
+| `delete-refuse-cascade` | `DELETE /act/<obj>?_cascade=refuse` removes no verb: `409` `object-binding` while one would go |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
@@ -119,5 +120,5 @@ a bug — calling it anyway typically yields `501`, `415`, or `404`.
 vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
 — useful to confirm a server is well-formed before debugging your own requests.
 
-Per-resource discovery: `OPTIONS /act/<obj>:<verb>` answers `204` with an `Allow` header (the verb's
-method and `OPTIONS`); accepted source languages are in the discovery document; `OPTIONS /act/<obj>:<verb>/<prop>` lists the Allow set.
+Per-resource discovery: `OPTIONS /act/<obj>:<verb>` answers `204` with an `Allow` header (`GET, HEAD, OPTIONS`
+for a function, `POST, OPTIONS` for an action); accepted source languages are in the discovery document; `OPTIONS /act/<obj>:<verb>/<prop>` lists the Allow set.

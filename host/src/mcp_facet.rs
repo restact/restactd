@@ -165,7 +165,8 @@ async fn authenticate_post(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if req.method() == Method::POST {
+    let post = req.method() == Method::POST;
+    if post {
         match crate::authenticate_in_span(&state, req.headers()).await {
             Ok((principal, deleg)) => {
                 req.extensions_mut().insert(FacetIdentity { principal, deleg });
@@ -173,7 +174,14 @@ async fn authenticate_post(
             Err(refusal) => return refusal,
         }
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    // A tool answer may be for this caller alone (ADR-0214). Every `POST` says so, so the header tells nothing
+    // about one answer.
+    if post {
+        let no_store = axum::http::HeaderValue::from_static("no-store");
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, no_store);
+    }
+    resp
 }
 
 /// The identity [`authenticate_post`] left on the request head. Its absence is a wiring fault, so
@@ -352,6 +360,21 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// The `400 invalid-input` tool error of a `Restact-Write-Scope` the call may not carry or that is malformed (ADR-0187).
 fn scope_refusal(detail: &'static str) -> CallToolResult {
     CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail.into(), ""))
+}
+
+/// The `400 invalid-input` tool error of an argument `tool` does not list; one such name, never a value.
+fn unlisted_argument(tool: &str, args: &JsonObject) -> Option<CallToolResult> {
+    // The published schema is the list, so it and this check cannot disagree; a tool without one has every name refused.
+    let schema = tool_catalog().into_iter().find(|t| t.name == tool).map(|t| t.input_schema);
+    let listed = schema.as_ref().and_then(|s| s.get("properties")).and_then(Value::as_object);
+    // A client may show a model a made-up `random_string` parameter on a tool that takes none, so it is ignored there.
+    let takes_nothing = listed.is_some_and(serde_json::Map::is_empty);
+    let filler = |k: &str| takes_nothing && k == "random_string";
+    let extra = args.keys().find(|k| !filler(k) && !listed.is_some_and(|l| l.contains_key(*k)))?;
+    // The name is client text: escaped and cut.
+    let extra: String = extra.chars().flat_map(char::escape_default).take(64).collect();
+    let detail = format!("{tool} does not take the argument '{extra}'");
+    Some(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, "")))
 }
 
 /// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
@@ -901,6 +924,10 @@ impl RestactMcpServer {
         // A tool with no class, or an arm whose class differs from the tool's, is refused (ADR-0188 D9).
         let unknown = || McpError::invalid_params(format!("unknown tool '{name}'"), None);
         let Some(class) = tool_class(name) else { return Err(unknown()) };
+        // Ahead of every arm, so a refused call resolves, reads and charges nothing.
+        if let Some(refusal) = unlisted_argument(name, &args) {
+            return Ok(refusal);
+        }
         match (class, name) {
             (ToolClass::Invocation, CALL_FUNCTION_TOOL | CALL_ACTION_TOOL) => {
                 let tool_kind = if name == CALL_FUNCTION_TOOL { VerbKind::Function } else { VerbKind::Action };
@@ -920,7 +947,8 @@ impl RestactMcpServer {
                 .await
             }
             (ToolClass::Read, GET_OPERATION_TOOL) => {
-                Ok(self.get_operation(args, &principal, version.as_ref(), &request_origin(&self.state, &headers)).await)
+                let origin = request_origin(&self.state, &headers);
+                Ok(self.get_operation(args, &principal, deleg, version.as_ref(), &origin).await)
             }
             (ToolClass::Read, LIST_VERBS_TOOL) => {
                 Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&self.state, &headers), ct).await)
@@ -1050,7 +1078,6 @@ impl RestactMcpServer {
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
-            let actor = deleg.as_ref().map(|d| d.actor.clone());
             if tool_kind == VerbKind::Function {
                 crate::invoke::invoke_http_function(
                     &self.state,
@@ -1060,7 +1087,7 @@ impl RestactMcpServer {
                     body,
                     crate::Preconditions::default(),
                     Vec::new(),
-                    actor,
+                    deleg,
                     write_scope,
                     deadline,
                 )
@@ -1074,7 +1101,7 @@ impl RestactMcpServer {
                     None,
                     body,
                     Vec::new(),
-                    actor,
+                    deleg,
                     write_scope,
                     deadline,
                 )
@@ -1089,7 +1116,7 @@ impl RestactMcpServer {
                 body,
                 crate::Preconditions::default(),
                 crate::collect_request_headers(&headers, &deleg),
-                deleg.as_ref().map(|d| d.actor.clone()),
+                deleg.clone(),
                 write_scope,
                 deadline,
                 Arc::default(),
@@ -1103,7 +1130,7 @@ impl RestactMcpServer {
                 None,
                 body,
                 crate::collect_request_headers(&headers, &deleg),
-                deleg.as_ref().map(|d| d.actor.clone()),
+                deleg.clone(),
                 write_scope,
                 deadline,
                 Arc::default(),
@@ -1158,6 +1185,7 @@ impl RestactMcpServer {
         &self,
         args: JsonObject,
         principal: &Principal,
+        deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
     ) -> CallToolResult {
@@ -1174,7 +1202,7 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let resp = crate::invoke::read_operation(&self.state, principal, id);
+        let resp = crate::invoke::read_operation(&self.state, principal, deleg, id).await;
         response_to_tool_result(resp, version, &format!("{origin}/operations/{}", encode_path(id))).await
     }
 
@@ -1646,6 +1674,46 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A `tools/list` with id 7 and each of `headers` appended, so a name given twice is sent twice.
+    async fn list_with_headers(headers: &[(&str, &str)]) -> (StatusCode, Value) {
+        let state = with_mcp_enabled(fresh_state());
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        for (name, value) in headers {
+            b = b.header(*name, *value);
+        }
+        send(&state, b.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await
+    }
+
+    /// A proxy and the host may read different copies of a repeated header, so it is refused even when the
+    /// values agree.
+    #[tokio::test]
+    async fn a_repeated_protocol_version_header_is_refused() {
+        let version = ("mcp-protocol-version", "2025-11-25");
+        let (status, resp) = list_with_headers(&[version]).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        let (status, resp) = list_with_headers(&[version, version]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+        assert_eq!(resp["error"]["code"], -32020, "{resp}");
+        assert_eq!(resp["id"], 7, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_session_id_header_is_refused() {
+        let session = ("mcp-session-id", "s-1");
+        let (status, resp) = list_with_headers(&[session]).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        let (status, resp) = list_with_headers(&[session, session]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
     }
 
     /// A `2026-07-28` `tools/call`: the version rides the header and the per-request `_meta`.
@@ -2247,6 +2315,24 @@ mod tests {
         assert!(store.recorded_reads().is_empty());
         assert_eq!(state.read_limiter.available().0, 2);
         assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_with_an_unlisted_argument_is_answered_as_cancelled() {
+        let server = RestactMcpServer { state: with_mcp_enabled(fresh_state()) };
+        let request = CallRequest {
+            identity: FacetIdentity { principal: Principal::anonymous(), deleg: None },
+            headers: axum::http::HeaderMap::new(),
+            version: Some(ProtocolVersion::V_2025_11_25),
+            deadline: None,
+            echo: None,
+        };
+        let args = json!({"notAnArgument": 1}).as_object().unwrap().clone();
+        let params = CallToolRequestParams::new("list_verbs").with_arguments(args);
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let r = server.call_tool_core(params, request, &ct).await;
+        assert!(matches!(&r, Err(e) if e.message == "the request was cancelled"), "got {r:?}");
     }
 
     /// A request the layer never saw is an internal error, never the anonymous caller.
