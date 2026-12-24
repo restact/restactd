@@ -1,0 +1,1098 @@
+//! Declarations of one property name that match at the level where resolution stops apply together
+//! (ADR-0220): every read and write list must admit the caller and one `final` is enough; `instance`
+//! beats `shared`; `inherit` and `default` come from the most specific declaration of that scope.
+//! Behaviour only: the data plane, a verb's `object` capability and the stored attributes. A call makes
+//! at most one write, and what it did is read from the store.
+
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::policy::ObjectBinding;
+use crate::tests::grants_tests::{backends, token, token_with, uniq, Backend, SECRET};
+use crate::wasm_exec::{NativeCtx, NativeVerbSpec, VerbKind, WasmtimeExecutor};
+
+const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+
+/// Owns the namespace object, so it is the higher of the two verb owners.
+const HI: &str = "hi-owner-a9";
+const LO: &str = "lo-owner-a9";
+/// Owns the data objects and neither verb.
+const OWN: &str = "obj-owner-a9";
+
+const WIDE: &str = "c-wide";
+const SPEC: &str = "c-spec";
+const BOTH: &str = "c-both";
+const NONE: &str = "c-none";
+const CALLERS: [&str; 4] = [WIDE, SPEC, BOTH, NONE];
+const ADMIT_WIDE: [&str; 2] = ["sub:c-wide", "sub:c-both"];
+const ADMIT_SPEC: [&str; 2] = ["sub:c-spec", "sub:c-both"];
+const PUBLIC: [&str; 1] = ["public"];
+const OWNER: [&str; 1] = ["owner"];
+
+/// One script for every verb: each call does one operation.
+const PROBE: &str = r#"function invoke(i) {
+  const a = JSON.parse(i);
+  const out = (v) => JSON.stringify({ v: v === undefined ? null : v });
+  if (a.op === "get") return out(obj.get(a.n));
+  if (a.op === "getAt") return out(obj.getAt(a.p, a.n));
+  if (a.op === "shape") return out(obj.shape().properties);
+  if (a.op === "shapeAt") return out(obj.shapeAt(a.p).properties);
+  if (a.op === "query") {
+    const q = { prefix: a.p };
+    if (a.order) q.orderBy = a.order;
+    if (a.key) q.predicate = { key: a.key, value: a.value };
+    return out(obj.query(q).objects.map((r) => ({ path: r.path, order: r.orderValue, props: r.properties })));
+  }
+  if (a.op === "set") obj.set(a.n, a.v);
+  if (a.op === "setAt") obj.setAt(a.p, a.n, a.v);
+  if (a.op === "setAtIf") obj.setAtIf(a.p, a.n, a.v, a.x);
+  if (a.op === "remove") obj.remove(a.n);
+  if (a.op === "removeAt") obj.removeAt(a.p, a.n);
+  return out("ok");
+}"#;
+
+fn runner() -> Option<String> {
+    let p = std::env::var("RESTACT_JS_RUNNER_WASM")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL));
+    if p.exists() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "no js-runner at {}", p.display());
+    eprintln!("  (skip) js-runner unavailable");
+    None
+}
+
+struct R {
+    status: StatusCode,
+    text: String,
+    json: Value,
+}
+
+/// Who saves which declaration. Two owners save the lower one first, the order the save check accepts.
+#[derive(Clone, Copy, Debug)]
+enum Arr {
+    HigherWide,
+    HigherSpec,
+    OneOwnerWideFirst,
+    OneOwnerSpecFirst,
+}
+
+impl Arr {
+    const ALL: [Arr; 4] = [Arr::HigherWide, Arr::HigherSpec, Arr::OneOwnerWideFirst, Arr::OneOwnerSpecFirst];
+    const TWO: [Arr; 2] = [Arr::HigherWide, Arr::HigherSpec];
+
+    fn owners(self) -> (&'static str, &'static str) {
+        match self {
+            Arr::HigherWide => (HI, LO),
+            Arr::HigherSpec => (LO, HI),
+            _ => (HI, HI),
+        }
+    }
+
+    fn wide_first(self) -> bool {
+        matches!(self, Arr::HigherSpec | Arr::OneOwnerWideFirst)
+    }
+}
+
+struct Fx {
+    st: Arc<AppState>,
+    ns: String,
+    ctx: String,
+    /// Holds the backend's temporary directory.
+    _backend: Backend,
+}
+
+type Register = Box<dyn Fn(&WasmtimeExecutor, &str)>;
+
+fn fixtures_with(atomic: bool, register: &Register) -> Vec<Fx> {
+    let Some(runner) = runner() else { return Vec::new() };
+    backends()
+        .into_iter()
+        .map(|be| {
+            let ns: String = uniq("au").chars().filter(char::is_ascii_alphanumeric).collect();
+            let mut exec = WasmtimeExecutor::new(be.store.clone()).expect("executor");
+            exec.set_atomic_invocation(atomic);
+            register(&exec, &ns);
+            let st = crate::tests::http_tests::mk_state_bound(
+                Arc::new(exec),
+                Some(SECRET.to_vec()),
+                Default::default(),
+                ObjectBinding::Implicit,
+            );
+            let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+            st.store = be.store.clone();
+            let st = Arc::new(st);
+            crate::bootstrap::bootstrap_js_runner(&st, &runner);
+            let ctx = format!("{}{}", be.name, if atomic { "/atomic" } else { "" });
+            Fx { st, ns, ctx, _backend: be }
+        })
+        .collect()
+}
+
+fn fixtures(atomic: bool) -> Vec<Fx> {
+    let nothing: Register = Box::new(|_, _| {});
+    fixtures_with(atomic, &nothing)
+}
+
+fn name(n: &str) -> String {
+    uniq(n).replace('-', "_")
+}
+
+fn rule(n: &str, read: &[&str], write: &[&str]) -> Value {
+    json!({"name": n, "acl": {"read": read, "write": write}})
+}
+
+fn with(mut decl: Value, member: &str, v: Value) -> Value {
+    decl[member] = v;
+    decl
+}
+
+fn shared(n: &str, read: &[&str], write: &[&str]) -> Value {
+    with(rule(n, read, write), "scope", json!("shared"))
+}
+
+fn short(caller: &str) -> String {
+    caller.replace('-', "")
+}
+
+impl Fx {
+    async fn req(&self, tok: &str, method: &str, uri: &str, ct: &str, body: String) -> R {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri.replace('{', "%7B").replace('}', "%7D"))
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::from(body))
+            .expect("request");
+        let resp = crate::grants::test_router(&self.st).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+        R { status, text, json }
+    }
+
+    async fn put_json(&self, who: &str, uri: &str, v: Value) -> R {
+        self.req(&token(who), "PUT", uri, "application/json", v.to_string()).await
+    }
+
+    async fn get(&self, who: &str, uri: &str) -> R {
+        self.req(&token(who), "GET", uri, "application/json", String::new()).await
+    }
+
+    fn path(&self, leaf: &str) -> String {
+        format!("{}/{leaf}", self.ns)
+    }
+
+    /// `owner` creates `path`, readable by all and writable by itself and `writers`.
+    async fn object(&self, owner: &str, path: &str, writers: &[&str]) {
+        let mut write = vec!["owner".to_string()];
+        write.extend(writers.iter().map(|w| format!("sub:{w}")));
+        let body = json!({"$policy": {"read": ["public"], "write": write, "delete": ["owner"]}});
+        let r = self.put_json(owner, &format!("/act/{path}"), body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup object {path}: {}", self.ctx, r.text);
+    }
+
+    async fn data_object(&self, leaf: &str) {
+        let writers = [WIDE, SPEC, BOTH, NONE, LO, HI, "c-ed", "c-all"];
+        self.object(OWN, &self.path(leaf), &writers).await;
+    }
+
+    /// The namespace object (HI's) and the data objects `sub` and `other` (OWN's).
+    async fn tree(&self) {
+        self.object(HI, &self.ns, &[LO, OWN]).await;
+        self.data_object("sub").await;
+        self.data_object("other").await;
+    }
+
+    async fn deploy(&self, who: &str, route: &str) {
+        let uri = format!(
+            "/act/modules?verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"
+        );
+        let r = self.req(&token(who), "POST", &uri, "text/javascript", PROBE.to_string()).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup deploy {route}: {}", self.ctx, r.text);
+    }
+
+    async fn declare(&self, who: &str, route: &str, decls: Vec<Value>) {
+        let r = self.put_json(who, &format!("/act/{route}/props"), json!({"dataProperties": decls})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] setup props {route}: {}", self.ctx, r.text);
+    }
+
+    /// The probe verbs: bound to `sub`, to `other`, and `sub`'s `:set` accessor (PATCH).
+    async fn probes(&self) {
+        for route in ["sub:probe", "other:probe", "sub:set"] {
+            self.deploy(HI, &self.path(route)).await;
+        }
+    }
+
+    /// `ns/{id}:wide` and `ns/sub:spec` with their declarations, owned and ordered as `arr` says.
+    async fn pair(&self, arr: Arr, wide: Vec<Value>, spec: Vec<Value>) {
+        let (wo, so) = arr.owners();
+        let (w, s) = (self.path("{id}:wide"), self.path("sub:spec"));
+        self.deploy(wo, &w).await;
+        self.deploy(so, &s).await;
+        if arr.wide_first() {
+            self.declare(wo, &w, wide).await;
+            self.declare(so, &s, spec).await;
+        } else {
+            self.declare(so, &s, spec).await;
+            self.declare(wo, &w, wide).await;
+        }
+    }
+
+    /// Store members directly, whatever the rules in force say.
+    fn seed(&self, path: &str, members: &[(String, &str)]) {
+        let mut attrs = self.st.store.get_attrs(path).expect("store read");
+        for (k, v) in members {
+            attrs.insert(k.clone(), Value::from(*v));
+        }
+        self.st.store.put_attrs(path, &attrs).expect("seed");
+    }
+
+    fn stored(&self, path: &str, n: &str) -> Option<Value> {
+        self.st.store.get_attrs(path).expect("store read").get(n).cloned()
+    }
+
+    /// One probe operation; the `v` of its answer, `Null` when the call did not answer `200`.
+    async fn probe(&self, tok: &str, route: &str, op: Value) -> Value {
+        let r = self.req(tok, "POST", &format!("/act/{}", self.path(route)), "text/plain", op.to_string()).await;
+        if r.status == StatusCode::OK {
+            r.json["v"].clone()
+        } else {
+            Value::Null
+        }
+    }
+
+    /// What `who` reads of `sub`'s `n` through each surface that returns a value.
+    async fn read_value(&self, who: &str, n: &str) -> Vec<(&'static str, Value)> {
+        let (t, sub) = (token(who), self.path("sub"));
+        let get = self.get(who, &format!("/act/{sub}")).await;
+        assert_eq!(get.status, StatusCode::OK, "[{}] GET {sub}: {}", self.ctx, get.text);
+        let list = self.get(who, &format!("/act?prefix={}/&readMask={n}", self.ns)).await;
+        assert_eq!(list.status, StatusCode::OK, "[{}] listing: {}", self.ctx, list.text);
+        let entry = list.json["objects"].as_array().and_then(|a| a.iter().find(|e| e["path"] == sub.as_str()));
+        let listed = entry.map(|e| e["values"][n].clone()).unwrap_or_default();
+        let bound = self.probe(&t, "sub:probe", json!({"op": "get", "n": n})).await;
+        let at = self.probe(&t, "other:probe", json!({"op": "getAt", "p": sub, "n": n})).await;
+        let rows = self.probe(&t, "other:probe", json!({"op": "query", "p": format!("{}/", self.ns)})).await;
+        let row = rows.as_array().and_then(|a| a.iter().find(|r| r["path"] == sub.as_str()));
+        let queried = row.map(|r| r["props"][n].clone()).unwrap_or_default();
+        vec![("GET", get.json[n].clone()), ("listing", listed), ("get", bound), ("get-at", at), ("query", queried)]
+    }
+
+    /// The surfaces that only say whether `n` (holding `v`) is there for `who`.
+    async fn read_presence(&self, who: &str, n: &str, v: &str) -> Vec<(&'static str, bool)> {
+        let (t, sub) = (token(who), self.path("sub"));
+        let prefix = format!("{}/", self.ns);
+        let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|e| e == n));
+        let row_at = |rows: &Value| rows.as_array().is_some_and(|a| a.iter().any(|r| r["path"] == sub.as_str()));
+        let filtered = self.get(who, &format!("/act?prefix={prefix}&filter={n}%3D{v}")).await;
+        assert_eq!(filtered.status, StatusCode::OK, "[{}] filter: {}", self.ctx, filtered.text);
+        let shape = self.probe(&t, "sub:probe", json!({"op": "shape"})).await;
+        let shape_at = self.probe(&t, "other:probe", json!({"op": "shapeAt", "p": sub})).await;
+        let q = json!({"op": "query", "p": prefix, "key": n, "value": v});
+        let pred = self.probe(&t, "other:probe", q).await;
+        let q = json!({"op": "query", "p": prefix, "order": n});
+        let ordered = self.probe(&t, "other:probe", q).await;
+        let order_value =
+            ordered.as_array().and_then(|a| a.iter().find(|r| r["path"] == sub.as_str())).map(|r| r["order"].clone());
+        vec![
+            ("filter=", row_at(&filtered.json["objects"])),
+            ("shape", has(&shape)),
+            ("shape-at", has(&shape_at)),
+            ("query predicate", row_at(&pred)),
+            ("query order value", order_value.is_some_and(|o| o == v)),
+        ]
+    }
+
+    /// One call that writes `n` on `sub` through the named surface. The answer is not judged.
+    async fn write(&self, tok: &str, op: &str, n: &str) {
+        let sub = self.path("sub");
+        let uri = format!("/act/{sub}");
+        let json_ct = "application/json";
+        match op {
+            "put" => drop(self.req(tok, "PUT", &uri, json_ct, json!({n: "v2"}).to_string()).await),
+            "putnull" => drop(self.req(tok, "PUT", &uri, json_ct, json!({n: null}).to_string()).await),
+            "patch" => {
+                let body = json!({"op": "set", "n": n, "v": "v2"}).to_string();
+                drop(self.req(tok, "PATCH", &uri, "text/plain", body).await)
+            }
+            "set" => drop(self.probe(tok, "sub:probe", json!({"op": "set", "n": n, "v": "v2"})).await),
+            "remove" => drop(self.probe(tok, "sub:probe", json!({"op": "remove", "n": n})).await),
+            "setat" => {
+                let op = json!({"op": "setAt", "p": sub, "n": n, "v": "v2"});
+                drop(self.probe(tok, "other:probe", op).await)
+            }
+            "setatif" => {
+                let op = json!({"op": "setAtIf", "p": sub, "n": n, "v": "v2", "x": "v1"});
+                drop(self.probe(tok, "other:probe", op).await)
+            }
+            "removeat" => drop(self.probe(tok, "other:probe", json!({"op": "removeAt", "p": sub, "n": n})).await),
+            other => panic!("unknown write {other}"),
+        }
+    }
+
+    /// The stored value after `op` when it took effect.
+    fn after(op: &str) -> Option<Value> {
+        match op {
+            "putnull" | "remove" | "removeat" => None,
+            _ => Some(json!("v2")),
+        }
+    }
+}
+
+const WRITES: [&str; 8] = ["put", "putnull", "patch", "set", "setat", "setatif", "remove", "removeat"];
+
+/// `set-at-if` is not admitted under `atomic-invocation`.
+fn writes(atomic: bool) -> Vec<&'static str> {
+    WRITES.into_iter().filter(|op| !(atomic && *op == "setatif")).collect()
+}
+
+fn no_mismatches(mismatches: Vec<String>) {
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+// ---- save order -------------------------------------------------------------------------------------------
+
+async fn every_save_order_gives_the_same_access() {
+    let mut bad = Vec::new();
+    for arr in Arr::ALL {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (r, w) = (name("r"), name("w"));
+            let names: Vec<String> = CALLERS.iter().map(|c| format!("{w}_{}", short(c))).collect();
+            let mut seeded = vec![(r.clone(), "v1")];
+            seeded.extend(names.iter().map(|n| (n.clone(), "v1")));
+            fx.seed(&fx.path("sub"), &seeded);
+            let mut wide = vec![rule(&r, &ADMIT_WIDE, &OWNER)];
+            let mut spec = vec![rule(&r, &ADMIT_SPEC, &OWNER)];
+            wide.extend(names.iter().map(|n| rule(n, &PUBLIC, &ADMIT_WIDE)));
+            spec.extend(names.iter().map(|n| rule(n, &PUBLIC, &ADMIT_SPEC)));
+            fx.pair(arr, wide, spec).await;
+            for (c, n) in CALLERS.iter().zip(&names) {
+                let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+                let read = got.json.get(&r).is_some();
+                if read != (*c == BOTH) {
+                    bad.push(format!("[{}/{arr:?}] {c} reads: {read}", fx.ctx));
+                }
+                fx.write(&token(c), "put", n).await;
+                let wrote = fx.stored(&fx.path("sub"), n) == Some(json!("v2"));
+                if wrote != (*c == BOTH) {
+                    bad.push(format!("[{}/{arr:?}] {c} writes: {wrote}", fx.ctx));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+// ---- reads ------------------------------------------------------------------------------------------------
+
+async fn a_value_is_read_only_by_a_caller_every_read_list_admits() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let n = name("r");
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            fx.pair(arr, vec![rule(&n, &ADMIT_WIDE, &OWNER)], vec![rule(&n, &ADMIT_SPEC, &OWNER)]).await;
+            for c in CALLERS {
+                let want = c == BOTH;
+                for (surface, v) in fx.read_value(c, &n).await {
+                    if (v == "v1") != want {
+                        bad.push(format!("[{}/{arr:?}] {surface} by {c}: {v}", fx.ctx));
+                    }
+                }
+                for (surface, seen) in fx.read_presence(c, &n, "v1").await {
+                    if seen != want {
+                        bad.push(format!("[{}/{arr:?}] {surface} by {c}: {seen}", fx.ctx));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// A value one list hides must not decide where its row comes in an ordered query.
+async fn a_hidden_value_does_not_move_its_row_in_an_ordered_query() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let n = name("r");
+            // A second object with a value to order against, under the same pair of lists.
+            fx.data_object("mid").await;
+            fx.seed(&fx.path("mid"), &[(n.clone(), "m")]);
+            let (so, mid) = (arr.owners().1, fx.path("mid:ref"));
+            fx.deploy(so, &mid).await;
+            let (wide, spec) = (vec![rule(&n, &ADMIT_WIDE, &OWNER)], vec![rule(&n, &ADMIT_SPEC, &OWNER)]);
+            // The higher owner saves last.
+            if arr.wide_first() {
+                fx.pair(arr, wide, spec.clone()).await;
+                fx.declare(so, &mid, spec).await;
+            } else {
+                fx.declare(so, &mid, spec.clone()).await;
+                fx.pair(arr, wide, spec).await;
+            }
+            for c in [WIDE, SPEC, NONE, BOTH] {
+                let mut orders = Vec::new();
+                for v in ["a", "z"] {
+                    fx.seed(&fx.path("sub"), &[(n.clone(), v)]);
+                    let q = json!({"op": "query", "p": format!("{}/", fx.ns), "order": n});
+                    let rows = fx.probe(&token(c), "other:probe", q).await;
+                    let paths: Vec<Value> = rows.as_array().expect("rows").iter().map(|r| r["path"].clone()).collect();
+                    orders.push(paths);
+                }
+                // `c-both` is the control: the value does order the rows for a caller who may read it.
+                if (orders[0] != orders[1]) != (c == BOTH) {
+                    bad.push(format!("[{}/{arr:?}] {c}: {:?} then {:?}", fx.ctx, orders[0], orders[1]));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn an_inherited_value_and_a_default_need_every_read_list_too() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (held, dflt) = (name("held"), name("dflt"));
+            fx.seed(&fx.ns, &[(held.clone(), "from-holder")]);
+            fx.seed(&fx.path("sub"), &[(name("own"), "x")]);
+            let decls = |read: &[&str]| {
+                [&held, &dflt]
+                    .map(|n| {
+                        let d = with(rule(n, read, &OWNER), "inherit", json!(true));
+                        with(d, "default", json!("declared"))
+                    })
+                    .to_vec()
+            };
+            fx.pair(arr, decls(&ADMIT_WIDE), decls(&ADMIT_SPEC)).await;
+            for c in CALLERS {
+                for (n, v) in [(&held, "from-holder"), (&dflt, "declared")] {
+                    for (surface, got) in fx.read_value(c, n).await {
+                        if (got == v) != (c == BOTH) {
+                            bad.push(format!("[{}/{arr:?}] {v} through {surface} by {c}: {got}", fx.ctx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_read_cases() {
+    crate::tests::test_support::run_async_cases!(
+        every_save_order_gives_the_same_access,
+        a_value_is_read_only_by_a_caller_every_read_list_admits,
+        a_hidden_value_does_not_move_its_row_in_an_ordered_query,
+        an_inherited_value_and_a_default_need_every_read_list_too,
+    );
+}
+
+// ---- writes -----------------------------------------------------------------------------------------------
+
+async fn every_write_surface_needs_every_write_list() {
+    let mut bad = Vec::new();
+    for (arr, atomic) in [(Arr::HigherWide, false), (Arr::HigherSpec, false), (Arr::HigherWide, true)] {
+        for fx in fixtures(atomic) {
+            fx.tree().await;
+            fx.probes().await;
+            let base = name("w");
+            let cells: Vec<(&str, &str, String)> = writes(atomic)
+                .into_iter()
+                .flat_map(|op| [WIDE, SPEC, BOTH].map(|c| (op, c, format!("{base}_{op}_{}", short(c)))))
+                .collect();
+            let seeded: Vec<(String, &str)> = cells.iter().map(|c| (c.2.clone(), "v1")).collect();
+            fx.seed(&fx.path("sub"), &seeded);
+            let wide = cells.iter().map(|c| rule(&c.2, &PUBLIC, &ADMIT_WIDE)).collect();
+            let spec = cells.iter().map(|c| rule(&c.2, &PUBLIC, &ADMIT_SPEC)).collect();
+            fx.pair(arr, wide, spec).await;
+            for (op, c, n) in &cells {
+                fx.write(&token(c), op, n).await;
+                let got = fx.stored(&fx.path("sub"), n);
+                let want = if *c == BOTH { Fx::after(op) } else { Some(json!("v1")) };
+                if got != want {
+                    bad.push(format!("[{}/{arr:?}] {op} by {c}: stored {got:?}, want {want:?}", fx.ctx));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn final_on_either_declaration_makes_the_property_write_once() {
+    let mut bad = Vec::new();
+    for (arr, atomic) in [(Arr::HigherWide, false), (Arr::HigherSpec, false), (Arr::HigherSpec, true)] {
+        for wide_is_final in [true, false] {
+            for fx in fixtures(atomic) {
+                fx.tree().await;
+                fx.probes().await;
+                let base = name("f");
+                let cells: Vec<(&str, String)> =
+                    writes(atomic).into_iter().map(|op| (op, format!("{base}_{op}"))).collect();
+                let unset = format!("{base}_unset");
+                let seeded: Vec<(String, &str)> = cells.iter().map(|c| (c.1.clone(), "v1")).collect();
+                fx.seed(&fx.path("sub"), &seeded);
+                let decls = |is_final: bool| {
+                    cells
+                        .iter()
+                        .map(|c| c.1.as_str())
+                        .chain([unset.as_str()])
+                        .map(|n| with(rule(n, &PUBLIC, &PUBLIC), "final", json!(is_final)))
+                        .collect::<Vec<_>>()
+                };
+                fx.pair(arr, decls(wide_is_final), decls(!wide_is_final)).await;
+                let which = if wide_is_final { "wide" } else { "specific" };
+                for (op, n) in &cells {
+                    fx.write(&token(BOTH), op, n).await;
+                    let got = fx.stored(&fx.path("sub"), n);
+                    if got != Some(json!("v1")) {
+                        bad.push(format!("[{}/{arr:?}] final on the {which} one, {op}: stored {got:?}", fx.ctx));
+                    }
+                }
+                fx.write(&token(BOTH), "set", &unset).await;
+                let got = fx.stored(&fx.path("sub"), &unset);
+                if got != Some(json!("v2")) {
+                    bad.push(format!("[{}/{arr:?}] the first write of a final property: {got:?}", fx.ctx));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// A declaration with no `acl` has the write list `[owner]`.
+async fn an_unstated_write_list_counts_as_the_owner() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for bare_is_wide in [true, false] {
+            for fx in fixtures(false) {
+                fx.tree().await;
+                fx.probes().await;
+                let editor = json!({"roles": ["editor"]});
+                let callers = [
+                    ("owner without the role", token(OWN), false),
+                    ("editor who is not the owner", token_with("c-ed", editor.clone()), false),
+                    ("owner with the role", token_with(OWN, editor.clone()), true),
+                ];
+                let base = name("w");
+                let cells: Vec<(&str, usize, String)> = ["put", "set"]
+                    .into_iter()
+                    .flat_map(|op| (0..3).map(|i| (op, i, format!("{base}_{op}{i}"))).collect::<Vec<_>>())
+                    .collect();
+                let seeded: Vec<(String, &str)> = cells.iter().map(|c| (c.2.clone(), "v1")).collect();
+                fx.seed(&fx.path("sub"), &seeded);
+                let bare: Vec<Value> = cells.iter().map(|c| json!({"name": c.2})).collect();
+                let by_role: Vec<Value> = cells.iter().map(|c| rule(&c.2, &PUBLIC, &["role:editor"])).collect();
+                let (wide, spec) = if bare_is_wide { (bare, by_role) } else { (by_role, bare) };
+                fx.pair(arr, wide, spec).await;
+                for (op, i, n) in &cells {
+                    let (who, tok, want) = &callers[*i];
+                    fx.write(tok, op, n).await;
+                    let wrote = fx.stored(&fx.path("sub"), n) == Some(json!("v2"));
+                    if wrote != *want {
+                        bad.push(format!(
+                            "[{}/{arr:?}] bare rule wide={bare_is_wide}, {op} by the {who}: wrote={wrote}",
+                            fx.ctx
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// `prop:` reads the object's own attribute, in each list.
+async fn prop_subjects_of_each_list_resolve_against_the_objects_attributes() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (same, split) = (name("same"), name("split"));
+            let (a1, b1, a2, b2) = (name("a"), name("b"), name("a"), name("b"));
+            fx.seed(
+                &fx.path("sub"),
+                &[
+                    (a1.clone(), BOTH),
+                    (b1.clone(), BOTH),
+                    (a2.clone(), WIDE),
+                    (b2.clone(), SPEC),
+                    (same.clone(), "v1"),
+                    (split.clone(), "v1"),
+                ],
+            );
+            let prop = |n: &str, attr: &str| {
+                let p = format!("prop:{attr}");
+                rule(n, &[&p], &[&p])
+            };
+            fx.pair(arr, vec![prop(&same, &a1), prop(&split, &a2)], vec![prop(&same, &b1), prop(&split, &b2)]).await;
+            for c in [WIDE, SPEC, BOTH] {
+                let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+                for (n, want) in [(&same, c == BOTH), (&split, false)] {
+                    if got.json.get(n).is_some() != want {
+                        bad.push(format!("[{}/{arr:?}] read of {n} by {c}: wanted {want}", fx.ctx));
+                    }
+                }
+                for (n, want) in [(&split, false), (&same, c == BOTH)] {
+                    fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+                    fx.write(&token(c), "set", n).await;
+                    if (fx.stored(&fx.path("sub"), n) == Some(json!("v2"))) != want {
+                        bad.push(format!("[{}/{arr:?}] write of {n} by {c}: wanted {want}", fx.ctx));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        every_write_surface_needs_every_write_list,
+        final_on_either_declaration_makes_the_property_write_once,
+        an_unstated_write_list_counts_as_the_owner,
+        prop_subjects_of_each_list_resolve_against_the_objects_attributes,
+    );
+}
+
+// ---- instance and shared ----------------------------------------------------------------------------------
+
+/// One instance and one shared declaration, the higher owner saving second. Returns the shared one's
+/// verb and the storage key of its values.
+async fn mixed_pair(fx: &Fx, arr: Arr, instance: Vec<Value>, shared: Vec<Value>) -> (&'static str, String) {
+    let instance_is_wide = matches!(arr, Arr::HigherWide);
+    let (wide, spec) = if instance_is_wide { (instance, shared) } else { (shared, instance) };
+    fx.pair(arr, wide, spec).await;
+    if instance_is_wide {
+        ("sub:spec", format!("@shared/{}", fx.path("sub")))
+    } else {
+        ("sub:wide", format!("@shared/{}", fx.path("{id}")))
+    }
+}
+
+async fn an_instance_rule_beats_a_shared_one_for_reads_and_writes() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let n = name("s");
+            let (verb, key) =
+                mixed_pair(&fx, arr, vec![rule(&n, &PUBLIC, &PUBLIC)], vec![shared(&n, &PUBLIC, &PUBLIC)]).await;
+            fx.seed(&key, &[(n.clone(), "shared-value")]);
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            for (surface, v) in fx.read_value(BOTH, &n).await {
+                if v != "v1" {
+                    bad.push(format!("[{}/{arr:?}] {surface} serves {v}, not the instance value", fx.ctx));
+                }
+            }
+            fx.probe(&token(BOTH), verb, json!({"op": "set", "n": n, "v": "v2"})).await;
+            let (inst, sh) = (fx.stored(&fx.path("sub"), &n), fx.stored(&key, &n));
+            if inst != Some(json!("v2")) || sh != Some(json!("shared-value")) {
+                bad.push(format!("[{}/{arr:?}] set through {verb}: instance {inst:?}, shared {sh:?}", fx.ctx));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// Under an instance rule, `owner` in the shared declaration's lists is the object's owner.
+async fn owner_in_a_shared_list_means_the_objects_owner_under_an_instance_rule() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let base = name("s");
+            let callers = [OWN, LO, HI, BOTH];
+            let names: Vec<String> = callers.iter().map(|c| format!("{base}_{}", short(c))).collect();
+            let inst = names.iter().map(|n| rule(n, &PUBLIC, &PUBLIC)).collect();
+            let sh = names.iter().map(|n| shared(n, &OWNER, &OWNER)).collect();
+            let (verb, _) = mixed_pair(&fx, arr, inst, sh).await;
+            let seeded: Vec<(String, &str)> = names.iter().map(|n| (n.clone(), "v1")).collect();
+            fx.seed(&fx.path("sub"), &seeded);
+            for (c, n) in callers.iter().zip(&names) {
+                let want = *c == OWN;
+                for (surface, v) in fx.read_value(c, n).await {
+                    if (v == "v1") != want {
+                        bad.push(format!("[{}/{arr:?}] {surface} by {c}: {v}", fx.ctx));
+                    }
+                }
+                fx.probe(&token(c), verb, json!({"op": "set", "n": n, "v": "v2"})).await;
+                let wrote = fx.stored(&fx.path("sub"), n) == Some(json!("v2"));
+                if wrote != want {
+                    bad.push(format!("[{}/{arr:?}] set by {c}: wrote={wrote}", fx.ctx));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn a_shared_rules_default_never_applies_when_an_instance_rule_matches() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (given, none) = (name("given"), name("none"));
+            let inherit = with(rule(&given, &PUBLIC, &OWNER), "inherit", json!(true));
+            let inst = vec![with(inherit, "default", json!("instance-default")), rule(&none, &PUBLIC, &OWNER)];
+            let sh =
+                [&given, &none].map(|n| with(shared(n, &PUBLIC, &OWNER), "default", json!("shared-default"))).to_vec();
+            mixed_pair(&fx, arr, inst, sh).await;
+            fx.seed(&fx.path("sub"), &[(name("own"), "x")]);
+            for (n, want) in [(&given, json!("instance-default")), (&none, Value::Null)] {
+                for (surface, v) in fx.read_value(BOTH, n).await {
+                    if v != want {
+                        bad.push(format!("[{}/{arr:?}] {surface} of {n}: {v}, want {want}", fx.ctx));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_instance_over_shared_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_instance_rule_beats_a_shared_one_for_reads_and_writes,
+        owner_in_a_shared_list_means_the_objects_owner_under_an_instance_rule,
+        a_shared_rules_default_never_applies_when_an_instance_rule_matches,
+    );
+}
+
+// ---- three declarations, natives, redeploy ----------------------------------------------------------------
+
+async fn three_declarations_apply_together() {
+    let mut bad = Vec::new();
+    for fx in fixtures(false) {
+        fx.tree().await;
+        fx.data_object("mid").await;
+        let leaf = "mid/leaf";
+        fx.data_object(leaf).await;
+        let n = name("t");
+        fx.seed(&fx.path(leaf), &[(n.clone(), "v1")]);
+        // Each caller but `c-all` is left out by exactly one list.
+        let routes = [
+            (fx.path("{a}/{b}:one"), ["sub:c-all", "sub:c-12", "sub:c-13"]),
+            (fx.path("{a}/leaf:two"), ["sub:c-all", "sub:c-12", "sub:c-23"]),
+            (fx.path("mid/leaf:three"), ["sub:c-all", "sub:c-13", "sub:c-23"]),
+        ];
+        for (route, list) in &routes {
+            fx.deploy(HI, route).await;
+            fx.declare(HI, route, vec![rule(&n, list, &OWNER)]).await;
+        }
+        for c in ["c-all", "c-12", "c-13", "c-23"] {
+            let got = fx.get(c, &format!("/act/{}", fx.path(leaf))).await;
+            if got.json.get(&n).is_some() != (c == "c-all") {
+                bad.push(format!("[{}] {c} reads: {}", fx.ctx, got.text));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn a_natives_declaration_adds_up_with_an_uploaded_one() {
+    let mut bad = Vec::new();
+    let n = name("nat");
+    let declared = n.clone();
+    let register: Register = Box::new(move |exec, ns| {
+        let mut spec = NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous"));
+        let list = || ADMIT_WIDE.iter().map(|s| crate::policy::Subject::Sub(s[4..].to_string())).collect();
+        spec.data_properties = vec![crate::policy::PropertyDef {
+            name: declared.clone(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: crate::policy::PropAcl { read: list(), write: list() },
+        }];
+        exec.register_native_verb(&format!("{ns}/{{id}}:nat"), spec, Arc::new(|_| Ok(Vec::new())));
+    });
+    for fx in fixtures_with(false, &register) {
+        fx.tree().await;
+        fx.probes().await;
+        fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+        let up = fx.path("sub:up");
+        fx.deploy(HI, &up).await;
+        fx.declare(HI, &up, vec![rule(&n, &ADMIT_SPEC, &ADMIT_SPEC)]).await;
+        for c in CALLERS {
+            let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+            if got.json.get(&n).is_some() != (c == BOTH) {
+                bad.push(format!("[{}] {c} reads: {}", fx.ctx, got.text));
+            }
+        }
+        for c in [WIDE, SPEC, BOTH] {
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            fx.write(&token(c), "set", &n).await;
+            if (fx.stored(&fx.path("sub"), &n) == Some(json!("v2"))) != (c == BOTH) {
+                bad.push(format!("[{}] set by {c}", fx.ctx));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn redeploying_a_declaring_verb_keeps_the_rules_added_up() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let n = name("r");
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            fx.pair(arr, vec![rule(&n, &ADMIT_WIDE, &OWNER)], vec![rule(&n, &ADMIT_SPEC, &OWNER)]).await;
+            let (wo, so) = arr.owners();
+            fx.deploy(wo, &fx.path("{id}:wide")).await;
+            fx.deploy(so, &fx.path("sub:spec")).await;
+            for c in CALLERS {
+                let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+                if got.json.get(&n).is_some() != (c == BOTH) {
+                    bad.push(format!("[{}/{arr:?}] {c} reads: {}", fx.ctx, got.text));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_many_declaration_cases() {
+    crate::tests::test_support::run_async_cases!(
+        three_declarations_apply_together,
+        a_natives_declaration_adds_up_with_an_uploaded_one,
+        redeploying_a_declaring_verb_keeps_the_rules_added_up,
+    );
+}
+
+// ---- a rule that changes between the call and the commit --------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum MidCall {
+    /// The one declaration is narrowed. Guard: the commit sees a change made during the call.
+    Narrowed,
+    /// The higher owner adds a declaration that leaves the writer out.
+    SecondExcludes,
+    /// The higher owner adds a declaration that admits the writer.
+    SecondAdmits,
+}
+
+async fn a_commit_checks_the_rules_in_force_then(atomic: bool) {
+    let mut bad = Vec::new();
+    for change in [MidCall::Narrowed, MidCall::SecondExcludes, MidCall::SecondAdmits] {
+        let (reached_tx, reached_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(reached_tx), Mutex::new(release_rx)));
+        let n = name("c");
+        let set = n.clone();
+        let register: Register = Box::new(move |exec, ns| {
+            let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+            spec.granted_data = true;
+            spec.limits.wall_clock_ms = 60_000;
+            let (gate, set) = (gate.clone(), set.clone());
+            exec.register_native_verb(
+                &format!("{ns}/sub:hold"),
+                spec,
+                Arc::new(move |ctx: &mut NativeCtx| {
+                    ctx.set(&set, "v2")?;
+                    gate.0.lock().expect("gate").send(()).expect("the test waits");
+                    let _ = gate.1.lock().expect("gate").recv_timeout(Duration::from_secs(30));
+                    Ok(Vec::new())
+                }),
+            );
+        });
+        for fx in fixtures_with(atomic, &register) {
+            fx.tree().await;
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            let (w, s) = (fx.path("{id}:wide"), fx.path("sub:spec"));
+            fx.deploy(HI, &w).await;
+            fx.deploy(LO, &s).await;
+            fx.declare(LO, &s, vec![rule(&n, &PUBLIC, &ADMIT_SPEC)]).await;
+            let (st, uri) = (fx.st.clone(), format!("/act/{}", fx.path("sub:hold")));
+            let call = tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token(BOTH)))
+                    .body(Body::empty())
+                    .expect("request");
+                crate::grants::test_router(&st).oneshot(req).await.expect("response").status()
+            });
+            tokio::task::block_in_place(|| reached_rx.recv_timeout(Duration::from_secs(30)))
+                .expect("the verb never reached its hold (the intercept did not fire)");
+            let change_rules = async {
+                match change {
+                    MidCall::Narrowed => fx.declare(LO, &s, vec![rule(&n, &PUBLIC, &OWNER)]).await,
+                    MidCall::SecondExcludes => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE[..1])]).await,
+                    MidCall::SecondAdmits => fx.declare(HI, &w, vec![rule(&n, &PUBLIC, &ADMIT_WIDE)]).await,
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), change_rules).await.expect("the save waits on the call");
+            release_tx.send(()).expect("the verb waits");
+            let status = call.await.expect("call");
+            let wrote = fx.stored(&fx.path("sub"), &n) == Some(json!("v2"));
+            if wrote != matches!(change, MidCall::SecondAdmits) {
+                bad.push(format!("[{}] {change:?}: wrote={wrote} ({status})", fx.ctx));
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+async fn at_the_default_level() {
+    a_commit_checks_the_rules_in_force_then(false).await;
+}
+
+async fn under_atomic_invocation() {
+    a_commit_checks_the_rules_in_force_then(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_commit_cases() {
+    crate::tests::test_support::run_async_cases!(at_the_default_level, under_atomic_invocation);
+}
+
+// ---- guards -----------------------------------------------------------------------------------------------
+
+/// Guard.
+async fn one_declaration_alone_behaves_as_before() {
+    let mut bad = Vec::new();
+    for fx in fixtures(false) {
+        fx.tree().await;
+        fx.probes().await;
+        let (n, once) = (name("r"), name("once"));
+        fx.seed(&fx.path("sub"), &[(n.clone(), "v1"), (once.clone(), "v1")]);
+        let s = fx.path("sub:spec");
+        fx.deploy(LO, &s).await;
+        let fin = with(rule(&once, &PUBLIC, &PUBLIC), "final", json!(true));
+        fx.declare(LO, &s, vec![rule(&n, &ADMIT_SPEC, &ADMIT_SPEC), fin]).await;
+        for c in CALLERS {
+            let listed = c == SPEC || c == BOTH;
+            for (surface, v) in fx.read_value(c, &n).await {
+                if (v == "v1") != listed {
+                    bad.push(format!("[{}] {surface} by {c}: {v}", fx.ctx));
+                }
+            }
+        }
+        for c in [WIDE, SPEC] {
+            fx.seed(&fx.path("sub"), &[(n.clone(), "v1")]);
+            fx.write(&token(c), "set", &n).await;
+            if (fx.stored(&fx.path("sub"), &n) == Some(json!("v2"))) != (c == SPEC) {
+                bad.push(format!("[{}] set by {c}", fx.ctx));
+            }
+        }
+        fx.write(&token(BOTH), "set", &once).await;
+        if fx.stored(&fx.path("sub"), &once) != Some(json!("v1")) {
+            bad.push(format!("[{}] final", fx.ctx));
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// Guard: resolution stops at the first level that declares the name; an undeclared name is public.
+async fn declarations_at_other_depths_do_not_add_up() {
+    let mut bad = Vec::new();
+    for fx in fixtures(false) {
+        fx.tree().await;
+        fx.probes().await;
+        let (both, above, plain) = (name("both"), name("above"), name("plain"));
+        fx.seed(&fx.path("sub"), &[(both.clone(), "v1"), (above.clone(), "v1"), (plain.clone(), "v1")]);
+        let (top, deep) = (format!("{}:top", fx.ns), fx.path("{id}:deep"));
+        fx.deploy(HI, &top).await;
+        fx.deploy(HI, &deep).await;
+        fx.declare(HI, &top, vec![rule(&both, &ADMIT_WIDE, &OWNER), rule(&above, &ADMIT_WIDE, &OWNER)]).await;
+        fx.declare(HI, &deep, vec![rule(&both, &ADMIT_SPEC, &OWNER)]).await;
+        for c in CALLERS {
+            let got = fx.get(c, &format!("/act/{}", fx.path("sub"))).await;
+            let want = [(&both, c == SPEC || c == BOTH), (&above, c == WIDE || c == BOTH), (&plain, true)];
+            for (n, w) in want {
+                if got.json.get(n).is_some() != w {
+                    bad.push(format!("[{}] {n} by {c}: {}", fx.ctx, got.text));
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// Guard: `inherit` and `default` come from the most specific instance declaration, not from any other.
+async fn inherit_and_default_come_from_the_most_specific_declaration() {
+    let mut bad = Vec::new();
+    for arr in Arr::TWO {
+        for fx in fixtures(false) {
+            fx.tree().await;
+            fx.probes().await;
+            let (plain, given) = (name("plain"), name("given"));
+            fx.seed(&fx.ns, &[(plain.clone(), "from-holder")]);
+            fx.seed(&fx.path("sub"), &[(name("own"), "x")]);
+            let inherit =
+                |n: &str, d: &str| with(with(rule(n, &PUBLIC, &OWNER), "inherit", json!(true)), "default", json!(d));
+            let wide = vec![inherit(&plain, "wide-default"), inherit(&given, "wide-default")];
+            let spec = vec![rule(&plain, &PUBLIC, &OWNER), inherit(&given, "specific-default")];
+            fx.pair(arr, wide, spec).await;
+            for (n, want) in [(&plain, Value::Null), (&given, json!("specific-default"))] {
+                for (surface, v) in fx.read_value(BOTH, n).await {
+                    if v != want {
+                        bad.push(format!("[{}/{arr:?}] {surface} of {n}: {v}, want {want}", fx.ctx));
+                    }
+                }
+            }
+        }
+    }
+    no_mismatches(bad);
+}
+
+/// Guard: a shared rule with no instance rule beside it keeps the declaring verb's owner as `owner`.
+async fn a_shared_rule_alone_keeps_its_verbs_owner() {
+    for fx in fixtures(false) {
+        fx.tree().await;
+        fx.probes().await;
+        let n = name("s");
+        let s = fx.path("sub:spec");
+        fx.deploy(LO, &s).await;
+        fx.declare(LO, &s, vec![shared(&n, &OWNER, &OWNER)]).await;
+        let key = format!("@shared/{}", fx.path("sub"));
+        for (c, want) in [(LO, "v2"), (OWN, "v1")] {
+            fx.seed(&key, &[(n.clone(), "v1")]);
+            fx.probe(&token(c), "sub:spec", json!({"op": "set", "n": n, "v": "v2"})).await;
+            assert_eq!(fx.stored(&key, &n), Some(json!(want)), "[{}] set by {c}", fx.ctx);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_up_guard_cases() {
+    crate::tests::test_support::run_async_cases!(
+        one_declaration_alone_behaves_as_before,
+        declarations_at_other_depths_do_not_add_up,
+        inherit_and_default_come_from_the_most_specific_declaration,
+        a_shared_rule_alone_keeps_its_verbs_owner,
+    );
+}

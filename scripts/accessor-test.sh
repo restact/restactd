@@ -116,6 +116,56 @@ suite_overlap() {
   if printf '%s' "$g" | jq -e '.propertyOverlaps == [{"name":"count","kind":"same-level","route":"ovl/x:a"}] and (has("propertyOverlapsTruncated") | not)' >/dev/null 2>&1
   then ok "[$m] history lists the overlapped rule"; else bad "[$m] history list: $g"; fi
 }
+# suite_addup <label>: two declarations of one name at one level apply together (ADR-0220). The host runs
+# with authentication; `au-hi` owns `au` and the wide verb, `au-lo` owns `au/sub` and the specific one.
+JWT_KEY="accessor-test-$$-padding-to-thirty-two-bytes"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+au_bearer() {
+  local h p s
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)
+  s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$JWT_KEY" -binary | b64url)
+  printf 'Authorization: Bearer %s.%s.%s' "$h" "$p" "$s"
+}
+suite_addup() {
+  local m="$1" A who q
+  say "[$m] two declarations of one data property apply together"
+  local hi lo wide spec both
+  hi="$(au_bearer au-hi)"; lo="$(au_bearer au-lo)"
+  wide="$(au_bearer c-wide)"; spec="$(au_bearer c-spec)"; both="$(au_bearer c-both)"
+  code "[$m] seed au" 201 -X PUT -H "$hi" -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner","sub:au-lo"],"delete":["owner"]}}' "$B/act/au"
+  A='{"$policy":{"read":["public"],"write":["owner","sub:c-wide","sub:c-spec","sub:c-both"],"delete":["owner"]},"r":"v1","w":"v1","f":"v1","g":"v1","s":"inst"}'
+  code "[$m] seed au/sub" 201 -X PUT -H "$lo" -H "$JA" -d "$A" "$B/act/au/sub"
+  code "[$m] deploy au/sub:spec" 201 -X POST -H "$lo" --data-binary @"$OP" "$B/act/modules?verb=au/sub:spec&kind=action&exec=public&$WALL"
+  code "[$m] deploy au/{id}:wide" 201 -X POST -H "$hi" --data-binary @"$OP" "$B/act/modules?verb=au/{id}:wide&kind=action&exec=public&$WALL"
+  local both_w='["sub:c-wide","sub:c-both"]' both_s='["sub:c-spec","sub:c-both"]' P
+  P="{\"dataProperties\":[{\"name\":\"r\",\"acl\":{\"read\":$both_s,\"write\":[\"owner\"]}},{\"name\":\"w\",\"acl\":{\"read\":[\"public\"],\"write\":$both_s}},{\"name\":\"f\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"g\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"s\",\"scope\":\"shared\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}}]}"
+  code "[$m] the specific declarations" 204 -X PUT -H "$lo" -H "$JA" -d "$P" "$B/act/au/sub:spec/props"
+  P="{\"dataProperties\":[{\"name\":\"r\",\"acl\":{\"read\":$both_w,\"write\":[\"owner\"]}},{\"name\":\"w\",\"acl\":{\"read\":[\"public\"],\"write\":$both_w}},{\"name\":\"f\",\"final\":true,\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"g\",\"final\":true,\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}},{\"name\":\"s\",\"acl\":{\"read\":[\"public\"],\"write\":[\"public\"]}}]}"
+  code "[$m] the wide declarations, the higher owner's" 204 -X PUT -H "$hi" -H "$JA" -d "$P" "$B/act/au/{id}:wide/props"
+
+  body  "[$m] read: a caller both lists admit sees the value" '"r":"v1"' -H "$both" "$B/act/au/sub"
+  nbody "[$m] read: admitted by the specific list only" '"r":' -H "$spec" "$B/act/au/sub"
+  nbody "[$m] read: admitted by the wide list only" '"r":' -H "$wide" "$B/act/au/sub"
+  body  "[$m] instance over shared: the stored instance value is served" '"s":"inst"' -H "$both" "$B/act/au/sub"
+  for q in spec wide; do
+    who="${!q}"
+    curl -gs -o /dev/null -X PUT -H "$who" -H "$JA" -d '{"w":"data-plane"}' "$B/act/au/sub"
+    body "[$m] write: PUT by a caller the $q list alone admits stores nothing" '"w":"v1"' -H "$both" "$B/act/au/sub"
+    curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"w":"v1"}' "$B/act/au/sub"
+    curl -gs -o /dev/null -X POST -H "$who" --data-binary 'set w bound' "$B/act/au/sub:spec"
+    body "[$m] write: bound set by a caller the $q list alone admits stores nothing" '"w":"v1"' -H "$both" "$B/act/au/sub"
+    curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"w":"v1"}' "$B/act/au/sub"
+  done
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set w v2' "$B/act/au/sub:spec"
+  body "[$m] write: a caller both lists admit writes" '"w":"v2"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X PUT -H "$both" -H "$JA" -d '{"f":"v2"}' "$B/act/au/sub"
+  body "[$m] final on one declaration: PUT stores nothing" '"f":"v1"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set g v2' "$B/act/au/sub:spec"
+  body "[$m] final on one declaration: bound set stores nothing" '"g":"v1"' -H "$both" "$B/act/au/sub"
+  curl -gs -o /dev/null -X POST -H "$both" --data-binary 'set s v2' "$B/act/au/sub:spec"
+  body "[$m] instance over shared: a write goes to the instance" '"s":"v2"' -H "$both" "$B/act/au/sub"
+}
 # Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
 # match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
 # so a failed call can never pass vacuously.
@@ -358,6 +408,11 @@ say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
 start_host RESTACT_ISOLATION=process && suite_query_names "process"
 start_host RESTACT_ISOLATION=process && suite_overlap "process"
+
+for binding in implicit strict; do
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_OBJECT_BINDING="$binding" && suite_addup "in-process/$binding"
+  start_host RESTACT_JWT_SECRET="$JWT_KEY" RESTACT_OBJECT_BINDING="$binding" RESTACT_ISOLATION=process && suite_addup "process/$binding"
+done
 
 
 # suite_precond <label> — restact#576 / restact#659: a precondition the host can't evaluate honestly
