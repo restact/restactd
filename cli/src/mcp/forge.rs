@@ -2597,6 +2597,52 @@ mod m9_deploy_tests {
         );
     }
 
+    /// Discovery shows a script's default type like a declared one, so exactly that value is not sent back.
+    #[test]
+    fn an_options_redeploy_does_not_declare_a_scripts_default_produces() {
+        let sent = |language: Option<&str>, produces: &str, args: Value| {
+            let mut base = plain_descriptor();
+            base["produces"] = json!(produces);
+            match language {
+                Some(l) => base["sourceMediaType"] = json!(l),
+                None => drop(base.as_object_mut().unwrap().remove("sourceMediaType")),
+            }
+            let mut a = json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "description": "d"});
+            a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            let parsed = parse_deploy_args(a.as_object().cloned()).unwrap();
+            let params = module_params("demo:v", "function", "text/javascript", &parsed, Some(&base));
+            params.into_iter().find(|(k, _)| k == "produces").map(|(_, v)| v)
+        };
+        for language in ["text/javascript", "text/x-python"] {
+            assert_eq!(sent(Some(language), "application/json", json!({})), None, "{language}");
+            for declared in
+                ["application/json; charset=utf-8", "Application/JSON", "application/problem+json", "text/html"]
+            {
+                assert_eq!(sent(Some(language), declared, json!({})).as_deref(), Some(declared), "{language}");
+            }
+            let named = sent(Some(language), "application/json", json!({"produces": "application/json"}));
+            assert_eq!(named.as_deref(), Some("application/json"), "{language}: a type the caller names is sent");
+        }
+        for language in [Some("application/wasm"), None] {
+            let kept = sent(language, "application/json", json!({}));
+            assert_eq!(kept.as_deref(), Some("application/json"), "{language:?} has no such default");
+        }
+    }
+
+    /// The default type stays out of `http_produces` as well, where the host would store it as declared.
+    #[tokio::test]
+    async fn an_http_verbs_default_produces_is_not_sent_back_under_either_name() {
+        let mut d = http_descriptor();
+        d["produces"] = json!("application/json");
+        d["httpVerb"]["produces"] = json!(["application/json", "text/csv"]);
+        let h = host_for(http_world(d)).await;
+        let (res, changed) = deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
+        assert!(res.is_error != Some(true) && changed);
+        let q = query(&one_post(&h));
+        assert_eq!(q.get("produces"), None);
+        assert_eq!(q.get("http_produces").map(String::as_str), Some("text/csv"));
+    }
+
     #[test]
     fn requires_feature_tokens_forwarding_and_parsing() {
         let query_of = |args: Value, base: Option<&Value>| {

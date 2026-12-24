@@ -270,6 +270,26 @@ fn runs_as_produces_and_a_schema_are_named_when_left_out() {
 }
 
 #[test]
+fn a_scripts_application_json_is_its_default_so_no_produces_is_named() {
+    for language in ["text/javascript", "text/x-python"] {
+        let line = warned_flags(json!({"sourceMediaType": language, "produces": "application/json"}), &[]);
+        assert_eq!(line, "", "{language}");
+        for declared in ["application/json; charset=utf-8", "Application/JSON", "application/problem+json", "text/html"]
+        {
+            let line = warned_flags(json!({"sourceMediaType": language, "produces": declared}), &[]);
+            assert!(line.contains("--produces"), "{language} {declared}: {line}");
+        }
+    }
+    let line = warned_flags(json!({"sourceMediaType": "application/wasm", "produces": "application/json"}), &[]);
+    assert!(line.contains("--produces"), "a component has no such default: {line}");
+    let http = json!({"produces": "application/json", "httpVerb": {"requestHeaders": [],
+        "produces": ["application/json", "text/csv"], "redirects": "none"}});
+    let line = warned_flags(http, &[]);
+    assert!(line.contains("--http-produces"), "an HTTP verb's further types are still named: {line}");
+    assert!(!line.contains("--produces"), "{line}");
+}
+
+#[test]
 fn an_http_verb_names_its_http_flags() {
     let stored = json!({"produces": "text/html", "httpVerb": {"requestHeaders": ["X-A"],
         "produces": ["text/html", "text/csv"], "redirects": "same-origin"}});
