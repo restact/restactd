@@ -345,6 +345,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
         r_management_compile_cache = restactd.host.management -> restactd.host.compile_cache "uses"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
+        r_management_executors = restactd.host.management -> restactd.host.executors "uses" "" "Minor"
         r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
@@ -751,6 +752,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_registry
             exclude r_executors_store
             exclude r_http_verb_request
+            exclude r_management_executors
             exclude r_management_http_verb
             exclude r_management_policy
             exclude r_management_registry
@@ -816,6 +818,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_identity_boot
+            exclude r_management_executors
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_frames
