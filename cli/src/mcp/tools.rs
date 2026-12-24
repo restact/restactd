@@ -1206,14 +1206,14 @@ fn deploy_verb_tool(
         "produces".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit for the default: `application/json` for a JavaScript or Python verb (so a verb that returns text sets `text/plain`), `application/octet-stream` for a wasm verb."
+            "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit for the default: `application/json` for a JavaScript or Python verb (so a verb that returns text sets `text/plain`), `application/octet-stream` for a wasm verb. On a redeploy that names other options, exactly `application/json` on a JavaScript or Python verb counts as that default and is not carried over: the script's answers stay the same, but a component that later runs under the verb's declarations (it replaces the script, or is saved as an override at a child path) then answers its own default, and an HTTP one must declare JSON to set it. Name it again to keep it declared."
         }),
     );
     properties.insert(
         "description".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb. On an EXISTING verb they are accepted only when the host advertises `verb-private-default` (a replacement then keeps the verb's policy); elsewhere naming one is refused and nothing is changed. Such a redeploy re-declares the verb in one request: every declaration you did not name (calls, produces, limits, description, runs_as, invoker) and every withhold the verb already has is carried over, so only what you name changes (`calls: []` clears the calls; `exec` sets who may execute and nothing else). A redeploy with only `source` keeps the verb's declarations and policy on any host."
+            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb. On an EXISTING verb they are accepted only when the host advertises `verb-private-default` (a replacement then keeps the verb's policy); elsewhere naming one is refused and nothing is changed. Such a redeploy re-declares the verb in one request: every declaration you did not name (calls, produces, limits, description, runs_as, invoker) and every withhold the verb already has is carried over, so only what you name changes (a script's `application/json` counts as the default, see `produces`; `calls: []` clears the calls; `exec` sets who may execute and nothing else). A redeploy with only `source` keeps the verb's declarations and policy on any host."
         }),
     );
     for (key, what) in [
