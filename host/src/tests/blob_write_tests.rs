@@ -1137,7 +1137,9 @@ async fn sb3_the_object_count_cap_counts_the_callers_creation_for_a_composed_bin
                     _ => (&new, format!("setbytesat {new} text/plain x")),
                 };
                 if hidden {
-                    fx.seed(made, json!({"k":"v"}), OWNER_ONLY).await;
+                    let attrs = [("k", "v"), ("$owner", "carol"), ("$policy", OWNER_ONLY)];
+                    let attrs = attrs.map(|(k, v)| (k.to_string(), Value::from(v)));
+                    fx.st.store.put_attrs(made, &crate::store::Attrs::from(attrs)).expect("seed the hidden object");
                 }
                 let puts = fx.store.blob_puts();
                 let out = fx.run("bob", "caller", &home, &format!("set k v\ncall {kid}:run {write}"));
