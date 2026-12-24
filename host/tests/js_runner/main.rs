@@ -8,6 +8,7 @@ pub(crate) mod batch;
 mod js_runner_support;
 
 mod js_runner_absorber_guard;
+mod js_runner_atomics;
 mod js_runner_builtin_deadline;
 mod js_runner_clock_poll;
 mod js_runner_clock_trap;

@@ -195,6 +195,13 @@ test_host_kill_port() {
   return 0
 }
 
+# test_host_lock_rows [FILE] : the rows of /proc/locks (or FILE), read ten times over, so expect repeats. The kernel
+# gives the table out in pieces, and a lock released between two of them can hide the row of one that is still held.
+test_host_lock_rows() {
+  local f="${1:-/proc/locks}"
+  cat "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f" "$f"
+}
+
 # test_host_lock_key_probe LOCKFILE : the /proc/locks key (MAJ:MIN:INODE, hex device) of LOCKFILE, read back from the
 # kernel: take our own flock on a fresh file beside it and copy the device the kernel prints on that row. For when
 # findmnt is missing or says nothing usable. The row is told apart by our pid (flock(1) forks unless -F, so the
@@ -210,7 +217,8 @@ test_host_lock_key_probe() {
   # shellcheck disable=SC2016  # an awk program, not a shell expansion
   prog='$2 == "FLOCK" && $4 == "WRITE" && ($5 == a || $5 == b) && split($6, k, ":") == 3 && k[3] == i { print $6; exit }'
   # shellcheck disable=SC2016  # $$ and $PPID are meant to expand in the inner shell, which is the lock holder
-  row="$(flock -x -w 5 "$probe" sh -c 'awk -v a="$$" -v b="$PPID" -v i="$1" "$2" /proc/locks' sh "$pino" "$prog" 2>/dev/null)"
+  row="$(flock -x -w 5 "$probe" sh -c "$(declare -f test_host_lock_rows)"'
+    test_host_lock_rows | awk -v a="$$" -v b="$PPID" -v i="$1" "$2"' sh "$pino" "$prog" 2>/dev/null)"
   rm -f "$probe"
   [ -n "$row" ] || return 1
   printf '%s:%s\n' "${row%:*}" "$ino"
@@ -230,15 +238,20 @@ test_host_lock_key() {
 }
 
 # test_host_lock_held PID LOCKFILE [ROWS] : status 0 if /proc/locks (or the file ROWS, for synthetic rows in a suite)
-# shows PID holding a write flock on LOCKFILE; 1 if it does not, 2 if no key for LOCKFILE can be built.
+# shows PID holding a write flock on LOCKFILE at some point during the reads; 1 if not (TEST_HOST_LOCK_SEEN then says what was seen), 2 if no key for LOCKFILE can be built.
 # The lock file's recorded pid alone is not proof: a crashed host leaves it behind, and the pid may since
 # belong to anything. A POSIX or read lock, a waiter ("->" rows) and a lock on another device with the same inode
 # number do not count.
 test_host_lock_held() {
-  local pid="$1" lock="$2" locks="${3:-/proc/locks}" key
+  local pid="$1" lock="$2" locks="${3:-/proc/locks}" key rows
+  TEST_HOST_LOCK_SEEN=''
   [ -r "$locks" ] || return 1
   key="$(test_host_lock_key "$lock")" || return 2
-  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' "$locks"
+  rows="$(test_host_lock_rows "$locks")"
+  awk -v p="$pid" -v want="$key" '$2 == "FLOCK" && $4 == "WRITE" && $5 == p && $6 == want { f = 1 } END { exit !f }' <<<"$rows" && return 0
+  # shellcheck disable=SC2034  # read by the callers' messages
+  TEST_HOST_LOCK_SEEN="looked for $key; $(awk -v p="$pid" -v i=":${key##*:}" '{ n++ } ($5 == p || $6 == p || index($0 " ", i " ")) && !s[$0]++ { r = r "; " $0 } END { print n + 0 " rows in ten reads" (r == "" ? ", none for the pid or inode" : r) }' <<<"$rows")"
+  return 1
 }
 
 # test_host_kill_locked [PORT [SIGNAL]] : for a restactd lsof cannot see, whose data directory is
@@ -276,7 +289,7 @@ test_host_kill_locked() {
     echo "note: :$port is bound and $lock names pid $pid, but its /proc/locks key could not be worked out (no usable findmnt, and the flock probe beside it failed); leaving it alone." >&2
     return 0
   elif [ "$held" -ne 0 ]; then
-    echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone." >&2
+    echo "note: $lock names pid $pid, but /proc/locks does not show that pid holding the lock (the file is stale); leaving :$port alone. [$TEST_HOST_LOCK_SEEN]" >&2
     return 0
   fi
   if ! kill -"$sig" "$pid" 2>/dev/null; then

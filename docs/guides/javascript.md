@@ -162,7 +162,7 @@ The `obj` object has these methods:
 | `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix (empty or ending in `/`; any other prefix, or one ending in `/` that no object path can begin with, fails the call with `invalid-input`). See [Store and query object data](object-data.md). |
 
-A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise declares `application/json`):
+A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes, sent with the type the deployment declares in `produces` (set `application/octet-stream` or the real type, since a script verb otherwise defaults to `application/json`):
 
 ```js
 function invoke(input) {
@@ -317,7 +317,7 @@ function invoke(input) {
 
 | Available | Not available |
 |---|---|
-| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
+| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `Atomics` (`Atomics.wait` throws `TypeError`, since a call cannot block, and there is no `Atomics.waitAsync`), `Uint8Array.fromBase64`, `toBase64`, `fromHex` and `toHex`, iterator helpers, `atob`/`btoa`, `encodeURIComponent`, `performance.now`, `DOMException` | `fetch`, `XMLHttpRequest`, `WebSocket`, sockets, a filesystem, `Request`, `Response`, `FormData`, `Worker`, `WebAssembly` |
 | `TextEncoder`, `TextDecoder`, `crypto`, `structuredClone`, `URL`, `URLSearchParams`, `self`, `navigator.userAgent` and `reportError`, with the limits [below](#web-platform-globals) | `setTimeout`, `setInterval`, `setImmediate`, `require`, ES `import`, `Buffer`, `process`, `Intl`, `Temporal`, streams, `localStorage`, `indexedDB`; the rest are [listed below](#left-out-on-purpose) with a reason each |
 | `log` and `console.log`, `info`, `debug`, `warn` and `error` (below), `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb is deployed with `event=allow`), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | Other `console` methods (`table`, `group`, `time`, `assert`, `trace` and the rest) |
 | Promises: an `async` entry point, `.then`, `await` and `queueMicrotask` | Waiting on anything outside the call: a promise that never settles ends the call `422` `script-error` |

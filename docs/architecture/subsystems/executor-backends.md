@@ -185,6 +185,9 @@ Inside a management section the PostgreSQL executor re-reads its held key with `
 `Executor::refresh_definitions` (internal traits, not part of the embedding API). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
 method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
+On a multi-node host a property save and the `propertyOverlaps` list read other verbs' uploaded declarations,
+with each verb's owner and read policy, through `Store::visit_declarations`: one record at a time by default, and
+on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
@@ -248,6 +251,10 @@ Under process isolation the parent resolves the value once and passes it to ever
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
 inside the worker, so the check at the call refuses with guest code `quota` before the commit. A Wasm frame and a
 native frame settle that ledger through one function, `settle_blobs`, after their commit was attempted or skipped.
+Under an object cap the `CallStack` also holds, for each frame waiting on a composed call, the paths it creates and
+their owner, so a frame below counts them (`CallStack::pending_creations`). When a composed frame ends, the
+host reads back the paths it created or deleted, since a commit can drop a write and still succeed; a root frame, and a
+host without a cap, read nothing.
 
 ## The webhook replay guard (ADR-0161 D21)
 

@@ -640,6 +640,44 @@ fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_even
     assert_json_line(&stderr, data_dir_open_fatal_second_line(), "restact.boot", "ERROR");
 }
 
+/// An unknown kind is malformed like any other field; the fatal line names the log target, and only that
+/// target's line names the record (ADR-0100 D10).
+fn b6c6_data_dir_unknown_verb_kind_fatal_names_the_record_on_the_guest_log_only() {
+    const ROUTE: &str = "zzkindboot:go";
+    const VALUE: &str = "zzactoin";
+    let data = private_tempdir::private_tempdir();
+    std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
+    let manifest_path = data.path().join("store").join("deployments.json");
+    let bad =
+        format!(r#"[{{"route":"{ROUTE}","kind":"{VALUE}","sha256":"z","fuel":1,"memory_bytes":1,"wall_clock_ms":1}}]"#)
+            .into_bytes();
+    std::fs::write(&manifest_path, &bad).expect("seed deployments.json");
+    let data_dir = data.path().display().to_string();
+
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_DATA_DIR", data_dir.as_str()),
+            ("RESTACT_LOG_FORMAT", "json"),
+            ("RESTACT_IDENTITY_DISCLOSE_REAL", "1"),
+        ],
+        Duration::from_secs(15),
+    );
+
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let lines: Vec<serde_json::Value> = stderr.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let fatal = lines
+        .iter()
+        .find(|v| v["message"].as_str().is_some_and(|m| m.starts_with("fatal: cannot open RESTACT_DATA_DIR=")))
+        .unwrap_or_else(|| panic!("no fatal data-dir line; full stderr:\n{stderr}"));
+    assert!(fatal.to_string().contains("restact.guest.wasm"), "the error names the log target: {fatal}");
+    let naming: Vec<&str> = stderr.lines().filter(|l| l.contains(ROUTE) || l.contains(VALUE)).collect();
+    assert_eq!(naming.len(), 1, "one line names the record; full stderr:\n{stderr}");
+    let line: serde_json::Value = serde_json::from_str(naming[0]).expect("a JSON log line");
+    assert_eq!(line["target"], "restact.guest.wasm", "{line}");
+    assert!(naming[0].contains(&format!("route '{ROUTE}', field kind, value '{VALUE}'")), "{line}");
+    assert_eq!(std::fs::read(&manifest_path).expect("read manifest"), bad, "the refused boot changed the manifest");
+}
+
 /// M-3: `registrations.json` has the identical bug/fix as
 /// `deployments.json` (same whole-file-manifest shape, `store.rs`'s
 /// `read_manifest_or_refuse`), but no boot-level pin existed for it before
@@ -1851,6 +1889,11 @@ fn adr0100_b6_c6_lib_boot_batch_01() {
         b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot,
         b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite,
     );
+}
+
+#[test]
+fn adr0100_b6_c6_lib_boot_unknown_verb_kind() {
+    batch!(b6c6_data_dir_unknown_verb_kind_fatal_names_the_record_on_the_guest_log_only,);
 }
 
 #[test]

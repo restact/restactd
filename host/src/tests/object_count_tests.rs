@@ -902,6 +902,319 @@ async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
     }
 }
 
+/// Runs the operations in its input and answers what each one saw: `["set"]`, `["rm"]`, `["at", path]`,
+/// `["swap", path]`, `["del", path]`, or `["call", route, [operations]]`, which answers with the callee's list. `["try", …]` is a call that answers
+/// `failed` when the callee raises, as `["fail"]` does.
+const OPS: &str = r#"function invoke(i){
+    return JSON.stringify(JSON.parse(i).map(function(op){
+        try {
+            if (op[0] === "set") obj.set("k","v");
+            else if (op[0] === "rm") obj.remove("k");
+            else if (op[0] === "at") obj.setAt(op[1],"k","v");
+            else if (op[0] === "del") obj.deleteAt(op[1]);
+            else if (op[0] === "swap") obj.setAtIf(op[1],"k","v",undefined);
+            else if (op[0] === "call") return JSON.parse(compose(op[1], JSON.stringify(op[2])));
+            else if (op[0] === "try") { try { compose(op[1], JSON.stringify(op[2])); } catch(e) { return "failed"; } }
+            else if (op[0] === "fail") throw new Error("asked to fail");
+            else return "unknown operation";
+            return "ok";
+        } catch(e) { if (op[0] === "fail") throw e; var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }
+    }));
+}"#;
+
+/// A composed verb's creation counts the creations the frames above it hold for the same owner, so the refusal
+/// is at the callee's call and the callers' objects are still stored. In each case `$t` is the case's own prefix,
+/// `:run` runs as the caller and `:own` as alice.
+async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_above() {
+    struct Case {
+        what: &'static str,
+        cap: u64,
+        /// Who invokes, at which route, with which operations.
+        by: &'static str,
+        root: &'static str,
+        ops: Value,
+        saw: Value,
+        /// The paths stored afterwards and their owners.
+        stored: &'static [(&'static str, &'static str)],
+    }
+    let Some(runner) = have_runner() else { return };
+    let cases = || {
+        vec![
+            Case {
+                what: "a child's set-at",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["quota"]]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a child's swap",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["swap", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["quota"]]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a child's set of its own bound object",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["set"]]]]),
+                saw: serde_json::json!(["ok", ["quota"]]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a caller's foreign creation",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["at", "$t/y"], ["call", "$t/b:run", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["quota"]]),
+                stored: &[("y", "alice")],
+            },
+            Case {
+                what: "a grandchild under a frame with nothing pending",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["call", "$t/c:run", [["at", "$t/x"]]]]]]),
+                saw: serde_json::json!(["ok", [["quota"]]]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "every frame above counts",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:run", [["set"], ["call", "$t/c:run", [["at", "$t/x"]]]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok", ["quota"]]]),
+                stored: &[("a", "alice"), ("b", "alice")],
+            },
+            Case {
+                what: "control: a slot for each",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a child writing the object its caller creates takes no second slot",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["at", "$t/a"]]]]),
+                saw: serde_json::json!(["ok", ["ok"]]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a creation a child stored is not counted again",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["at", "$t/a"]]], ["at", "$t/x"]]),
+                saw: serde_json::json!(["ok", ["ok"], "ok"]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a creation a child stored and another deleted is pending again",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:run", [["at", "$t/a"]]],
+                    ["call", "$t/b:run", [["del", "$t/a"]]],
+                    ["at", "$t/x"]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["ok"], "quota"]),
+                stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a child that stored its caller's object before the caller wrote it",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["call", "$t/b:run", [["at", "$t/a"]]],
+                    ["set"],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!([["ok"], "ok", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "the same, and the caller creates the second object",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["call", "$t/b:run", [["at", "$t/a"]]], ["set"], ["at", "$t/x"]]),
+                saw: serde_json::json!([["ok"], "ok", "ok"]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a creation deleted and stored again below one frame",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:run", [["at", "$t/a"]]],
+                    ["call", "$t/c:run", [["del", "$t/a"], ["call", "$t/b:run", [["at", "$t/a"]]]]],
+                    ["call", "$t/d:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["ok", ["ok"]], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a held creation taken back after a frame below stored it",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/c:run", [["at", "$t/a"], ["call", "$t/b:run", [["at", "$t/a"]]], ["del", "$t/a"]]],
+                    ["call", "$t/d:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok", ["ok"], "ok"], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a failed child's creation is not pending",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["try", "$t/b:run", [["set"], ["fail"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", "failed", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a creation the caller took back is not pending",
+                cap: 1,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["rm"], ["call", "$t/b:run", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", "ok", ["ok"]]),
+                stored: &[("x", "alice")],
+            },
+            Case {
+                what: "a child that runs as another owner has that owner's count",
+                cap: 1,
+                by: "bob",
+                root: "a:run",
+                ops: serde_json::json!([["set"], ["call", "$t/b:own", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["ok"]]),
+                stored: &[("a", "bob"), ("x", "alice")],
+            },
+            Case {
+                what: "a caller's object that another owner's child stored is no creation any more",
+                cap: 1,
+                by: "bob",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:own", [["at", "$t/a"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "bob")],
+            },
+            Case {
+                what: "a child below a switch counts the switched frame's creation",
+                cap: 1,
+                by: "bob",
+                root: "a:own",
+                ops: serde_json::json!([["set"], ["call", "$t/b:run", [["at", "$t/x"]]]]),
+                saw: serde_json::json!(["ok", ["quota"]]),
+                stored: &[("a", "alice")],
+            },
+        ]
+    };
+    for atomic in [false, true] {
+        // An atomic invocation refuses every swap.
+        for case in cases().into_iter().filter(|c| !(atomic && c.ops.to_string().contains("swap"))) {
+            for b in backends(Some(case.cap)) {
+                let n = format!("{} atomic={atomic}: {}", b.name, case.what);
+                let st = plain(b.store.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+                let t = tag();
+                for (verb, more) in [("run", ""), ("own", "&runs_as=owner")] {
+                    let query =
+                        format!("verb={t}/{{id}}:{verb}&kind=action&exec=public&object=allow&calls=*:run,*:own{more}");
+                    let r = deploy_js(&st, &who(&t, "alice"), &query, OPS).await;
+                    assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {verb}: {}", r.text);
+                }
+                let ops = case.ops.to_string().replace("$t", &t);
+                let uri = format!("/act/{t}/{}", case.root);
+                let r = req(&st, "POST", &uri, Some(&who(&t, case.by)), Some("text/plain"), &ops).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] the callers' commits are admitted: {}", r.text);
+                assert_eq!(r.json, case.saw, "[{n}] what each call saw: {}", r.text);
+                for p in ["a", "b", "c", "x", "y"] {
+                    let want = case.stored.iter().find(|(q, _)| *q == p).map(|(_, o)| who(&t, o));
+                    assert_eq!(owner_of(&st, &format!("{t}/{p}")), want, "[{n}] the owner of {p}");
+                }
+                for o in ["alice", "bob"] {
+                    let want = case.stored.iter().filter(|(_, q)| *q == o).count() as u64;
+                    assert_eq!(count(&st, &who(&t, o)), want, "[{n}] {o}'s count");
+                }
+            }
+        }
+    }
+}
+
+/// The callers' pending creations count toward a hidden object's answer as toward an empty path's.
+async fn h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path() {
+    let Some(runner) = have_runner() else { return };
+    for atomic in [false, true] {
+        for b in backends(Some(1)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let st = plain(b.store.clone(), Cfg::PLAIN.atomic(atomic), Some(&runner));
+            let t = tag();
+            let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+            let private = BTreeMap::from([
+                ("k".to_string(), Value::from("v")),
+                ("$owner".to_string(), Value::from(bob.clone())),
+                (
+                    "$policy".to_string(),
+                    Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#),
+                ),
+            ]);
+            st.store.put_attrs(&format!("{t}/hidden"), &private).expect("seed the hidden object");
+            let query = format!("verb={t}/{{id}}:run&kind=action&exec=public&object=allow&calls=*:run");
+            let r = deploy_js(&st, &alice, &query, OPS).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.text);
+            // An atomic invocation refuses every swap.
+            let kinds: &[&str] = if atomic { &["at"] } else { &["at", "swap"] };
+            for kind in kinds {
+                let ops =
+                    format!(r#"[["set"],["call","{t}/b:run",[["{kind}","{t}/hidden"],["{kind}","{t}/x"]]],["rm"]]"#);
+                let r = req(&st, "POST", &format!("/act/{t}/a:run"), Some(&alice), Some("text/plain"), &ops).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] {kind}: {}", r.text);
+                assert_eq!(r.json, serde_json::json!(["ok", ["quota", "quota"], "ok"]), "[{n}] {kind}: {}", r.text);
+            }
+            // The child's own bound object, hidden or absent.
+            for bound in ["hidden", "x"] {
+                let ops = format!(r#"[["set"],["call","{t}/{bound}:run",[["set"]]],["rm"]]"#);
+                let r = req(&st, "POST", &format!("/act/{t}/a:run"), Some(&alice), Some("text/plain"), &ops).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] bound {bound}: {}", r.text);
+                assert_eq!(r.json, serde_json::json!(["ok", ["quota"], "ok"]), "[{n}] bound {bound}: {}", r.text);
+            }
+            assert_eq!(owner_of(&st, &format!("{t}/hidden")), Some(bob), "[{n}] the hidden object is untouched");
+        }
+    }
+}
+
 // ---- H7, H8, H9, H10: who is charged -------------------------------------------------------
 
 async fn h7_under_runs_as_owner_the_object_count_follows_the_owner() {
@@ -1411,6 +1724,8 @@ async fn h1_to_h6_object_count_put_verb_and_commit_cases() {
         h6_a_creation_landing_before_the_commit_is_refused_at_the_commit,
         h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit,
         h5b_a_synchronous_foreign_create_counts_the_staged_bound_create,
+        h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_above,
+        h5d_a_hidden_object_answers_a_composed_creation_like_an_empty_path,
     );
 }
 

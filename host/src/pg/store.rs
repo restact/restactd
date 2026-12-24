@@ -13,11 +13,49 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Probe, Query, QueryRow,
-    RegistrationRecord, Store,
+    page_from_sorted, sha256_hex, Cursor, DeclaredName, DeploymentRecord, GrantActor, GrantRecord, Probe, Query,
+    QueryRow, RegistrationRecord, Store, StoredDeclarations, UnknownKind,
 };
 
 use super::{to_io, PgBackend};
+
+/// The most records one declaration read holds at once. A row of [`DECLARATIONS_SQL`] is at most about
+/// 100 KB (256 names of 256 bytes).
+const DECLARATION_BATCH: usize = 64;
+
+/// The members of a record a declaration read needs, as one [`DeclarationRow`]. `jsonb_to_record`
+/// decompresses the record once, and a `strict` path raises on a declaration without the member it names.
+const DECLARATIONS_SQL: &str = "SELECT jsonb_build_object(
+    'route', r.route,
+    'owner', r.owner,
+    'read', r.read,
+    'names', jsonb_path_query_array(r.data_properties, 'strict $[*].name'),
+    'scopes', jsonb_path_query_array(r.data_properties, 'strict $[*].scope'))
+    FROM deployments AS t,
+    LATERAL jsonb_to_record(t.record) AS r(route jsonb, owner jsonb, read jsonb, data_properties jsonb)
+    WHERE t.route = ANY($1)";
+
+/// Every member is required, so a row that lacks one is an error and never reads as declaring nothing.
+#[derive(serde::Deserialize)]
+struct DeclarationRow {
+    route: String,
+    owner: String,
+    #[serde(deserialize_with = "crate::store::de_string_or_vec")]
+    read: Vec<String>,
+    names: Vec<String>,
+    scopes: Vec<String>,
+}
+
+/// A record of another shape than the declaration read expects is the error any unreadable record is; a
+/// data exception (SQLSTATE class 22) is how the query says so.
+fn map_declaration_query_err(e: sqlx::Error) -> io::Error {
+    match &e {
+        sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("22")) => {
+            io::Error::other("invalid deployments record (schema mismatch)")
+        }
+        _ => to_io(e),
+    }
+}
 
 /// ADR-0100 D10: `deployments()`/
 /// `deployment()` deserialize a stored `jsonb` row via `serde_json::from_value`.
@@ -46,6 +84,15 @@ fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
         io::Error::other("invalid deployments record (schema mismatch)")
     } else {
         to_io(e)
+    }
+}
+
+/// [`map_deployment_row_err`], naming the record on the guest log when its kind is what was refused. Call it outside
+/// the store's future, so the line is logged on the caller's thread.
+fn map_deployment_row_err_naming(e: serde_json::Error, found: Option<UnknownKind>) -> io::Error {
+    match UnknownKind::refusal(&e, || found) {
+        Some(detail) => io::Error::other(format!("invalid deployments record: {detail}")),
+        None => map_deployment_row_err(e),
     }
 }
 
@@ -308,6 +355,25 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 }
 
 impl PgStore {
+    /// The routes a declaration read visits, listed from the route index alone.
+    fn declaration_routes(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            let pool = self.backend.pool();
+            routes = self.backend.block(async move {
+                sqlx::query_scalar::<_, String>("SELECT route FROM deployments ORDER BY route USING ~<~")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)
+            })?;
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        Ok(routes)
+    }
+
     /// A `host_keys` row by name, `None` when absent.
     fn load_host_key(&self, name: &'static str) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         let pool = self.backend.pool();
@@ -998,18 +1064,16 @@ impl Store for PgStore {
 
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         let pool = self.backend.pool();
-        self.backend.block(async move {
-            // Sorted by route: a deterministic rebuild order (matches FsStore/MemStore).
-            let rows: Vec<serde_json::Value> = sqlx::query_scalar("SELECT record FROM deployments ORDER BY route")
-                .fetch_all(&pool)
-                .await
-                .map_err(to_io)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for v in rows {
-                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
-            }
-            Ok(out)
-        })
+        // Sorted by route: a deterministic rebuild order (matches FsStore/MemStore).
+        let rows: Vec<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar("SELECT record FROM deployments ORDER BY route").fetch_all(&pool).await.map_err(to_io)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for v in rows {
+            let found = UnknownKind::in_record(&v);
+            out.push(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?);
+        }
+        Ok(out)
     }
 
     fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
@@ -1029,8 +1093,8 @@ impl Store for PgStore {
         let (Some(colon_hi), Some(slash_hi)) = (prefix_upper_bound(&colon), prefix_upper_bound(&slash)) else {
             return Ok(Vec::new());
         };
-        self.backend.block(async move {
-            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        let rows: Vec<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar(
                 "SELECT record FROM deployments \
                  WHERE (route ~>=~ $1 AND route ~<~ $2) OR (route ~>=~ $3 AND route ~<~ $4) \
                  ORDER BY route",
@@ -1041,13 +1105,14 @@ impl Store for PgStore {
             .bind(&slash_hi)
             .fetch_all(&pool)
             .await
-            .map_err(to_io)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for v in rows {
-                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
-            }
-            Ok(out)
-        })
+            .map_err(to_io)
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for v in rows {
+            let found = UnknownKind::in_record(&v);
+            out.push(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?);
+        }
+        Ok(out)
     }
 
     fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
@@ -1091,6 +1156,31 @@ impl Store for PgStore {
         })
     }
 
+    fn visit_declarations(
+        &self,
+        prefixes: &[String],
+        keep: &dyn Fn(&str) -> bool,
+        visit: &mut dyn FnMut(StoredDeclarations),
+    ) -> io::Result<()> {
+        for batch in self.declaration_routes(prefixes, keep)?.chunks(DECLARATION_BATCH) {
+            let pool = self.backend.pool();
+            let batch = batch.to_vec();
+            let rows = self.backend.block(async move {
+                sqlx::query_scalar::<_, serde_json::Value>(DECLARATIONS_SQL)
+                    .bind(&batch)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_declaration_query_err)
+            })?;
+            for row in rows {
+                let row: DeclarationRow = serde_json::from_value(row).map_err(map_deployment_row_err)?;
+                let declared = row.names.into_iter().zip(row.scopes).map(|(name, scope)| DeclaredName { name, scope });
+                visit(StoredDeclarations::new(row.route, row.owner, &row.read, declared.collect()));
+            }
+        }
+        Ok(())
+    }
+
     fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
         // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
         let pool = self.backend.pool();
@@ -1114,17 +1204,20 @@ impl Store for PgStore {
         // fetches one row instead of scanning + deserializing the whole table per node.
         let pool = self.backend.pool();
         let route = route.to_string();
-        self.backend.block(async move {
-            let row: Option<serde_json::Value> = sqlx::query_scalar("SELECT record FROM deployments WHERE route = $1")
+        let row: Option<serde_json::Value> = self.backend.block(async move {
+            sqlx::query_scalar("SELECT record FROM deployments WHERE route = $1")
                 .bind(&route)
                 .fetch_optional(&pool)
                 .await
-                .map_err(to_io)?;
-            match row {
-                Some(v) => Ok(Some(serde_json::from_value(v).map_err(map_deployment_row_err)?)),
-                None => Ok(None),
+                .map_err(to_io)
+        })?;
+        match row {
+            Some(v) => {
+                let found = UnknownKind::in_record(&v);
+                Ok(Some(serde_json::from_value(v).map_err(|e| map_deployment_row_err_naming(e, found))?))
             }
-        })
+            None => Ok(None),
+        }
     }
 
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
@@ -2382,7 +2475,7 @@ mod tests {
                 })
                 .unwrap_or("<unknown>");
             let (expect_mapper, forbid, require): (&str, &[&str], &[&str]) = match enclosing_fn {
-                "deployments" | "deployment" | "deployments_anchored_under" => {
+                "deployments" | "deployment" | "deployments_anchored_under" | "visit_declarations" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),

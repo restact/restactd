@@ -56,11 +56,12 @@ wait_gone() {
 # port probe saw (the cleanup returns at once when the port reads as free).
 lock_diag() {
   local key ino
+  echo "  diag: the failing call: ${TEST_HOST_LOCK_SEEN:-no rows read}"
   key="$(test_host_lock_key "$2")" || key="(none: findmnt and the flock probe both failed)"
   ino="$(stat -c %i "$2" 2>/dev/null)"
   echo "  diag: key looked for: $key (lock file $2)"
   echo "  diag: /proc/locks rows for pid $1 or inode ${ino:-?}:"
-  awk -v p="$1" -v i="${ino:-none}" '$5 == p || $6 == p || $6 ~ (":" i "$") || $7 ~ (":" i "$") { print "    " $0 }' /proc/locks
+  awk -v p="$1" -v i="${ino:-none}" '$5 == p || $6 == p || $6 ~ (":" i "$") || $7 ~ (":" i "$") { print "    " $0 }' <(test_host_lock_rows | sort -u)
   if test_host_port_in_use "$RESTACT_TEST_PORT"; then
     echo "  diag: test_host_port_in_use :$RESTACT_TEST_PORT = bound (via $(test_host_port_probe_name))"
   else
@@ -130,7 +131,7 @@ say "[lock] the lock key matches the kernel's row on the run directory's own fil
 # Whatever filesystem the run directory is on (btrfs, tmpfs, overlay, ext4 ...): a held flock is seen, the key
 # findmnt gives equals the one read back from the kernel, and the port probe works without ss.
 REAL="$RUN_DIR/real.lock"; : >"$REAL"
-flock -x "$REAL" sleep 60 & HOLDER=$!
+flock -F -x "$REAL" sleep 60 & HOLDER=$!
 wait_flock_row "$HOLDER" || bad "the holder never took its flock"
 test_host_lock_held "$HOLDER" "$REAL" && ok "a live flock on $(findmnt -no FSTYPE -T "$REAL" 2>/dev/null || echo this filesystem) is seen as held" || { bad "a live flock was not seen as held"; lock_diag "$HOLDER" "$REAL"; }
 test_host_lock_held $$ "$REAL" && bad "a pid that does not hold the flock was accepted" || ok "another pid is not held"
@@ -207,6 +208,43 @@ else
   bad "no lock key for $SYN: $(command -v findmnt || echo no findmnt), $(command -v flock || echo no flock)"
 fi
 
+say "[lock] a held flock is seen while other processes take and release locks"
+# A table whose first read lacks the row stands for a read that missed it; the churn below does it for real.
+FIFO="$RUN_DIR/rows.fifo"; mkfifo "$FIFO"; LATE="$RUN_DIR/late.lock"; : >"$LATE"; LATEROW="1: FLOCK  ADVISORY  WRITE 4242 $(test_host_lock_key "$LATE") 0 EOF"
+( echo '1: FLOCK  ADVISORY  WRITE 1 00:00:1 0 EOF' >"$FIFO"; while :; do sleep 0.05; echo "$LATEROW" >"$FIFO"; done ) & WRITER=$!
+# shellcheck disable=SC2016 # expanded by the child
+timeout 20 bash -c '. "$1"; test_host_lock_held 4242 "$2" "$3"' _ "$ROOT/scripts/lib/test-host.sh" "$LATE" "$FIFO" && ok "a row the first read missed is still found" || bad "a row the first read missed was reported as not held"
+kill "$WRITER" 2>/dev/null; wait "$WRITER" 2>/dev/null
+if command -v python3 >/dev/null; then
+  CHURN="$RUN_DIR/churn"; mkdir -p "$CHURN"
+  python3 - "$CHURN" "$$" <<'PY' &
+import fcntl, os, sys
+files = [open(os.path.join(sys.argv[1], "c%d" % i), "w") for i in range(200)]
+open(os.path.join(sys.argv[1], "ready"), "w").close()
+while os.path.exists("/proc/" + sys.argv[2]):
+    for f in files: fcntl.flock(f, fcntl.LOCK_EX)
+    for f in files: fcntl.flock(f, fcntl.LOCK_UN)
+PY
+  CHURNER=$!; MISSED=0; ONE=0; TRIES=0
+  for _ in $(seq 1 50); do [ -e "$CHURN/ready" ] && break; sleep 0.1; done
+  [ -e "$CHURN/ready" ] || bad "the lock churn never started"
+  for n in 1 2 3 4 5 6; do
+    HELD="$CHURN/held$n"; : >"$HELD"; KEY="$(test_host_lock_key "$HELD")"
+    flock -F -x "$HELD" sleep 60 & HOLDER=$!
+    for _ in $(seq 1 50); do test_host_lock_held "$HOLDER" "$HELD" && break; sleep 0.1; done
+    for _ in $(seq 1 25); do
+      TRIES=$((TRIES+1))
+      awk -v p="$HOLDER" -v k="$KEY" '$5 == p && $6 == k { f = 1 } END { exit !f }' /proc/locks || ONE=$((ONE+1))
+      test_host_lock_held "$HOLDER" "$HELD" || MISSED=$((MISSED+1))
+    done
+    kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+  done
+  kill "$CHURNER" 2>/dev/null; wait "$CHURNER" 2>/dev/null
+  [ "$MISSED" -eq 0 ] && ok "a held flock was seen $TRIES times of $TRIES (a single read missed it $ONE times)" || bad "a held flock was missed $MISSED times of $TRIES (a single read missed it $ONE times)"
+else
+  say "  skipped: needs python3"
+fi
+
 say "[lock] a flock on another device with the same inode number does not count as held"
 # Two tmpfs mounts number inodes independently, so a file can be made on each with the same number. Any two
 # writable tmpfs mounts on different devices will do: /dev/shm, $XDG_RUNTIME_DIR, whatever findmnt lists.
@@ -240,7 +278,7 @@ for i in range(60000):
 PY
   if [ -s "$COLL/paths" ]; then
     NOLOCK=$(sed -n 1p "$COLL/paths"); HELD=$(sed -n 2p "$COLL/paths")
-    flock -x "$HELD" sleep 60 & HOLDER=$!
+    flock -F -x "$HELD" sleep 60 & HOLDER=$!
     wait_flock_row "$HOLDER" || bad "the holder never took its flock"
     test_host_lock_held "$HOLDER" "$HELD" && ok "positive control: the holder is seen on its own file" || bad "the holder was not seen on the file it locks"
     test_host_lock_held "$HOLDER" "$NOLOCK" && bad "a lock on another device (same inode number) was accepted as held" || ok "same inode number on another device is not held"

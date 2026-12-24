@@ -115,6 +115,12 @@ fn open_worker_executor(
     )
 }
 
+/// The kind the parent requires of the root verb. Text that is no kind refuses the request, so no verb runs unchecked.
+fn required_from_wire(required: Option<&str>) -> Result<Option<VerbKind>, InvokeError> {
+    let unread = || InvokeError::Internal("the request's required kind could not be read".to_string());
+    required.map(|k| VerbKind::parse(k).ok_or_else(unread)).transpose()
+}
+
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
 pub(crate) fn run_with_request_marks<R>(f: impl FnOnce() -> R) -> (R, RequestMarks) {
@@ -502,7 +508,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             // is not a field of `Principal` and rides the root frame instead.
             sub_scope: None,
         };
-        let required = req.required.as_deref().map(VerbKind::from_str);
+        let (required, required_refusal) = match required_from_wire(req.required.as_deref()) {
+            Ok(r) => (r, None),
+            Err(e) => (None, Some(e)),
+        };
         let input = process_exec::unb64(&req.input_b64);
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
@@ -514,6 +523,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             Ok(s) => (s, None),
             Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
         };
+        let scope_refusal = required_refusal.or(scope_refusal);
         let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) =
             run_with_request_marks(|| {
                 delegation::with_invoke_actor(req.actor, || {
@@ -665,9 +675,10 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reply_store_fault, run_in_request_context};
+    use super::{reply_store_fault, required_from_wire, run_in_request_context};
     use crate::process_exec::StoreFaultKind;
     use crate::registry::CodeFault;
+    use crate::wasm_exec::VerbKind;
     use crate::write_scope::from_wire;
 
     /// An unlisted registry is reported as such, never as one verb's code, and the reverse.
@@ -696,6 +707,17 @@ mod tests {
             ("no fault", reply_store_fault(false, None, "a:run", true), None),
         ] {
             assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// The kind the parent requires is read by the one rule, so text that is no kind never becomes a check that passes.
+    #[test]
+    fn the_worker_reads_the_required_kind_and_refuses_one_it_cannot_read() {
+        assert_eq!(required_from_wire(None).expect("no kind is fine"), None);
+        assert_eq!(required_from_wire(Some("function")).expect("a kind"), Some(VerbKind::Function));
+        assert_eq!(required_from_wire(Some("action")).expect("a kind"), Some(VerbKind::Action));
+        for bad in ["", "Function", "actoin", "action "] {
+            assert!(required_from_wire(Some(bad)).is_err(), "{bad:?} must be refused");
         }
     }
 

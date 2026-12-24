@@ -290,8 +290,8 @@ impl HttpRun {
         let readers = crate::request::RequestScopedReaders(&exec_readers);
         let may_execute = pinned.as_ref().map(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => match may_execute {
-                Some(Decision::Admits) => entry.extracted(decl, VerbKind::from_str(&p.rec.kind)),
+            Some((p, decl)) if required.is_none_or(|k| p.rec.kind == k) => match may_execute {
+                Some(Decision::Admits) => entry.extracted(decl, p.rec.kind),
                 // The worker's own check may admit, and would run without the declared fields.
                 Some(Decision::Unknown) => Err(crate::wasm_exec::undecided_error()),
                 Some(Decision::Refuses) | None => Ok(entry.unextracted()),
@@ -304,12 +304,7 @@ impl HttpRun {
         };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
-            Some(crate::wasm_exec::record_frame_rules(
-                VerbKind::from_str(&p.rec.kind),
-                &p.rec.route,
-                p.rec.effective_produces(),
-                h,
-            ))
+            Some(crate::wasm_exec::record_frame_rules(p.rec.kind, &p.rec.route, p.rec.effective_produces(), h))
         });
         let produces = pinned.as_ref().and_then(|p| p.rec.effective_produces());
         Ok(Self {
@@ -2373,8 +2368,15 @@ impl Executor for ProcessExecutor {
         props: Vec<crate::store::PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<Result<(), DeployError>> {
+    ) -> Option<Result<crate::executors::PropsWrite, DeployError>> {
         self.inner.set_properties(route, props, writer, via)
+    }
+    fn visit_property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+        visit: &mut dyn FnMut(crate::executors::DeclarationOverlap),
+    ) -> std::io::Result<()> {
+        self.inner.visit_property_overlaps(rec, visit)
     }
     fn reown(
         &self,
@@ -3792,7 +3794,8 @@ mod tests {
             assert!(pe.script_languages().is_empty());
 
             // Property + policy mutation delegations.
-            assert!(matches!(pe.set_properties("pe:op", vec![], None, None), Some(Ok(()))));
+            let wrote = pe.set_properties("pe:op", vec![], None, None);
+            assert!(matches!(wrote, Some(Ok(crate::executors::PropsWrite::Saved(_)))));
             assert!(matches!(pe.set_policy("pe:op", Policy::default_for("anonymous"), None, None), Some(Ok(()))));
             // replace_code on the existing verb succeeds; replace on a missing verb is None.
             assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));

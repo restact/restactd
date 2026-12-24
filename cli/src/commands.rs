@@ -14,6 +14,7 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::host::RouteProbe;
+use restact::http_verb::is_script_default_produces;
 use restact::output::{json_text, sanitize, sanitize_line, sanitize_text};
 use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
@@ -1302,6 +1303,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
+    let default_produces = language_for_path(&a.file).is_some_and(|l| is_script_default_produces(verb, l));
     let http = verb.get("httpVerb").filter(|h| h.is_object());
     let listed = |k: &str| http.and_then(|h| h.get(k)).and_then(Value::as_array).filter(|l| !l.is_empty());
     let own_produces = verb.get("produces").and_then(Value::as_str);
@@ -1324,7 +1326,7 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (kind, a.kind.is_some(), "--kind"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
-        (non_empty("produces"), a.produces.is_some(), "--produces"),
+        (non_empty("produces") && !default_produces, a.produces.is_some(), "--produces"),
         (non_empty("description"), a.description.is_some(), "--description"),
         (non_empty("inputSchema"), a.input_schema.is_some(), "--input-schema"),
         (non_empty("outputSchema"), a.output_schema.is_some(), "--output-schema"),

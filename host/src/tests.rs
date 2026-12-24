@@ -91,6 +91,9 @@ pub(crate) mod probe_deadline_tests;
 /// The parent's answer to a worker's `artifact` query (ADR-0180 D2).
 #[cfg(test)]
 pub(crate) mod process_artifact_tests;
+/// Data-property declarations of two verbs whose patterns overlap.
+#[cfg(test)]
+pub(crate) mod property_overlap_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]
@@ -105,6 +108,8 @@ pub(crate) mod store_checkpoint_tests;
 pub(crate) mod store_probe_tests;
 #[cfg(test)]
 pub(crate) mod store_subdir_tests;
+#[cfg(test)]
+mod stored_kind_tests;
 /// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
 #[cfg(test)]
 pub(crate) mod tree_deadline_hook_tests;
