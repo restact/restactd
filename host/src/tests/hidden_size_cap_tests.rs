@@ -1,5 +1,6 @@
 //! restactd#2414: for a caller who may neither read nor write what is stored, a write that breaks an object cap
-//! by itself answers exactly as at an absent path, and nothing is stored or published.
+//! by itself answers exactly as at an absent path, and nothing is stored or published. So does a bound write
+//! by a caller at their object-count limit.
 //!
 //! Every case runs on [`backends`] (Mem, Fs and, under `--features postgres` with `RESTACT_DATABASE_URL`,
 //! PostgreSQL) and reports all failing cells together. The set-at-if cells need the obj-probe artifact.
@@ -12,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{Attrs, FsStore, MemStore, Store};
-use crate::tests::grants_tests::{backends, token, Backend};
+use crate::tests::grants_tests::{backends, backends_with_spare, token, token_with, Backend};
 use crate::tests::object_parsed_cap_tests::records;
 use crate::tests::path_depth_tests::{have_probe, name, report, rig_on, scratch, spec, Rig, Verb, JSON};
 use crate::wasm_exec::{check_object_size_stamped, NativeCtx, NativeHandler};
@@ -81,6 +82,11 @@ enum Channel {
     SetAtIf,
     /// `set-at-if` expecting a value where there is none.
     SetAtIfStale,
+    SetSubject,
+    /// `set-at`, `set-subject-at` and `set-at-if` naming the bound object.
+    SetAtBound,
+    SetSubjectAtBound,
+    SetAtIfBound,
 }
 
 impl Channel {
@@ -101,6 +107,14 @@ impl Channel {
             Channel::Patch => ("PATCH", format!("/act/{path}"), PATCH_JSON, op("set")),
             Channel::Set => ("POST", format!("/act/{path}:nat"), JSON, op("set")),
             Channel::SetAt => ("POST", format!("/act/{home}/x:nat"), JSON, op("set-at")),
+            Channel::SetAtBound => ("POST", format!("/act/{path}:nat"), JSON, op("set-at")),
+            Channel::SetSubject | Channel::SetSubjectAtBound => {
+                let op = if self == Channel::SetSubject { "set-subject" } else { "set-subject-at" };
+                ("POST", format!("/act/{path}:nat"), JSON, json!({ "op": op, "path": path }).to_string())
+            }
+            Channel::SetAtIfBound => {
+                ("POST", format!("/act/{path}:run"), "text/plain", format!("cas {path} k {} -", value()))
+            }
             Channel::SetAtIf | Channel::SetAtIfStale => {
                 let expected = if self == Channel::SetAtIf { "-" } else { "t:zz" };
                 ("POST", format!("/act/{home}/x:run"), "text/plain", format!("cas {path} k {} {expected}", value()))
@@ -109,16 +123,26 @@ impl Channel {
     }
 }
 
-/// Writes the input's `value` to `k`, and answers with the write's own refusal.
+/// Writes the input's `value` (or the caller's subject) to `k`, and answers with the write's own refusal;
+/// with `catch`, goes on and reports the refusal's code.
 fn writer() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
         let input: Value = serde_json::from_slice(ctx.input()).expect("input");
         let value = &input["value"];
-        match input["op"].as_str() {
-            Some("set") => ctx.set_value("k", value)?,
-            _ => ctx.set_value_at(input["path"].as_str().expect("path"), "k", value)?,
+        let path = || input["path"].as_str().expect("path");
+        let wrote = match input["op"].as_str() {
+            Some("set") => ctx.set_value("k", value),
+            Some("set-subject") => ctx.set_subject("k"),
+            Some("set-subject-at") => ctx.set_subject_at(path(), "k"),
+            _ => ctx.set_value_at(path(), "k", value),
+        };
+        match wrote {
+            Err(e) if input["catch"] == true => Ok(format!("{CAUGHT}{}", e.code).into_bytes()),
+            wrote => {
+                wrote?;
+                Ok(b"ok".to_vec())
+            }
         }
-        Ok(b"ok".to_vec())
     })
 }
 
@@ -131,6 +155,8 @@ async fn deploy(r: &Rig, wasm: Option<&[u8]>, root: &str, home: &str) {
         Verb::Guest(w).deploy_as(r, &format!("{home}/{{id}}"), "run", spec(&r.owner)).await;
     }
 }
+
+const CAUGHT: &str = "refused at the call: ";
 
 // ---- what stands above, and what is stored -----------------------------------------------------------
 
@@ -266,7 +292,7 @@ fn modes(channel: Channel) -> &'static [bool] {
     match channel {
         Channel::Put => &[false],
         // A compare-and-swap is not admitted under atomic invocation.
-        Channel::SetAtIf | Channel::SetAtIfStale => &[false],
+        Channel::SetAtIf | Channel::SetAtIfStale | Channel::SetAtIfBound => &[false],
         _ => &[false, true],
     }
 }
@@ -476,7 +502,10 @@ struct Capped {
 /// One store per backend with these per-owner caps; `b` is its plain backend, for cleanup.
 fn capped(objects: Option<u64>) -> Vec<Capped> {
     let mut out = Vec::new();
-    for b in backends() {
+    // The capped PostgreSQL node's units are reserved with the plain backend's, never while holding them.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables, unused_mut))]
+    let (plain, mut spare) = backends_with_spare(1);
+    for b in plain {
         let dir = (b.name == "fs").then(|| tempfile::tempdir().expect("tempdir"));
         #[cfg(feature = "postgres")]
         let mut pg = None;
@@ -490,7 +519,8 @@ fn capped(objects: Option<u64>) -> Vec<Capped> {
             _ => {
                 let url = std::env::var("RESTACT_DATABASE_URL").expect("the postgres leg has a URL");
                 pg = Some(crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner()));
-                let backend = crate::pg::test_support::backend(&url).expect("connect");
+                let budget = spare.take().expect("the reserved units");
+                let backend = crate::pg::test_support::backend_in(budget, &url).expect("connect");
                 Arc::new(crate::pg::PgStore::from_backend_with_caps(backend, objects, None))
             }
             #[cfg(not(feature = "postgres"))]
@@ -572,12 +602,390 @@ async fn a_write_that_breaks_a_cap_and_something_else_is_answered_alike() {
     report(failures);
 }
 
+// ---- the object count ---------------------------------------------------------------------------------
+
+const LIMIT: u64 = 3;
+
+/// The writes of the bound object.
+const BOUND_WRITES: [Channel; 6] = [
+    Channel::Patch,
+    Channel::Set,
+    Channel::SetSubject,
+    Channel::SetAtBound,
+    Channel::SetSubjectAtBound,
+    Channel::SetAtIfBound,
+];
+
+/// A caller who consents to `set-subject`.
+fn consenting(who: &str) -> String {
+    token_with(who, json!({ "scope": "identity:disclose" }))
+}
+
+/// Fills the caller's object count with `n` rows of their own.
+fn fill(r: &Rig, who: &str, n: u64) {
+    for i in 0..n {
+        r.st.store.put_attrs(&format!("{who}/{i}"), &Attrs::from([mine(who)])).expect("fill the count");
+    }
+}
+
+fn mine(who: &str) -> (String, Value) {
+    ("$owner".to_string(), Value::from(who.to_string()))
+}
+
+/// A caller of their own, holding `held` objects, on a rig with every bound write deployed.
+struct Limited {
+    r: Rig,
+    who: String,
+    token: String,
+    root: String,
+    _scratch: [crate::tests::grants_tests::Scratch; 2],
+}
+
+async fn limited(c: &Capped, atomic: bool, wasm: Option<&[u8]>, held: u64) -> Limited {
+    let r = rig_on(c.store.clone(), atomic, None, None);
+    let (who, root, home) = (name("bob"), name("ct"), name("hm"));
+    let scratches = [scratch(&c.b, &root), scratch(&c.b, &who)];
+    deploy(&r, None, &root, &home).await;
+    if let Some(w) = wasm {
+        Verb::Guest(w).deploy_as(&r, &format!("{root}/{{id}}"), "run", spec(&r.owner)).await;
+    }
+    fill(&r, &who, held);
+    Limited { token: consenting(&who), r, who, root, _scratch: scratches }
+}
+
+impl Limited {
+    /// The channel's write of a small value to `path`, catching its refusal if `catch`.
+    async fn write(&self, channel: Channel, path: &str, catch: bool) -> Answer {
+        let members = Attrs::from([("k".to_string(), Value::from("v"))]);
+        let (method, uri, ctype, mut body) = channel.request("", path, &members);
+        if catch {
+            let mut input: Value = serde_json::from_str(&body).expect("a JSON input");
+            input["catch"] = Value::from(true);
+            body = input.to_string();
+        }
+        answer(&self.r, &self.token, path, (method, &uri, ctype, body), false).await
+    }
+}
+
+/// At the limit every bound write of a new object is `quota` at the call, hidden object or none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_write_at_the_object_limit_is_answered_alike() {
+    let wasm = have_probe();
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for channel in BOUND_WRITES {
+            if channel == Channel::SetAtIfBound && wasm.is_none() {
+                continue;
+            }
+            for &atomic in modes(channel) {
+                for above in [Above::Nothing, Above::Admits] {
+                    let t = limited(&c, atomic, wasm.as_deref(), LIMIT).await;
+                    above.seed(&t.r, &t.root);
+                    let cell = format!("[{} atomic={atomic} {above:?}] {channel:?}", c.b.name);
+                    let [absent, owned, _] = leaves(&t.root);
+                    let row = hidden(&t.r, &owned, above, true, &small());
+                    let free = t.write(channel, &absent, false).await;
+                    assert!(free.status == 429 && free.body.contains("quota"), "{cell}: absent {}", free.brief());
+                    let got = t.write(channel, &owned, false).await;
+                    differ(&cell, "owned", &free, &got, &mut failures);
+                    // The probe cannot catch its own refusal.
+                    if channel != Channel::SetAtIfBound {
+                        let free = t.write(channel, &absent, true).await;
+                        assert_eq!(free.body, format!("{CAUGHT}quota"), "{cell}: absent, caught");
+                        let got = t.write(channel, &owned, true).await;
+                        differ(&cell, "caught at the call", &free, &got, &mut failures);
+                    }
+                    assert!(t.r.stored(&absent).is_empty(), "{cell}: stored at the absent path");
+                    untouched(&t.r, &cell, &owned, &row, &mut failures);
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_write_below_the_object_limit_is_answered_as_before() {
+    let wasm = have_probe();
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for channel in BOUND_WRITES {
+            if channel == Channel::SetAtIfBound && wasm.is_none() {
+                continue;
+            }
+            for &atomic in modes(channel) {
+                let t = limited(&c, atomic, wasm.as_deref(), LIMIT - 2).await;
+                let cell = format!("[{} atomic={atomic}] {channel:?}", c.b.name);
+                let [absent, owned, _] = leaves(&t.root);
+                let row = hidden(&t.r, &owned, Above::Nothing, true, &small());
+                let free = t.write(channel, &absent, false).await;
+                assert!(free.ok() && !t.r.stored(&absent).is_empty(), "{cell}: absent {}", free.brief());
+                let got = t.write(channel, &owned, false).await;
+                if got.status != 404 {
+                    failures.push(format!("{cell}: {}", got.brief()));
+                }
+                untouched(&t.r, &cell, &owned, &row, &mut failures);
+            }
+        }
+    }
+    report(failures);
+}
+
+/// A write over a size cap is that refusal even at the object limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn size_is_refused_before_the_object_limit() {
+    let wasm = have_probe();
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for channel in [Channel::Patch, Channel::Set, Channel::SetAtBound, Channel::SetAtIfBound] {
+            if channel == Channel::SetAtIfBound && wasm.is_none() {
+                continue;
+            }
+            for &atomic in modes(channel) {
+                let t = limited(&c, atomic, wasm.as_deref(), LIMIT).await;
+                for cap in [Cap::Bytes, Cap::Parsed] {
+                    let cell = format!("[{} atomic={atomic}] {channel:?} {cap:?}", c.b.name);
+                    let members = cap.members(cap.over(&t.who));
+                    let [absent, owned, _] = leaves(&t.root);
+                    let row = hidden(&t.r, &owned, Above::Nothing, true, &small());
+                    let free = send(&t.r, &t.token, "", channel, &absent, &members, false).await;
+                    let sized = free.status == 413 && free.body.contains(cap.says());
+                    assert!(sized, "{cell}: absent {}", free.brief());
+                    let got = send(&t.r, &t.token, "", channel, &owned, &members, false).await;
+                    differ(&cell, "owned", &free, &got, &mut failures);
+                    untouched(&t.r, &cell, &owned, &row, &mut failures);
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+/// The objects the frame has itself staged or made count at its bound `set`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_frames_own_creations_count_at_a_bound_set() {
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for atomic in [false, true] {
+            for catch in [false, true] {
+                let cell = format!("[{} atomic={atomic} catch={catch}]", c.b.name);
+                let mut answers = Vec::new();
+                for stored in [false, true] {
+                    // Two more creations fill the count.
+                    let t = limited(&c, atomic, None, LIMIT - 2).await;
+                    deploy_scripted(&t.r, &t.root, &name("hm"));
+                    let [absent, owned, _] = leaves(&t.root);
+                    let path = if stored { owned } else { absent };
+                    let row = stored.then(|| hidden(&t.r, &path, Above::Nothing, true, &small()));
+                    let others = [format!("{}/1", t.root), format!("{}/2", t.root)];
+                    let mut ops: Vec<Value> =
+                        others.iter().map(|p| json!({ "op": "set-at", "p": p, "n": "k", "v": 1 })).collect();
+                    ops.push(json!({ "op": "set", "n": "k", "v": 1, "catch": catch }));
+                    answers.push(run_ops(&t.r, &t.token, "", true, &path, &Value::Array(ops)).await);
+                    match row {
+                        Some(row) => untouched(&t.r, &cell, &path, &row, &mut failures),
+                        None => assert!(t.r.stored(&path).is_empty(), "{cell}: stored at the absent path"),
+                    }
+                    for other in others {
+                        // A caught refusal lets the staged creations commit; an uncaught one drops them.
+                        assert_eq!(t.r.stored(&other).is_empty(), atomic && !catch, "{cell}: {other}");
+                    }
+                }
+                let free = &answers[0];
+                let as_expected = if catch {
+                    free.body == format!("{CAUGHT}quota")
+                } else {
+                    free.status == 429 && free.body.contains("quota")
+                };
+                assert!(as_expected, "{cell}: absent {}", free.brief());
+                differ(&cell, "owned", free, &answers[1], &mut failures);
+            }
+        }
+    }
+    report(failures);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_quota_refusal_leaves_the_other_writes_to_commit() {
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for atomic in [false, true] {
+            let t = limited(&c, atomic, None, LIMIT).await;
+            deploy_scripted(&t.r, &t.root, &name("hm"));
+            let cell = format!("[{} atomic={atomic}]", c.b.name);
+            let [absent, owned, _] = leaves(&t.root);
+            let row = hidden(&t.r, &owned, Above::Nothing, true, &small());
+            let mut answers = Vec::new();
+            for (i, path) in [&absent, &owned].into_iter().enumerate() {
+                let kept = format!("{}/{i}", t.who);
+                let ops = json!([
+                    { "op": "set", "n": "k", "v": 1, "catch": true },
+                    { "op": "set-at", "p": kept, "n": "j", "v": "w" },
+                ]);
+                answers.push(run_ops(&t.r, &t.token, "", true, path, &ops).await);
+                if t.r.stored(&kept).get("j") != Some(&Value::from("w")) {
+                    failures.push(format!("{cell}: the other write did not commit at {kept}"));
+                }
+            }
+            assert_eq!(answers[0].body, format!("{CAUGHT}quota"), "{cell}: absent {}", answers[0].brief());
+            differ(&cell, "owned", &answers[0], &answers[1], &mut failures);
+            assert!(t.r.stored(&absent).is_empty(), "{cell}: stored at the absent path");
+            untouched(&t.r, &cell, &owned, &row, &mut failures);
+        }
+    }
+    report(failures);
+}
+
+/// At the limit, a write of a stored object by a caller who may make it, or may read it, is not counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_of_a_stored_object_at_the_limit_is_unchanged() {
+    let wasm = have_probe();
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for channel in BOUND_WRITES {
+            if channel == Channel::SetAtIfBound && wasm.is_none() {
+                continue;
+            }
+            for &atomic in modes(channel) {
+                // The third object is the caller's own, written below.
+                let t = limited(&c, atomic, wasm.as_deref(), LIMIT - 1).await;
+                let [theirs, open, readable] = leaves(&t.root);
+                t.r.st.store.put_attrs(&theirs, &Attrs::from([mine(&t.who)])).expect("seed");
+                for (path, policy) in
+                    [(&open, OPEN_TO_WRITERS), (&readable, r#"{"read":["public"],"write":["owner"]}"#)]
+                {
+                    let row = Attrs::from([("$policy".to_string(), Value::from(policy)), owner(&t.r)]);
+                    t.r.st.store.put_attrs(path, &row).expect("seed");
+                }
+                for (what, path) in [("the owner", &theirs), ("a writer", &open)] {
+                    let cell = format!("[{} atomic={atomic}] {channel:?} by {what}", c.b.name);
+                    let got = t.write(channel, path, false).await;
+                    // A compare-and-swap is not open to a writer who cannot read the object.
+                    if channel == Channel::SetAtIfBound && what == "a writer" {
+                        assert_eq!(got.status, 412, "{cell}: {}", got.brief());
+                    } else {
+                        assert!(got.ok() && t.r.stored(path).contains_key("k"), "{cell}: {}", got.brief());
+                    }
+                    assert_eq!(t.r.fault.object_count_reads(), 0, "{cell}: the count was read");
+                }
+                let got = t.write(channel, &readable, false).await;
+                if got.status != 403 {
+                    failures.push(format!("[{} atomic={atomic}] {channel:?} by a reader: {}", c.b.name, got.brief()));
+                }
+            }
+        }
+    }
+    report(failures);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_object_count_is_answered_alike() {
+    let wasm = have_probe();
+    let mut failures = Vec::new();
+    for c in capped(Some(LIMIT)) {
+        for channel in BOUND_WRITES {
+            if channel == Channel::SetAtIfBound && wasm.is_none() {
+                continue;
+            }
+            for &atomic in modes(channel) {
+                let t = limited(&c, atomic, wasm.as_deref(), 0).await;
+                let cell = format!("[{} atomic={atomic}] {channel:?}", c.b.name);
+                let [absent, owned, _] = leaves(&t.root);
+                let row = hidden(&t.r, &owned, Above::Nothing, true, &small());
+                t.r.fault.fail_object_count();
+                let free = t.write(channel, &absent, false).await;
+                assert!(t.r.fault.object_count_reads() > 0, "{cell}: the fault did not fire");
+                let unavailable = free.status == 503 && free.body.contains("unavailable");
+                assert!(unavailable && t.r.stored(&absent).is_empty(), "{cell}: absent {}", free.brief());
+                let got = t.write(channel, &owned, false).await;
+                differ(&cell, "owned", &free, &got, &mut failures);
+                untouched(&t.r, &cell, &owned, &row, &mut failures);
+            }
+        }
+    }
+    report(failures);
+}
+
+/// Another writer takes the last place between the `set` and its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commit_still_refuses_when_the_last_place_is_taken() {
+    for c in capped(Some(LIMIT)) {
+        for atomic in [false, true] {
+            let t = limited(&c, atomic, None, LIMIT - 1).await;
+            let (store, who) = (t.r.st.store.clone(), t.who.clone());
+            let race: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+                ctx.set_value("k", &json!("v"))?;
+                store.put_attrs(&format!("{who}/late"), &Attrs::from([mine(&who)])).expect("the other write");
+                Ok(b"held".to_vec())
+            });
+            t.r.exec.register_native_verb(&format!("{}/{{id}}:race", t.root), spec(&t.r.owner), race);
+            let cell = format!("[{} atomic={atomic}]", c.b.name);
+            let [path, ..] = leaves(&t.root);
+            let uri = format!("/act/{path}:race");
+            let got = answer(&t.r, &t.token, &path, ("POST", &uri, JSON, "{}".to_string()), false).await;
+            assert!(!t.r.stored(&format!("{}/late", t.who)).is_empty(), "{cell}: the other write did not run");
+            assert!(got.status == 429 && got.body.contains("quota"), "{cell}: {}", got.brief());
+            assert!(t.r.stored(&path).is_empty(), "{cell}: stored");
+        }
+    }
+}
+
+// ---- a bound write named another way ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_at_of_the_bound_object_over_a_cap_is_answered_alike() {
+    over_a_cap(&[Channel::SetAtBound]).await;
+}
+
+/// The subject alone is under every cap, so the frame's earlier write brings `set-subject` over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_subject_over_a_cap_is_answered_alike() {
+    let mut failures = Vec::new();
+    for b in backends() {
+        for op in ["set-subject", "set-subject-at"] {
+            for atomic in [false, true] {
+                // Long enough that the subject is what brings the write over, and the hidden row's own content is not.
+                let who = format!("{}{}", name("bob"), "x".repeat(200));
+                let bob = consenting(&who);
+                let r = rig_on(b.store.clone(), atomic, None, None);
+                let (root, home) = (name("su"), name("hm"));
+                let _scratch = (scratch(&b, &root), scratch(&b, &home));
+                deploy_scripted(&r, &root, &home);
+                let cell = format!("[{} atomic={atomic}] {op}", b.name);
+                // `k` alone fits; with the subject in `sec` it does not.
+                let k = Cap::Bytes.over(&who) - 100;
+                let alone = Cap::Bytes.members(k);
+                assert!(check_object_size_stamped(&alone, None, Some(&who)).is_ok(), "{cell}: k alone");
+                let sec = json!(who);
+                assert!(check_object_size_stamped(&alone, Some(("sec", &sec)), Some(&who)).is_err(), "{cell}: both");
+                let [absent, owned, _] = leaves(&root);
+                let row = Attrs::from([("$policy".to_string(), Value::from(OPEN_TO_WRITERS)), owner(&r)]);
+                r.st.store.put_attrs(&owned, &row).expect("seed");
+                let ops = |path: &str| {
+                    json!([
+                        { "op": "set", "n": "k", "v": { "x": k } },
+                        { "op": op, "p": path, "n": "sec" },
+                    ])
+                };
+                let free = run_ops(&r, &bob, &home, true, &absent, &ops(&absent)).await;
+                let sized = free.status == 413 && free.body.contains(Cap::Bytes.says());
+                assert!(sized, "{cell}: absent {}", free.brief());
+                let got = run_ops(&r, &bob, &home, true, &owned, &ops(&owned)).await;
+                differ(&cell, "owned", &free, &got, &mut failures);
+                untouched(&r, &cell, &owned, &row, &mut failures);
+            }
+        }
+    }
+    report(failures);
+}
+
 // ---- the frame's own values ---------------------------------------------------------------------------
 
-/// Runs the input's `ops` in one frame; the first refusal is the answer.
+/// Runs the input's `ops` in one frame; the first refusal is the answer, unless its op says `catch`.
 fn scripted() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
         let input: Value = serde_json::from_slice(ctx.input()).expect("input");
+        let mut caught = Vec::new();
         for op in input["ops"].as_array().expect("ops") {
             let (n, p) = (op["n"].as_str().unwrap_or_default(), op["p"].as_str().unwrap_or_default());
             // `{"x": len}` stands for a string of `len` bytes, `{"r": len}` for `len` records.
@@ -586,18 +994,22 @@ fn scripted() -> NativeHandler {
                 (_, Some(len)) => records(len as usize),
                 _ => op["v"].clone(),
             };
-            match op["op"].as_str().expect("op") {
-                "set" => ctx.set_value(n, &v)?,
-                "set-at" => ctx.set_value_at(p, n, &v)?,
-                "remove" => ctx.remove(n)?,
-                "remove-at" => ctx.remove_at(p, n)?,
-                "call" => {
-                    ctx.compose(p, json!({ "ops": op["ops"] }).to_string().into_bytes())?;
-                }
+            let done = match op["op"].as_str().expect("op") {
+                "set" => ctx.set_value(n, &v),
+                "set-at" => ctx.set_value_at(p, n, &v),
+                "set-subject" => ctx.set_subject(n),
+                "set-subject-at" => ctx.set_subject_at(p, n),
+                "remove" => ctx.remove(n),
+                "remove-at" => ctx.remove_at(p, n),
+                "call" => ctx.compose(p, json!({ "ops": op["ops"] }).to_string().into_bytes()).map(|_| ()),
                 other => panic!("unknown op {other}"),
+            };
+            match done {
+                Err(e) if op["catch"] == true => caught.push(format!("{CAUGHT}{}", e.code)),
+                done => done?,
             }
         }
-        Ok(b"ok".to_vec())
+        Ok(if caught.is_empty() { b"ok".to_vec() } else { caught.join(",").into_bytes() })
     })
 }
 
