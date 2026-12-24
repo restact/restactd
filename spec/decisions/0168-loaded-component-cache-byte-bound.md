@@ -132,7 +132,7 @@ paid by the metadata the image term leaves over. The census code destructures th
 matches every enum they reach with no wildcard arm, and types every binding whose length it counts, so a field or
 variant a Wasmtime upgrade adds, or a counted field whose type changes, fails the build until it is placed. The
 component-level type tables keep their fields private, so they are counted by their encoded size, which follows any
-table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` also keep private
+table an upgrade adds; `ModuleTypes`, `CompiledFunctionsTable`, `ModuleExports`, `StringPool` and `WasmFuncType` also keep private
 fields, counted through public lengths or bounded by the table, and a collection an upgrade adds inside one of them is
 caught by the full-size charge test, not the build. By that classification nothing in Wasmtime 52.0.1 that grows with the input is uncounted, so the
 charge needs no refusal cap beyond the ceiling. Memory a call's instantiation builds belongs to the call, not to the
