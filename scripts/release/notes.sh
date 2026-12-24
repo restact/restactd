@@ -156,10 +156,17 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   printf -- '- WIT status: %s\n\n' "$WIT_STATUS"
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
   printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
-  printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
     printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+  fi
+  printf '```\n\n'
+  printf 'Each SBOM is attested to what it describes: a `restactd`, `restactd-full`, `restact` or `restact-conformance` archive, or a runner component'"'"'s `.wasm` file from the runners tarball. The runners and docs tarballs have none. For example:\n\n'
+  printf '```sh\ngh attestation verify restactd-%s-x86_64-unknown-linux-gnu.tar.gz --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$TAG" "$REPO"
+  if [ "$HAVE_SLIM" = 1 ]; then
+    for sfx in "" -full; do
+      printf 'gh attestation verify oci://ghcr.io/restact/restactd:%s%s --repo %s --deny-self-hosted-runners --predicate-type https://cyclonedx.org/bom\n' "$VERSION" "$sfx" "$REPO"
+    done
   fi
   printf '```\n\n'
   printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n%s  wasm_compiler.wasm\n%s  wasm_runner.wasm\n```\n\n' "$JS" "$PY" "$WC" "$WR"

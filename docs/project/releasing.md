@@ -116,7 +116,7 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `ve
 
 The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and `restactd-docs-vVERSION.tar.gz.sha256`. The tarball unpacks to one directory, `restactd-docs-vVERSION/`, holding the built site. The restact.org site repository vendors it: `pnpm sync:docs vVERSION` downloads both files from the release, checks the hash and unpacks the site under `/docs`.
 
-Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd --deny-self-hosted-runners`, and its SBOM attestation with `--predicate-type https://cyclonedx.org/bom` added. The SBOMs list Rust crates and the images' Debian packages. They do not list the QuickJS C sources or the WASI SDK that go into the JavaScript runner. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
+Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd --deny-self-hosted-runners`. Add `--predicate-type https://cyclonedx.org/bom` to check its SBOM attestation, which exists for the four products' archives, for each runner component's `.wasm` file and for the images, not for the runners and docs tarballs. The SBOMs list Rust crates and the images' Debian packages. They do not list the Rust standard library, or the C code in the runners: wasi-libc, compiler-rt and, in the JavaScript runner, QuickJS. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
 ## Published releases are immutable
 

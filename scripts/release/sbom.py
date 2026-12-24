@@ -70,7 +70,9 @@ def product_bom(product, version, gids, graphs, stamp):
         roots.append(root)
         g = notices.GRAPHS[gid]
         for ref, c in gc.items():
-            comps.setdefault(ref, c)
+            # A crate that one graph only builds with and another ships is required.
+            if ref not in comps or c.get("scope") == "required":
+                comps[ref] = c
             targets.setdefault(ref, set()).update([g.target] if g.per_target else all_targets)
         for ref, on in gd.items():
             deps.setdefault(ref, set()).update(on)
@@ -183,6 +185,9 @@ def main(argv):
                 bom = image_bom(opts["--image"], json.load(f))
         except (notices.Refusal, OSError, tarfile.TarError) as e:
             sys.stderr.write("sbom: %s\n" % e)
+            sys.exit(1)
+        except (KeyError, ValueError, TypeError, AttributeError) as e:
+            sys.stderr.write("sbom: the archive or the crate SBOM is malformed (%s: %s)\n" % (type(e).__name__, e))
             sys.exit(1)
         write_bom(opts["--out"], bom)
         return

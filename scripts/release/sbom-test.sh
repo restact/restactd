@@ -44,7 +44,7 @@ elif a[0] == "cyclonedx" and "--version" in a:
 elif a[0] == "cyclonedx":
     root = "path+file://%s#%s@0.1.0" % (d, name); local = "path+file://%s/local#local-dep@0.1.0" % d
     refs = [REG + b for b in built + ["never-built@6.6.6"]] + [local]
-    comp = lambda ref: {"type": "library", "bom-ref": ref, "name": ref.split("#")[1].split("@")[0], "version": ref.split("@")[-1],
+    comp = lambda ref: {"type": "library", "bom-ref": ref, "name": ref.split("#")[1].split("@")[0], "version": ref.split("@")[-1], "scope": "excluded" if name == "restactd" else "required",
                         "purl": "pkg:cargo/" + ref.split("#")[1] + ("?download_url=file://local" if ref == local else "")}
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
            "metadata": {"timestamp": "2001-01-01T00:00:00Z", "component": dict(comp(root), type="application", purl="pkg:cargo/x@0.1.0?download_url=file://.",
@@ -82,6 +82,7 @@ t "the client's SBOM holds no runner" hasnt "$O/restact-v0.1.0.cdx.json" js-runn
 t "the wasm-runner SBOM covers the compiler half too" has "$O/wasm-runner-v0.1.0.cdx.json" compiler
 t "a crate built for one target only names that target" jq -e '.components[] | select(.name == "mac-only") | [.properties[].value] == ["aarch64-apple-darwin"]' "$D"
 t "a crate built for every target names none" jq -e '.components[] | select(.name == "dep-a") | has("properties") | not' "$D"
+t "a crate only one graph builds into the output is required" jq -e '.components[] | select(.name == "dep-a") | .scope == "required"' "$D"
 t "no component is listed twice" jq -e '[.components[]."bom-ref"] | length == (unique | length)' "$D"
 t "every dependency reference resolves" jq -e '([.components[]."bom-ref"] + [.metadata.component."bom-ref"]) as $r | [.dependencies[] | .ref, (.dependsOn // [])[]] - $r == []' "$D"
 if grep -qF "$TMP" "$O"/*.json || grep -q 'download_url=file' "$O"/*.json; then bad "no build path is in any SBOM"; else ok "no build path is in any SBOM"; fi
@@ -139,6 +140,11 @@ run --image "$TMP/bare.tar" --crates "$D" --out "$TMP/bare.json"
 if [ "$RC" -eq 1 ] && [ ! -e "$TMP/bare.json" ] && printf '%s' "$ERR" | grep -q '^sbom: .*package'; then ok "an image with no package list is refused"; else bad "an image with no package list is refused" "rc=$RC err=[$ERR]"; fi
 run --image "$TMP/none.tar" --crates "$D" --out "$TMP/bare.json"
 if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q '^sbom: '; then ok "a missing archive is refused"; else bad "a missing archive is refused" "rc=$RC err=[$ERR]"; fi
+echo '{}' > "$TMP/empty.json"; echo nojson > "$TMP/bad.json"
+for c in empty bad; do
+  run --image "$TMP/a.tar" --crates "$TMP/$c.json" --out "$TMP/bare.json"
+  if [ "$RC" -eq 1 ] && [ ! -e "$TMP/bare.json" ] && [ "$(printf '%s\n' "$ERR" | wc -l)" -eq 1 ] && printf '%s' "$ERR" | grep -q '^sbom: '; then ok "a crate SBOM that is $c is refused in one line"; else bad "a crate SBOM that is $c is refused in one line" "rc=$RC err=[$ERR]"; fi
+done
 run --image "$TMP/a.tar" --out "$TMP/bare.json"
 if [ "$RC" -eq 2 ]; then ok "usage: --image without --crates"; else bad "usage: --image without --crates" "rc=$RC"; fi
 
