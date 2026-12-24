@@ -551,6 +551,8 @@ check_code "GET /act/a%FF -> 400" 400 -X GET "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/act/strictu8%FF"
 check_code "PUT /act/a%FF -> 400" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
 check_body "... with an invalid-input problem body (PUT)" '"restact_code":"invalid-input"' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/act/strictu8%FF"
+check_code "GET /operations/a%FF -> 400" 400 -X GET "$B/operations/strictu8%FF"
+check_body "... with an invalid-input problem body (operation id)" '"restact_code":"invalid-input"' -X GET "$B/operations/strictu8%FF"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/act/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"

@@ -1008,7 +1008,7 @@ async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() 
 /// The routes that take an id in the path refuse one that is not valid UTF-8 the same way, for every method.
 async fn a_non_utf8_item_id_is_a_400_invalid_input_problem() {
     let st = open(backends()[0].store.clone(), None);
-    let tok = token("alice");
+    let tok = token(&uniq("alice"));
     for (path, methods) in [
         ("/operations", &["GET", "DELETE"][..]),
         ("/act/schedules", &["GET", "DELETE"]),
@@ -1031,6 +1031,10 @@ async fn a_non_utf8_item_id_is_a_400_invalid_input_problem() {
                     .expect("request");
                 let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
                 assert_eq!(resp.status(), status, "{what}");
+                if path.contains("/tokens/") {
+                    let cache = resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok());
+                    assert_eq!(cache, Some("no-store"), "{what}");
+                }
                 let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
                 assert_eq!(ct.as_ref().and_then(|v| v.to_str().ok()), Some("application/problem+json"), "{what}");
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");

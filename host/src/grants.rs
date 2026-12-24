@@ -82,7 +82,7 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
         // `redeem` segment wins over `{id}`.
         .route("/act/tokens/exchange", post(exchange).options(options_post).fallback(post_not_allowed))
         .route("/act/tokens/grants/redeem", post(redeem).options(options_post).fallback(post_not_allowed))
-        // The fallback 405 and the framework's 413 / path-rejection responses are `no-store`
+        // The fallback 405, the framework's 413 and the refusal of an unreadable id are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move { ns(r) }))
 }
