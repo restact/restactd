@@ -38,6 +38,8 @@ mod blob_gc_tests;
 mod coordinator;
 mod events;
 #[cfg(test)]
+mod reset_lock_tests;
+#[cfg(test)]
 mod rt_claim_tests;
 mod shared;
 mod store;
