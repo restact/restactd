@@ -121,6 +121,10 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `query`, binary `get_bytes` (ADR-0053), and `Accept` negotiation via the `request.rs` root-frame
   thread-local. Registered through `HostBuilder`/`configure_host` (the embedding seam, `main.rs`) in
   both the parent and the isolation worker, so native verbs resolve identically everywhere.
+- **`site_checks.rs`** + **`site_checks/`** — the embedder's rules on function results and raised errors (ADR-0221; operator
+  view in `docs/building-applications.md`). Invariant: every way a function's bytes or a raised error leave a frame passes the judge
+  in `invoke_core_resolved` or `invoke_native`, before the commit; a new exit, result kind or edge must be judged or refused at boot
+  (`registry::unskipped`). Workers cannot run them: a parent refuses to start, a worker with registrations answers `500`.
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
