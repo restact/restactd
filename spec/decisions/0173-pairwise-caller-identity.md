@@ -34,6 +34,8 @@ switches it offline (approved by Christopher Byrd, 2026-11-17). D3 and the last 
 **Amendments, approved by Nathan Byrd on 2026-11-16:** D3 (`--replace` and the reset), D7, D11 and Consequences were
 edited in place after the whole-branch reviews.
 
+**Amendment, approved by Chris Byrd on 2026-12-24:** D7.
+
 **Standard changes, approved by Nathan Byrd on 2026-11-15:** additive `wit/` (a `subject-form` enum and a
 `subject-kind` function on `identity`, `set-subject` and `set-subject-at` on `object`) and three `featureToken` enum
 values in the x-restact schema. The draft text is already merged in restact/restact at a0822e8. The edits to the doc
@@ -295,7 +297,8 @@ set-subject-at: func(path: string, name: string) -> result<_, invocation-error>;
   bound object, in `buffer_foreign_set` for a foreign path under atomic invocation, and in `write_object_props_as`
   (through `object_set_at`) for a foreign path under `conditional`, so the in-lock checks run as they would for `set-at`.
   It answers the first refusal that path gives, or `forbidden` ("the anonymous caller has no subject to write") where
-  every check passes. No hook fires and no event is published.
+  every check passes. Where the caller may not read the object at the path, the answer is the one an empty path gives.
+  No hook fires and no event is published.
 - **The functions return nothing of the subject, but the property then holds the real subject for every reader of it,
   the verb included.** On this host that is new: before this change a verb had no sanctioned way to read a real subject
   (`$owner` reads as none through `get`/`get-at`, `host/src/wasm_exec/props.rs:57`; a reserved ordering column answers

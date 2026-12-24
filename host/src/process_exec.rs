@@ -787,6 +787,8 @@ pub(crate) const WORKER_REQUEST_CAP: usize = (crate::MAX_REQUEST_BODY_BYTES / 3 
 /// The same point releases the worker's blob pins (#722): bytes it wrote through and never committed are
 /// reclaimed on every exit, including a kill that left no report. It also removes the worker's blob temp
 /// files, by its pid, once the worker is gone.
+///
+/// Firing also calls [`Store::fold_if_due`](crate::store::Store::fold_if_due), which may block.
 struct ReapGuard<'a> {
     store: &'a dyn crate::store::Store,
     fired: bool,
@@ -802,6 +804,7 @@ impl ReapGuard<'_> {
         if !self.fired {
             self.fired = true;
             self.store.note_foreign_write();
+            self.store.fold_if_due();
             if let Err(e) = self.store.release_blob_pins(self.blob_scope, None) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_STORE,
@@ -1290,6 +1293,24 @@ impl ProcessExecutor {
         }
     }
 
+    /// Replaces the `pending` marks a worker named before it stored them, for a run with no usable reply to list them
+    /// (ADR-0158 D11). Called once the worker is gone; residual risk 4 there lists what can still leave a mark. The first
+    /// fault ends it, since each further name could wait as long again.
+    fn replace_named_marks(&self, exchange: &crate::frames::ExchangeDeadline) {
+        let mut names = exchange.take_marks().into_iter();
+        while let Some(path) = names.next() {
+            if self.inner.replace_pending_replay_floor(&path) {
+                continue;
+            }
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: a store fault ended the replacement of a lost worker's replay-floor marks; objects left: {}",
+                names.len() + 1
+            );
+            return;
+        }
+    }
+
     /// The answer to a worker's `artifact` query (ADR-0180 D2, D3). A malformed query is a protocol fault
     /// (`ok:false`), decided before anything is compiled. The class and ring key are the parent's own: a worker
     /// cannot ask for a first load's priority twice, nor queue under another principal. Blocks on a compile, so
@@ -1615,6 +1636,8 @@ impl ProcessExecutor {
                         Err(e) => {
                             let _ = child.kill();
                             let _ = child.wait();
+                            reap.fire();
+                            self.replace_named_marks(&kill_at);
                             crate::request::mark_unknown_outcome();
                             return (Err(no_reply(format!("worker wait: {e}"))), 0, WorkerExit::SpawnFailed, None);
                         }
@@ -1656,16 +1679,17 @@ impl ProcessExecutor {
                 // The worker is gone: retire the parent's cached object-index parse BEFORE anything a client
                 // could observe depends on it.
                 reap.fire();
+                // Read before the marks are waited for, so the charge holds the figures read before the kill (ADR-0180).
+                let forfeited = kill_at.forfeited();
+                self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 if matches!(e, ExchangeError::Deadline) {
                     log_commit_overrun(&kill_at);
                 }
                 return match e {
                     // The forfeits read before the kill ride in the fuel slot; `charged_fuel` adds them to the limit.
-                    ExchangeError::Deadline => {
-                        (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None)
-                    }
-                    _ if cut_at_deadline => (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None),
+                    ExchangeError::Deadline => (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None),
+                    _ if cut_at_deadline => (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None),
                     // A reply frame over the limit is refused from its header, so the hook usage in it is never
                     // read: the registrants of hooks it ran are not charged for them. The root verb is charged
                     // its whole fuel limit (see `charged_fuel`).
@@ -1700,8 +1724,10 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            let forfeited = kill_at.forfeited();
+            self.replace_named_marks(&kill_at);
             crate::request::mark_unknown_outcome();
-            return (Err(InvokeError::Timeout), kill_at.forfeited(), WorkerExit::Timeout, None);
+            return (Err(InvokeError::Timeout), forfeited, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
@@ -1711,6 +1737,7 @@ impl ProcessExecutor {
                     exit_status.map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some()).unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                self.replace_named_marks(&kill_at);
                 crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal { WorkerExit::Killed } else { WorkerExit::DecodeFailed };
                 return (Err(no_reply(format!("decode worker response: {e}; stderr was inherited"))), 0, exit, None);
@@ -2417,6 +2444,13 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError> {
         self.inner.object_get_checked(object_path, principal)
+    }
+    fn object_get_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError> {
+        self.inner.object_get_withheld(object_path, principal)
     }
     fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         // Data plane runs in the parent (shared store) — delegate to the in-process
@@ -8219,6 +8253,128 @@ mod tests {
             "other failures keep what was measured"
         );
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
+    }
+
+    /// A `mark` frame as a worker writes it: type 6, the object's path. Written raw so the stub prints the wire's bytes.
+    #[cfg(unix)]
+    fn mark_wire(path: &str) -> Vec<u8> {
+        let mut v = ((path.len() + 1) as u32).to_be_bytes().to_vec();
+        v.push(6);
+        v.extend_from_slice(path.as_bytes());
+        v
+    }
+
+    /// Runs a stub worker that prints `wire` and then runs `tail`, over a store where `wk/named`, its tombstone and
+    /// `wk/unnamed` hold a worker's `pending` mark and `wk/newer` a real one. Returns the call's result and whether
+    /// each of the four is still pending; `wk/newer` must keep its exact mark.
+    #[cfg(unix)]
+    fn marks_after(wire: &[u8], tail: &str) -> (Result<Vec<u8>, InvokeError>, [bool; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = dir.path().join("wire.bin");
+        std::fs::write(&bytes, wire).unwrap();
+        let (mut pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'\n{tail}", bytes.display()));
+        pe.set_worker_timeout_ms(500);
+        pe.set_stdout_limit(4 * 1024);
+        let epoch = pe.inner.event_bus().replay_mark().expect("an in-process bus has a mark").0;
+        let put = |key: &str, mark: String| {
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert(crate::replay_floor::ATTR.to_string(), mark.into());
+            pe.inner.store().put_attrs(key, &attrs).unwrap();
+        };
+        let mark = |key: &str| {
+            let attrs = pe.inner.store().get_attrs(key).unwrap();
+            attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark stays").to_string()
+        };
+        let pending = format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX);
+        let tomb = crate::replay_floor::tombstone_key("wk/named");
+        for key in ["wk/named", tomb.as_str(), "wk/unnamed"] {
+            put(key, pending.clone());
+        }
+        let newer = format!("{epoch}:7");
+        put("wk/newer", newer.clone());
+        let r = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(mark("wk/newer"), newer, "a mark that is no longer pending is left alone");
+        (r, ["wk/named", tomb.as_str(), "wk/unnamed"].map(|k| crate::replay_floor::is_pending(&mark(k))))
+    }
+
+    /// ADR-0158 D11: a worker that ends with no usable reply has its named marks replaced, however it ended.
+    #[cfg(unix)]
+    #[test]
+    fn the_marks_a_lost_worker_named_are_replaced() {
+        let reply = |body: &[u8]| crate::frames::reply_frame(body);
+        let long = "x".repeat(8 * 1024);
+        for (what, after, tail) in [
+            ("killed at the deadline", Vec::new(), "exec sleep 30"),
+            ("closed its stdout and was killed at the deadline", Vec::new(), "exec sleep 30 >&-"),
+            ("died of a signal", Vec::new(), "kill -9 $$"),
+            ("exited with no reply", Vec::new(), "exit 0"),
+            ("an undecodable reply", reply(b"{"), "exit 0"),
+            ("an undecodable reply, then killed at the deadline", reply(b"{"), "exec sleep 30"),
+            ("a reply over the limit", reply(long.as_bytes()), "exit 0"),
+            ("an unknown frame type", vec![0, 0, 0, 1, 99], "exec sleep 30"),
+        ] {
+            let mut wire = mark_wire("wk/named");
+            wire.extend(mark_wire("wk/newer"));
+            wire.extend(after);
+            let (r, pending) = marks_after(&wire, tail);
+            assert!(r.is_err(), "{what}: control: the run has no usable reply: {r:?}");
+            assert_eq!(pending, [false, false, true], "{what}: named, its tombstone, and one it never named");
+        }
+    }
+
+    /// A failing store costs a lost worker's clean-up one fault, not one for each name, and a warning counts the
+    /// objects left, the one that failed included.
+    #[test]
+    fn a_store_fault_ends_the_replacement_of_named_marks() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let logs = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let left = || -> Vec<(String, String)> {
+            let line = |e: &crate::telemetry::test_capture::CapturedEvent| e.fields.get("message").cloned();
+            let events = logs.events().into_iter();
+            events
+                .filter_map(|e| Some((e.level.clone(), line(&e)?)))
+                .filter(|(_, m)| m.contains("objects left"))
+                .collect()
+        };
+        let fault = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let inner = WasmtimeExecutor::new(fault.clone()).unwrap();
+        let pe = ProcessExecutor::new(inner, None).unwrap();
+        let named = || {
+            let d = crate::frames::ExchangeDeadline::from(Instant::now());
+            for p in ["wk/a", "wk/b", "wk/c"] {
+                d.add_mark(p.to_string());
+            }
+            d
+        };
+        let read = |from: usize| -> Vec<String> {
+            fault.get_attrs_log().split_off(from).into_iter().filter(|p| p.starts_with("wk/")).collect()
+        };
+        let start = fault.get_attrs_log().len();
+        pe.replace_named_marks(&named());
+        assert_eq!(read(start), ["wk/a", "wk/b", "wk/c"], "control: every name is tried on a healthy store");
+        assert_eq!(left(), [], "control: a full replacement leaves none");
+        fault.fail_get_attrs("wk/b");
+        let start = fault.get_attrs_log().len();
+        pe.replace_named_marks(&named());
+        assert_eq!(read(start), ["wk/a", "wk/b"]);
+        let left = left();
+        assert_eq!(left.len(), 1, "one line gives the count: {left:?}");
+        assert_eq!(left[0].0, "WARN");
+        assert!(left[0].1.ends_with("objects left: 2"), "wk/b and wk/c: {}", left[0].1);
+    }
+
+    /// The names are untrusted: one that is no object path replaces nothing and does not stop the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_name_that_is_no_object_path_replaces_nothing() {
+        let mut wire = mark_wire(&crate::replay_floor::tombstone_key("wk/unnamed"));
+        wire.extend(mark_wire("../wk/unnamed"));
+        wire.extend(mark_wire("wk/named"));
+        let (r, pending) = marks_after(&wire, "kill -9 $$");
+        assert!(r.is_err(), "control: the worker is lost: {r:?}");
+        assert_eq!(pending, [false, false, true]);
     }
 
     /// A forfeit frame as a worker writes it: type 5, one big-endian u64 (the fuel a trapped frame left unmeasured).

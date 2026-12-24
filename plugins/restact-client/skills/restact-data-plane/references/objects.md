@@ -16,6 +16,7 @@ curl -gsS "$BASE/act/docs/page"        # → {"title":"Hello","body":"…"}
 - A plain `GET`, `PUT` or `DELETE` takes no query parameter (`DELETE` takes `_cascade`, see below): `?zz=1` is `400` once the caller is authorized, so a
   link with a cache-busting or tracking parameter fails. A `:get` HTTP accessor with `*` in `request_query` accepts it.
 - Per-property write ACLs and `final` (write-once) are honored per field.
+- Inherited values and used defaults a caller may read are bounded at 32 MiB parsed per read: past that, `GET`/`HEAD` and a write with `If-Match` answer `507` `memory-limit`. A bound verb is not refused: each `get` resolves its value when asked, and repeated gets may then see a concurrent write. A `runs_as=owner` verb, a verb it composes, a hook or a firing reads an inherited value each time it asks.
 - Caps: ~1024 properties / ~1 MiB / 24 MiB once parsed (the host's estimate of memory) per object (`413` beyond); a JSON document over ~1M values or ~65k objects is `400`; writes are metered
   against the per-tenant quota.
 
@@ -67,7 +68,7 @@ A caller who may read an object but not write or delete it gets `403`, never `41
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
-`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, else `404` with nothing written). A `PUT` to a path with nothing stored creates
+`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, `409` `ancestor-claim`, else `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
 reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
 reference exists; `If-Match` is `400`).

@@ -6,6 +6,7 @@
 //! Component bytes are addressed by SHA-256, so identical modules are stored
 //! once.
 
+use crate::object_log::{self, Change};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -783,12 +784,11 @@ pub(crate) mod policy_parses {
     }
 }
 
-/// One parse of a stored `$policy` string: `None` when it is not a well-formed
-/// [`ObjectPolicyRecord`], else its `inherit` marker (ADR-0062).
-pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
+/// One parse of a stored `$policy` string: `None` when it is not a well-formed [`ObjectPolicyRecord`].
+pub(crate) fn parse_object_policy(raw: &str) -> Option<ObjectPolicyRecord> {
     #[cfg(test)]
     policy_parses::note();
-    serde_json::from_str::<ObjectPolicyRecord>(raw).ok().map(|r| r.inherit)
+    serde_json::from_str(raw).ok()
 }
 
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
@@ -796,14 +796,14 @@ pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
-    object_policy_inherit_marker(raw) == Some(true)
+    parse_object_policy(raw).is_some_and(|r| r.inherit)
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
 /// An unparseable value is "cannot evaluate": the object plane resolves it to
 /// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
-    object_policy_inherit_marker(raw).is_some()
+    parse_object_policy(raw).is_some()
 }
 
 /// The object's effective policy from its attribute map: parse the reserved
@@ -814,11 +814,7 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 /// executor read `$policy` identically.
 pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
     match attrs.get("$policy") {
-        Some(serde_json::Value::String(raw)) => {
-            #[cfg(test)]
-            policy_parses::note();
-            serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.to_policy()).unwrap_or_default()
-        }
+        Some(serde_json::Value::String(raw)) => parse_object_policy(raw).map(|r| r.to_policy()).unwrap_or_default(),
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
         Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
         None => ObjectPolicy::default(),
@@ -2224,8 +2220,14 @@ pub trait Store: Send + Sync {
     ///
     /// Default: a no-op. `MemStore` shares nothing across processes and the
     /// PostgreSQL backend re-reads the database on every call, so only `FsStore`
-    /// (whose `objects.json` parse is cached) overrides it.
+    /// (whose view of `objects.log` is cached) overrides it.
     fn note_foreign_write(&self) {}
+
+    /// Compact what other processes have appended, if it is due. The server calls this after reaping a
+    /// worker, because a worker never compacts (ADR-0218 D9). Best effort; it may block.
+    ///
+    /// Default: a no-op.
+    fn fold_if_due(&self) {}
 
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
@@ -2519,8 +2521,10 @@ pub trait Store: Send + Sync {
     }
 
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
-    /// each source file is internally atomic (`write_atomic`), but there is no
-    /// global lock — a write racing the copy lands in the snapshot or not, i.e.
+    /// a file replaced by rename is copied whole, the appended index log is copied
+    /// under its lock, and `webhook-replay.log` can end in part of a record, which
+    /// its loader ignores. There is no global lock, so a write
+    /// racing the copy lands in the snapshot or not, i.e.
     /// a crash-stop image (exactly LambdaMOO fork-and-dump's consistency;
     /// ADR-0048 records the race).
     fn checkpoint(&self, dest: &Path) -> io::Result<()>;
@@ -2906,7 +2910,7 @@ pub struct MemStore {
     grants: Mutex<HashMap<String, GrantRecord>>,
     /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
-    /// range to scan, exactly like `FsStore`'s `objects.json` index. Maintained
+    /// range to scan, exactly like `FsStore`'s `objects.log` index. Maintained
     /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
     /// reading `attrs` directly and stays documented UNORDERED — this index is
     /// consulted only by `query`.
@@ -3483,25 +3487,16 @@ pub struct FsStore {
     /// the executor's per-storage-key lock (`ExecCtx::lock_for`). No store-level
     /// global lock is needed — one would only serialize unrelated objects (PERF-H3).
     state_dir: PathBuf,
-    /// Object-path index (`objects.json`). The state filename is a hash of the
-    /// path (`state_path`), so a path is otherwise unrecoverable from disk — this
-    /// records every key passed to `put_attrs` so `list_objects` can enumerate
-    /// them for `GET /act` (ADR-0028). Holds raw keys (concrete paths AND the
-    /// internal `@shared/<def>` keys); the addressability filter is applied by the
-    /// caller, not here.
-    ///
-    /// **Disk is the source of truth for every WRITE** (review OPS-1):
-    /// `put_attrs`/`delete_attrs` read-merge-write the file, so under process
-    /// isolation a parent and a worker (each its own `FsStore`) never clobber each
-    /// other's entries. Reads are served from `index_cache` under the
-    /// generation-stamp discipline documented on that field. `objects` is a
-    /// per-process cache of paths this process has confirmed are already indexed,
-    /// so repeat writes skip all index I/O (the common case).
-    objects_path: PathBuf,
-    objects: Mutex<BTreeSet<String>>,
+    /// The object-path index, an append-only log (`objects.log`, `object_log`). The state filename is a hash of
+    /// the path (`state_path`), so a path is otherwise unrecoverable from disk; this records every key written so
+    /// `list_objects` can enumerate them (ADR-0028). Holds raw keys (concrete paths and the internal
+    /// `@shared/<def>` keys); the caller applies the addressability filter.
+    log_path: PathBuf,
+    /// What has been read of the log. See the comment above [`ObjectIndexFault`].
+    index: Mutex<IndexView>,
     /// Rows per `$owner` (`object-counts.json`, restact#391) and the lock that orders every
-    /// change to it and to `objects.json` across the processes sharing the directory. Lock
-    /// order: this flock, then `objects`.
+    /// change to it and to `objects.log` across the processes sharing the directory. Lock
+    /// order: this flock, then `index`.
     counts_path: PathBuf,
     index_lock_path: PathBuf,
     /// The per-owner creation cap, fixed at open (`None`: no cap).
@@ -3527,30 +3522,43 @@ pub struct FsStore {
     /// Set when the boot rebuild met a state file it could not read: that row's blob would look
     /// unreferenced, so the boot pass deletes nothing.
     rebuild_incomplete: std::sync::atomic::AtomicBool,
-    /// The last parse of `objects.json`, stamped with the `index_gen` value that
-    /// was current when the read started (ADR-0077 amendment 2). Served to
-    /// `list_objects`/`query` only while that stamp still matches `index_gen`.
-    index_cache: Mutex<Option<(u64, Arc<BTreeSet<String>>)>>,
-    /// Generation stamp: bumped on EVERY event that can change the on-disk index
-    /// out from under `index_cache` — this process's own `put_attrs`/
-    /// `delete_attrs`/`wipe_all`, and [`Store::note_foreign_write`] (the isolation
-    /// worker's reap). See the module-level comment below for why this is
-    /// provable where a file-metadata fingerprint was not.
+    /// Bumped on every event that can change the log behind `index`: this process's appends and wipes, and
+    /// [`Store::note_foreign_write`] (a reaped isolation worker).
     index_gen: std::sync::atomic::AtomicU64,
+    /// An isolation worker's handle: a torn last line may be another process's unfinished write.
+    worker: bool,
+    /// Whether this handle may rewrite the log ([`FsStore::with_folding`]).
+    folds: bool,
+    /// Whether the view last read wants a fold, so that asking costs no lock.
+    fold_due: std::sync::atomic::AtomicBool,
+    /// [`object_log::LogView::fold_above`] of the view last read, so [`Store::fold_if_due`] needs only the file's length.
+    fold_above: std::sync::atomic::AtomicU64,
+    /// After a failed fold, the next one waits for the log to pass this length (0: none failed).
+    fold_retry_above: std::sync::atomic::AtomicU64,
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
-    /// Cumulative count of ACTUAL `objects.json` parses served to a read
-    /// (ADR-0077 amendment 2 test instrumentation) — the cache's whole point,
-    /// observed by exact count rather than by timing.
+    /// Reads served to a listing that went to disk, whole file or tail.
     #[cfg(test)]
     index_parses: std::sync::atomic::AtomicUsize,
-    /// Test fault flag: when set, the `objects.json` WRITE in `index_add_locked` fails (the
-    /// read is unaffected), so a test can reach "state file landed, index write failed".
+    /// Index log bytes read and written.
+    #[cfg(test)]
+    index_bytes: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
+    /// Test fault flag: an append writes half its line and fails, so a test can reach "state file landed,
+    /// index write failed".
     #[cfg(test)]
     fail_index_write: std::sync::atomic::AtomicBool,
+    /// Test fault flag: cutting that half line back fails too.
+    #[cfg(test)]
+    fail_index_cut: std::sync::atomic::AtomicBool,
+    /// Test fault flag: the failing append writes its whole line, not half.
+    #[cfg(test)]
+    fail_index_whole: std::sync::atomic::AtomicBool,
+    /// Test instrumentation: calls to `write_counts`, so a redundant write is observed by count.
+    #[cfg(test)]
+    counts_writes: std::sync::atomic::AtomicUsize,
     /// Test fault flag: when set, the state-file write of `put_row` fails before anything lands, so a
     /// test can reach "counts moved, state file did not".
     #[cfg(test)]
@@ -3574,97 +3582,42 @@ pub struct FsStore {
     /// so it cannot stall the other checkpoint tests of this process).
     #[cfg(test)]
     checkpoint_pause_dir: Mutex<Option<PathBuf>>,
+    /// Test-only: the same protocol, parking the next live `checkpoint` as it is about to copy the index log.
+    #[cfg(test)]
+    log_copy_pause_dir: Mutex<Option<PathBuf>>,
+    /// Test-only: torn-line warnings emitted.
+    #[cfg(test)]
+    torn_warnings: std::sync::atomic::AtomicUsize,
 }
 
-// ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
+// ---- The object index: an append-only log and the view read from it (#2357) ----
 //
-// ADR-0077 asked (as a "companion lever, arguably larger, certainly cheaper") for
-// `list_objects`/`query` to stop re-reading + re-parsing the WHOLE `objects.json`
-// on every call — an O(store) constant paid by every read-path call regardless of
-// prefix/window/cursor. **The first attempt DECLINED it**, and the reason is worth
-// keeping: any such cache needs a way to tell "the file changed since I last read
-// it" WITHOUT re-reading it, and the signal that attempt reached for was the file's
-// OS metadata (mtime + length). That is not provably safe. An isolation WORKER is a
-// SEPARATE PROCESS with its own `FsStore` writing the SAME `objects.json`, so the
-// parent's cache must detect a write it did not make itself — and mtime resolution
-// is not uniformly fine-grained (coarse on some network mounts and older/FAT-family
-// filesystems) while a delete-then-add pair can net to an identical byte count. A
-// metadata fingerprint can therefore MATCH across two genuinely different states of
-// the file, and the cache would silently serve a stale index: the "fails OPEN, not
-// closed" shape this file treats as unacceptable elsewhere (see
-// `concurrent_writes_never_publish_a_policy_that_fails_open` below).
+// Every writer holds the exclusive index flock, catches the view up and appends one record, so disk stays
+// authoritative across a parent and its workers. A listing takes no flock and is served from the view while
+// its generation stamp matches `index_gen`. The stamp, not file metadata, decides that: mtime and length can
+// match across two different states of a file (ADR-0077). This process's appends and wipes bump it, and so
+// does the reap of an isolation worker, before anything the worker did is published. Two servers on one data
+// directory are not supported.
 //
-// **The mechanism shipped here does not sample the filesystem at all.** The cache is
-// validated by an in-memory GENERATION STAMP (`index_gen`) bumped on every event
-// that can change the index out from under it. There are exactly two classes:
-//
-//   1. THIS process's own index mutations — `put_attrs`, `delete_attrs`, `wipe_all`.
-//      All three already hold the `objects` mutex across their read-merge-write, so
-//      the bump (and the install of the merged index they already hold in hand) sits
-//      inside that same critical section.
-//   2. ANOTHER process's index mutations — which, for an `FsStore` data dir, means
-//      exactly one thing: an isolation worker this process itself spawned
-//      (`RESTACT_ISOLATION=process`, ADR-0019). `ProcessExecutor` calls
-//      `Store::note_foreign_write` the instant it reaps a worker, BEFORE it
-//      republishes the worker's events or returns its response — so no client can
-//      observe a completed worker write and then read a parent listing that predates
-//      it. Process exit is an OS-level fact, not a filesystem heuristic: that is the
-//      whole difference from the declined mtime fingerprint.
-//
-// Two-hosts-over-one-`FsStore`-data-dir is NOT class 3, because it is not a coherent
-// configuration to begin with, cache or no cache: `deployments()`/`registrations()`
-// serve purely in-memory maps loaded at `open()` and never re-read, so a second host
-// already cannot see the first's verb deployments. Multi-writer deployments use the
-// PostgreSQL backend (ADR-0050), whose `Store` impl caches nothing.
-//
-// The bound this leaves, stated plainly: a read is served the index as of the last
-// bump, so a write completing IN PARALLEL with an in-flight read may not appear in
-// it. That is ordinary concurrent-write linearization — the write has not returned
-// to its own caller yet — and never a lost COMPLETED write, which is the property
-// review OPS-1 actually requires. Inside a worker (one process, one invocation) the
-// same rule means the invocation reads a consistent snapshot of the index; that is a
-// deliberate narrowing, pinned by `fsstore_index_cache_yields_to_a_reaped_workers_write`
-// and by the black-box legs in `scripts/native-test.sh`.
-//
-// Writes still read the file fresh: only READS consult the cache, so the
-// read-merge-write that keeps a parent and a worker from clobbering each other's
-// index entries is untouched.
+// A reader without the flock can catch a writer part-way. An incomplete last line is left out; anything that
+// reads as damage is read again under the shared flock before it is refused. A damaged file is never
+// rewritten: the operator repairs or restores it.
 
 /// Where a parse failed, without serde's own text: a type error there quotes the offending value.
 fn parse_position(e: &serde_json::Error) -> String {
     format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
 }
 
-/// Read the on-disk object-path index (`objects.json`) — an unconditional parse,
-/// never cached. Disk is authoritative (review OPS-1); every write's
-/// read-merge-write comes straight here, and a read reaches it only on a cache
-/// miss (`FsStore::index_for_read`).
-/// A missing file is an empty index (a fresh store). A file that exists but cannot be
-/// read or parsed is an error naming it, never an empty index: reading it as empty would
-/// list no objects, and the next write would replace the file with a one-entry index and
-/// drop every other object from it. The damaged file is never rewritten; the operator
-/// repairs or restores it.
-fn read_object_index(path: &Path) -> io::Result<BTreeSet<String>> {
-    match fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data).map_err(|e| {
-            object_index_error(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} is corrupt ({}); the object index cannot be read and the file was left untouched",
-                    path.display(),
-                    parse_position(&e)
-                ),
-            )
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(e) => Err(object_index_error(
-            e.kind(),
-            format!("{} cannot be read ({e}); the file was left untouched", path.display()),
-        )),
-    }
+/// The set read from `objects.log`, and the `index_gen` value it was read at (`None`: read it again).
+#[derive(Default)]
+struct IndexView {
+    generation: Option<u64>,
+    log: object_log::LogView,
+    /// Where the last torn line reported started.
+    torn_at: Option<u64>,
 }
 
-/// An unreadable or unparsable `objects.json`, carried inside an `io::Error` so a caller can tell it
+/// An unreadable or damaged `objects.log`, carried inside an `io::Error` so a caller can tell it
 /// from any other store fault and say so without echoing the host path.
 #[derive(Debug)]
 pub struct ObjectIndexFault(String);
@@ -3677,7 +3630,7 @@ impl std::fmt::Display for ObjectIndexFault {
 
 impl std::error::Error for ObjectIndexFault {}
 
-fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
+pub(crate) fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
     io::Error::new(kind, ObjectIndexFault(message))
 }
 
@@ -3901,10 +3854,10 @@ impl FsStore {
         Self::open_inner(root.into(), objects, storage, false)
     }
 
-    /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.json`
-    /// belongs to the server alone: a worker logs it once to stderr and starts with an empty write-path
-    /// hint. The hint only gates the lock-free fast path, so every write then takes the slow path, which
-    /// reads the index fresh under the lock and refuses; list and query read it fresh too and error.
+    /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.log`
+    /// belongs to the server alone: a worker logs it once to stderr and starts with an empty view. Every
+    /// write then takes the slow path, which reads the log under the lock and refuses; list and query read
+    /// it too and error.
     pub fn open_for_worker(root: impl Into<PathBuf>, objects: Option<u64>, storage: Option<u64>) -> io::Result<Self> {
         Self::open_inner(root.into(), objects, storage, true)
     }
@@ -3918,7 +3871,7 @@ impl FsStore {
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
-        let objects_path = root.join("objects.json");
+        let log_path = root.join(object_log::OBJECT_LOG_FILE);
         let regs_path = root.join("registrations.json");
         let grants_path = root.join("grants.json");
         let counts_path = root.join(OBJECT_COUNTS_FILE);
@@ -3940,7 +3893,7 @@ impl FsStore {
         // manifest would surface the manifest refusal's remediation ("restore
         // deployments from a backup, or move the file aside") for a directory
         // that was never restact's to begin with; ADR-0048's own text ("this
-        // host reads restact-fsstore/2") is the one an operator actually
+        // host reads restact-fsstore/3") is the one an operator actually
         // needs there. Adopting a MISSING stamp IS a write, so that half stays
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
@@ -3994,7 +3947,7 @@ impl FsStore {
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
-            if manifest_path.is_file() || objects_path.is_file() {
+            if manifest_path.is_file() || log_path.is_file() {
                 tracing::info!(
                     target: crate::telemetry::facade::TARGET_STORE,
                     "restact: adopting pre-stamp state store at {} (writing format.json)",
@@ -4006,31 +3959,7 @@ impl FsStore {
                 serde_json::json!({ "format": STORE_FORMAT, "createdAt": now_unix() }).to_string().as_bytes(),
             )?;
         }
-        let mut index_phase = tolerate_damaged_index.then(|| crate::phase_timing::worker("store_index"));
-        let objects = match read_object_index(&objects_path) {
-            Ok(v) => {
-                if let Some(p) = index_phase.as_mut() {
-                    p.note(format_args!("objects={}", v.len()));
-                }
-                v
-            }
-            Err(e) if tolerate_damaged_index => {
-                // A tracing event on stderr: a worker's stdout carries nothing but its response.
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_STORE,
-                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
-                );
-                BTreeSet::new()
-            }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("refusing to open the store: {e}. Restore objects.json from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
-                ));
-            }
-        };
-        drop(index_phase);
-        Ok(Self {
+        let store = Self {
             blobs_dir,
             manifest_path,
             manifest: Mutex::new(manifest),
@@ -4039,8 +3968,8 @@ impl FsStore {
             grants_path,
             grants: Mutex::new(grants),
             state_dir,
-            objects_path,
-            objects: Mutex::new(objects),
+            log_path,
+            index: Mutex::new(IndexView::default()),
             counts_path,
             index_lock_path,
             object_cap,
@@ -4051,14 +3980,26 @@ impl FsStore {
             replay_log: None,
             identity_key_dir: None,
             rebuild_incomplete: std::sync::atomic::AtomicBool::new(false),
-            index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
+            worker: tolerate_damaged_index,
+            folds: false,
+            fold_due: Default::default(),
+            fold_above: Default::default(),
+            fold_retry_above: Default::default(),
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index_parses: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            index_bytes: Default::default(),
+            #[cfg(test)]
             fail_index_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_index_cut: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_index_whole: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            counts_writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_state_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -4073,7 +4014,48 @@ impl FsStore {
             blob_gc_hooks: BlobGcHooks::default(),
             #[cfg(test)]
             checkpoint_pause_dir: Mutex::new(None),
-        })
+            #[cfg(test)]
+            log_copy_pause_dir: Mutex::new(None),
+            #[cfg(test)]
+            torn_warnings: Default::default(),
+        };
+        store.load_index_at_open()?;
+        Ok(store)
+    }
+
+    /// Read the log once at open, so a damaged one refuses the boot.
+    fn load_index_at_open(&self) -> io::Result<()> {
+        let mut phase = self.worker.then(|| crate::phase_timing::worker("store_index"));
+        match self.catch_up_unlocked(true) {
+            Ok(paths) => {
+                if let Some(p) = phase.as_mut() {
+                    p.note(format_args!("objects={}", paths.len()));
+                }
+            }
+            Err(e) if self.worker => {
+                // A tracing event on stderr: a worker's stdout carries nothing but its response.
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
+                );
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("refusing to open the store: {e}. Restore objects.log from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
+                ));
+            }
+        }
+        // The first listing reads the file again: another handle may have written since.
+        self.index.lock_safe().generation = None;
+        Ok(())
+    }
+
+    /// Let this handle rewrite the log. Only the server asks: a command beside it would take the file over.
+    /// An isolation worker's handle stays unable to.
+    pub(crate) fn with_folding(mut self) -> Self {
+        self.folds = !self.worker;
+        self
     }
 
     /// The replay log a live checkpoint copies beside `store/` (the parent's data-directory file).
@@ -4092,10 +4074,29 @@ impl FsStore {
         self.identity_key_dir.as_deref().unwrap_or_else(|| self.root_dir())
     }
 
-    /// Make the `objects.json` write fail (or work again): the state file lands, the index write does not.
+    /// Make the index append fail part-way (or work again): the state file lands, the index write does not.
     #[cfg(test)]
     pub(crate) fn set_fail_index_write(&self, on: bool) {
         self.fail_index_write.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the cut-back of a failed append fail too (or work again).
+    #[cfg(test)]
+    pub(crate) fn set_fail_index_cut(&self, on: bool) {
+        self.fail_index_cut.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make a failing append leave its whole line, not half (or stop).
+    #[cfg(test)]
+    pub(crate) fn set_fail_index_whole(&self, on: bool) {
+        self.fail_index_whole.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Index log bytes (read, written) so far.
+    #[cfg(test)]
+    pub(crate) fn index_bytes(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.index_bytes.0.load(Relaxed), self.index_bytes.1.load(Relaxed))
     }
 
     /// Make the state-file write of `put_row` fail (or work again).
@@ -4157,84 +4158,246 @@ impl FsStore {
         *self.checkpoint_pause_dir.lock_safe() = Some(dir);
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_log_copy_in(&self, dir: PathBuf) {
+        *self.log_copy_pause_dir.lock_safe() = Some(dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn torn_warnings(&self) -> usize {
+        self.torn_warnings.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// See [`MemStore::read_calls`] — the same test-only instrumentation, for `FsStore`.
     #[cfg(test)]
     pub(crate) fn read_calls(&self) -> usize {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Cumulative count of actual `objects.json` parses served to a read
-    /// (test-only, ADR-0077 amendment 2).
+    /// Reads served to a listing that went to disk (test-only, ADR-0077 amendment 2).
     #[cfg(test)]
     pub(crate) fn index_parses(&self) -> usize {
         self.index_parses.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Invalidate `index_cache` by advancing the generation stamp, and return the
-    /// new value. Callers holding the freshly merged index install it under that
-    /// value (see [`Self::install_index`]).
+    /// Cumulative count of `write_counts` calls (test-only).
+    #[cfg(test)]
+    pub(crate) fn counts_writes(&self) -> usize {
+        self.counts_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Advance the generation stamp, returning the new value.
     fn bump_index_gen(&self) -> u64 {
         self.index_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
     }
 
-    /// Publish `idx` as the cached parse for generation `gen`. A no-op if the
-    /// generation has already moved on (another mutation, or a worker reap, landed
-    /// in between) — a stamp that no longer matches is simply never served.
-    fn install_index(&self, generation: u64, idx: BTreeSet<String>) {
-        let mut slot = self.index_cache.lock_safe();
-        if self.index_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
-            *slot = Some((generation, Arc::new(idx)));
+    /// Bring the view up to the file and stamp it `generation`, which was taken before the read, so a
+    /// later event forces another one. On an error the view is unchanged.
+    fn catch_up_view(&self, view: &mut IndexView, generation: u64) -> io::Result<object_log::CatchUp> {
+        let done = object_log::catch_up(&self.log_path, &mut view.log)?;
+        #[cfg(test)]
+        self.index_bytes.0.fetch_add(done.bytes_read, std::sync::atomic::Ordering::Relaxed);
+        view.generation = Some(generation);
+        self.fold_due.store(object_log::wants_fold(&view.log), std::sync::atomic::Ordering::Relaxed);
+        self.fold_above.store(view.log.fold_above(), std::sync::atomic::Ordering::Relaxed);
+        Ok(done)
+    }
+
+    /// Once per position: a write that appends nothing leaves the line in place.
+    fn warn_torn(&self, view: &mut IndexView, done: &object_log::CatchUp) {
+        let at = view.log.tail().end();
+        if done.torn && !self.worker && view.torn_at != Some(at) {
+            view.torn_at = Some(at);
+            #[cfg(test)]
+            self.torn_warnings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: {} ends in an incomplete record, which was dropped",
+                self.log_path.display()
+            );
         }
     }
 
-    /// The object-path index for a READ. Served from `index_cache` while its stamp
-    /// still matches `index_gen`; otherwise parsed from disk and re-installed.
-    ///
-    /// The install is a seqlock: the generation is sampled BEFORE the file read and
-    /// the parse is cached only if it has not moved by the time the read finishes.
-    /// So a cached entry stamped `g` always holds content at least as fresh as the
-    /// store was at `g` — never staler — and any mutation strictly after `g` forces
-    /// a re-parse. Writers deliberately do NOT come through here (see
-    /// `put_attrs`/`delete_attrs`: their read-merge-write must see the file itself).
-    fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
-        let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
-        if let Some((cached_gen, idx)) = self.index_cache.lock_safe().as_ref() {
-            if *cached_gen == generation {
-                return Ok(idx.clone());
+    /// Catch up without the index lock, which the caller must not hold. A writer part-way can read as
+    /// damage, so a failure is tried again under the shared lock. `at_boot`: no writer is at work, so a
+    /// torn line is reported.
+    fn catch_up_unlocked(&self, at_boot: bool) -> io::Result<Arc<BTreeSet<String>>> {
+        let read = |view: &mut IndexView| {
+            let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
+            let done = self.catch_up_view(view, generation)?;
+            if at_boot {
+                self.warn_torn(view, &done);
+            }
+            Ok::<_, io::Error>(view.log.paths.clone())
+        };
+        let first = read(&mut self.index.lock_safe());
+        first.or_else(|e| {
+            let Ok(_shared) = self.index_lock_shared() else { return Err(e) };
+            read(&mut self.index.lock_safe())
+        })
+    }
+
+    /// The object-path index for a listing: the view while its stamp holds, else caught up from disk.
+    pub(crate) fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
+        {
+            let view = self.index.lock_safe();
+            if view.generation == Some(self.index_gen.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(view.log.paths.clone());
             }
         }
         #[cfg(test)]
         self.index_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let idx = Arc::new(read_object_index(&self.objects_path)?);
-        let mut slot = self.index_cache.lock_safe();
-        if self.index_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
-            *slot = Some((generation, idx.clone()));
+        let paths = self.catch_up_unlocked(false)?;
+        self.maybe_fold();
+        Ok(paths)
+    }
+
+    /// Rewrite the log, if the view last read wants it. The caller holds neither the index
+    /// lock nor the view. Best effort: a busy lock leaves it to a later call, and a failure is a warning.
+    fn maybe_fold(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.folds || !self.fold_due.load(Relaxed) {
+            return;
         }
-        Ok(idx)
+        let wait = self.fold_retry_above.load(Relaxed);
+        if wait != 0 && self.log_len() <= wait {
+            return;
+        }
+        self.try_fold();
+    }
+
+    fn log_len(&self) -> u64 {
+        fs::metadata(&self.log_path).map_or(0, |m| m.len())
+    }
+
+    fn try_fold(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Err(e) = self.fold_index() {
+            let len = self.log_len();
+            self.fold_retry_above.store(len.saturating_add(object_log::FOLD_SLACK), Relaxed);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: {} could not be folded: {e}",
+                self.log_path.display()
+            );
+        }
+    }
+
+    fn fold_index(&self) -> io::Result<()> {
+        let lock = self.open_index_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // A worker may have appended since the view that decided: folding that view would drop its records.
+        self.index_for_write()?;
+        let log = self.index.lock_safe().log.clone();
+        if !object_log::wants_fold(&log) {
+            return Ok(());
+        }
+        let new = object_log::fold(&self.log_path, &log)?;
+        self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
+        // The fold stands either way; a lost rename would bring back a file without the appends since.
+        if let Err(e) = sync_dir(self.root_dir()) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: the fold of {} may not survive a power loss: {e}",
+                self.log_path.display()
+            );
+        }
+        #[cfg(test)]
+        self.index_bytes.1.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            target: crate::telemetry::facade::TARGET_STORE,
+            "folded {}: {} bytes to {new}",
+            self.log_path.display(),
+            log.tail().end()
+        );
+        let mut view = self.index.lock_safe();
+        // A position in the old file means nothing in the new one.
+        view.torn_at = None;
+        let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
+        // The fold is stored: if this read fails, the next one reads the file again.
+        if self.catch_up_view(&mut view, generation).is_err() {
+            view.generation = None;
+        }
+        Ok(())
+    }
+
+    /// Catch the view up before a write, so a damaged index refuses before anything is written. Caller
+    /// holds the exclusive index lock.
+    fn index_for_write(&self) -> io::Result<()> {
+        let mut view = self.index.lock_safe();
+        let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
+        let done = self.catch_up_view(&mut view, generation)?;
+        self.warn_torn(&mut view, &done);
+        Ok(())
+    }
+
+    /// Append the part of `change` that changes the set, if any. Caller holds the exclusive index lock and
+    /// has called [`Self::index_for_write`] under it.
+    fn index_record(&self, change: Change<'_>) -> io::Result<()> {
+        let (tail, add, del) = {
+            let view = self.index.lock_safe();
+            let listed = |p: &&str| view.log.paths.contains(*p);
+            let add: Vec<&str> = change.add.iter().copied().filter(|p| !listed(p)).collect();
+            let del: Vec<&str> = change.del.iter().copied().filter(listed).collect();
+            (view.log.tail(), add, del)
+        };
+        if add.is_empty() && del.is_empty() {
+            return Ok(());
+        }
+        let change = Change { add: &add, del: &del };
+        #[cfg(test)]
+        object_log::set_append_fault(
+            self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed),
+            self.fail_index_cut.load(std::sync::atomic::Ordering::Relaxed),
+            self.fail_index_whole.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let appended = object_log::append(&self.log_path, tail, &change);
+        #[cfg(test)]
+        object_log::set_append_fault(false, false, false);
+        // Moved after a failure too: a listing may have applied a line that was then cut back.
+        let generation = self.bump_index_gen();
+        let _written = appended?;
+        #[cfg(test)]
+        self.index_bytes.1.fetch_add(_written, std::sync::atomic::Ordering::Relaxed);
+        // The record is stored: if this read fails, the stale stamp makes the next one try again.
+        let _ = self.catch_up_view(&mut self.index.lock_safe(), generation);
+        Ok(())
     }
 
     /// Take the exclusive index lock (`locks/object-index.lock`), held until the guard drops.
     /// Each call opens its own descriptor, so it excludes other threads, other handles on the
     /// directory and other processes alike.
     fn index_lock(&self) -> io::Result<fs::File> {
+        let f = self.open_index_lock()?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// The index lock file, not yet locked.
+    fn open_index_lock(&self) -> io::Result<fs::File> {
         if let Some(dir) = self.index_lock_path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
-        f.lock()?;
-        Ok(f)
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)
     }
 
     /// Take the index lock shared: it excludes every writer that holds it exclusively, but not another
     /// shared holder. The lock-free write paths hold it across their check and their write, so a
     /// writer that moves a count or a reference can never have its row overwritten from a stale read.
     fn index_lock_shared(&self) -> io::Result<fs::File> {
-        if let Some(dir) = self.index_lock_path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
+        let f = self.open_index_lock()?;
         f.lock_shared()?;
         Ok(f)
+    }
+
+    /// Whether a write of `object_path` can leave the index alone. The view may hold a path another handle
+    /// has deleted, and an ownerless row has the same [`RowKey`] as a missing one, so the file must exist.
+    fn listed_row(&self, object_path: &str) -> bool {
+        self.state_path(object_path).is_file() && self.index.lock_safe().log.paths.contains(object_path)
     }
 
     /// The owner, blob and charge of the row now stored at `object_path`; a missing or unreadable file
@@ -4295,6 +4458,8 @@ impl FsStore {
     }
 
     fn write_counts(&self, counts: &BTreeMap<String, (u64, u64)>) -> io::Result<()> {
+        #[cfg(test)]
+        self.counts_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let image: BTreeMap<&String, OwnerTally> =
             counts.iter().map(|(o, (n, bytes))| (o, OwnerTally { n: *n, bytes: *bytes })).collect();
         let data = serde_json::to_vec(&image).map_err(io::Error::other)?;
@@ -4332,7 +4497,7 @@ impl FsStore {
         Ok(skipped)
     }
 
-    /// Rebuild the counts from the state files, which are the truth (not `objects.json`, which a
+    /// Rebuild the counts from the state files, which are the truth (not `objects.log`, which a
     /// crash can leave short of a row). Caller holds the index lock.
     fn recount_locked(&self) -> io::Result<BTreeMap<String, (u64, u64)>> {
         let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -4613,96 +4778,6 @@ impl FsStore {
         freed
     }
 
-    /// Add `object_path` to `objects.json` if it is not there. Caller holds the index lock and
-    /// passes `idx`, the index it read fresh under that lock (so the file is parsed once per
-    /// write). On return `idx` matches what is on disk.
-    fn index_add_with(&self, object_path: &str, idx: &mut BTreeSet<String>) -> io::Result<()> {
-        self.index_add_all([object_path], idx)
-    }
-
-    /// [`Self::index_add_with`] for several paths: one write of `objects.json` however many are new, so a
-    /// batch has one index commit point. On an error the file is untouched and `idx` is as it was.
-    fn index_add_all<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a str>,
-        idx: &mut BTreeSet<String>,
-    ) -> io::Result<()> {
-        self.index_apply(paths, std::iter::empty(), idx)
-    }
-
-    /// [`Self::index_add_all`] with removals: the adds and the removed paths of a batch share one write of
-    /// `objects.json`, the batch's index commit point. On an error the file is untouched and `idx` is as it was.
-    fn index_apply<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a str>,
-        gone: impl IntoIterator<Item = &'a str>,
-        idx: &mut BTreeSet<String>,
-    ) -> io::Result<()> {
-        let mut cached = self.objects.lock_safe();
-        // Decide on the fresh set, never on the per-process hint: another handle may have
-        // deleted a path since the hint was filled.
-        let mut added: Vec<&str> = Vec::new();
-        let mut removed: Vec<&str> = Vec::new();
-        let mut stale_hint = false;
-        for p in paths {
-            if idx.insert(p.to_string()) {
-                added.push(p);
-            } else if !cached.contains(p) {
-                stale_hint = true;
-            }
-        }
-        for p in gone {
-            if idx.remove(p) {
-                removed.push(p);
-            } else if cached.contains(p) {
-                stale_hint = true;
-            }
-        }
-        if added.is_empty() && removed.is_empty() {
-            // Already indexed on disk: nothing to write or republish. Only a stale hint is mended.
-            if stale_hint {
-                *cached = idx.clone();
-            }
-            return Ok(());
-        }
-        {
-            let undo = |idx: &mut BTreeSet<String>| {
-                for p in &added {
-                    idx.remove(*p);
-                }
-                for p in &removed {
-                    idx.insert((*p).to_string());
-                }
-            };
-            // A BTreeSet serializes in sorted order — no explicit sort needed.
-            let json = match serde_json::to_vec(&*idx) {
-                Ok(j) => j,
-                Err(e) => {
-                    undo(idx);
-                    return Err(io::Error::other(e));
-                }
-            };
-            #[cfg(test)]
-            if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
-                undo(idx);
-                return Err(io::Error::other("injected index write failure"));
-            }
-            if let Err(e) = write_atomic(&self.objects_path, &json) {
-                undo(idx);
-                return Err(e);
-            }
-        }
-        // The read cache must not outlive this write (ADR-0077 amendment 2).
-        // Bump first, then hand the merged truth we already hold straight to the
-        // cache, so the next read is served without a re-parse.
-        let generation = self.bump_index_gen();
-        self.install_index(generation, idx.clone());
-        // Refresh the hint from the merged on-disk truth so future repeat writes (to this
-        // path, or any another process added) skip index I/O.
-        *cached = idx.clone();
-        Ok(())
-    }
-
     /// The single-row write. The count follows `$owner`; a creation (or a change of owner) that
     /// would carry the new owner past the cap is refused before anything is written, unless
     /// `enforce` is false (a reown). A row that gains a `$blob` is refused unless the bytes are stored
@@ -4722,14 +4797,13 @@ impl FsStore {
         // one is between its read of the row and its write.
         {
             let _shared = self.index_lock_shared()?;
-            if self.stored_row_key(object_path) == new && self.objects.lock_safe().contains(object_path) {
+            if self.stored_row_key(object_path) == new && self.listed_row(object_path) {
                 return self.write_state_file(object_path, &data);
             }
         }
         let _guard = self.index_lock()?;
-        // The fresh index, read before anything is written: a damaged one refuses here, with the
-        // counts and the state file untouched.
-        let mut idx = read_object_index(&self.objects_path)?;
+        // A damaged index refuses here, with the counts and the state file untouched.
+        self.index_for_write()?;
         // Re-read under the lock: the decision above was only a hint.
         let old = self.stored_row_key(object_path);
         let deltas = owner_charge_deltas([(old.charged(), new.charged())]);
@@ -4764,7 +4838,7 @@ impl FsStore {
         };
         // The state file is written first so a crash between the two writes just leaves the
         // path unindexed until its next write (`write_atomic` is rename-atomic and syncs the
-        // file). The index is read-merge-written under the lock, so a parent and an isolation
+        // file). The index append is under the lock and follows a catch-up, so a parent and an isolation
         // worker (each its own `FsStore`) never clobber each other's additions.
         if let Err(e) = self.write_state_file(object_path, &data) {
             // Nothing landed: put the counts back. Once the state file is stored the owner stays
@@ -4775,13 +4849,16 @@ impl FsStore {
             }
             return Err(e);
         }
-        let indexed = self.index_add_with(object_path, &mut idx);
+        let indexed = self.index_record(Change::add(&[object_path]));
         self.drop_refs_locked(&net);
-        if let Some(mut counts) = before {
+        // With no falls the image written before the state file is already final.
+        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
             self.write_counts(&counts)?;
         }
+        drop(_guard);
+        self.maybe_fold();
         indexed
     }
 
@@ -4810,16 +4887,13 @@ impl FsStore {
         {
             let _shared = self.index_lock_shared().map_err(refused_before_write)?;
             let prelim = self.batch_moves(writes);
-            if !deletes && prelim.iter().all(|(o, n)| o == n) && {
-                let cached = self.objects.lock_safe();
-                writes.iter().all(|(k, _)| cached.contains(*k))
-            } {
+            if !deletes && prelim.iter().all(|(o, n)| o == n) && writes.iter().all(|(k, _)| self.listed_row(k)) {
                 return self.write_batch_rows(&rows, || Ok(()));
             }
         }
         let _guard = self.index_lock().map_err(refused_before_write)?;
         // A damaged index refuses the whole batch before any count or state file is written.
-        let mut idx = read_object_index(&self.objects_path)?;
+        self.index_for_write()?;
         let moves = self.batch_moves(writes);
         let deltas = owner_charge_deltas(moves.iter().map(|(o, n)| (o.charged(), n.charged())));
         let net = blob_deltas(moves.iter().map(|(o, n)| (o.blob.as_deref(), n.blob.as_deref())));
@@ -4854,12 +4928,12 @@ impl FsStore {
                 return Err(refused_before_write(e));
             }
         };
-        // The one write of `objects.json` is the commit point when the batch creates a path.
-        let result = self.write_batch_rows(&rows, || {
-            let adds = rows.iter().filter(|(_, a)| a.is_some()).map(|(k, _)| *k);
-            let gone = rows.iter().filter(|(_, a)| a.is_none()).map(|(k, _)| *k);
-            self.index_apply(adds, gone, &mut idx)
-        });
+        // The one index record is the commit point when the batch creates or deletes a path.
+        let named = |written: bool| -> Vec<&str> {
+            rows.iter().filter(|(_, a)| a.is_some() == written).map(|(k, _)| *k).collect()
+        };
+        let (add, del) = (named(true), named(false));
+        let result = self.write_batch_rows(&rows, || self.index_record(Change { add: &add, del: &del }));
         if let Err(e) = result {
             // A batch put back whole gives back the references it raised; one in doubt leaves them high,
             // never low, until the next rebuild.
@@ -4889,7 +4963,8 @@ impl FsStore {
         // The rows have landed: a fault past this point leaves a count too high, which the boot rebuild
         // repairs, and answering an error would report a write that is in place.
         self.drop_refs_locked(&net);
-        if let Some(mut counts) = before {
+        // With no falls the image written before the rows is already final.
+        if let Some(mut counts) = before.filter(|_| !falls.is_empty()) {
             apply_owner_deltas(&mut counts, &rises);
             apply_owner_deltas(&mut counts, &falls);
             if let Err(e) = self.write_counts(&counts) {
@@ -4899,10 +4974,12 @@ impl FsStore {
                 );
             }
         }
+        drop(_guard);
+        self.maybe_fold();
         Ok(())
     }
     /// Write the final row of each key of a batch, then run `publish` (the index write, the commit point when
-    /// a path is new); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
+    /// the batch creates or deletes a path); on any failure put every row back (ADR-0184). Each existing row is first hard-linked
     /// to a shadow in `state/` (a temp-shaped name, so the boot sweep removes one a crash leaves): the write
     /// renames a new file over the target, so the shadow keeps the old bytes, and putting it back is a rename,
     /// which needs no free blocks. The caller holds the index lock and every key's write lock.
@@ -4989,6 +5066,26 @@ impl FsStore {
             let _ = d.sync_all();
         }
         if stuck.is_empty() {
+            // The rows are back, but the batch's index record may still be in the log.
+            if object_log::is_append_in_doubt(&cause) {
+                let hidden: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, a)| a.is_none())
+                    .map(|(k, _)| crate::egress::escape_field(k).into_owned())
+                    .collect();
+                if !hidden.is_empty() {
+                    tracing::error!(
+                        target: crate::telemetry::facade::TARGET_STORE,
+                        "error: a refused filesystem batch put its rows back, but its index record may still apply; \
+                         these objects may be stored yet missing from listings until their next write: {} ({cause})",
+                        hidden.join(", ")
+                    );
+                }
+                return Err(io::Error::new(
+                    cause.kind(),
+                    BatchTorn(format!("the filesystem batch failed and its index record is in doubt: {cause}")),
+                ));
+            }
             return Err(rolled_back(cause));
         }
         let names: Vec<_> = stuck.iter().map(|(k, _)| crate::egress::escape_field(k).into_owned()).collect();
@@ -5555,7 +5652,7 @@ impl Store for FsStore {
         self.batch_ops(&ops)
     }
     /// The same batch with deletions: a deletion unlinks the state file (its shadow keeps the old row for the
-    /// rollback), drops the path from `objects.json` in the batch's one index write, and falls the owner's count,
+    /// rollback), drops the path from the index in the batch's one record, and falls the owner's count,
     /// bytes and the blob reference as `delete_attrs` does.
     fn put_delete_batch(&self, writes: &[(String, Attrs)], deletes: &[String]) -> io::Result<()> {
         let ops: Vec<(&str, Option<&Attrs>)> = writes
@@ -5567,7 +5664,7 @@ impl Store for FsStore {
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
-        read_object_index(&self.objects_path)?; // a damaged index refuses before anything is removed
+        self.index_for_write()?; // a damaged index refuses before anything is removed
         let old = self.stored_row_key(object_path);
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
@@ -5584,21 +5681,11 @@ impl Store for FsStore {
             apply_owner_deltas(&mut counts, &owner_charge_deltas([(old.charged(), None)]));
             self.write_counts(&counts)?;
         }
-        // Prune the on-disk index (disk is authoritative, review OPS-1): read it
-        // fresh, drop the path, write back, and update the per-process cache so a
-        // later `list_objects`/`put_attrs` stays consistent. The state filename is
-        // a hash of the path, so without this prune the path would linger in
-        // `objects.json` and `GET /act` would list a deleted object.
-        let mut cached = self.objects.lock_safe();
-        let mut idx = read_object_index(&self.objects_path)?;
-        if idx.remove(object_path) {
-            let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
-            write_atomic(&self.objects_path, &json)?;
-        }
-        let generation = self.bump_index_gen();
-        self.install_index(generation, idx.clone());
-        *cached = idx;
-        Ok(())
+        // The state filename is a hash of the path, so without this record the path would stay listed.
+        let unlisted = self.index_record(Change::del(&[object_path]));
+        drop(_guard);
+        self.maybe_fold();
+        unlisted
     }
     fn object_cap(&self) -> Option<u64> {
         self.object_cap
@@ -5618,26 +5705,35 @@ impl Store for FsStore {
     }
     fn note_foreign_write(&self) {
         // A worker subprocess was reaped (ADR-0077 amendment 2): it may have written
-        // this same `objects.json`, so the parent's cached parse is retired. Cheap
+        // this same `objects.log`, so the parent's view is retired. Cheap
         // and unconditional — one atomic increment, no filesystem call.
         self.bump_index_gen();
     }
+    fn fold_if_due(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.folds {
+            return;
+        }
+        if self.log_len() <= self.fold_above.load(Relaxed).max(self.fold_retry_above.load(Relaxed)) {
+            return;
+        }
+        self.try_fold();
+    }
     fn list_objects(&self) -> io::Result<Vec<String>> {
-        // Served from the generation-stamped cache: a completed isolation-worker
-        // write always bumps the stamp (review OPS-1; see the comment above
-        // `read_object_index`). Sorted (BTreeSet).
+        // A completed isolation-worker write always bumps the stamp (see the comment above
+        // `ObjectIndexFault`). Sorted (BTreeSet).
         Ok(self.index_for_read()?.iter().cloned().collect())
     }
 
-    /// Ordered query over the sorted `objects.json` index. A path-ordered
+    /// Ordered query over the sorted object index. A path-ordered
     /// (`order_by: None`) query RESUMES the scan directly from the cursor
     /// (ADR-0077, `query_path_ordered_resume`), so a paginated walk touches only
     /// each page's own window rather than re-scanning the whole prefix slice on
     /// every page. A property-ordered query still visits every candidate in the
     /// prefix's contiguous slice (`query_full_prefix_scan`; the documented
     /// O(collection) case — see `Store::query`'s doc comment). The index itself is
-    /// served from the generation-stamped cache rather than re-parsed on every call
-    /// (ADR-0077 amendment 2) — see the comment above `read_object_index` for why
+    /// served from the generation-stamped view rather than read on every call
+    /// (ADR-0077 amendment 2) — see the comment above `ObjectIndexFault` for why
     /// that stays freshness-safe under process isolation. `finish_query` gives
     /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
@@ -5658,16 +5754,13 @@ impl Store for FsStore {
         let index = self.index_for_read()?;
         Ok(children_over_index(&index, parent, after, limit))
     }
-    /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
-    /// process on the same directory is seen, and refuses on an unreadable or unparsable index
-    /// instead of reading it as empty.
+    /// Always catches up from disk, whatever the stamp says, so a commit by another process on the same
+    /// directory is seen; refuses on an unreadable or damaged index instead of reading it as empty.
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<Probe> {
         check_probe_prefix(prefix)?;
         check_probe_deadline()?;
-        let index = {
-            let _cached = self.objects.lock_safe();
-            read_object_index(&self.objects_path)?
-        };
+        let index = self.catch_up_unlocked(false)?;
+        self.maybe_fold();
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
@@ -5678,7 +5771,7 @@ impl Store for FsStore {
         let mut manifest = self.manifest.lock_safe();
         let mut regs = self.regs.lock_safe();
         let mut grants = self.grants.lock_safe();
-        let mut objects = self.objects.lock_safe();
+        let mut view = self.index.lock_safe();
         // Disk first, caches after (restact#280): a wipe that fails part-way must not leave
         // the caches empty while the disk still holds data (a later write would then
         // half-commit the wipe), so on error the caches are rebuilt from what is on disk.
@@ -5736,23 +5829,21 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
                 *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
             }
-            match read_object_index(&self.objects_path) {
-                Ok(v) => *objects = v,
-                // Unknown: an empty cache is refilled from disk (or refused) by the next read.
-                Err(_) => objects.clear(),
-            }
+            // Unknown: the next read refills the view from disk, or refuses.
+            *view = IndexView::default();
             self.bump_index_gen();
+            drop(view); // listings need not wait for the recount
             let _ = self.recount_locked();
             return Err(e);
         }
         manifest.clear();
         regs.clear();
         grants.clear();
-        objects.clear();
-        // The wipe emptied the index on disk; retire the cached parse with it
-        // (ADR-0077 amendment 2) — an emptied store must stop listing objects.
-        let generation = self.bump_index_gen();
-        self.install_index(generation, BTreeSet::new());
+        // The emptied log's thresholds are unknown until it is read.
+        self.fold_above.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.fold_retry_above.store(0, std::sync::atomic::Ordering::Relaxed);
+        // An emptied store must stop listing objects (ADR-0077 amendment 2).
+        *view = IndexView { generation: Some(self.bump_index_gen()), ..IndexView::default() };
         Ok(())
     }
     fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
@@ -5809,16 +5900,24 @@ impl Store for FsStore {
         let _hold = self.begin_reclaim_hold()?;
         // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
         // The offline `checkpoint` and `restore` copies never reach it.
-        copy_snapshot_with(self.root_dir(), self.replay_log.as_deref(), dest, |p| {
+        let before = |p: &Path| {
+            if p.file_name().is_none_or(|n| n != object_log::OBJECT_LOG_FILE) {
+                return Ok(None);
+            }
+            // An append may replace a half-written tail; a copy running across it would join both versions.
+            let shared = self.index_lock_shared()?;
+            #[cfg(test)]
+            if let Some(dir) = self.log_copy_pause_dir.lock_safe().take() {
+                park_in(&dir);
+            }
+            Ok(Some(shared))
+        };
+        copy_snapshot_guarded(self.root_dir(), self.replay_log.as_deref(), dest, before, |p| {
             if p.file_name().is_some_and(|n| n == "state") {
                 test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
                 #[cfg(test)]
                 if let Some(dir) = self.checkpoint_pause_dir.lock_safe().take() {
-                    let _ = fs::write(dir.join("reached"), b"");
-                    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                    while !dir.join("release").exists() && std::time::Instant::now() < end {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
+                    park_in(&dir);
                 }
             }
         })
@@ -5860,7 +5959,7 @@ pub(crate) const IDENTITY_MODE_FILE: &str = "identity.mode";
 
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
-pub(crate) const STORE_FORMAT: &str = "restact-fsstore/2";
+pub(crate) const STORE_FORMAT: &str = "restact-fsstore/3";
 
 /// The data-dir subdirectory holding the filesystem store: the only data-dir path an isolation worker opens.
 /// Anything only the parent uses (the data-dir lock, the webhook replay log, the identity key) stays beside it (#1512).
@@ -5948,7 +6047,7 @@ pub(crate) const STORE_ARTIFACTS: [&str; 9] = [
     "blobs",
     "state",
     "deployments.json",
-    "objects.json",
+    object_log::OBJECT_LOG_FILE,
     "registrations.json",
     "grants.json",
     IDENTITY_KEY_ID_FILE,
@@ -6122,6 +6221,17 @@ pub(crate) fn copy_snapshot_with(
     store_root: &Path,
     replay_log: Option<&Path>,
     dest: &Path,
+    after: impl FnMut(&Path),
+) -> io::Result<()> {
+    copy_snapshot_guarded(store_root, replay_log, dest, |_| Ok(None), after)
+}
+
+/// [`copy_snapshot_with`] holding what `before` returns for an artifact while that artifact is copied.
+fn copy_snapshot_guarded(
+    store_root: &Path,
+    replay_log: Option<&Path>,
+    dest: &Path,
+    before: impl Fn(&Path) -> io::Result<Option<fs::File>>,
     mut after: impl FnMut(&Path),
 ) -> io::Result<()> {
     let existed = dest.exists();
@@ -6136,7 +6246,9 @@ pub(crate) fn copy_snapshot_with(
             let name = src
                 .file_name()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
+            let guard = before(src)?;
             copy_tree(src, &store_dest.join(name))?;
+            drop(guard);
             after(src);
             if let (Some(log), true) = (replay_log, name == "state") {
                 copy_tree(log, &dest.join(WEBHOOK_REPLAY_LOG))?;
@@ -6148,6 +6260,16 @@ pub(crate) fn copy_snapshot_with(
         let _ = fs::remove_dir_all(dest);
     }
     r
+}
+
+/// The per-store form of [`test_pause`].
+#[cfg(test)]
+fn park_in(dir: &Path) {
+    let _ = fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Test hook, compiled into debug builds only: when the environment variable `var` names a
@@ -6240,14 +6362,9 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
     read_manifest_or_refuse::<RegistrationRecord>(&dir.join("registrations.json"), "registrations")
         .map_err(|e| e.to_string())?;
     read_manifest_or_refuse::<GrantRecord>(&dir.join("grants.json"), "grants").map_err(|e| e.to_string())?;
-    match fs::read(dir.join("objects.json")) {
-        Ok(b) => {
-            serde_json::from_slice::<BTreeSet<String>>(&b)
-                .map_err(|e| at("objects.json is corrupt", &parse_position(&e)))?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(at("objects.json", &e)),
-    }
+    // A torn last line verifies, as the server drops it.
+    object_log::catch_up(&dir.join(object_log::OBJECT_LOG_FILE), &mut object_log::LogView::default())
+        .map_err(|e| e.to_string())?;
     let mut wanted: BTreeSet<String> = BTreeSet::new();
     for d in &deployments {
         wanted.insert(d.sha256.clone());
@@ -7069,11 +7186,11 @@ mod tests {
             assert!(next.is_none());
         }
         // The generation-stamped object-index cache (ADR-0077): these tests pin BOTH halves of the bargain, the win (a
-        // repeated read parses `objects.json` once, not once per call) and the freshness property, including across the
+        // repeated read parses `objects.log` once, not once per call) and the freshness property, including across the
         // isolation-WORKER boundary that a file-metadata fingerprint could not prove.
 
         /// THE win. `list_objects`/`query` re-read AND re-parsed the whole
-        /// `objects.json` on every call — an O(store) charge independent of prefix,
+        /// `objects.log` on every call — an O(store) charge independent of prefix,
         /// window and cursor (ADR-0077 §"The companion lever"). With nothing mutating
         /// the index, N reads must parse it exactly ONCE.
         fn fsstore_repeated_reads_parse_the_object_index_once() {
@@ -7103,7 +7220,7 @@ mod tests {
             assert_eq!(
                 s.index_parses() - before,
                 1,
-                "10 index reads re-parsed objects.json more than once — the O(store) \
+                "10 index reads re-parsed objects.log more than once — the O(store) \
                  per-call charge ADR-0077's companion lever exists to remove is back"
             );
         }
@@ -7137,7 +7254,7 @@ mod tests {
         }
         /// **The exact scenario the first attempt was declined on** (review OPS-1):
         /// under `RESTACT_ISOLATION=process` an isolation WORKER is a separate process
-        /// with its own `FsStore` writing the SAME `objects.json`, so a parent that
+        /// with its own `FsStore` writing the SAME `objects.log`, so a parent that
         /// caches a parse must still see what the worker created. The parent learns
         /// this from the worker's REAP — `Store::note_foreign_write`, which
         /// `ProcessExecutor` calls the moment a worker subprocess exits — not from a
@@ -7266,7 +7383,7 @@ mod tests {
                 s.delete_attrs("things/1").unwrap();
                 assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
             }
-            // Reopen: the prune was written to objects.json on disk, not just cached.
+            // Reopen: the prune was written to objects.log on disk, not just cached.
             let s2 = FsStore::open(dir.path()).unwrap();
             assert_eq!(s2.list_objects().unwrap(), vec!["things/2".to_string()]);
         }
@@ -7294,15 +7411,15 @@ mod tests {
                 s.put_attrs("@shared/counters/{id}", &a).unwrap();
                 // Sorted (BTreeSet iteration order).
                 assert_eq!(s.list_objects().unwrap(), vec!["@shared/counters/{id}", "counters/1", "docs/intro"]);
-                // The index lives at objects.json.
-                assert!(dir.path().join("objects.json").exists());
+                // The index lives at objects.log.
+                assert!(dir.path().join("objects.log").exists());
             }
-            // Reopen: the index is reloaded from objects.json (the state filenames are
+            // Reopen: the index is reloaded from objects.log (the state filenames are
             // path hashes, so this is the only way the paths survive a restart).
             let s2 = FsStore::open(dir.path()).unwrap();
             assert_eq!(s2.list_objects().unwrap(), vec!["@shared/counters/{id}", "counters/1", "docs/intro"]);
         }
-        /// A corrupt or unreadable `objects.json` is an error, never an empty index. The
+        /// A corrupt or unreadable `objects.log` is an error, never an empty index. The
         /// store may refuse at `open` or on the first index read/write; what it must not
         /// do is answer as if no object existed, or rewrite the damaged file.
         fn fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten() {
@@ -7315,7 +7432,7 @@ mod tests {
                 s.put_attrs("docs/other", &a).unwrap();
             }
             let garbage: &[u8] = b"{ this is not json";
-            fs::write(dir.path().join("objects.json"), garbage).unwrap();
+            fs::write(dir.path().join("objects.log"), garbage).unwrap();
             match FsStore::open(dir.path()) {
                 Err(_) => {} // refusing at open is fail-closed
                 Ok(s) => {
@@ -7326,7 +7443,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                fs::read(dir.path().join("objects.json")).unwrap(),
+                fs::read(dir.path().join("objects.log")).unwrap(),
                 garbage,
                 "the damaged index must be left for the operator, not rewritten"
             );
@@ -7341,7 +7458,7 @@ mod tests {
             let s = FsStore::open(dir.path()).unwrap();
             s.put_attrs("docs/intro", &a).unwrap();
             s.put_attrs("docs/other", &a).unwrap();
-            let index = dir.path().join("objects.json");
+            let index = dir.path().join("objects.log");
             let garbage: &[u8] = b"\x00\x01 not json";
             fs::write(&index, garbage).unwrap();
             assert!(s.put_attrs("docs/new", &a).is_err(), "a write that must update a damaged index fails");
@@ -7359,9 +7476,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             {
                 let s = FsStore::open(dir.path()).unwrap();
-                assert!(s.list_objects().unwrap().is_empty(), "no objects.json yet: empty, not an error");
+                assert!(s.list_objects().unwrap().is_empty(), "no objects.log yet: empty, not an error");
             }
-            let index = dir.path().join("objects.json");
+            let index = dir.path().join("objects.log");
             fs::create_dir(&index).unwrap();
             let mut a = BTreeMap::new();
             a.insert("k".to_string(), "v".into());
@@ -8557,7 +8674,7 @@ mod tests {
             }
             let v: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(dir.path().join("format.json")).unwrap()).unwrap();
-            assert_eq!(v["format"], "restact-fsstore/2");
+            assert_eq!(v["format"], "restact-fsstore/3");
             assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
             let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
         }
@@ -8585,7 +8702,7 @@ mod tests {
         /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
         /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
         /// refusal and wording ("declares format … this host reads
-        /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
+        /// restact-fsstore/3") — not the manifest tripwire's, whose remediation
         /// ("restore deployments from a backup, or move the file aside") makes no
         /// sense for a store this host never owned. Side-effect-free either way:
         /// the dir listing must be unchanged (a refused open still changes nothing).
@@ -8604,7 +8721,7 @@ mod tests {
             };
             let msg = err.to_string();
             assert!(
-                msg.contains("declares format") && msg.contains("restact-fsstore/2"),
+                msg.contains("declares format") && msg.contains("restact-fsstore/3"),
                 "expected ADR-0048's foreign-format wording, got: {msg}"
             );
             assert!(
@@ -8700,7 +8817,7 @@ mod tests {
             // Pre-stamp stores (every deployment before ADR-0048) are adopted, not
             // refused — refusing would brick them. The stamp is written on adoption.
             let dir = tempfile::tempdir().unwrap();
-            fs::write(dir.path().join("objects.json"), "[]").unwrap(); // pre-stamp data
+            fs::write(dir.path().join("objects.log"), crate::object_log::encode(&[]).unwrap()).unwrap(); // pre-stamp data
             let _s = FsStore::open(dir.path()).unwrap();
             assert!(dir.path().join("format.json").is_file());
         }
@@ -9466,7 +9583,7 @@ mod tests {
             let dest = dest_root.path().join("snap");
             store.checkpoint(&dest).unwrap();
             let snap = dest.join(STORE_SUBDIR);
-            assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
+            assert!(snap.join("objects.log").exists(), "precondition: the checkpoint was written");
             assert_eq!(
                 std::fs::read(snap.join(IDENTITY_KEY_ID_FILE)).unwrap(),
                 std::fs::read(dir.path().join(IDENTITY_KEY_ID_FILE)).unwrap(),
@@ -9588,7 +9705,7 @@ mod tests {
             let dest = dest_root.path().join("snap");
             store.checkpoint(&dest).unwrap();
             let snap = dest.join(STORE_SUBDIR);
-            assert!(snap.join("objects.json").exists(), "precondition: the checkpoint was written");
+            assert!(snap.join("objects.log").exists(), "precondition: the checkpoint was written");
             assert_eq!(
                 std::fs::read_to_string(snap.join(IDENTITY_MODE_FILE)).expect("the checkpoint carries the mode").trim(),
                 "real"
@@ -9742,8 +9859,8 @@ pub(crate) mod objcount_scenarios {
 
     /// S3: at cap N the N+1th creation is refused with the typed refusal and writes nothing;
     /// another owner is unaffected; an update at the cap succeeds; delete then create succeeds.
-    /// `objects_json` is the Fs index file, which must be byte-identical across a refusal.
-    pub(crate) fn s3_cap(open: Open, tag: &str, objects_json: Option<&Path>) {
+    /// `index_file` is the Fs index file, which must be byte-identical across a refusal.
+    pub(crate) fn s3_cap(open: Open, tag: &str, index_file: Option<&Path>) {
         let s = open(Some(2));
         let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
         let (a1, a2, a3, b1) = (p(tag, "a1"), p(tag, "a2"), p(tag, "a3"), p(tag, "b1"));
@@ -9751,11 +9868,11 @@ pub(crate) mod objcount_scenarios {
         s.put_attrs(&a1, &owned(&alice)).unwrap();
         s.put_attrs(&a2, &owned(&alice)).unwrap();
         assert_eq!(s.owner_object_count(&alice).unwrap(), 2);
-        let index_before = objects_json.map(|f| std::fs::read(f).unwrap());
+        let index_before = index_file.map(|f| std::fs::read(f).unwrap());
         assert_refused(s.put_attrs(&a3, &owned(&alice)), "the third creation is past the cap of 2");
         assert!(s.get_attrs(&a3).unwrap().is_empty(), "a refused creation writes nothing");
         assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "a refusal leaves the count where it was");
-        if let (Some(f), Some(before)) = (objects_json, index_before) {
+        if let (Some(f), Some(before)) = (index_file, index_before) {
             assert_eq!(std::fs::read(f).unwrap(), before, "a refusal leaves the object index untouched");
         }
         s.put_attrs(&b1, &owned(&bob)).unwrap();
@@ -9986,7 +10103,7 @@ mod objcount_tests {
         sc::s2_uncounted_rows(open, "oc2")
     });
     on_both!(objcount_s3_cap_mem, objcount_s3_cap_fs, |open, dir| {
-        let index = dir.map(|d| d.join("objects.json"));
+        let index = dir.map(|d| d.join("objects.log"));
         sc::s3_cap(open, "oc3", index.as_deref())
     });
     on_both!(objcount_s4_batch_mem, objcount_s4_batch_fs, |open, _dir| sc::s4_batch(open, "oc4"));
@@ -10074,6 +10191,45 @@ mod objcount_tests {
         );
     }
 
+    /// Owner increments are written before the state file and decrements after it, so a write with
+    /// no decrement needs one counts write and an owner move needs two.
+    #[test]
+    fn objcount_a_plain_create_writes_the_counts_once() {
+        fn fresh() -> (tempfile::TempDir, FsStore) {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+            (tmp, s)
+        }
+        fn owned(o: &str) -> Attrs {
+            Attrs::from([("$owner".to_string(), o.into())])
+        }
+        fn single_create() {
+            let (_tmp, s) = fresh();
+            let before = s.counts_writes();
+            s.put_attrs("oc14/a1", &owned("alice")).unwrap();
+            assert_eq!(s.counts_writes() - before, 1, "a single create writes the counts once");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 1);
+        }
+        fn batch_create() {
+            let (_tmp, s) = fresh();
+            let before = s.counts_writes();
+            s.put_attrs_batch(&[("oc14/a1".to_string(), owned("alice")), ("oc14/a2".to_string(), owned("alice"))])
+                .unwrap();
+            assert_eq!(s.counts_writes() - before, 1, "a batch of creates writes the counts once");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 2);
+        }
+        fn owner_move() {
+            let (_tmp, s) = fresh();
+            s.put_attrs("oc14/a1", &owned("alice")).unwrap();
+            let before = s.counts_writes();
+            s.put_attrs("oc14/a1", &owned("bob")).unwrap();
+            assert_eq!(s.counts_writes() - before, 2, "an owner move writes the rise, then the fall");
+            assert_eq!(s.owner_object_count("alice").unwrap(), 0);
+            assert_eq!(s.owner_object_count("bob").unwrap(), 1);
+        }
+        crate::tests::test_support::run_cases!(single_create, batch_create, owner_move);
+    }
+
     // ---- S7: the Fs recount ----
 
     fn fs_with_rows(dir: &Path) -> FsStore {
@@ -10106,18 +10262,18 @@ mod objcount_tests {
             s.put_attrs("oc13/a1", &owned("alice")).unwrap();
             assert_eq!(s.owner_object_count("alice").unwrap(), 1);
             let garbage: &[u8] = b"{ not json";
-            std::fs::write(tmp.path().join("objects.json"), garbage).unwrap();
+            std::fs::write(tmp.path().join("objects.log"), garbage).unwrap();
             assert!(s.put_attrs("oc13/a2", &owned("alice")).is_err(), "the put is refused");
             assert!(s.get_attrs("oc13/a2").unwrap().is_empty(), "no state file landed for the refused path");
             assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the refused put left the owner count alone");
             assert!(s.put_attrs_batch(&[("oc13/a3".to_string(), owned("alice"))]).is_err(), "the batch is refused");
             assert!(s.get_attrs("oc13/a3").unwrap().is_empty(), "no state file landed for the refused batch path");
             assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the refused batch left the owner count alone");
-            assert_eq!(std::fs::read(tmp.path().join("objects.json")).unwrap(), garbage);
+            assert_eq!(std::fs::read(tmp.path().join("objects.log")).unwrap(), garbage);
         }
         /// I2: a stale per-process write hint must not skip an index add. Two handles on one
         /// directory: h2's hint still holds P after h1 deleted it, so h2's re-creation of P has to
-        /// re-add it to `objects.json` from the fresh index it read under the lock.
+        /// re-add it to `objects.log` from the fresh index it read under the lock.
         fn objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path() {
             let tmp = tempfile::tempdir().unwrap();
             let owned = |o: &str| Attrs::from([("$owner".to_string(), o.into())]);
@@ -10127,9 +10283,10 @@ mod objcount_tests {
             h1.delete_attrs("oc14/p").unwrap();
             assert!(!h1.list_objects().unwrap().contains(&"oc14/p".to_string()), "control: deleted");
             h2.put_attrs("oc14/p", &owned("alice")).unwrap();
-            let on_disk: BTreeSet<String> =
-                serde_json::from_slice(&std::fs::read(tmp.path().join("objects.json")).unwrap()).unwrap();
-            assert!(on_disk.contains("oc14/p"), "objects.json must list the re-created path: {on_disk:?}");
+            let mut on_disk = crate::object_log::LogView::default();
+            crate::object_log::catch_up(&tmp.path().join("objects.log"), &mut on_disk).unwrap();
+            let on_disk = on_disk.paths;
+            assert!(on_disk.contains("oc14/p"), "objects.log must list the re-created path: {on_disk:?}");
             let h3 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
             assert_eq!(h3.list_objects().unwrap(), vec!["oc14/p".to_string()], "a fresh handle lists it");
             assert_eq!(h3.owner_object_count("alice").unwrap(), 1, "one stored row, one charge");
@@ -10182,7 +10339,7 @@ mod objcount_tests {
             let data = serde_json::to_vec(&BTreeMap::from([("$owner", "carol")])).unwrap();
             write_atomic(&s.state_path("oc7/stray"), &data).unwrap();
             s.recount_owner_objects().unwrap();
-            assert_eq!(s.owner_object_count("carol").unwrap(), 1, "state files, not objects.json, are the truth");
+            assert_eq!(s.owner_object_count("carol").unwrap(), 1, "state files, not objects.log, are the truth");
             assert_eq!(s.owner_object_count("alice").unwrap(), 3);
         }
         crate::tests::test_support::run_cases!(

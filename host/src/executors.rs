@@ -52,6 +52,8 @@ pub enum ObjectRepr {
     Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
+    /// The read is refused with a registry problem, such as `memory-limit` past the bound on inherited values.
+    Refused(crate::wasm_exec::InvokeError),
     /// The object store failed (own record unreadable, or the governing-policy
     /// walk could not complete, restact#205): the handler answers a 5xx, never a
     /// `404` that would misreport a fault as absence.
@@ -501,6 +503,14 @@ pub(crate) trait Executor: Send + Sync {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<crate::store::Attrs>, InvokeError>;
+
+    /// [`Self::object_get_checked`] that also names the stored members it left out because `principal` may not read
+    /// them, so a host-side reader never takes a withheld member as an absent one.
+    fn object_get_withheld(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<(crate::store::Attrs, Vec<String>)>, InvokeError>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was

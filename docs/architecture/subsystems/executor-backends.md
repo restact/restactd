@@ -16,6 +16,7 @@ sources:
   - path: host/src/confine.rs
   - path: host/src/confine/socket_filter.rs
   - path: host/src/store.rs
+  - path: host/src/object_log.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
   - path: host/src/pg/store.rs
@@ -51,7 +52,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   re-opens the parent's durable store, runs the whole composition tree, and ends with ONE reply frame on
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
   requires another token until it has one), and the parent sends that set to the worker in
-  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits and its reply), and every diagnostic is `eprintln!`. An
+  `WireRequest`. **Worker stdout is sacred**: it carries only frames (the worker's queries, commit requests, trapped-frame forfeits, the objects it is about to mark, and its reply), and every diagnostic is `eprintln!`. An
   HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
   paragraph of [http-verbs](http-verbs.md).
   A worker marks itself non-dumpable (ADR-0178) first, before it reads stdin or any secret, and
@@ -82,7 +83,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   admits no one; every other event of that reply is dropped. A later event of the run on that topic is measured against the
   `onDelete`'s own seq. The request carries whether the parent's bus keeps history, so a delete under
   `RESTACT_DISABLE_EVENTS` still records its boundary on a durable parent. A marked anchor's tombstone is stored `pending` and reported through
-  `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). The boundary
+  `pending_marks` like a property floor, and the parent dates it after the run (ADR-0158 D4, D11). A worker that ends with no usable
+  reply reports nothing, so the parent dates the objects its `mark` frames named instead. The boundary
   reaches the bus only after the store delete, so a worker killed in between loses the event; the `pending` tombstone
   keeps replay closed only for a marked anchor's descendants.
   On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
@@ -138,7 +140,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
   worker discard the batch before writing; a worker killed at the moved deadline is logged as a commit overrun. Frame lengths are checked against a per-type cap from the five-byte header before anything is
   allocated. The only query kind served is `artifact`, `{sha, fp, left_ms}` (`left_ms` is the time the worker's call tree has left): the parent returns the component's cache entry
   re-tagged under K_b, or a compile outcome the worker maps to the error the in-process path would give; a bad sha or a
-  different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
+  different engine fingerprint is refused. A worker may ask at most 256 times per request, and request a commit at most 1024 times. For each trapped frame of the request's own tree it also writes a `Forfeit` frame (eight bytes, the fuel that frame left unmeasured, ADR-0022 item 12) with no reply; no count is capped, the parent tallies the figures saturating, and it charges them, added to the root fuel limit, only when it kills the worker: a reply's measure already includes them. Before it stores a `pending` mark it writes a `Mark` frame (the object's path, once per object, at most 1024 of them) with no reply either; the parent keeps at most 1024 and reads them only when it has no usable reply, once the worker is gone and the reader has read what the pipe still held. The reader stops tallying 250 ms after the exchange ends, so a process that escaped the worker cannot hold it. The request carries K_b
   (`artifact_key_b64`, generated once per boot and held in memory) and `artifact_answer_cap`, the largest answer the
   worker accepts. It carries no cache key, no cache root, no compile limits, no pool size and no instance id, and
   `worker_command` starts from an empty environment, so no `RESTACT_COMPILE_*` variable reaches the worker. A broken exchange
@@ -162,7 +164,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`, files under `<data-dir>/store/`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
-`objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
+`objects.log` path index, an append-only log (`host/src/object_log.rs`, ADR-0218): a write appends one checksummed record under the index lock, a parent and its workers read only the new lines, and only the server's store rewrites a log that deletes dominate or whose appended creates have outgrown the part last rewritten, also checking when it reaps a worker), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`store/locks/stripe.key` under
 `RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its

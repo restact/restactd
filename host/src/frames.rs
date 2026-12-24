@@ -5,11 +5,12 @@
 //! Both directions are bounded before anything is allocated, and one deadline covers the whole exchange.
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
-//! Worker to parent carries `query`, `commit` and `reply`; parent to worker carries `request` and `answer`.
+//! Worker to parent carries `query`, `commit`, `forfeit`, `mark` and `reply`; parent to worker carries `request` and `answer`.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ const COMMIT_LATE: u8 = 0;
 const FORFEIT_PAYLOAD: usize = 8;
 /// How long the reader keeps tallying while the kill lands, which also bounds a flood from a process that escaped the
 /// worker and holds the pipe. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds.
-const FORFEIT_DRAIN: Duration = Duration::from_millis(250);
+const TALLY_DRAIN: Duration = Duration::from_millis(250);
 /// How long past the grace a kill still counts as cutting a granted commit (the parent polls for the exit).
 const COMMIT_KILL_SLACK: Duration = Duration::from_secs(1);
 
@@ -61,6 +62,9 @@ pub(crate) enum FrameType {
     /// Worker to parent, one big-endian `u64`: fuel a trapped frame left unmeasured, which the parent charges if it
     /// has to kill the worker before a reply reports it (ADR-0180).
     Forfeit,
+    /// Worker to parent, an object path: the worker is about to store a `pending` mark on that object, which the
+    /// parent replaces if the worker ends with no usable reply (ADR-0158 D11).
+    Mark,
 }
 
 impl FrameType {
@@ -72,6 +76,7 @@ impl FrameType {
             FrameType::Reply => 3,
             FrameType::Commit => 4,
             FrameType::Forfeit => 5,
+            FrameType::Mark => 6,
         }
     }
 
@@ -83,6 +88,7 @@ impl FrameType {
             3 => Some(FrameType::Reply),
             4 => Some(FrameType::Commit),
             5 => Some(FrameType::Forfeit),
+            6 => Some(FrameType::Mark),
             _ => None,
         }
     }
@@ -425,6 +431,8 @@ impl ExchangeLimits {
 #[derive(Debug, Clone)]
 pub(crate) struct ExchangeDeadline {
     state: Arc<Mutex<DeadlineState>>,
+    /// Signalled when the reader has read its last frame.
+    read_out: Arc<Condvar>,
 }
 
 #[derive(Debug)]
@@ -438,6 +446,10 @@ struct DeadlineState {
     moved: bool,
     /// The sum of the `forfeit` frames the worker has sent, saturating.
     forfeited: u64,
+    /// The objects the worker's `mark` frames named, at most `MAX_PENDING_MARKS`.
+    marks: BTreeSet<String>,
+    /// Whether a reader thread is still reading the worker's stdout.
+    reading: bool,
     /// When `serve_exchange` returned; the reader stops tallying a short while after.
     ended: Option<Instant>,
 }
@@ -461,8 +473,11 @@ impl ExchangeDeadline {
                 last_grant: None,
                 moved: false,
                 forfeited: 0,
+                marks: BTreeSet::new(),
+                reading: false,
                 ended: None,
             })),
+            read_out: Arc::new(Condvar::new()),
         }
     }
 
@@ -472,6 +487,31 @@ impl ExchangeDeadline {
         st.forfeited = st.forfeited.saturating_add(fuel);
     }
 
+    /// Keeps one object a `mark` frame named. The name is untrusted: the replacement checks it and changes only a mark
+    /// that is still `pending`.
+    pub(crate) fn add_mark(&self, path: String) {
+        let mut st = self.state.lock_safe();
+        if st.marks.len() < crate::events::MAX_PENDING_MARKS {
+            st.marks.insert(path);
+        }
+    }
+
+    /// The objects the worker named, for a caller that has no usable reply. Call it once the worker is gone: it waits
+    /// for the reader to finish what the pipe still held, no longer than the reader itself goes on after the exchange.
+    pub(crate) fn take_marks(&self) -> BTreeSet<String> {
+        let st = self.state.lock_safe();
+        let (mut st, _) = self
+            .read_out
+            .wait_timeout_while(st, TALLY_DRAIN, |st| st.reading)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut st.marks)
+    }
+
+    fn set_reading(&self, reading: bool) {
+        self.state.lock_safe().reading = reading;
+        self.read_out.notify_all();
+    }
+
     /// Marks the exchange over; the caller kills the worker next.
     fn end(&self) {
         self.state.lock_safe().ended.get_or_insert_with(Instant::now);
@@ -479,7 +519,7 @@ impl ExchangeDeadline {
 
     /// Whether the exchange ended long enough ago for the kill to have drained the worker's pipe.
     fn drained(&self) -> bool {
-        self.state.lock_safe().ended.is_some_and(|t| t.elapsed() >= FORFEIT_DRAIN)
+        self.state.lock_safe().ended.is_some_and(|t| t.elapsed() >= TALLY_DRAIN)
     }
 
     /// The forfeits the worker reported, as read before the kill. A reply carries its own measure, which already
@@ -528,6 +568,15 @@ struct EndOnDrop(ExchangeDeadline);
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+/// Says the reader is done when its thread ends, whichever way.
+struct ReadOutOnDrop(ExchangeDeadline);
+
+impl Drop for ReadOutOnDrop {
+    fn drop(&mut self) {
+        self.0.set_reading(false);
     }
 }
 
@@ -662,6 +711,23 @@ pub(crate) fn answer_query(
     Ok(encoded)
 }
 
+/// Records a one-way frame, a `forfeit` or a `mark`.
+fn tally_frame(tally: &ExchangeDeadline, f: &mut Frame) -> Result<(), FrameError> {
+    if f.ty == FrameType::Forfeit {
+        let b = <[u8; FORFEIT_PAYLOAD]>::try_from(f.payload.as_slice())
+            .map_err(|_| FrameError::Malformed("forfeit frame is not eight bytes"))?;
+        tally.add_forfeit(u64::from_be_bytes(b));
+        return Ok(());
+    }
+    let path = String::from_utf8(std::mem::take(&mut f.payload))
+        .map_err(|_| FrameError::Malformed("mark frame is not UTF-8"))?;
+    if path.is_empty() {
+        return Err(FrameError::Malformed("mark frame names nothing"));
+    }
+    tally.add_mark(path);
+    Ok(())
+}
+
 /// Drives one worker's stdout until its `reply`, answering each `query` on its stdin.
 ///
 /// One query is outstanding at a time (the next is acted on only after the previous answer is
@@ -683,36 +749,37 @@ where
     W: Write + Send + 'static,
 {
     let reply_cap = limits.reply_cap;
-    // Only `query`, `commit`, `forfeit` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the
+    // Only `query`, `commit`, `forfeit`, `mark` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the
     // others from the header (a `commit` carries none), and an empty one is rejected below.
     let worker_cap = move |ty: FrameType| match ty {
         FrameType::Query => QUERY_JSON_CAP,
         FrameType::Reply => reply_cap,
         FrameType::Forfeit => FORFEIT_PAYLOAD,
+        FrameType::Mark => crate::wasm_exec::MAX_OBJECT_PATH_BYTES,
         FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
     };
     let tally = deadline.clone();
     let _end = EndOnDrop(deadline.clone());
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
+    deadline.set_reading(true);
+    let read_out = ReadOutOnDrop(deadline.clone());
     thread::Builder::new()
         .name("frames-reader".into())
         .spawn(move || {
+            let _read_out = read_out;
             let mut out = child_stdout;
             loop {
-                let res = read_frame(&mut out, worker_cap);
+                let mut res = read_frame(&mut out, worker_cap);
                 // Tallied here, never queued, so a kill still finds what the pipe delivered (ADR-0180).
-                if let Ok(f) = &res {
-                    if f.ty == FrameType::Forfeit {
+                if let Ok(f) = &mut res {
+                    if matches!(f.ty, FrameType::Forfeit | FrameType::Mark) {
                         if tally.drained() {
                             break;
                         }
-                        match <[u8; FORFEIT_PAYLOAD]>::try_from(f.payload.as_slice()) {
-                            Ok(b) => {
-                                tally.add_forfeit(u64::from_be_bytes(b));
-                                continue;
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Err(FrameError::Malformed("forfeit frame is not eight bytes")));
+                        match tally_frame(&tally, f) {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
                                 break;
                             }
                         }
@@ -742,8 +809,8 @@ where
             FrameType::Request | FrameType::Answer => {
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
             }
-            // The reader tallies forfeits and never queues one.
-            FrameType::Forfeit => continue,
+            // The reader tallies these and never queues one.
+            FrameType::Forfeit | FrameType::Mark => continue,
             FrameType::Commit => {
                 commits += 1;
                 if commits > COMMIT_REQUEST_CAP {
@@ -858,6 +925,11 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         let _ = write_frame(&mut self.io.lock_safe().writer, FrameType::Forfeit, &fuel.to_be_bytes());
     }
 
+    /// Writes one `mark` frame under the io lock. A failed write is dropped, like a forfeit's.
+    pub(crate) fn mark(&self, path: &str) {
+        let _ = write_frame(&mut self.io.lock_safe().writer, FrameType::Mark, path.as_bytes());
+    }
+
     /// Writes the one reply through the same handle the queries use.
     pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), FrameError> {
         write_frame(&mut self.io.lock_safe().writer, FrameType::Reply, payload)
@@ -884,6 +956,34 @@ pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
     match STDIO_CHANNEL.get() {
         Some(ch) => ch.reply(payload),
         None => write_frame(&mut io::stdout(), FrameType::Reply, payload),
+    }
+}
+
+/// Names an object to the parent before the worker stores a `pending` mark on it (ADR-0158 D11). A no-op outside a
+/// worker, and a send failure changes nothing.
+pub(crate) fn report_mark(path: &str) {
+    #[cfg(test)]
+    tests_marks::record(path);
+    if let Some(ch) = STDIO_CHANNEL.get() {
+        ch.mark(path);
+    }
+}
+
+/// Lets a test read the marks this thread reported, since no channel is open outside a worker.
+#[cfg(test)]
+pub(crate) mod tests_marks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn take() -> Vec<String> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    pub(super) fn record(path: &str) {
+        LOG.with(|l| l.borrow_mut().push(path.to_string()));
     }
 }
 

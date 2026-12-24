@@ -3,7 +3,7 @@
 //! `restactd` binary, as a server and as the one-shot checkpoint/restore commands.
 //!
 //! Everything but `locks/data-dir.lock`, the parent-only `webhook-replay.log` and the parent-only
-//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/2`; a root-level
+//! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/3`; a root-level
 //! `format.json` is the old layout and is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
 //! missing one into a failure). Run: `cargo test -p restactd --test worker_isolation -- store_subdir_1512::`.
 
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const SECRET: &str = "store-subdir-1512-secret-0123456789abcdef";
 const PROCESS: &[(&str, &str)] = &[("RESTACT_ISOLATION", "process")];
 const INPROC: &[(&str, &str)] = &[];
-const NEW_FORMAT: &str = "restact-fsstore/2";
+const NEW_FORMAT: &str = "restact-fsstore/3";
 
 // ---- fixtures ---------------------------------------------------------------------------------
 
@@ -298,7 +298,7 @@ fn assert_layout(d: &Path, isolated: bool) {
     assert_eq!(stamp["format"], NEW_FORMAT, "store/format.json names the new layout: {stamp}");
     for f in [
         "store/deployments.json",
-        "store/objects.json",
+        "store/objects.log",
         "store/grants.json",
         "store/registrations.json",
         "store/page-token.key",

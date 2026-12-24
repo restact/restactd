@@ -63,7 +63,7 @@ The directory is not writable by the server's user, or its `store/deployments.js
 
 ### The data directory has the old layout
 
-The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/2`), and nothing migrates a directory written by an older release. The host exits 1 and the offline commands exit 2, before they change anything.
+The host (or an offline command such as `restactd audit`, `checkpoint` or `restore`) exits on a data directory whose top level holds `format.json`, `deployments.json`, `objects.json`, `state/` or `blobs/`. The filesystem store keeps its files in `<data-dir>/store/` (format `restact-fsstore/3`), and nothing migrates a directory written by an older release. A `store/` with an older format stamp is refused too. The host exits 1 and the offline commands exit 2, before they change anything.
 
 Start the host on a new, empty data directory, or restore a snapshot written by this release with `restactd restore --from <snapshot>`. A snapshot of the older format is refused. If the message says the directory is the store directory, point `RESTACT_DATA_DIR` at its parent. See [Filesystem](storage.md#filesystem).
 
