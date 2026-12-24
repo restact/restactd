@@ -1465,10 +1465,9 @@ async fn webhook_pipeline(
         run_blocking_read_keeping(read_permit, move || {
             let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
             let readers_resolver = crate::discovery::RequestReaders::new(&exec_readers);
-            state
-                .exec
-                .verb_policy(&route)
-                .is_none_or(|p| p.allows(crate::policy::Action::Execute, &principal, &readers_resolver))
+            state.exec.verb_policy(&route).map_or(crate::policy::Decision::Admits, |p| {
+                p.allows(crate::policy::Action::Execute, &principal, &readers_resolver)
+            })
         })
         .await
     };
@@ -1485,12 +1484,13 @@ async fn webhook_pipeline(
             )));
         }
     };
-    if !allowed {
-        let e = if principal.is_anonymous() {
-            InvokeError::Unauthorized
-        } else {
-            InvokeError::Forbidden(format!("may not execute '{route}'"))
-        };
+    let refusal = match allowed {
+        crate::policy::Decision::Admits => None,
+        crate::policy::Decision::Unknown => Some(crate::wasm_exec::undecided_error()),
+        crate::policy::Decision::Refuses if principal.is_anonymous() => Some(InvokeError::Unauthorized),
+        crate::policy::Decision::Refuses => Some(InvokeError::Forbidden(format!("may not execute '{route}'"))),
+    };
+    if let Some(e) = refusal {
         return Err(Box::new(invoke_error_to_problem(route, e)));
     }
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme)

@@ -2556,6 +2556,10 @@ mod mcpd;
 #[path = "lent_authority_tests.rs"]
 mod lent;
 
+// Saving code over an inherited verb (child module).
+#[path = "code_override_tests.rs"]
+mod code_override;
+
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]
 mod vnd;

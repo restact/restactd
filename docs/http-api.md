@@ -108,7 +108,8 @@ decoded value is not UTF-8 is `400`. The order matters: `access_token` and `_` n
 request is authenticated; every other refusal comes after the execute, kind and per-tenant quota checks, so a
 caller who may not run the verb gets the `403`, `404`, `405` or `429` it would get without the parameter, and learns
 nothing of what the verb declares. The refusal also comes before a keyed replay, an async `202` and a signed
-delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. An object path
+delivery's replay claim, so a re-sent request with an added parameter is `400`, not the stored answer. For the same reason a request with a
+query gets the `503` of a `readers:` rule that cannot be checked, not the stored answer or a `202`. An object path
 has its own list: see [Query parameters on an object path](#query-parameters-on-an-object-path).
 
 #### Query parameters on an object path
@@ -812,7 +813,7 @@ The host validates the upload, checks the import allow-list (rejecting disallowe
 Restact-Warning: accessor-read-boundary;verb=get;target=object
 ```
 
-`verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only `PUT` or a rollback keeps the policy and sends nothing. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
+`verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only edit or a rollback keeps the policy and sends nothing. A `PUT …/code` that creates a definition sends it as a deploy does. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
 
 **Private by default (feature `verb-private-default`).** A new verb's `read`, `execute` and
 `write` policies admit only the deployer. Other principals cannot see it in [discovery](#discovery)
@@ -902,12 +903,12 @@ at fault was kept from the stored verb and the request sent no parameter of that
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
 methods. The conventional (RECOMMENDED, not required) names are below.
 
-`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback of a stored route are not checked against that bound, but no route's object part can exceed the 1024-byte object-path cap.
+`PUT …/code` can create a definition at the request's concrete route ([Overriding an inherited verb](#overriding-an-inherited-verb)). It and `PUT …/policy` refuse a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) with `400 invalid-input`; reads, `DELETE`, `PUT …/props` and rollback of a stored route are not checked against that bound, but no route's object part can exceed the 1024-byte object-path cap.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
-| `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
-| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
+| `…/code` | read effective code (`Accept` negotiates source vs. wasm, and a script verb's answer lists `Accept` in `Vary`); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language); where the verb is only inherited, create your own definition ([below](#overriding-an-inherited-verb)) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
+| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner; `404` where no definition is stored at the route | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | the verb's discovery entry and more: `route` and `verb` exactly as discovery gives them (kind, binding, limits, declared capabilities, call graph; a data property's `default` and `acl` are not in it, `…/props` has them), plus `owner`, `grants` (the gated capabilities the verb holds, `[]` when none), `limits`, `sourceMediaType` (only for a verb deployed from source), `boundVia` (only while the verb is stamped) and `paused: true` (only while a hook is paused); no `ownedByCaller`; every reader gets the same body | — | — | read-only |
 | `…/props` | declared data properties, a JSON object whose only member is `dataProperties`, an array of declarations (with its own `ETag`†) | replace every declaration with the same object (a bare array, a missing or non-array `dataProperties`, or a declaration or `acl` that is not an object is `400 invalid-input` and changes nothing; a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), and the whole array at most 2 MiB once parsed (the same estimate as the per-object cap), else `400 invalid-input`, never truncated, and the old declarations stay (a stored set over that last bound still loads); a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a body member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
 
@@ -918,8 +919,10 @@ Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subje
 same vocabulary as per-property ACLs and object `$policy`), plus, in verb policy only,
 `readers:<path>` (feature `readers-matchers`): it admits whoever may currently `read` the
 object at `<path>`, checked on every request, so sharing or unsharing that object shares or unshares
-the verb. An absent or unreadable object admits no one; `readers:` in object `$policy` or a property
-ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
+the verb. The matcher does not admit a caller who may not read the object, and an object that is
+absent or whose `$policy` is malformed admits no one. When the host cannot read what the rule needs and
+no other matcher admits the caller, the answer is `503` `unavailable` with `Retry-After` in place of
+`401` or `403`, and listings leave the verb out. `readers:` in object `$policy` or a property ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
 publicly readable by default, so `readers:` pointing at it admits every caller, anonymous included.
 Point `readers:` at an object with its own `$policy` or under a governing anchor.
 
@@ -941,7 +944,7 @@ A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read l
 | a string that differs | `403` `forbidden`; nothing in the body is applied |
 | present but not a string | `400` `invalid-input` |
 
-Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. An operator can recover
+Re-registration, an edit by `PUT …/code`, `PUT …/props` and rollback keep the owner too. A `PUT …/code` that [creates a definition](#overriding-an-inherited-verb) makes the caller its owner. An operator can recover
 ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
 
 **History and rollback (feature `verb-history`).** `GET …:verb/history` returns the verb's current
@@ -956,7 +959,8 @@ A policy write also checks the stored code. Where that check fails, the write an
 that cannot take its lock, is `503` `unavailable` with `Retry-After: 1`. That covers `GET` and `HEAD` of
 `…:verb/code` and `…:verb/history`, an `If-Match` the host could not evaluate and a rollback whose version
 could not be read. A write refused because one of the store's files is damaged (an operator restores it from a
-backup) is a `503` with no `Retry-After`; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
+backup) is a `503` with no `Retry-After`, except that one refused because a `readers:` rule could not be
+checked carries it; a damaged PostgreSQL record is answered like a failed read, with it. Stored code that is missing or damaged is not a store fault.
 `GET …:verb/code` then answers `404` for a component, and for a source verb returns the runner component in place
 of the lost source. A rollback to such code is `409` `conflict`. So is a policy write on a component whose current
 code is lost; a props write on a component, and a policy write on a source verb, are a `503` with no `Retry-After`.
@@ -1003,8 +1007,48 @@ curl -X PUT -H 'If-Match: "<tag>"' -H 'Content-Type: application/json' \
      --data-binary '{"read":"public"}' localhost:8080/act/docs:summarize/policy   # -> 204, or 412 if changed
 ```
 
-Writing follows the prototype model: `PUT /docs/42:noise/code` defines `noise` *on that entity* (an
-override); `GET` returns the effective code, resolving up the chain.
+#### Overriding an inherited verb
+
+Writing follows the prototype model. `GET …/code` returns the effective code, resolving up the chain,
+and `PUT /act/docs/42:noise/code` writes `noise` *on that entity*. What it does depends on what is
+there:
+
+| Definition stored at the exact route | Verb inherited | `PUT …/code` |
+|---|---|---|
+| yes | either | edits that definition (`204`); needs `write` on it |
+| no | yes | creates a definition you own (`201`) |
+| no | no | `404` `not-found`; nothing is stored |
+
+**Who may override.** You need what a `POST /act/modules` at that route needs, plus `read` on the
+inherited code. You do not need `write` on the inherited verb. A caller who may not read the code
+gets the answer `GET …/code` gives.
+
+**The answer.** `201` with `ETag`, `Location` and the body of a deployment; its `warnings` name each
+capability that was withheld. `If-Match` is compared with the inherited code, which is what
+`GET …/code` returns. `If-None-Match` on `PUT …/code` is `400`, for an edit too: to create only,
+use `POST /act/modules` with `If-None-Match: *`.
+
+**What the new definition holds.**
+
+- You own it, and only the owner may write it. It runs as its caller.
+- It keeps the kind, limits (within the server's ceiling), `calls`, `requires`, `produces`, the
+  `http` declaration, description, input and output schemas, and every capability the inherited
+  verb had withheld. The kind and owner behind each call are recorded again.
+- It keeps the inherited `read` and `execute` rules, where `owner` now means you. So an override of
+  a public verb is public at once, and where `execute` does not admit you, you cannot run it until
+  you set its policy.
+- Its history starts empty. Data-property declarations are not copied: the inherited ones still
+  apply to the object.
+- It counts against your verb quota.
+
+**What is refused.** The write is `409` `conflict`, naming `POST /act/modules`, when the inherited
+verb runs as its owner, is a lifecycle hook, verifies webhooks, has the `invoker`, `event` or `llm`
+grant, or is provided by the server.
+
+**Policy.** A policy write creates nothing. `PUT …/policy` where no definition is stored at the
+exact route is `404` `not-found`, as `PUT …/props` is there. A caller without `manage` on the
+inherited verb gets that refusal first. To give one path its own rules, save the code there, then
+set the policy.
 
 Which properties exist, and which methods each accepts, is host-defined and discoverable — clients
 learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never by guessing.
@@ -1177,12 +1221,12 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke that it did not catch (`script-error`; see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `429` | quota / rate / fuel budget exhausted, a deploy or code write that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing or object reads (data-plane `GET`/`HEAD`, the facet's `get_object`) running, or of in-flight `Idempotency-Key` requests, or its share of the keyed calls and `respond-async` starts a node is starting (`Retry-After: 1`, after a wait of a second; nothing was claimed), or of schedule and subscription creates and deletes (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`; `detail` is a fixed sentence, see [a failed verb's runtime message](reference/errors.md#a-failed-verbs-runtime-message)), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), a stored verb no longer links against this host (`verb-unlinkable`), a stored component's first use could not be compiled within this host's compile limits (`internal`; a repeat answers the same for ten minutes), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`; a management request then sends `Retry-After: 1` when a repeat is safe and can succeed, see [Verb properties](#verb-properties)), a `readers:` matcher in a verb's policy could not be checked and no other matcher admits the caller (`Retry-After: 1`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, which a read of a failed operation can also meet, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a store that could not be asked whether an `Idempotency-Key` or a webhook delivery is already taken (`Retry-After: 1`; nothing was run), a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
 | `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a result or an error that a verb returns after the deadline is a `504` too, except that a script stopped by its memory or compute limit keeps that limit's answer; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency, or in an HTTP verb (`http=true`), a write to another object is buffered and dropped too, and so is an event that an HTTP verb published. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |

@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0079 — Fresh-key verb deploy is authorized by the object-binding gate, not by ADR-0060
 
+Amended by [ADR-0215](0215-saving-code-over-an-inherited-verb.md): a `PUT :verb/code` over an inherited verb also creates at a fresh key, and is authorized as a creation plus `read` on the inherited code.
+
 ## Context
 
 [ADR-0060](0060-verb-redeploy-write-acl.md) closed verb *replacement*: a `POST /v1/modules` at an

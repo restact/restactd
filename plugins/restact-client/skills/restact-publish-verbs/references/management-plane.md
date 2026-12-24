@@ -13,7 +13,7 @@ curl -is -X OPTIONS "$BASE/act/docs:summarize/code"   # the Allow set for a prop
 | Op | Request | Result |
 |---|---|---|
 | Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm; a script verb's answer has `Vary: Accept`) | the stored source / component; `ETag` = its sha256 |
-| Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
+| Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; `201` when it creates your own definition over an inherited verb (below); nothing stored or inherited → `404`; `If-None-Match` → `400`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
 | Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default. A native verb's own route takes no write (`403`), and a route that would override a native is `403` unless the host opted it in |
 
 Read-back before replace is the safe iteration loop: `GET` the current source,
@@ -34,15 +34,27 @@ authorization: no right → `401`/`403`, never `412`.
 
 A store or lock fault on a `:verb` request or a deploy is `503` `unavailable` with `Retry-After: 1`, reads of
 `…/code` and `…/history` included; a write refused because a store file is damaged has no `Retry-After` (an
-operator restores it). Missing or damaged code is not a store fault: a component's read is `404`, a rollback to it or
+operator restores it), except that one refused because a `readers:` rule could not be checked carries it. Missing or damaged code is not a store fault: a component's read is `404`, a rollback to it or
 a component's policy write `409`, and a component's props write or a source verb's policy write a `503` with no `Retry-After`
 (redeploy it).
 
 An HTTP verb's declaration (`http`, `request_headers`, `request_query`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /act/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
 
-**Prototype overrides:** `PUT /act/docs/42:noise/code` defines `noise` *on that
-entity* — an override; `GET` returns the *effective* code, resolving up the
-inheritance chain.
+**Prototype overrides:** `GET …/code` returns the *effective* code, resolving up
+the inheritance chain. `PUT /act/docs/42:noise/code` edits `noise` if it is
+stored at that route (`204`, needs `write`). If it is only inherited, the write
+creates **your own** definition there (`201` with `ETag`, `Location` and a
+deploy body). If neither, `404`.
+
+- Needs what `POST /act/modules` needs at that route, plus `read` on the
+  inherited code. Not `write` on the inherited verb.
+- The new verb is yours, runs as its caller and counts against your verb quota.
+  It keeps the kind, limits, declarations, withheld capabilities and the
+  `read`/`execute` rules (`owner` now means you), so an override of a public verb
+  is public at once. History is empty; data-property declarations are not copied.
+- `409` `conflict` (use `POST /act/modules`) when the inherited verb runs as its
+  owner, is a lifecycle hook, verifies webhooks, is provided by the server, or has
+  the `invoker`, `event` or `llm` grant.
 
 ## `…/policy` — authorization
 
@@ -52,6 +64,8 @@ echo '{"execute":["role:editor","role:admin"]}' |
 ```
 
 `PUT` accepts a JSON object with only `owner`, `read`, `execute` and `write`.
+A policy write creates nothing: where no definition is stored at that exact route
+it is `404` (save the code there first, then set the policy).
 Omitted actions keep their current values. Omit `owner` or repeat its exact
 value. A different owner string returns `403`. For each action, send a matcher
 string or a nonempty OR-list of up to **64 matchers**, each at most **512 bytes**

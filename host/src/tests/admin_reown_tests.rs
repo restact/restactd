@@ -2071,6 +2071,26 @@ impl Executor for ConflictExec {
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, mt, by, via, hint)
     }
+    fn code_target(&self, route: &str) -> std::io::Result<Option<crate::wasm_exec::CodeTarget>> {
+        self.inner.code_target(route)
+    }
+    fn prepare_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_override(from, copy, bytes)
+    }
+    fn commit_override(
+        &self,
+        from: &crate::wasm_exec::InheritedDefinition,
+        copy: &crate::wasm_exec::OverrideWrite,
+        bytes: &[u8],
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Result<crate::wasm_exec::Overridden, DeployError> {
+        self.inner.commit_override(from, copy, bytes, hint)
+    }
     fn prepare_replace(
         &self,
         route: &str,
@@ -2231,7 +2251,7 @@ impl Executor for ConflictExec {
     fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
         self.inner.object_write_allowed_checked(p, who)
     }
-    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool {
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> crate::policy::Decision {
         self.inner.readers_can_read(p, who)
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {

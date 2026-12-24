@@ -506,6 +506,20 @@ c13_seeded() {
   callv "" "$p-sp:run"; r503 "[$p] the seeded verb under a real owner's switch"
 }
 
+# A reader may save code at an instance path; the runs_as=owner caller that reaches it does not run it.
+r7_override() {
+  local p="$1"
+  say "[$p] R7 a stranger's override of an inherited child is not run on lent authority"
+  put_obj "$A" "$p-op"; put_obj "$A" "$p-oc"
+  dep "$A" "$p-oc/{id}:child" "kind=action&exec=public" "$(fn_src alice-child)"
+  req -H "$(auth "$A")" -X PUT -H "$JA" -d '{"read":["public"]}' "$B/act/$p-oc/%7Bid%7D:child/policy"
+  dep "$A" "$p-op:run" "kind=action&runs_as=owner&calls=$p-oc/42:child" "$(pass_src "$p-oc/42:child")"
+  callv "$A" "$p-op:run"; want "[$p] control: the parent runs the inherited child" 200 alice-child
+  req -H "$(auth "$BT")" -X PUT -H "$JS" --data-binary "$(fn_src bob-child)" "$B/act/$p-oc/42:child/code"
+  [ "$ST" = 201 ] && ok "[$p] bob saves code at the instance path -> 201" || bad "[$p] bob's save: wanted 201, got $ST ${BODY:0:200}"
+  callv "$A" "$p-op:run"; rreach "[$p] alice's verb reaches bob's override"
+}
+
 [ -x ./target/debug/restactd ] || { echo "build first: cargo build -p restactd" >&2; exit 1; }
 
 legs() { # LABEL [KEY=VAL...]
@@ -517,7 +531,7 @@ legs() { # LABEL [KEY=VAL...]
   fi
   c1_control "$p"; c2_grantee "$p"; c4_c5_resave "$p"; c6_c7_delegated "$p"; c8_propagation "$p"
   c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; r6_python_reach "$p"
-  r1_pattern "$p"; r2_shadow "$p"; r3_hook "$p"; r4_firing "$p"; r5_native_and_library "$p"
+  r1_pattern "$p"; r2_shadow "$p"; r3_hook "$p"; r4_firing "$p"; r5_native_and_library "$p"; r7_override "$p"
   c13_seeded "$p" "$@"
 }
 
