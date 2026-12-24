@@ -74,7 +74,7 @@ fn map_declaration_query_err(e: sqlx::Error) -> io::Error {
 /// only, and never touches an actual `sqlx` query-execution error (the
 /// `.map_err(to_io)` calls around the `SELECT`s above are untouched).
 ///
-/// The deployment reads call it through [`map_deployment_row_err_naming`]. See
+/// The reads of a whole record call it through [`map_deployment_row_err_naming`]. See
 /// [`map_stored_row_err`] for the sibling used by every OTHER
 /// `serde_json::from_value` call site in this file.
 fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
