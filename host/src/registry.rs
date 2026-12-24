@@ -1282,6 +1282,12 @@ impl Registry {
         self.remove_exact_gone(object_path, verb).0
     }
 
+    /// Drop a native, as a host started without it would: no running host does this.
+    #[cfg(test)]
+    pub(crate) fn remove_native(&self, object_path: &str, verb: &str) -> bool {
+        self.inner.write_safe().take(&parse_pattern(object_path), verb, true).is_some()
+    }
+
     /// [`remove_exact`](Self::remove_exact), also returning the shas no route references any more.
     pub fn remove_exact_gone(&self, object_path: &str, verb: &str) -> (bool, Vec<String>) {
         let path = parse_pattern(object_path);

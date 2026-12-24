@@ -1674,6 +1674,22 @@ async fn od_delete_keeps_the_shared_state_of_definitions_it_leaves() {
         assert_eq!(fx.delete(&fx.alice, &o).await.status, StatusCode::NO_CONTENT, "[{n}]");
         assert!(!fx.deployed(&uploaded), "[{n}] control: the cascade removed the uploaded definition");
         assert_eq!(b.store.get_attrs(&shared).expect("read"), row, "[{n}] the native's state stays");
+        // The native beside this one declares nothing shared, so the state was the removed definition's alone.
+        let (o, uploaded) = (fx.p("notes"), fx.p("notes/{id}:v"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.deploy_verb(&uploaded, "alice");
+        let shared = format!("@shared/{o}/{{id}}");
+        b.store.put_attrs(&shared, &row).expect("seed the shared state");
+        assert_eq!(fx.delete(&fx.alice, &o).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert!(!fx.deployed(&uploaded), "[{n}] control: the cascade removed the uploaded definition");
+        assert!(b.store.get_attrs(&shared).expect("read").is_empty(), "[{n}] the removed definition's state goes");
+        // A delete that refuses to cascade clears what an earlier definition left at the path, as a plain one does.
+        let o = fx.p("left");
+        fx.seed(&o, json!({"a":"1"})).await;
+        b.store.put_attrs(&format!("@shared/{o}"), &row).expect("seed the shared state");
+        let at = format!("{o}?_cascade=refuse");
+        assert_eq!(fx.delete(&fx.alice, &at).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert!(b.store.get_attrs(&format!("@shared/{o}")).expect("read").is_empty(), "[{n}] the leftover goes");
     }
 }
 
@@ -1691,6 +1707,24 @@ async fn od_shared_write_after_a_delete_in_one_frame_is_kept() {
                 let shared = b.store.get_attrs(&format!("@shared/{o}")).expect("read the shared state");
                 assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
             }
+        }
+        // The definition goes while the frame runs: what the frame wrote with its delete still lands.
+        for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
+            let n = format!("{} {level}", b.name);
+            let fx = Fx::new(b.store.clone(), cfg.strict()).await;
+            let o = fx.p("lib/x");
+            fx.seed(&o, json!({"a":"1"})).await;
+            let ops = format!("del\nset cnt 3\n{}", fx.gate_line());
+            let out = fx
+                .held("alice", &o, &ops, || async {
+                    assert!(fx.exec.registry().remove_native(&o, "run"), "[{n}] control: the native was there");
+                })
+                .await
+                .unwrap_or_else(|e| panic!("[{n}] {e:?}"));
+            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
+            assert!(!fx.exists(&o), "[{n}] the object is gone");
+            let shared = b.store.get_attrs(&format!("@shared/{o}")).expect("read the shared state");
+            assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
         }
     }
 }
