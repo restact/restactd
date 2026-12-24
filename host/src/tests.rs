@@ -49,6 +49,9 @@ pub(crate) mod cors_registry_tests;
 /// Query parameters on an object path and on `GET /act` (ADR-0216).
 #[cfg(test)]
 pub(crate) mod data_plane_query_tests;
+/// An upload states its `kind`, and a refused `PUT` on a bare verb address says how to create a verb.
+#[cfg(test)]
+pub(crate) mod upload_kind_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]

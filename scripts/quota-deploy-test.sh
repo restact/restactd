@@ -96,7 +96,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
 
   # An invalid wasm component fails validation after the host has spent work on it.
   until_429 "[$p] repeated invalid-component deploys by alice reach the over-quota refusal" 4 "$FIRST" \
-    -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qa:op&$WALL"
+    -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qa:op&kind=action&$WALL"
   # The refusal is the quota's, not a general one: alice is shut out of a valid deploy too.
   code "[$p] alice, over quota from failed deploys, is refused a valid deploy" 429 \
     -X POST -H "$Al" -H "$JSH" --data-binary "$GOODJS" "$B/act/modules?verb=qa2:op&kind=action&exec=public&lang=text/javascript&$WALL"
@@ -256,10 +256,10 @@ control_no_quota() { # with no quota configured a failing deploy is never quota-
   local Al="Authorization: Bearer $(mint alice)" n c worst=0
   start_host none "$@" || return 1
   local first
-  first="$(status -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qn:op&$WALL")"
+  first="$(status -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qn:op&kind=action&$WALL")"
   case "$first" in 400|415|422|503) ok "[$p] control: the failing deploy is a validation refusal ($first)";; *) bad "[$p] control: expected a validation refusal, got $first";; esac
   for n in $(seq 1 10); do
-    c="$(status -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qn:op&$WALL")"
+    c="$(status -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/act/modules?verb=qn:op&kind=action&$WALL")"
     [ "$c" = 429 ] && worst=1
   done
   [ "$worst" = 0 ] && ok "[$p] no quota configured: failing deploys are never limited" || bad "[$p] no quota configured but a failing deploy was 429"

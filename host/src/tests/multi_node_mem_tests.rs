@@ -134,7 +134,8 @@ fn send_bg(
 }
 
 fn deploy(n: &Node, route: &str) {
-    let (s, b) = send(&n.st, "POST", &format!("/act/modules?verb={route}"), "application/wasm", verb_component(""));
+    let (s, b) =
+        send(&n.st, "POST", &format!("/act/modules?verb={route}&kind=action"), "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
 }
 
@@ -564,7 +565,7 @@ fn send_open_bg(st: &Arc<AppState>, uri: String, body: String) -> Receiver<Reply
 }
 
 fn deploy_open(n: &Node, route: &str) {
-    let uri = format!("/act/modules?verb={route}");
+    let uri = format!("/act/modules?verb={route}&kind=action");
     let (s, b) = send_open(&n.st, "POST", &uri, "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
 }
@@ -735,7 +736,7 @@ fn mn_props_conflict_with_native_declaration_is_409() {
 
 /// Deploy as bob.
 fn deploy_bob(n: &Node, route: &str) {
-    let uri = format!("/act/modules?verb={route}");
+    let uri = format!("/act/modules?verb={route}&kind=action");
     let (s, b) = send_as(&n.st, "bob", "POST", &uri, "application/wasm", verb_component(""));
     assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
 }
@@ -777,7 +778,7 @@ fn mn_history_list_store_error_is_503() {
         let n = if open { open_node(&store, &coord) } else { node(&store, &coord) };
         let ask: fn(&Arc<AppState>, &str, &str, &str, Vec<u8>) -> Reply = if open { send_open } else { send };
         for route in [own, other] {
-            let uri = format!("/act/modules?verb={route}");
+            let uri = format!("/act/modules?verb={route}&kind=action");
             let (s, body) = ask(&n.st, "POST", &uri, "application/wasm", verb_component(""));
             assert_eq!(s, StatusCode::CREATED, "deploy {route}: {body}");
         }
@@ -1201,12 +1202,12 @@ const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["pu
 fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
     let (a, b) = pair();
     let route = "sp1:go";
-    assert_eq!(post_module(&a, "alice", route, "", true, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", true, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, body) = post_module(&b, "alice", route, "", true, &comp(2));
+    let (s, body) = post_module(&b, "alice", route, "kind=action", true, &comp(2));
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "create-only on a stale peer: {body}");
-    let (s, body) = post_module(&b, "bob", route, "", true, &comp(2));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", true, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "authorization comes before 412: {body}");
     assert_eq!(row_json(&a, route), before, "the refused create-only writes changed the row");
 }
@@ -1216,10 +1217,10 @@ fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
 fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
     let (a, b) = pair();
     let route = "sp2:go";
-    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", false, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, body) = post_module(&b, "bob", route, "", false, &comp(2));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", false, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "bob replaced alice's verb from a stale node: {body}");
     assert_eq!(row_json(&a, route), before);
     let (s, _, body) = get_policy_as(&b, "alice", route);
@@ -1235,10 +1236,10 @@ fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
 fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
     let (a, b) = pair();
     let route = "sp3:go";
-    alice_deploys_b_learns(&a, &b, route, "exec=public");
+    alice_deploys_b_learns(&a, &b, route, "kind=action&exec=public");
     assert_eq!(put_policy_as(&a, "alice", route, json!({"execute": "owner"})).0, StatusCode::NO_CONTENT);
 
-    let (s, body) = post_module(&b, "alice", route, "", false, &comp(2));
+    let (s, body) = post_module(&b, "alice", route, "kind=action", false, &comp(2));
     assert!(s.is_success(), "the owner's re-upload on B: {s} {body}");
     assert_eq!(
         stored_row(&a, route).unwrap().execute,
@@ -1263,7 +1264,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
     let route = "sp4:go";
     let def = "sp4w/{id}:go";
     for r in [route, def] {
-        alice_deploys_b_learns(&a, &b, r, "");
+        alice_deploys_b_learns(&a, &b, r, "kind=action");
         assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
         b.exec.reload_route(r);
         assert_eq!(put_policy_as(&a, "alice", r, json!({"write": ["owner"]})).0, StatusCode::NO_CONTENT, "revoke on A");
@@ -1272,7 +1273,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
 
     let (s, _, body) = put_facet(&b, "bob", route, "code", "application/wasm", None, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "PUT code after the revocation: {body}");
-    let (s, body) = post_module(&b, "bob", route, "", false, &comp(3));
+    let (s, body) = post_module(&b, "bob", route, "kind=action", false, &comp(3));
     assert_eq!(s, StatusCode::FORBIDDEN, "POST after the revocation: {body}");
     let (s, _, body) = put_facet(&b, "bob", "sp4w/7:go", "code", "application/wasm", None, &comp(2));
     assert_eq!(s, StatusCode::FORBIDDEN, "instance write against the revoked definition: {body}");
@@ -1285,7 +1286,7 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
 fn stale_peer_if_match_is_412_heals_and_returns_the_committed_tag() {
     let (a, b) = pair();
     let route = "sp5:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     let t0 = etag_of(&get_policy_as(&b, "alice", route).1);
     assert!(!t0.is_empty(), "B serves a policy ETag");
     let (s, h, body) = put_policy_as(&a, "alice", route, json!({"execute": ["owner", "sub:bob"]}));
@@ -1309,7 +1310,7 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
     let (a, b) = pair();
     for op in ["policy", "props", "rollback", "code"] {
         let route = format!("sp6{op}:go");
-        alice_deploys_b_learns(&a, &b, &route, "");
+        alice_deploys_b_learns(&a, &b, &route, "kind=action");
         if op == "props" {
             let (s, _, body) = put_facet(&a, "alice", &route, "props", "application/json", None, PROPS_BODY.as_bytes());
             assert_eq!(s, StatusCode::NO_CONTENT, "control: the props body is valid on a live verb: {body}");
@@ -1352,7 +1353,7 @@ fn stale_peer_revoked_match_writes_cases() {
 fn stale_peer_former_owner_cannot_undo_a_reown() {
     let (a, b) = pair();
     let route = "sp7:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     assert!(a.exec.reown(route, "alice", "carol").is_some_and(|r| r.is_ok()), "reown on A");
     assert_eq!(stored_row(&a, route).unwrap().owner, "carol", "precondition: reowned on A");
 
@@ -1371,14 +1372,14 @@ fn stale_peer_former_owner_cannot_undo_a_reown() {
 fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let (fs, a, b) = fault_pair();
     let route = "sp8:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     let sha = stored_row(&a, route).expect("stored").sha256;
     let before = row_json(&a, route);
     fs.fail_deployment_read(route);
 
     let cases: Vec<(&str, (StatusCode, HeaderMap, String))> = vec![
-        ("create-only POST", post_module_full(&b, "alice", route, "", true, &comp(2))),
-        ("plain POST", post_module_full(&b, "alice", route, "", false, &comp(2))),
+        ("create-only POST", post_module_full(&b, "alice", route, "kind=action", true, &comp(2))),
+        ("plain POST", post_module_full(&b, "alice", route, "kind=action", false, &comp(2))),
         ("PUT code", put_facet(&b, "alice", route, "code", "application/wasm", None, &comp(3))),
         ("PUT policy", put_policy_as(&b, "alice", route, json!({"execute": "owner"}))),
         ("PUT props", put_facet(&b, "alice", route, "props", "application/json", None, PROPS_BODY.as_bytes())),
@@ -1445,11 +1446,18 @@ fn stale_peer_process_isolation_node_syncs_too() {
     let st = Arc::new(st);
 
     let route = "sp9:go";
-    assert_eq!(post_module(&a, "alice", route, "", false, &comp(1)).0, StatusCode::CREATED);
+    assert_eq!(post_module(&a, "alice", route, "kind=action", false, &comp(1)).0, StatusCode::CREATED);
     let before = row_json(&a, route);
 
-    let (s, _, body) =
-        send_full(&st, "bob", "POST", &format!("/act/modules?verb={route}"), Some("application/wasm"), &[], comp(2));
+    let (s, _, body) = send_full(
+        &st,
+        "bob",
+        "POST",
+        &format!("/act/modules?verb={route}&kind=action"),
+        Some("application/wasm"),
+        &[],
+        comp(2),
+    );
     assert_eq!(s, StatusCode::FORBIDDEN, "bob through a process-isolation node: {body}");
     assert_eq!(row_json(&a, route), before);
     let (s, _, body) = send_full(&st, "alice", "GET", &format!("/act/{route}/policy"), None, &[], Vec::new());
@@ -1496,7 +1504,7 @@ fn make_unloadable(n: &Node, route: &str) {
 fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry() {
     let (a, b) = pair();
     let route = "sp11:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     assert_eq!(put_policy_as(&a, "alice", route, json!({"write": ["owner", "sub:bob"]})).0, StatusCode::NO_CONTENT);
     b.exec.reload_route(route);
     let stale = b.exec.verb_registration_at(route).expect("B runs the verb");
@@ -1516,7 +1524,7 @@ fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry(
     assert!(b.exec.verb_registration_at(route).is_some(), "a failed refresh keeps the entry the peer held");
 
     // A redeploy takes the same section: the same lasting refusal.
-    let uri = format!("/act/modules?verb={route}");
+    let uri = format!("/act/modules?verb={route}&kind=action");
     let (s, h, body) = send_full(&b.st, "bob", "POST", &uri, Some("application/wasm"), &[], comp(2));
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "bob's redeploy against a row that cannot load: {body}");
     assert!(body.contains("an operator must repair it"), "{body}");
@@ -1541,7 +1549,7 @@ fn messages(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String>
 fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
     let (a, b) = pair();
     let route = "sp12:go";
-    alice_deploys_b_learns(&a, &b, route, "");
+    alice_deploys_b_learns(&a, &b, route, "kind=action");
     make_unloadable(&a, route);
 
     let (layer, _g) = capture();

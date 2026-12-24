@@ -729,7 +729,7 @@ hit() { req GET "$BASE/act/$1" "" "${2:-$BOB}"; printf '%s' "$BODY" | jq -e '.hi
 # deploy <bearer> <route-query> <source> deploys JavaScript with the given query string.
 deploy() {
   curl -gs -o /dev/null -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $1" --data-binary "$3" \
-    "$BASE/act/modules?verb=$2&lang=text/javascript&wall_ms=30000"
+    "$BASE/act/modules?verb=$2&kind=action&lang=text/javascript&wall_ms=30000"
 }
 
 POKE='function invoke(i){ var a = typeof i === "string" ? JSON.parse(i) : i; obj.setAt(a.path, "hit", 1); return "wrote"; }'

@@ -205,7 +205,7 @@ fn deploy(h: &MockHost, tag: &str, flags: &[&str]) -> Output {
     let w = work(tag);
     let src = w.join("v.js");
     std::fs::write(&src, b"function handle(i) { return {status: 200}; }").unwrap();
-    let mut args = vec!["deploy", "--verb", "e2e:v"];
+    let mut args = vec!["deploy", "--verb", "e2e:v", "--kind", "action"];
     args.extend_from_slice(flags);
     args.push(src.to_str().unwrap());
     run(&w, &h.url, &args)
