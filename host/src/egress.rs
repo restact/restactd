@@ -2063,8 +2063,8 @@ fn validate(
     // policy engine through its ordinary object read path under THIS principal.
     // A principal that cannot read the connector gets exactly the refusal an
     // absent connector gets — absent-indistinguishable, no existence oracle.
-    let record =
-        state.exec.object_get_checked(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
+    let (record, withheld) =
+        state.exec.object_get_withheld(&req.connector, principal).map_err(|_| connector_unreadable())?.ok_or_else(
             || denied("connector-read", &format!("no connector readable at {:?} for this principal", req.connector)),
         )?;
     // D1 rules 1 + 3, as amended by A3.
@@ -2083,6 +2083,7 @@ fn validate(
             ),
         ));
     }
+    refuse_withheld(&req.connector, &withheld, HOST_READ_MEMBERS)?;
     let parsed = validate_record(cfg, &req.connector, &record, path)?;
     Ok(Prepared {
         connector: req.connector.clone(),
@@ -2142,6 +2143,31 @@ pub(crate) fn connector_policy(raw: Option<String>, connector: &str) -> Result<O
         ));
     }
     Ok(rec)
+}
+
+/// The connector members [`validate_record`] reads.
+const HOST_READ_MEMBERS: &[&str] = &["kind", "destination", "secretRefs", "splice", "pathPrefixes", "limits"];
+
+/// Refuses a connector that stores a member of `needed` the caller may not read: only a member the record does not
+/// store takes its default. The answer names no member, so it tells the caller nothing the ACL hides; the log does.
+pub(crate) fn refuse_withheld(connector: &str, withheld: &[String], needed: &[&str]) -> Result<(), EgressError> {
+    let members: Vec<&str> = needed.iter().copied().filter(|n| withheld.iter().any(|w| w == n)).collect();
+    if members.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_EGRESS,
+        "egress: refused: the caller may not read members the host needs connector={} members={}",
+        escape_field(connector),
+        members.join(",")
+    );
+    Err(EgressError::new(
+        EGRESS_CONNECTOR_INVALID,
+        format!(
+            "connector {connector:?}: the record stores a member the host needs and this caller may not read; rule \
+             member-readable"
+        ),
+    ))
 }
 
 /// D1: the connector record's host-read members. Every other member is the
@@ -6798,6 +6824,111 @@ mod tests {
         crate::tests::test_support::run_cases!(
             escape_for_audit_escapes_a_c1_control_not_just_c0_and_del,
             escape_for_audit_escapes_line_and_paragraph_separators,
+        );
+    }
+
+    // ---- a stored member the caller may not read ---------------------------
+
+    const READ_BY_BOB: &str = r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    const CONN_VERB: &str = "ws/{ws}/connectors/{c}:edit";
+
+    /// A connector bob may use that stores every member the host reads, plus `note`, which it does not.
+    fn full_connector() -> crate::store::Attrs {
+        connector(&[
+            ("$policy", READ_BY_BOB),
+            ("kind", "http"),
+            ("secretRefs", r#"["ws/1/secrets/key"]"#),
+            ("splice", r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#),
+            ("pathPrefixes", r#"["/v1"]"#),
+            ("limits", r#"{"maxResponseBytes":"64"}"#),
+            ("note", "n"),
+        ])
+    }
+
+    /// Runs bob's call over `record`, whose `members` only the owner may read.
+    fn call_with_owner_only(
+        record: crate::store::Attrs,
+        members: &[&str],
+        who: &Principal,
+    ) -> (Result<MediatedResponse, EgressError>, usize, Vec<(String, String)>) {
+        let (state, exec) = state_with_exec(&[(CONN, record)]);
+        crate::tests::test_support::declare_members(&exec, CONN_VERB, members, vec![crate::policy::Subject::Owner]);
+        let before = sends();
+        let (r, events) = crate::tests::test_support::logged(|| dispatch(&state, &cfg(), who, &req()));
+        (r, sends() - before, events)
+    }
+
+    #[test]
+    fn a_stored_connector_member_the_caller_may_not_read_cases() {
+        fn each_host_read_member_refuses_the_call_without_being_named() {
+            let mut details = std::collections::BTreeSet::new();
+            for members in [
+                &["kind"][..],
+                &["destination"],
+                &["secretRefs"],
+                &["splice"],
+                &["secretRefs", "splice"],
+                &["pathPrefixes"],
+                &["limits"],
+            ] {
+                let (r, sent, events) = call_with_owner_only(full_connector(), members, &bob());
+                let e = r.expect_err("a member the host needs is not readable");
+                assert_eq!(e.code, EGRESS_CONNECTOR_INVALID, "{members:?}: {e}");
+                assert_eq!(sent, 0, "{members:?}: nothing is sent");
+                assert_rule(&e, "member-readable");
+                for m in members {
+                    assert!(!e.detail.contains(m), "{members:?}: the answer names the member: {e}");
+                }
+                details.insert(e.detail);
+                let line = events
+                    .iter()
+                    .find(|(t, m)| t == crate::telemetry::facade::TARGET_EGRESS && m.contains(CONN))
+                    .unwrap_or_else(|| panic!("{members:?}: no log line names the connector: {events:?}"));
+                assert!(line.1.contains(&format!("members={}", members.join(","))), "{members:?}: {}", line.1);
+            }
+            assert_eq!(details.len(), 1, "one answer for every member: {details:?}");
+        }
+        fn a_connector_of_another_kind_the_caller_may_not_see_is_refused_the_same_way() {
+            let mut record = full_connector();
+            record.insert("kind".into(), serde_json::Value::from("llm"));
+            let (r, sent, _) = call_with_owner_only(record, &["kind"], &bob());
+            assert_eq!((r.expect_err("refused").code, sent), (EGRESS_CONNECTOR_INVALID, 0));
+        }
+        /// No secrets mount is configured, so `secret-not-mount` says the record itself was accepted.
+        fn a_readable_record_is_accepted_as_before() {
+            // The owner reads every member; bob is refused only what the host does not need.
+            for (members, who) in [(&["kind", "pathPrefixes", "limits"][..], alice()), (&["note"], bob())] {
+                let (r, _, _) = call_with_owner_only(full_connector(), members, &who);
+                assert_eq!(r.expect_err("no mount").code, SECRET_NOT_MOUNT, "{members:?}");
+            }
+        }
+        fn a_member_the_record_does_not_store_keeps_its_default() {
+            let all = ["kind", "secretRefs", "splice", "pathPrefixes", "limits"];
+            let (r, sent, _) = call_with_owner_only(connector(&[("$policy", READ_BY_BOB)]), &all, &bob());
+            assert_eq!((r.expect_err("loopback").code, sent), (EGRESS_BLOCKED_ADDRESS, 1));
+        }
+        fn a_caller_who_may_not_read_the_connector_learns_nothing_more() {
+            let mut record = full_connector();
+            record.insert("$policy".into(), serde_json::Value::from(OWNER_ONLY));
+            let (r, _, _) = call_with_owner_only(record, &["pathPrefixes"], &bob());
+            assert_eq!(r.expect_err("denied").code, EGRESS_DENIED);
+        }
+        fn the_record_is_read_no_more_often_than_before() {
+            use crate::tests::fault_store_tests::FaultStore;
+            // The record and its own policy: a fault armed on a third read never fires.
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let (state, _) = state_over(store.clone(), &[(CONN, connector(&[]))]);
+            store.fail_get_attrs_nth(CONN, 3);
+            let _ = dispatch(&state, &cfg(), &alice(), &req());
+            assert_eq!(store.injected(), 0);
+        }
+        crate::tests::test_support::run_cases!(
+            each_host_read_member_refuses_the_call_without_being_named,
+            a_connector_of_another_kind_the_caller_may_not_see_is_refused_the_same_way,
+            a_readable_record_is_accepted_as_before,
+            a_member_the_record_does_not_store_keeps_its_default,
+            a_caller_who_may_not_read_the_connector_learns_nothing_more,
+            the_record_is_read_no_more_often_than_before,
         );
     }
 }

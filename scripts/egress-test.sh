@@ -34,7 +34,9 @@
 #       so does an inherited grant alone, for a verb's held writes too;
 #   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
 #       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
-#       path outside `pathPrefixes`, an unreadable connector.
+#       path outside `pathPrefixes`, an unreadable connector;
+#   (6) a connector that stores a member the host needs and the caller may not read refuses the call; the answer
+#       does not name the member, the host's log does.
 # Run from the repo root:  ./scripts/egress-test.sh
 set -u
 
@@ -608,6 +610,37 @@ JSON
     -H "Authorization: Bearer $ALICE")
   has   "$LABEL: a typed connector on the untyped surface is connector-kind-mismatch" "$resp" '"restact_code":"connector-kind-mismatch"'
   hasnt "$LABEL: ... never connector-typed-not-http" "$resp" "connector-typed-not-http"
+
+  # ---- (6) a member the record stores and the caller may not read ----------
+  # Needs the JavaScript runner only for a verb to carry the declaration.
+  if [ -f "$JS_RUNNER" ]; then
+    lim=$(cat <<JSON
+{"\$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]},
+ "destination":"{\"host\":\"localhost\",\"port\":\"$ORIGIN_PORT\",\"tls\":\"required\"}",
+ "pathPrefixes":"[\"/v1\"]"}
+JSON
+)
+    has "$LABEL: a connector bob may use is created" "$(put ws/11/connectors/lim "$ALICE" "$lim")" "HTTP:201"
+    via() { curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F11%2Fconnectors%2Flim&target=%2Fv1%2Fthings" -H "Authorization: Bearer $1"; }
+    has "$LABEL: control: bob's call goes through" "$(via "$BOB")" '"status":200'
+    put ws/11/connectors "$ALICE" '{"k":"v"}' >/dev/null  # strict binding: the verb's parent must exist
+    deploy "ws/11/connectors/{id}:mark" "1"
+    code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT "http://$B/act/ws/11/connectors/{id}:mark/props" -H "$JA" -H "Authorization: Bearer $ALICE" \
+      -d '{"dataProperties":[{"name":"pathPrefixes","acl":{"read":["owner"],"write":["owner"]}}]}')
+    chk "$LABEL: a verb there declares pathPrefixes owner-only" "$code" "204"
+    : > "$ORIGIN_LOG"
+    resp=$(via "$BOB")
+    has   "$LABEL: a stored member bob may not read refuses the call" "$resp" '"restact_code":"egress-connector-invalid"'
+    has   "$LABEL: ... with status 422" "$resp" "HTTP:422"
+    hasnt "$LABEL: ... without naming the member" "$resp" "pathPrefixes"
+    chk   "$LABEL: ... before the origin hears of it" "$(cat "$ORIGIN_LOG")" ""
+    reHas "$LABEL: ... and the host's log names it" "$(cat "$HOST_LOG")" 'connector=ws/11/connectors/lim .*members=pathPrefixes'
+    has   "$LABEL: control: the owner, who reads it, still calls" "$(via "$ALICE")" '"status":200'
+  elif [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then
+    bad "$LABEL: $JS_RUNNER is missing but the JavaScript tier is required"
+  else
+    echo "  (skip) $LABEL: the JavaScript runner is not built"
+  fi
   stop_host
 done
 
