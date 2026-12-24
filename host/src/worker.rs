@@ -266,6 +266,21 @@ fn print_test_probe() {
     );
     eprintln!("{P} seccomp={}", field("Seccomp:"));
     eprintln!("{P} fds={}", open_fds());
+    // Each attempt names something absent, so one the kernel lets through fails with ENOENT and this process goes on.
+    // The new process fails at its working directory, before an exec whose own refusal would look the same. The failed
+    // `exec` leaves SIGPIPE at its default, which only this debug probe does.
+    #[cfg(target_os = "linux")]
+    {
+        use std::{io::ErrorKind, os::unix::process::CommandExt, process::Command};
+        let class = |e: std::io::Error| match e.kind() {
+            ErrorKind::NotFound => "allowed".to_string(),
+            ErrorKind::PermissionDenied => "denied".to_string(),
+            other => format!("{other:?}"),
+        };
+        let started = Command::new("/bin/true").current_dir("/nonexistent").status();
+        eprintln!("{P} new_process={}", started.map_or_else(class, |_| "allowed".into()));
+        eprintln!("{P} exec={}", class(Command::new("/nonexistent/program").exec()));
+    }
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
         let target = if path == "PARENT_ENVIRON" {
             format!("/proc/{}/environ", crate::confine::parent_pid().unwrap_or(0))

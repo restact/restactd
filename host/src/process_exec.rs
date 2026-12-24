@@ -2525,6 +2525,18 @@ impl Executor for ProcessExecutor {
         // the in-process executor — no worker round-trip (ADR-0050 Phase 8).
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
+    fn list_page(
+        &self,
+        prefix: &str,
+        filter: Option<(&str, &str)>,
+        mask: &std::collections::BTreeSet<String>,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Vec<crate::store::ListedObject>, Option<String>), crate::PageTokenError> {
+        self.inner.list_page(prefix, filter, mask, limit, token, principal, deadline)
+    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,

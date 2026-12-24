@@ -1092,12 +1092,7 @@ pub(crate) async fn serve(
                         Ok(resp) => resp,
                         Err(_) => {
                             outer_elapsed = true;
-                            problem(
-                                StatusCode::GATEWAY_TIMEOUT,
-                                "timeout",
-                                "request exceeded the deadline".into(),
-                                "/act",
-                            )
+                            crate::http_util::deadline_problem()
                         }
                     }
                 };

@@ -5,8 +5,10 @@
 //! `worker_key` only loads). The module does not exist yet; these tests fail to
 //! compile until it lands, which is the expected red.
 
-use crate::page_token::{server_key, worker_key, PageTokenKey, QueryIdentity, TokenPlane};
-use crate::store::{Cursor, FsStore, Store};
+use crate::page_token::{
+    server_key, worker_key, PageTokenKey, Position, QueryIdentity, TokenPlane, CAPPED_TOKEN_ORDERED, CAPPED_TOKEN_PATH,
+};
+use crate::store::{Cursor, FsStore, PageKey, Store};
 use crate::PageTokenError;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -286,4 +288,74 @@ fn b8_worker_key_only_loads_and_never_creates() {
     let t2 = wk.seal(TokenPlane::Query, &id, &pos("v", "p/2")).unwrap();
     assert_eq!(wk.open(TokenPlane::Query, &id, &t1).unwrap(), pos("v", "p/1"));
     assert_eq!(sk.open(TokenPlane::Query, &id, &t2).unwrap(), pos("v", "p/2"));
+}
+
+// ---- the token of a page that ended at a cap --------------------------------------
+
+/// A token carries its version, a nonce and a tag beside its plaintext.
+const AROUND: usize = 1 + 12 + 16;
+
+fn capped_plain(rank: u8, flag: u8, value: &str, path: &str, len: usize) -> Vec<u8> {
+    let mut p = vec![rank, flag];
+    for field in [value, path] {
+        p.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        p.extend_from_slice(field.as_bytes());
+    }
+    p.resize(len, 0);
+    p
+}
+
+fn path_id() -> QueryIdentity<'static> {
+    QueryIdentity { order_by: None, predicate: None, ..base_id() }
+}
+
+#[test]
+fn a10_a_capped_token_round_trips_at_one_length_per_ordering() {
+    let k = key(7);
+    let long = "s".repeat(5_000);
+    for (id, len) in [(path_id(), CAPPED_TOKEN_PATH), (base_id(), CAPPED_TOKEN_ORDERED)] {
+        let values: &[&str] = if id.order_by.is_some() { &["", "v", &long] } else { &[""] };
+        for value in values {
+            for path in ["p/1".to_string(), format!("p/{}", "n".repeat(1_022))] {
+                let row = PageKey::cut(path, 1, value);
+                let token = k.seal_capped(TokenPlane::Query, &id, &row).expect("seal");
+                assert_eq!(decode(&token).len(), len + AROUND, "{} byte value", value.len());
+                let got = k.open_position(TokenPlane::Query, &id, &token).expect("open");
+                assert!(matches!(got, Position::Capped(got) if got == row), "{} byte value", value.len());
+                assert!(refused(k.open(TokenPlane::Query, &id, &token)), "it is no row's cursor");
+            }
+        }
+    }
+}
+
+#[test]
+fn a10_a_capped_token_with_altered_padding_or_an_unknown_flag_is_refused() {
+    let k = key(7);
+    let opens = |id: &QueryIdentity<'_>, plain: Vec<u8>| {
+        let token = k.seal_plain(0x03, TokenPlane::Query, id, plain);
+        match k.open_position(TokenPlane::Query, id, &token) {
+            Ok(_) => true,
+            Err(e) => {
+                assert_eq!(e, PageTokenError::Refused);
+                false
+            }
+        }
+    };
+    for (id, value, len) in [(path_id(), "", CAPPED_TOKEN_PATH), (base_id(), "v", CAPPED_TOKEN_ORDERED)] {
+        let good = capped_plain(1, 0, value, "p/1", len);
+        assert!(opens(&id, good.clone()), "the control opens");
+        let mut marked = good.clone();
+        marked[len - 1] = 1;
+        assert!(!opens(&id, marked), "a padding byte that is not zero");
+        for other in [len - 1, len + 1, len + 64, len - 64] {
+            assert!(!opens(&id, capped_plain(1, 0, value, "p/1", other)), "{other} bytes of plaintext");
+        }
+        for flag in [2, 0xff] {
+            assert!(!opens(&id, capped_plain(1, flag, value, "p/1", len)), "flag {flag}");
+        }
+        for rank in [0, 6] {
+            assert!(!opens(&id, capped_plain(rank, 0, value, "p/1", len)), "rank {rank}");
+        }
+    }
+    assert!(!opens(&path_id(), capped_plain(1, 0, "v", "p/1", CAPPED_TOKEN_PATH)), "path order carries no value");
 }

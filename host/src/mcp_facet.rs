@@ -953,9 +953,10 @@ impl RestactMcpServer {
             (ToolClass::Read, LIST_VERBS_TOOL) => {
                 Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&self.state, &headers), ct).await)
             }
-            (ToolClass::Read, LIST_OBJECTS_TOOL) => Ok(self
-                .list_objects(args, &principal, version.as_ref(), &request_origin(&self.state, &headers), ct)
-                .await),
+            (ToolClass::Read, LIST_OBJECTS_TOOL) => {
+                let origin = request_origin(&self.state, &headers);
+                Ok(self.list_objects(args, &principal, version.as_ref(), &origin, ct, deadline).await)
+            }
             (ToolClass::Read, GET_OBJECT_TOOL) => Ok(self
                 .get_object(
                     args,
@@ -1214,6 +1215,7 @@ impl RestactMcpServer {
         version: Option<&ProtocolVersion>,
         origin: &str,
         ct: &tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
     ) -> CallToolResult {
         let prefix = args.get("prefix").and_then(Value::as_str).unwrap_or("");
         let prefix = crate::wasm_exec::without_leading_slash(prefix).to_string();
@@ -1243,6 +1245,7 @@ impl RestactMcpServer {
                 None,
                 None,
                 (!head_owned.is_empty()).then_some(head_owned.as_str()),
+                deadline,
             )
         })
         .await
