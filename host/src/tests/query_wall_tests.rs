@@ -349,6 +349,11 @@ fn fifos() -> Vec<String> {
     std::iter::once(0).chain(NEVER_WRITTEN_FROM..ROWS).map(row).collect()
 }
 
+/// A descending path-order page loads its rows last first.
+fn fifos_descending() -> Vec<String> {
+    std::iter::once(ROWS - 1).chain(0..10).map(row).collect()
+}
+
 /// Rows owned by bob under their own owner-only `$policy`: alice reads none, so her page never fills
 /// and the query keeps fetching batches.
 fn seed_rows(_exec: &WasmtimeExecutor, dir: &std::path::Path) {
@@ -386,11 +391,19 @@ fn query_wall_ends_at_the_wall_in_process() {
     assert_ends_at_wall("query in-process", out);
 }
 
-/// A descending first page and a property-ordered query read the whole prefix inside one store
-/// call; the rows from `p/r70` never come back, so a scan that carries on after the wall hangs.
+/// The last row is read first and held past the wall; rows below `p/r10` never come back, so a scan that
+/// carries on after the wall hangs.
 #[test]
 fn query_wall_descending_ends_at_the_wall_in_process() {
-    let Some(out) = run("js descending in-process", false, JS_DESCENDING) else { return };
+    let rig = Rig {
+        what: "js descending in-process",
+        process: false,
+        js_source: Some(JS_DESCENDING),
+        input: b"",
+        seed: seed_rows,
+        fifos: fifos_descending(),
+    };
+    let Some(out) = run_rig(rig) else { return };
     assert_ends_at_wall("js descending in-process", out);
 }
 

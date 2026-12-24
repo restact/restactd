@@ -8573,7 +8573,8 @@ mod tests {
         expect: &[String],
     ) {
         let who = bob();
-        let bound = SPARSE_ROWS + 2 * SPARSE_BATCH;
+        // The keys cost one pass, and each examined row is read again by its path (ADR-0071).
+        let bound = 2 * SPARSE_ROWS + SPARSE_BATCH;
         let mut seen: Vec<String> = Vec::new();
         let mut token: Option<String> = None;
         let mut pages = 0;
@@ -8597,7 +8598,8 @@ mod tests {
             assert!(
                 spent <= bound,
                 "{label}: page {pages} (desc={descending}, limit={limit}) cost {spent} store reads; the bound is \
-                 one pass over the {SPARSE_ROWS}-row prefix plus two {SPARSE_BATCH}-row batches ({bound})"
+                 one pass over the {SPARSE_ROWS}-row prefix, one read per examined row and one {SPARSE_BATCH}-row batch \
+                 ({bound})"
             );
             seen.extend(page.iter().map(|o| o.path.clone()));
             pages += 1;
