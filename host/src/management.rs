@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::discovery::verb_meta_json;
+use crate::executors::{DeclarationOverlap, PropsWrite, RefusedName};
 use crate::policy::{render_subjects, Subject};
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::wasm_exec::{CodeTarget, InputRefusal, ParamCause, Retry};
@@ -987,7 +988,7 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
 /// store (`refresh`'s `refresh_held`, no reconcile mutex, restact#1177) so `f` decides on the
 /// latest commit (restact#204). `held` are extra keys the caller needs locked in the same call
-/// (the coupled anchor, and `props:<pattern>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
+/// (the coupled anchor, and `props:<segment count>` for a `PUT :props`, on every backend; never nested). Anything that may wait on the reconcile mutex (the
 /// definition refresh) must run BEFORE this call. Any failure to lock or re-read is
 /// a 503, nothing written: `InvokeError::Busy` when a retry can clear it, else `InvokeError::Unavailable`.
 /// Mem/Fs with no `held` key: no extra lock, no extra read, exactly the per-process section.
@@ -2394,11 +2395,13 @@ fn property_op_inner(
         }
         property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
     };
-    // restact#1168: a props declaration is checked against every sibling verb's, so declarations on one
-    // object serialize on `props:<object pattern>`, on every backend (one `with_locks` call, never nested).
+    // A props declaration is checked against every verb whose pattern overlaps its own, and overlapping
+    // patterns have as many segments, so declarations serialize on `props:<segment count>`, on every
+    // backend (ADR-0220; one `with_locks` call, never nested).
     let props_key = matches!((prop, method), ("props", &Method::PUT)).then(|| {
         let k = canonical_verb_key(route);
-        format!("props:{}", k.rsplit_once(':').map_or(k.as_str(), |(p, _)| p))
+        let object = crate::wasm_exec::split_route(&k).0;
+        format!("props:{}", crate::registry::split_segments(object).len())
     });
     let held: Vec<&str> = anchor.as_deref().into_iter().chain(props_key.as_deref()).collect();
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
@@ -3241,12 +3244,21 @@ fn property_op_locked(
                 );
             }
             match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
-                Some(Ok(())) => {
+                Some(Ok(PropsWrite::Saved(overlaps))) => {
                     // The new validator is read back from the store, so it equals the
                     // next GET's even if the host normalizes the declarations.
                     let tag =
                         state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p))).unwrap_or_default();
-                    no_content_with_etag(&tag)
+                    let mut resp = no_content_with_etag(&tag);
+                    if !overlaps.is_empty() {
+                        log_property_overlap(route, &overlaps);
+                        insert_warning_members(&mut resp, std::iter::once("property-overlap"));
+                    }
+                    resp
+                }
+                Some(Ok(PropsWrite::Refused(refused))) => {
+                    let detail = props_refusal_detail(state, principal, deleg, &refused);
+                    problem(StatusCode::CONFLICT, "conflict", detail, route)
                 }
                 Some(Err(DeployError::Conflict(m))) => problem(StatusCode::CONFLICT, "conflict", m, route),
                 Some(Err(DeployError::Unavailable(m, retry))) => unavailable_problem(m, retry, route),
@@ -3267,7 +3279,18 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.try_verb_history(route) {
-                Ok(Some(rec)) => json_response(StatusCode::OK, deployment_history_json(&rec)),
+                Ok(Some(rec)) => match state.exec.property_overlaps(&rec) {
+                    Ok(overlaps) => {
+                        let mut body = deployment_history_json(&rec);
+                        if !overlaps.is_empty() {
+                            body["propertyOverlaps"] = property_overlaps_json(state, principal, deleg, &overlaps);
+                        }
+                        json_response(StatusCode::OK, body)
+                    }
+                    Err(e) => {
+                        read_fault_problem("the verb declarations could not be read from the store; retry", &e, route)
+                    }
+                },
                 Ok(None) => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
                 Err(e) => read_fault_problem("the verb's record could not be read from the store; retry", &e, route),
             }
@@ -3800,6 +3823,130 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
         v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
     v
+}
+
+/// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
+/// the route named to them (ADR-0220).
+fn may_read_verb(
+    state: &AppState,
+    principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
+    policy: &Policy,
+    route: &str,
+) -> bool {
+    crate::sub_tokens::deny_unscoped(principal, route)
+        .or_else(|| crate::delegation::deny_change(deleg, &Method::GET, route))
+        .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
+        .is_none()
+}
+
+/// The `propertyOverlaps` member of `:verb/history`, ordered by name, kind and route. The entries whose
+/// route the caller is not told come last in their name and kind, as one.
+fn property_overlaps_json(
+    state: &AppState,
+    principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
+    overlaps: &[DeclarationOverlap],
+) -> serde_json::Value {
+    let mut readable = std::collections::HashMap::new();
+    let mut entries: Vec<_> = overlaps
+        .iter()
+        .map(|o| {
+            let shown = *readable
+                .entry(o.route.as_str())
+                .or_insert_with(|| may_read_verb(state, principal, deleg, &o.policy, &o.route));
+            (o.name.as_str(), o.kind, !shown, shown.then_some(o.route.as_str()))
+        })
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    entries
+        .into_iter()
+        .map(|(name, kind, _, route)| {
+            let mut v = serde_json::json!({ "name": name, "kind": kind.as_str() });
+            if let Some(route) = route {
+                v["route"] = route.into();
+            }
+            v
+        })
+        .collect()
+}
+
+/// The most bytes of names and of routes a refused `props` write's `detail` lists before counting the rest.
+const REFUSAL_NAMES_BYTES: usize = 4096;
+const REFUSAL_ROUTES_BYTES: usize = 1024;
+
+/// `items` joined by commas up to `budget` bytes, the rest counted. The first is always shown.
+fn bounded_list(items: impl Iterator<Item = String>, budget: usize) -> String {
+    let (mut out, mut more) = (String::new(), 0usize);
+    for item in items {
+        if more > 0 || (!out.is_empty() && out.len() + item.len() > budget) {
+            more += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&item);
+    }
+    if more > 0 {
+        out.push_str(&format!(" and {more} more"));
+    }
+    out
+}
+
+/// Why a `props` write was refused: every refused name, and the other verbs the caller may read.
+fn props_refusal_detail(
+    state: &AppState,
+    principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
+    refused: &[RefusedName],
+) -> String {
+    let names = refused.iter().map(|r| {
+        let shared = if r.shared { " (declared `shared`)" } else { "" };
+        format!("'{}'{shared}", r.name)
+    });
+    let mut detail = format!(
+        "nothing was stored: a rule of the owner of an object above, or another rule of the same name, already \
+         covers {}",
+        bounded_list(names, REFUSAL_NAMES_BYTES)
+    );
+    let others: std::collections::BTreeMap<&str, &Policy> =
+        refused.iter().flat_map(|r| &r.covered_by).map(|o| (o.route.as_str(), &o.policy)).collect();
+    let readable = others
+        .into_iter()
+        .filter(|(route, policy)| may_read_verb(state, principal, deleg, policy, route))
+        .map(|(route, _)| route.to_string());
+    let routes = bounded_list(readable, REFUSAL_ROUTES_BYTES);
+    if !routes.is_empty() {
+        detail.push_str(&format!("; declared by {routes}"));
+    }
+    detail
+}
+
+/// The most routes and names one overlap line lists before counting the rest.
+const LOGGED_OVERLAP_ROUTES: usize = 8;
+const LOGGED_OVERLAP_NAMES: usize = 16;
+
+/// The operator's one line for a stored `props` write whose rules overlap other verbs'.
+fn log_property_overlap(route: &str, overlaps: &[DeclarationOverlap]) {
+    let first = |all: std::collections::BTreeSet<&str>, most: usize| {
+        let more = all.len().saturating_sub(most);
+        let mut line = all.into_iter().take(most).collect::<Vec<_>>().join(",");
+        if more > 0 {
+            line.push_str(&format!(",+{more}"));
+        }
+        line
+    };
+    let others = first(overlaps.iter().map(|o| o.route.as_str()).collect(), LOGGED_OVERLAP_ROUTES);
+    let names = first(overlaps.iter().map(|o| o.name.as_str()).collect(), LOGGED_OVERLAP_NAMES);
+    let route_esc = crate::egress::escape_field(&crate::registry::canonical_route(route)).into_owned();
+    let others_esc = crate::egress::escape_field(&others);
+    let names_esc = crate::egress::escape_for_audit(&names);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "property-overlap: route={route_esc} others={others_esc} properties={names_esc}"
+    );
 }
 
 /// One `history[]` entry of the `GET :verb/history` response — see

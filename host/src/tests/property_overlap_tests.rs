@@ -93,14 +93,16 @@ fn marked(n: &str) -> Value {
 
 impl W {
     async fn req(&self, who: &str, method: &str, uri: &str, ct: &str, body: Vec<u8>) -> R {
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(method)
             .uri(enc(uri))
             .header(header::HOST, "localhost")
-            .header(header::CONTENT_TYPE, ct)
-            .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
-            .body(Body::from(body))
-            .expect("request");
+            .header(header::CONTENT_TYPE, ct);
+        // An empty name sends no credential.
+        if !who.is_empty() {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", token(who)));
+        }
+        let req = req.body(Body::from(body)).expect("request");
         let resp = crate::grants::test_router(&self.st).oneshot(req).await.expect("response");
         let (status, headers) = (resp.status(), resp.headers().clone());
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -229,6 +231,38 @@ async fn two_instance_rules_of_one_owner_are_accepted_with_the_warning() {
         let n = name("r");
         w.saved(HI, &a, vec![rule(&n)]).await;
         w.accepted_with_warning(&w.props(HI, &b, vec![rule(&n)]).await, "the same owner's second rule");
+    }
+}
+
+async fn one_owners_two_rules_need_no_object_on_the_shared_path() {
+    for open in [false, true] {
+        for mut w in worlds(ObjectBinding::Implicit) {
+            let who = if open { "" } else { HI };
+            if open {
+                let mut st = Arc::try_unwrap(w.st).unwrap_or_else(|_| panic!("state already shared"));
+                st.jwt_secret = None;
+                w.st = Arc::new(st);
+            }
+            let ns = w.ns.clone();
+            let (a, b) = (format!("{ns}/{{id}}:a"), format!("{ns}/sub:b"));
+            w.deploy(who, &a).await;
+            w.deploy(who, &b).await;
+            let n = name("r");
+            w.saved(who, &a, vec![rule(&n)]).await;
+            w.accepted_with_warning(&w.props(who, &b, vec![rule(&n)]).await, "the same owner's second rule");
+        }
+    }
+}
+
+async fn an_owners_instance_rule_over_its_own_shared_one_is_accepted_with_the_warning() {
+    for w in worlds(ObjectBinding::Implicit) {
+        let ns = w.ns.clone();
+        let (a, b) = (format!("{ns}/{{id}}:a"), format!("{ns}/sub:b"));
+        w.deploy(HI, &a).await;
+        w.deploy(HI, &b).await;
+        let n = name("r");
+        w.saved(HI, &a, vec![shared(&n)]).await;
+        w.accepted_with_warning(&w.props(HI, &b, vec![rule(&n)]).await, "an instance rule over its own shared one");
     }
 }
 
@@ -486,6 +520,8 @@ async fn overlapping_rule_save_cases() {
         a_lower_owners_rule_over_a_higher_owners_is_409,
         a_higher_owners_later_rule_is_accepted_with_the_warning,
         two_instance_rules_of_one_owner_are_accepted_with_the_warning,
+        one_owners_two_rules_need_no_object_on_the_shared_path,
+        an_owners_instance_rule_over_its_own_shared_one_is_accepted_with_the_warning,
         the_owner_of_a_rule_is_the_verbs_owner_not_the_sender,
         the_higher_owner_is_found_from_the_top_of_the_shared_path,
         an_object_of_a_third_owner_on_the_shared_path_is_passed_over,
@@ -551,6 +587,22 @@ async fn an_accepted_overlapping_save_logs_one_line_with_routes_and_names_only()
     }
 }
 
+async fn saving_an_unchanged_overlapping_entry_again_warns_and_logs() {
+    for w in worlds(ObjectBinding::Strict) {
+        let (hi, lo) = w.tree().await;
+        let n = name("first");
+        w.saved(LO, &lo, vec![rule(&n)]).await;
+        w.saved(HI, &hi, vec![rule(&n)]).await;
+        let (layer, guard) = capture();
+        let r = w.props(LO, &lo, vec![rule(&n)]).await;
+        drop(guard);
+        w.accepted_with_warning(&r, "the unchanged entry");
+        let got = lines(&layer, &n);
+        assert_eq!(got.len(), 1, "[{}] one operator line for the save: {got:?}", w.ctx);
+        assert!(got[0].contains(hi.as_str()), "[{}] the line misses {hi}: {}", w.ctx, got[0]);
+    }
+}
+
 /// Guard.
 async fn a_save_without_overlap_logs_no_line() {
     for w in worlds(ObjectBinding::Strict) {
@@ -569,6 +621,7 @@ fn overlapping_rule_log_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         an_accepted_overlapping_save_logs_one_line_with_routes_and_names_only,
+        saving_an_unchanged_overlapping_entry_again_warns_and_logs,
         a_save_without_overlap_logs_no_line,
     );
 }
@@ -668,6 +721,25 @@ async fn hidden_verbs_collapse_to_one_entry_without_a_route() {
     }
 }
 
+async fn an_entry_without_a_route_sorts_after_those_with_one() {
+    for w in worlds(ObjectBinding::Strict) {
+        let ns = w.ns.clone();
+        let (hi, _) = w.tree().await;
+        let (hidden, open) = (format!("{ns}/s1:one"), format!("{ns}/s2:two"));
+        let n = name("r");
+        for (path, route) in [("s1", &hidden), ("s2", &open)] {
+            w.object(LO, &format!("{ns}/{path}"), &[]).await;
+            w.deploy(LO, route).await;
+            w.saved(LO, route, vec![rule(&n)]).await;
+        }
+        w.policy(LO, &hidden, json!({"read": ["owner"]})).await;
+        w.policy(LO, &open, json!({"read": ["public"]})).await;
+        w.saved(HI, &hi, vec![rule(&n)]).await;
+        let want = json!([entry(&n, "same-level", Some(&open)), entry(&n, "same-level", None)]);
+        assert_eq!(w.overlaps(HI, &hi).await, Some(want), "[{}]", w.ctx);
+    }
+}
+
 async fn the_list_is_ordered_by_name_then_kind_then_route() {
     for w in worlds(ObjectBinding::Implicit) {
         let ns = w.ns.clone();
@@ -737,6 +809,7 @@ async fn overlapping_rule_list_cases() {
         a_shared_rule_under_an_instance_one_is_listed_as_instance_over_shared,
         a_deeper_overlapping_rule_is_listed_and_a_shallower_one_is_not,
         hidden_verbs_collapse_to_one_entry_without_a_route,
+        an_entry_without_a_route_sorts_after_those_with_one,
         the_list_is_ordered_by_name_then_kind_then_route,
         the_list_is_for_writers_and_a_route_for_a_writer_who_reads_the_other_verb,
         the_member_is_left_out_of_an_empty_history_and_of_meta_and_props,

@@ -2346,8 +2346,14 @@ impl Executor for ProcessExecutor {
         props: Vec<crate::store::PropertyDefRecord>,
         writer: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<Result<(), DeployError>> {
+    ) -> Option<Result<crate::executors::PropsWrite, DeployError>> {
         self.inner.set_properties(route, props, writer, via)
+    }
+    fn property_overlaps(
+        &self,
+        rec: &crate::store::DeploymentRecord,
+    ) -> std::io::Result<Vec<crate::executors::DeclarationOverlap>> {
+        self.inner.property_overlaps(rec)
     }
     fn reown(
         &self,
@@ -3758,7 +3764,8 @@ mod tests {
             assert!(pe.script_languages().is_empty());
 
             // Property + policy mutation delegations.
-            assert!(matches!(pe.set_properties("pe:op", vec![], None, None), Some(Ok(()))));
+            let wrote = pe.set_properties("pe:op", vec![], None, None);
+            assert!(matches!(wrote, Some(Ok(crate::executors::PropsWrite::Saved(_)))));
             assert!(matches!(pe.set_policy("pe:op", Policy::default_for("anonymous"), None, None), Some(Ok(()))));
             // replace_code on the existing verb succeeds; replace on a missing verb is None.
             assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));

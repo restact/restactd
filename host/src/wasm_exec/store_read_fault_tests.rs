@@ -1170,7 +1170,8 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
             inherit: true,
             acl: crate::store::AclRecord { read: vec!["public".into()], write: vec!["public".into()] },
         };
-        assert!(matches!(exec.set_properties(route, vec![prop], None, None), Some(Ok(()))), "declare color");
+        let wrote = exec.set_properties(route, vec![prop], None, None);
+        assert!(matches!(wrote, Some(Ok(crate::executors::PropsWrite::Saved(_)))), "declare color");
     }
     let run = |exec: &dyn Executor| exec.invoke("inh/g1/o1:read", Some(VerbKind::Action), &alice, Vec::new());
     for (label, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {

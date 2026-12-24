@@ -453,10 +453,10 @@ suite_inherit_auth() {
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/act/ih/8"
   # One level down the declaration is accepted, and the holder's ACL still gates the value.
   code  "[$m] bob PUT ih/8/c (his own grandchild)"       201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1"}' "$B/act/ih/8/c"
-  code  "[$m] bob deploys ih/8/c:steal"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:steal&kind=action&exec=public&$WALL"
-  code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:steal/props"
-  code  "[$m] bob: ih/8/c:steal call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:steal"
-  nbody "[$m] bob: ih/8/c:steal's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:steal"
+  code  "[$m] bob deploys ih/8/c:near"                  201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/act/modules?verb=ih/8/c:near&kind=action&exec=public&$WALL"
+  code  "[$m] bob declares sec read:[public] on ih/8/c"  204 "${BOB[@]}" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]}' "$B/act/ih/8/c:near/props"
+  code  "[$m] bob: ih/8/c:near call succeeds (vacuity)" 200 "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
+  nbody "[$m] bob: ih/8/c:near's bound get sec"         'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/act/ih/8/c:near"
 
   # Write-then-read: a member the verb writes is the child's own.
   body  "[$m] bob: set sec on ih/9"                      'ok'   "${BOB[@]}" -X POST --data 'set sec mine' "$B/act/ih/9:probe"
