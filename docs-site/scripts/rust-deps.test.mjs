@@ -386,6 +386,18 @@ test('an import inside an inline mod or a function of lib.rs is not a crate-root
   assert.deepEqual(edges.filter((e) => e.from === 'b'), [edge('b', 'lib', 2, true)]);
 });
 
+test('a crate-root glob of an enum brings in none of its module', () => {
+  const lib = 'mod boot;\nmod other;\nuse boot::Status::*;\nuse other::*;\n';
+  const files = { 'lib.rs': lib, 'boot.rs': 'pub enum Status { On }\npub struct Plan;\n', 'other.rs': 'pub struct Plan;\n', 'b.rs': 'use crate::Plan;\n' };
+  assert.deepEqual(scan(files).filter((e) => e.from === 'b'), [edge('b', 'other', 1, true)]);
+});
+
+test('a raw pointer type in lib.rs is not a const item', () => {
+  const lib = 'mod store;\nfn f(p: *const Thing) {}\nuse store::Thing;\n';
+  const files = { 'lib.rs': lib, 'store.rs': 'pub struct Thing;\n', 'b.rs': 'use crate::Thing;\n' };
+  assert.deepEqual(scan(files).filter((e) => e.from === 'b'), [edge('b', 'store', 1, true)]);
+});
+
 test('a crate-root item defined in lib.rs resolves to the root', () => {
   const lib = 'pub struct Cfg;\n';
   const b = 'use crate::Cfg;\n';

@@ -1000,8 +1000,9 @@ python3 openapi/scripts/validate.py
 - Other languages (TinyGo, C/C++ with the WASI SDK): upload `application/wasm`. It must be a WASI 0.2
   component for a `rest-act:plugin@0.1.0` world, and at most 10 MiB; a larger one is refused `413`
   `payload-too-large`. The host refuses a WASI 0.3 component: `400` `invalid-component` when it uses
-  component-model async, `403` `disallowed-import` when it imports a WASI 0.3 interface. It also refuses one that needs
-  garbage collection or WebAssembly exceptions, with `400` `invalid-component`
+  component-model async, which includes importing an interface that has a `stream`, a `future` or an `async func`
+  (`wasi:cli/stdout`, `wasi:http`), and `403` `disallowed-import` when every WASI 0.3 import is synchronous. It
+  also refuses one that needs garbage collection or WebAssembly exceptions, with `400` `invalid-component`
   ([the refused features](reference/errors.md#an-invalid-component)).
 - Python or JavaScript compiled to a component carries its interpreter with it and can be over the 10 MiB
   limit. Use the built-in tiers for those languages: upload the source instead.

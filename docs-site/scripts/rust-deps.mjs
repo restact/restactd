@@ -201,7 +201,7 @@ function events(src, fileMod) {
       i = j;
     } else if (t.id && !['.', '::'].includes(toks[i - 1]?.v)) {
       const name = toks[toks[i + 1]?.v === 'mut' ? i + 2 : i + 1];
-      if (ITEM.has(t.v) && name?.id && !ITEM.has(name.v) && !ITEM_MODIFIER.has(name.v) && !stack.includes(null)) {
+      if (ITEM.has(t.v) && toks[i - 1]?.v !== '*' && name?.id && !ITEM.has(name.v) && !ITEM_MODIFIER.has(name.v) && !stack.includes(null)) {
         ev.push({ k: 'item', inline: [...inline], name: name.v, pub: isPub(i) });
       }
       const segs = [t.v];
@@ -289,7 +289,7 @@ export function scanCrate({ srcDir, libName, mapModule }) {
           for (const l of e.leaves) {
             const m = resolve(l.path, mod);
             if (!l.glob) put(l.alias ?? l.path[l.path.length - 1], m ?? []);
-            else if (m) globs.push(m);
+            else if (m && (m.at(-1) === l.path.at(-1) || ['crate', 'self', 'super'].includes(l.path.at(-1)))) globs.push(m); // not an enum's glob
           }
         }
       }
