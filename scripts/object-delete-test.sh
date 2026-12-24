@@ -201,6 +201,9 @@ delete_matrix() {
     eq "[$p] implicit: a verb deletes $p/shd" "ok" "$(probe "$A" "$p/home" "delat $p/shd")"
     code "[$p] $p/shd is created once more" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
     eq "[$p] implicit: the shared state outlives a verb's delete too" "5" "$(probe "$A" "$p/shd" "get cnt")"
+    eq "[$p] implicit: a frame deletes its object, then writes the shared cnt" "ok${NL}ok" "$(probe "$A" "$p/shd" "del${NL}set cnt 7")"
+    code "[$p] $p/shd is created a last time" 201 "${AH[@]}" -X PUT -H "$JA" -d '{"a":"1",'"$OPEN"'}' "$B/act/$p/shd"
+    eq "[$p] implicit: that write is kept" "7" "$(probe "$A" "$p/shd" "get cnt")"
   fi
 
   say "[$p] governing anchor"

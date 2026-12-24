@@ -1628,6 +1628,73 @@ async fn od_shared_state_follows_the_binding_mode() {
     }
 }
 
+/// A delete leaves the shared state of every definition it does not remove, in both binding modes: a definition whose
+/// path reads like the object's own, a native at the object's path, and a native beside a removed definition.
+async fn od_delete_keeps_the_shared_state_of_definitions_it_leaves() {
+    for b in backends() {
+        for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
+            for (binding, cfg) in [("implicit", cfg), ("strict", cfg.strict())] {
+                for route in ["data plane", "verb"] {
+                    let n = format!("{} {level} {binding} {route}", b.name);
+                    let fx = Fx::new(b.store.clone(), cfg).await;
+                    let row = crate::store::Attrs::from([("cnt".to_string(), "5".into())]);
+                    let uploaded = fx.p("defs/{id}:v");
+                    fx.deploy_verb(&uploaded, "alice");
+                    for (label, owner, object, def_path) in [
+                        ("same text", "bob", fx.p("defs/{id}"), fx.p("defs/{id}")),
+                        ("native at the path", "alice", fx.p("lib/x"), fx.p("lib/x")),
+                    ] {
+                        fx.seed_raw(&object, owner, json!({"a":"1"}), PUBLIC_READ);
+                        let shared = format!("@shared/{def_path}");
+                        b.store.put_attrs(&shared, &row).expect("seed the shared state");
+                        if route == "verb" {
+                            let out = fx.run(owner, "run", &fx.home(), &format!("delat {object}"));
+                            assert_eq!(out, ["ok"], "[{n}/{label}]");
+                        } else {
+                            let who = if owner == "bob" { &fx.bob } else { &fx.alice };
+                            let at = object.replace('{', "%7B").replace('}', "%7D");
+                            assert_eq!(fx.delete(who, &at).await.status, StatusCode::NO_CONTENT, "[{n}/{label}]");
+                        }
+                        assert!(!fx.exists(&object), "[{n}/{label}] control: the object is gone");
+                        assert_eq!(b.store.get_attrs(&shared).expect("read"), row, "[{n}/{label}] the state stays");
+                    }
+                    assert!(fx.deployed(&uploaded), "[{n}] control: the definition stays");
+                }
+            }
+        }
+        // The cascade removes the uploaded definition; the native at the same path keeps their shared state.
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), Cfg::implicit().strict()).await;
+        let (o, uploaded) = (fx.p("sh"), fx.p("sh/{id}:v"));
+        fx.seed(&o, json!({"a":"1"})).await;
+        fx.deploy_verb(&uploaded, "alice");
+        let shared = format!("@shared/{o}/{{id}}");
+        let row = crate::store::Attrs::from([("cnt".to_string(), "5".into())]);
+        b.store.put_attrs(&shared, &row).expect("seed the shared state");
+        assert_eq!(fx.delete(&fx.alice, &o).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert!(!fx.deployed(&uploaded), "[{n}] control: the cascade removed the uploaded definition");
+        assert_eq!(b.store.get_attrs(&shared).expect("read"), row, "[{n}] the native's state stays");
+    }
+}
+
+/// A shared write after the frame's own delete commits with it, at a route whose definition object is the deleted one.
+async fn od_shared_write_after_a_delete_in_one_frame_is_kept() {
+    for b in backends() {
+        for (level, cfg) in [("conditional", Cfg::implicit()), ("atomic", Cfg::implicit().atomic())] {
+            for (binding, cfg) in [("implicit", cfg), ("strict", cfg.strict())] {
+                let n = format!("{} {level} {binding}", b.name);
+                let fx = Fx::new(b.store.clone(), cfg).await;
+                let o = fx.p("lib/x");
+                fx.seed(&o, json!({"a":"1"})).await;
+                assert_eq!(fx.run("alice", "run", &o, "set cnt 1\ndel\nset cnt 3"), ["ok", "ok", "ok"], "[{n}]");
+                assert!(!fx.exists(&o), "[{n}] the object is gone");
+                let shared = b.store.get_attrs(&format!("@shared/{o}")).expect("read the shared state");
+                assert_eq!(shared.get("cnt"), Some(&json!("3")), "[{n}] the write is kept: {shared:?}");
+            }
+        }
+    }
+}
+
 /// A verb that returns the refusal as its own error keeps the code (the host minted it in the tree, so it is
 /// attested).
 async fn od_verb_propagated_object_binding_keeps_code() {
@@ -1794,6 +1861,8 @@ fn od_strict_cases() {
         od_strict_detail_names_no_verb,
         od_implicit_delete_leaves_verbs,
         od_shared_state_follows_the_binding_mode,
+        od_delete_keeps_the_shared_state_of_definitions_it_leaves,
+        od_shared_write_after_a_delete_in_one_frame_is_kept,
         od_verb_propagated_object_binding_keeps_code,
         od_forged_object_binding_is_invalid_input,
     );
