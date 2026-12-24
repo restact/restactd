@@ -8555,7 +8555,7 @@ mod tests {
             assert_eq!(desc[0].order_value, "0009");
         }
         /// ADR-0077 item 4: the ACL-filtering loop above the store
-        /// (`ExecCtx::query_objects_capped`) re-issues `store.query` in batches,
+        /// (`ExecCtx::query_objects_capped`) reads `store.page_keys` in batches,
         /// threading the store's own returned cursor forward between them — the ADR
         /// states this "falls out of the store fix and needs no interface change," but
         /// says to verify it with a test rather than assume it. This seeds enough rows
@@ -8598,8 +8598,8 @@ mod tests {
             let page2_reads = concrete.read_calls() - before_page2;
             assert_eq!(page2.len(), 10);
             assert_eq!(page2[0].path, "many/0010", "page 2 resumes right after page 1's last row");
-            // The ACL loop over-fetches ONE store batch (`batch = max(2*(limit+1), 64)`
-            // == 64 here) per `store.query` call regardless of this ADR — that alone
+            // The page loop reads keys, and loads their records, ONE batch at a time
+            // (`max(2*(limit+1), 64)` == 64 here) regardless of this ADR — that alone
             // (not a re-scan) accounts for page 2 reading somewhat more than its 10-row
             // page. The regression this test exists to catch is a re-scan FROM THE
             // PREFIX'S START on every batch, which would cost close to the full

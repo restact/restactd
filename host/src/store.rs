@@ -893,7 +893,7 @@ fn grant_true() -> bool {
 /// An ordered, prefix-scoped query over object state — the Collections query
 /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). The store
 /// returns CANDIDATE rows; per-property read-ACL filtering is applied ABOVE the
-/// store (which has no principal). See `Executor::query_objects`.
+/// store (which has no principal). A page reads its keys ([`Store::page_keys`]), the host's own scans whole rows.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
@@ -2598,12 +2598,12 @@ pub trait Store: Send + Sync {
 
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
-    /// applied above, in `Executor::query_objects`). The default is a full scan via
+    /// applied above). The host's own scans use it; a listing or query page reads
+    /// [`Store::page_keys`] and [`Store::load_rows`]. The default is a full scan via
     /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
     /// `MemStore` and `FsStore` both override it with a range scan over a sorted
     /// path index, and PostgreSQL with a SQL query. Every backend returns
-    /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
-    /// over-fetch above is bounded by `query_objects`'s scan cap.
+    /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared).
     ///
     /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
     /// predicate into SQL. `MemStore` and `FsStore` match that for a path-ordered

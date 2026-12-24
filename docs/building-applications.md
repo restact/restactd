@@ -334,7 +334,7 @@ let (rows, next) = ctx.query(
 
 The prefix is empty or ends in `/`, as the `GET /act` listing prefix does. Any other prefix, or one no object path can begin with, fails the invocation with `invalid-input` before anything is read, from a native verb's `ctx.query` and from an uploaded verb's `object.query` alike. A verb without the `object` grant still gets an empty page.
 
-ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what
+ACL filtering happens above the store (`Executor::query_objects`, and `Executor::list_page` for `GET /act`): the listing is always ⊆ what
 the caller could read, with keyset pagination: a row the caller may not read is left out, and the
 cursor says whether to go on. On the PostgreSQL backend this is a real SQL query with a
 `(order, path)` keyset, not a scan, except for an ordering by a property whose read access depends on the object, which every store places row by row. Uploaded verbs can call `object.query` directly, or compose a

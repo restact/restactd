@@ -612,6 +612,35 @@ fn an_ancestor_changed_between_loads_judges_the_later_rows() {
     assert_eq!(got, ["/p", "/p/r0"], "rows loaded after the change are judged by it");
 }
 
+/// A record kept only as a note judges no record read after it. The memo limit holds one padded ancestor, so the
+/// anchor is a note by the time the second row is judged.
+#[test]
+fn a_later_row_is_not_judged_by_a_note_taken_for_an_earlier_row() {
+    const OPEN: &str = r#"{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}"#;
+    let exec = executor(Arc::new(MemStore::new()));
+    declare(&exec, "ws", "decl-p", "p", Subject::Public, true);
+    let pad = "p".repeat(8 * KIB);
+    put(&exec, "ws/g", "alice", &[("$policy", OPEN), ("pad", &pad)]);
+    for path in ["ws/g/a", "ws/g/k/c"] {
+        put(&exec, path, "alice", &[("note", "n")]);
+    }
+    put(&exec, "ws/g/k", "alice", &[("pad", &pad)]);
+    let attrs_of = |path: &str| exec.ctx.store.get_attrs(path).expect("attrs");
+    let (a, c) = (attrs_of("ws/g/a"), attrs_of("ws/g/k/c"));
+    let read = |path: &str, attrs: &Attrs| exec.ctx.read_object_from_attrs_held(path, attrs, &bob()).expect("no fault");
+
+    let scope = AncestorMemoScope::open();
+    ancestor_memo_bound(4 * KIB);
+    assert!(read("ws/g/a", &a).is_some(), "control: row one is readable while the anchor is public");
+    put(&exec, "ws/g", "alice", &[("$policy", ANCHOR), ("pad", &pad)]);
+    put(&exec, "ws/g/k", "alice", &[("p", "written after the change"), ("pad", &pad)]);
+    let noted = read("ws/g/k/c", &c);
+    drop(scope);
+
+    assert!(read("ws/g/k/c", &c).is_none(), "control: a fresh read is denied under the narrowed anchor");
+    assert!(noted.is_none(), "ws/g/k/c was judged by the note of the anchor as it was before: {noted:?}");
+}
+
 /// The walk of one row holds no more of its ancestors than the memo limit, or one record over it, whatever the
 /// depth of the stored chain above the row.
 #[test]

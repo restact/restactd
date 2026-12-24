@@ -407,9 +407,6 @@ if [ ! -f "$JS_RUNNER" ]; then
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
 fi
 
-# The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
-# PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
-# and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
 # A page holds at most 64 MiB of what the caller may read: rows passing that together come over several pages,
 # each row once through `GET /act?readMask=`, and a verb's query stops at the same limit. Args: label, then curl auth args.
 wide_rows_leg() {
@@ -439,6 +436,9 @@ wide_rows_leg() {
   [ "$pages" -gt 1 ] && ok "[$p] the listing takes $pages pages" || bad "[$p] the listing returned every row in one page"
 }
 
+# The pg leg is a function so RESTACT_QUERY_TEST_ONLY_PG can run it first and alone; it otherwise runs last.
+# PostgreSQL places rows the same way as the other stores: the owner-only and prop: cells again, in-process
+# and under isolation, each on a fresh database of the server RESTACT_DATABASE_URL names.
 pg_legs() {
   if [ -z "$PG_ADMIN_URL" ]; then
     echo "SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset"; return 0
