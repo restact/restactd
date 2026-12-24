@@ -734,7 +734,7 @@ deployed with a higher `fuel`. A `POST /act/modules` of a JavaScript source over
 Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those lines hold at the default 200 million fuel, and an operator ceiling below it lowers them in proportion.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries. Absent, a script verb (`lang=text/javascript` or `text/x-python`) declares `application/json`, the type its runner returns for an object or array, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain`. A redeploy that leaves it out declares the default again; a code replacement keeps the declared type. It must be exactly one ASCII media type of at most 256 bytes, parameters included
+response carries. Absent, a script verb (`lang=text/javascript` or `text/x-python`) answers `application/json`, the type its runner returns for an object or array, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain`. A redeploy that leaves it out goes back to the default. A code replacement or a rollback keeps a declared type, and an undeclared one follows the language of the new code. It must be exactly one ASCII media type of at most 256 bytes, parameters included
 (optional parameters allowed, no comma list): anything else is `400 invalid-input`. **Capability grants.** A verb holds a gated capability when its code declares it and its deployment
 grants it. A component declares a capability by importing its interface; a JavaScript or Python verb
 declares every capability the shared runner imports. The grant flags `object`, `compose`, `event`,

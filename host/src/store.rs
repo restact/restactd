@@ -145,8 +145,8 @@ pub struct DeploymentRecord {
     /// The HTTP-verb declaration (ADR-0161 D4); absent for a verb that is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<crate::http_verb::HttpDecl>,
-    // Output media type the invocation response carries (e.g. `text/html`);
-    // absent → default `application/octet-stream` (ADR-0023).
+    // The output media type the author declared (e.g. `text/html`); absent → the default for the
+    // current code's language, which is never stored (ADR-0198).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produces: Option<String>,
     // Deployer-authored description (ADR-0102): declared at deploy
@@ -395,6 +395,11 @@ pub struct DeploymentHistoryEntry {
 }
 
 impl DeploymentRecord {
+    /// The output media type a response of this version carries when the verb sets none.
+    pub(crate) fn effective_produces(&self) -> Option<String> {
+        crate::write_rules::effective_produces(self.produces.as_deref(), &self.source_media_type)
+    }
+
     /// The record's authorization policy. Lenient load: an unknown token becomes
     /// `Subject::Never` (denies, fail-closed). An *empty* persisted action list stays empty,
     /// deny-all: it can only arise from a corrupt or hand-edited record (the management write

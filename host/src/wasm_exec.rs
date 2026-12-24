@@ -5721,7 +5721,7 @@ fn frame_rules(
     route_pattern: &str,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
-    record_frame_rules(dv.kind, route_pattern, dv.produces.as_ref(), h)
+    record_frame_rules(dv.kind, route_pattern, dv.effective_produces(), h)
 }
 
 /// The same rules from the fields a stored record carries, so the process parent judges a worker's
@@ -5729,7 +5729,7 @@ fn frame_rules(
 pub(crate) fn record_frame_rules(
     kind: VerbKind,
     route_pattern: &str,
-    produces: Option<&String>,
+    produces: Option<String>,
     h: &crate::http_verb::HttpDecl,
 ) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
@@ -5744,7 +5744,7 @@ pub(crate) fn record_frame_rules(
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
-        declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
+        declared_types: produces.into_iter().chain(h.produces.iter().cloned()).collect(),
         request_headers: h.request_headers.clone(),
         request_query: h.request_query.clone(),
     }
@@ -8463,7 +8463,7 @@ impl WasmtimeExecutor {
         crate::tests::hook_definition_tests::after_kind_check();
         // The response's media type is the RAN definition's, never a later lookup's.
         if let Some(r) = crate::request::current() {
-            r.record_ran_produces(dv.produces.clone());
+            r.record_ran_produces(dv.effective_produces());
         }
         let (result, consumed) = run_tree(
             &self.ctx,
@@ -8498,8 +8498,8 @@ impl WasmtimeExecutor {
     /// tree and report consumption back to the parent, which owns the quota
     /// ledger (the worker's own quota state is fresh and meaningless). Resolution
     /// and the method/kind check still apply; on an early error consumption is 0.
-    /// `produces` is the declared `produces` of the definition that ran, or `None`
-    /// when it declares none or nothing ran; the worker sends it back to the parent.
+    /// `produces` is the effective `produces` of the definition that ran, or `None`
+    /// when it has none or nothing ran; the worker sends it back to the parent.
     pub fn invoke_metered(
         &self,
         route: &str,
@@ -8588,7 +8588,7 @@ impl WasmtimeExecutor {
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
         self.ctx.guest_log_limiter.flush_drops();
-        (result.0, result.1, dv.produces.clone())
+        (result.0, result.1, dv.effective_produces())
     }
 }
 

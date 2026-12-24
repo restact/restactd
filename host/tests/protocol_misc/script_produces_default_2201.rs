@@ -1,9 +1,9 @@
 //! A script deploy that sends no `produces` is declared JSON (restactd#2201).
 //!
 //! A deploy whose source language is `text/javascript` or `text/x-python` and that names no
-//! `produces` stores `application/json`; a wasm deploy keeps the octet-stream fallback; an explicit
-//! `produces` always wins, and a redeploy that omits it re-declares the default. Black-box: every case
-//! boots the real binary, in-process and under `RESTACT_ISOLATION=process`, and reads the stored declaration
+//! `produces` answers `application/json`; a wasm deploy keeps the octet-stream fallback; an explicit
+//! `produces` always wins, and a default follows the current code (restactd#2409). Black-box: every case
+//! boots the real binary, in-process and under `RESTACT_ISOLATION=process`, and reads the type
 //! through discovery, `/openapi.json`, the `/mcp` facet and the invoke response itself.
 //!
 //! The runner cases need the built runners (`scripts/build-js-runner.sh`, `scripts/build-py-runner.sh`) and
@@ -19,6 +19,7 @@ const JSON: &str = "application/json";
 const OCTET: &str = "application/octet-stream";
 const JS_LANG: &str = "text/javascript";
 const PY_LANG: &str = "text/x-python";
+const WASM: &str = "application/wasm";
 const JS_OBJ: &str = r#"function invoke(i){ return {"a": 1}; }"#;
 const PY_OBJ: &str = "def invoke(i):\n    return {'a': 1}\n";
 const BACKENDS: [Option<&str>; 2] = [None, Some("process")];
@@ -166,18 +167,106 @@ fn put_code_preserves_a_declaration() {
     });
 }
 
-/// A compiled verb keeps the fallback: nothing is declared and the answer is octet-stream.
-fn a_wasm_deploy_without_produces_keeps_the_octet_stream_fallback() {
+/// A component, or `None` after the skip note (a failure when required).
+fn word_count() -> Option<Vec<u8>> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let rel = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
-    let Some(wasm) = [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)]
-        .into_iter()
-        .find(|p| p.exists())
-        .map(|p| std::fs::read(p).unwrap())
-    else {
+    let found =
+        [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)].into_iter().find(|p| p.exists());
+    if found.is_none() {
         require_artifact::missing(Artifact::Demo, "word_count.wasm");
-        return;
-    };
+    }
+    found.map(|p| std::fs::read(p).unwrap())
+}
+
+fn put_code(h: &HostProc, route: &str, media: &str, code: &[u8]) -> u16 {
+    status_of(http().put(&format!("{}/act/{route}/code", h.base)).header("Content-Type", media).send(code))
+}
+
+/// Roll `route` back to the version its history holds under `media`.
+fn roll_back_to(h: &HostProc, route: &str, media: &str) -> u16 {
+    let url = format!("{}/act/{route}", h.base);
+    let body = http().get(&format!("{url}/history")).call().expect("history").into_body().read_to_string().unwrap();
+    let doc: Value = serde_json::from_str(&body).expect("history json");
+    let entry = doc["history"]
+        .as_array()
+        .expect("history entries")
+        .iter()
+        .find(|e| e["sourceMediaType"] == media)
+        .unwrap_or_else(|| panic!("no {media} version in the history: {body}"));
+    let mut target = json!({"sha256": entry["sha256"], "sourceMediaType": media});
+    if let Some(s) = entry.get("sourceSha256") {
+        target["sourceSha256"] = s.clone();
+    }
+    let r = http().post(&format!("{url}/rollback")).header("Content-Type", "application/json");
+    status_of(r.send(target.to_string()))
+}
+
+/// The descriptor and the response agree: `want` is the advertised type, and with none the answer is octet-stream.
+fn assert_answers(h: &HostProc, route: &str, want: Option<&str>, at: &str) {
+    assert_eq!(produces_of(h, route).as_deref(), want, "{at}: the descriptor");
+    let (st, ct, body) = invoke(h, "GET", route);
+    assert_eq!(st, 200, "{at}: {body}");
+    let want = want.unwrap_or(OCTET);
+    assert!(ct.as_deref().is_some_and(|c| c.starts_with(want)), "{at}: answers {want}, got {ct:?}");
+}
+
+/// Nobody declared a type, so each replacement and rollback answers as a fresh deploy of that code would.
+fn an_undeclared_type_follows_the_code() {
+    let Some(wasm) = word_count() else { return };
+    crate::batch::each(&BACKENDS, |iso| {
+        let Some(h) = start(iso, &[]) else { return };
+        let route = "sp/t:follow";
+        assert_eq!(deploy(&h, route, "function", JS_LANG, None, JS_OBJ), 201);
+        assert_answers(&h, route, Some(JSON), &format!("[{iso:?}] control: the script"));
+
+        assert_eq!(put_code(&h, route, WASM, &wasm) / 100, 2, "[{iso:?}] PUT a component");
+        assert_answers(&h, route, None, &format!("[{iso:?}] a component over a script"));
+
+        assert_eq!(put_code(&h, route, PY_LANG, PY_OBJ.as_bytes()) / 100, 2, "[{iso:?}] PUT a script");
+        assert_answers(&h, route, Some(JSON), &format!("[{iso:?}] a script over a component"));
+
+        assert_eq!(roll_back_to(&h, route, WASM) / 100, 2, "[{iso:?}] roll back to the component");
+        assert_answers(&h, route, None, &format!("[{iso:?}] rolled back to the component"));
+
+        assert_eq!(roll_back_to(&h, route, JS_LANG) / 100, 2, "[{iso:?}] roll back to the script");
+        assert_answers(&h, route, Some(JSON), &format!("[{iso:?}] rolled back to the script"));
+    });
+}
+
+/// A policy write stores the verb again, and must not turn the default into a declaration.
+fn a_policy_write_does_not_declare_the_default() {
+    let Some(wasm) = word_count() else { return };
+    crate::batch::each(&BACKENDS, |iso| {
+        let Some(h) = start(iso, &[]) else { return };
+        let route = "sp/t:policy";
+        assert_eq!(deploy(&h, route, "function", JS_LANG, None, JS_OBJ), 201);
+        let put = http().put(&format!("{}/act/{route}/policy", h.base)).header("Content-Type", "application/json");
+        assert_eq!(status_of(put.send(r#"{"execute":["public"]}"#)) / 100, 2, "[{iso:?}] PUT policy");
+        assert_answers(&h, route, Some(JSON), &format!("[{iso:?}] after the policy write"));
+        assert_eq!(put_code(&h, route, WASM, &wasm) / 100, 2, "[{iso:?}] PUT a component");
+        assert_answers(&h, route, None, &format!("[{iso:?}] a component after the policy write"));
+    });
+}
+
+/// A declared type is the author's, so it survives every change of language, `application/json` included.
+fn a_declared_type_survives_a_change_of_language() {
+    let Some(wasm) = word_count() else { return };
+    crate::batch::each(&BACKENDS, |iso| {
+        let Some(h) = start(iso, &[]) else { return };
+        for (route, declared) in [("sp/t:html", "text/html"), ("sp/t:json", JSON)] {
+            assert_eq!(deploy(&h, route, "function", JS_LANG, Some(declared), JS_OBJ), 201);
+            assert_eq!(put_code(&h, route, WASM, &wasm) / 100, 2, "[{iso:?}] PUT a component");
+            assert_answers(&h, route, Some(declared), &format!("[{iso:?}] {declared} over a component"));
+            assert_eq!(roll_back_to(&h, route, JS_LANG) / 100, 2, "[{iso:?}] roll back to the script");
+            assert_answers(&h, route, Some(declared), &format!("[{iso:?}] {declared} after a rollback"));
+        }
+    });
+}
+
+/// A compiled verb keeps the fallback: nothing is declared and the answer is octet-stream.
+fn a_wasm_deploy_without_produces_keeps_the_octet_stream_fallback() {
+    let Some(wasm) = word_count() else { return };
     crate::batch::each(&BACKENDS, |iso| {
         let mut env = vec![];
         if let Some(i) = iso {
@@ -342,6 +431,15 @@ fn script_produces_default_2201_batch_02() {
         a_redeploy_without_produces_redeclares_the_default,
         put_code_preserves_a_declaration,
         a_wasm_deploy_without_produces_keeps_the_octet_stream_fallback,
+    );
+}
+
+#[test]
+fn script_produces_default_2201_batch_04() {
+    batch!(
+        an_undeclared_type_follows_the_code,
+        a_policy_write_does_not_declare_the_default,
+        a_declared_type_survives_a_change_of_language,
     );
 }
 

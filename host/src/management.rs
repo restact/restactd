@@ -13,7 +13,7 @@ use crate::registry::{NativeConflict, NativeWrite};
 use crate::wasm_exec::{InputRefusal, ParamCause, Retry};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len,
-    check_produces_media, effective_produces, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
+    check_produces_media, non_canonical_object_path, parse_exec, parse_kind, WriteRules,
 };
 
 #[derive(Deserialize)]
@@ -1498,7 +1498,7 @@ async fn upload_module_inner(
         grant_data,
         grant_event,
         grant_llm,
-        produces: effective_produces(p.produces.as_deref(), source_media_type),
+        produces: p.produces.clone(),
         description,
         requires,
         schemas,

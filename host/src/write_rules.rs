@@ -193,8 +193,8 @@ pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(
     }
 }
 
-/// A script verb that declares no `produces` answers JSON, the type its runner hands back (#2201); a wasm verb keeps
-/// the undeclared fallback. A verb that returns text declares `text/plain`.
+/// The type a verb answers: the declared one, else JSON for a script, the type its runner hands back (ADR-0198), else
+/// none. Worked out from the current code at each read and never stored, so a default follows a code replacement.
 pub(crate) fn effective_produces(declared: Option<&str>, source_media_type: &str) -> Option<String> {
     match declared {
         Some(p) => Some(p.to_string()),
@@ -575,7 +575,7 @@ pub(crate) fn unimplemented_grant_detail(name: &str) -> String {
 mod tests {
     use super::{canonical_call_entry, effective_produces};
 
-    /// A script deploy with no `produces` declares JSON; an explicit type and a wasm deploy are untouched.
+    /// A script with no declared `produces` answers JSON; a declared type and a component are untouched.
     #[test]
     fn a_script_deploy_defaults_produces_to_json() {
         let json = Some("application/json".to_string());
