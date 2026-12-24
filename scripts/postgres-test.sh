@@ -2009,7 +2009,7 @@ if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
     hreq -H "Authorization: Bearer $2" "$A/act/$p/h$RLN"
     [ "$HCODE" = 404 ] && ok "R: $what: the caller cannot read it" || bad "R: $what: a read of the hidden object: HTTP $HCODE"
     hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/a$RLN:lim"; free="$HCODE ${HBODY//a$RLN:/@:}"
-    case "$free" in "$st "*"$want"*) ok "R: $what: the absent path is $want" ;; *) bad "R: $what: the absent path: '$free' (want $st $want)" ;; esac
+    case "$st:$free" in "200:200 $want"|429:"429 "*"$want"*) ok "R: $what: the absent path is $want" ;; *) bad "R: $what: the absent path: '$free' (want $st $want)" ;; esac
     hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/h$RLN:lim"; got="$HCODE ${HBODY//h$RLN:/@:}"
     [ "$got" = "$free" ] && ok "R: $what: the hidden object answers alike" || bad "R: $what: the hidden object: '$got', absent '$free'"
   }

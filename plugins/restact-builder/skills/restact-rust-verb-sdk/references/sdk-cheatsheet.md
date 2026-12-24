@@ -95,7 +95,7 @@ the caller's execute permission, then uses the verb owner's subject alone.
 ```rust
 use restact_sdk::object;
 object::get("title")               -> Option<PropertyValue>        // None if absent OR read-denied
-object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`; for an object the caller can't read, what an absent one gives (a creation refusal such as `quota`, else `not-found`)
+object::set("views", PropertyValue::Json("42".into())) -> Result<(), Error>       // side effect; action-only; `forbidden`; for an object the caller can neither read nor write, `object-too-large` over a per-object cap, `quota` at the object limit, else `not-found`
 object::get_at("docs/intro", "n")  -> Option<PropertyValue>        // another object, ACL-gated
 object::set_at("docs/intro", "n", PropertyValue::Text("1".into())) -> Result<(), Error>   // cross-object write, subject to the object policy and property ACL
 // PropertyValue = Text(String) | Json(String): a JSON string vs any other JSON value as text (typed-values); feature `json` adds TryFrom<serde_json::Value> both ways

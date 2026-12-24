@@ -203,7 +203,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it. A creation the host refuses fails here, at the call.
-  For an object the caller may not read, a write over a per-object cap is `object-too-large`, and one that
+  For an object the caller may neither read nor write, a write over a per-object cap is `object-too-large`, and one that
   would pass the caller's object limit if it created the object is `quota`, as for an absent object. Writes
   to the bound object are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
