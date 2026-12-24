@@ -354,7 +354,8 @@ URL.
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
 the token or a request body elsewhere. `call_function`, `call_action` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
-`HTTP <status>` line and, for a same-origin `/act/` target, the `get_object` path to read it with.
+`HTTP <status>` line and, for a same-origin `/act/` target that `get_object` accepts, the path to read it
+with; a target whose path needs percent-encoding, such as `/act/café`, gets no path.
 An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
 grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
 error naming the status and the target, without userinfo, query or fragment. Only requests that
