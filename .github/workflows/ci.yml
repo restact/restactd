@@ -181,7 +181,8 @@ jobs:
       - uses: ./.github/actions/node-toolchain
       # PyYAML for the pin guards (toolchain, actions, image), jsonschema for the x-restact validation.
       - name: install the Python gate dependencies (hashed)
-        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r scripts/ci/requirements.txt
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
       - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
@@ -570,7 +571,8 @@ jobs:
         with:
           tool: cargo-nextest@0.9.148
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
@@ -656,7 +658,8 @@ jobs:
         with:
           tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (lanes.sh sets RESTACT_GUESTS_PREBUILT=1, so the suites never build it).
       - name: Build JS runner (TCB) — required
@@ -747,12 +750,13 @@ jobs:
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: shellcheck@0.11.0
-      # The pinned PyYAML from PyPI (not a distro package), the way the static job gets it.
+      # The pinned PyYAML from PyPI (not a distro package), from the lock that holds only PyYAML.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
       - name: Install PyYAML
-        run: python -m pip install --quiet --require-hashes -r scripts/ci/requirements.txt
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary :all: -r scripts/ci/requirements-plugins.txt
       - name: plugins-lint
         run: make plugins-lint
       # The range comes from the checkout's merge parents, never the event's base sha, which goes

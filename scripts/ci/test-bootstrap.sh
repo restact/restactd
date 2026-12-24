@@ -39,21 +39,34 @@ for t in $want; do
   grep -qE "^\"?([a-z]+:[A-Za-z0-9_./-]+/)?$t\"? = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates: PyYAML and jsonschema come from the hashed lock. Every real pip install line, here and in ci.yml,
-# is hashed (--require-hashes) and installs that lock.
+# Python gates: PyYAML and jsonschema come from the hashed lock. Every real pip install line, here and in the
+# workflows, is hashed (--require-hashes), takes wheels only (--only-binary :all:, so no build backend runs) and
+# installs a lock: the full one, or for ci.yml's plugins job the PyYAML-only one.
 R=scripts/ci/requirements.txt
-pip_rules() { # file -> prints the problems
-  local f="$1" lines
+RP=scripts/ci/requirements-plugins.txt
+NIGHTLY=${RESTACT_TEST_NIGHTLY_YML:-.github/workflows/nightly.yml}
+pip_rules() { # file [other lock] -> prints the problems
+  local f="$1" other="${2:-$R}" lines
   lines=$(code "$f" | grep 'pip install')
   [ -n "$lines" ] || { echo "no pip install line"; return; }
   printf '%s\n' "$lines" | grep -vq -e '--require-hashes' && echo "a pip install line without --require-hashes"
-  printf '%s\n' "$lines" | grep -v -e "-r $R" | grep -q . && echo "a pip install line that does not install the lock"
+  printf '%s\n' "$lines" | grep -vq -e '--only-binary :all:' && echo "a pip install line without --only-binary :all:"
+  printf '%s\n' "$lines" | grep -vE -e "-r ($R|$other)([[:space:]]|\$)" | grep -q . && echo "a pip install line that does not install the lock"
 }
 pp=$(pip_rules "$B" | head -3 | tr '\n' '|')
 { [ -z "$pp" ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
   && ok "bootstrap.sh pip-installs the hashed, pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh pip install lines: ${pp:-the lock lacks a pin}"
-pp=$(pip_rules "$CI" | head -3 | tr '\n' '|')
-[ -z "$pp" ] && ok "every pip install in ci.yml is hashed and installs requirements.txt" || bad "ci.yml pip install lines: $pp"
+pp=$(pip_rules "$CI" "$RP" | head -3 | tr '\n' '|')
+[ -z "$pp" ] && ok "every pip install in ci.yml is hashed, wheels only, and installs a lock" || bad "ci.yml pip install lines: $pp"
+pp=$(pip_rules "$NIGHTLY" | head -3 | tr '\n' '|')
+[ -z "$pp" ] && ok "every pip install in nightly.yml is hashed, wheels only, and installs requirements.txt" || bad "nightly.yml pip install lines: $pp"
+# The PyYAML-only lock belongs to the plugins job alone, and pins the same PyYAML files as the full lock.
+plugin_jobs=$(awk '/^  [A-Za-z0-9_-]+:/{job=$1} index($0, "requirements-plugins.txt") && /pip install/{print job}' "$CI" | tr '\n' ' ')
+[ "$plugin_jobs" = "plugins-static: " ] && ok "only ci.yml's plugins-static job installs $RP" \
+  || bad "$RP is installed by '$plugin_jobs', want 'plugins-static: '"
+yaml_pin() { awk '/^[A-Za-z0-9]/{on=($1 ~ /^pyyaml==/)} on && !/^ *#/' "$1" 2>/dev/null; }
+[ -n "$(yaml_pin "$RP")" ] && [ "$(yaml_pin "$RP")" = "$(yaml_pin "$R")" ] \
+  && ok "$RP pins the same PyYAML files as $R" || bad "$RP does not pin the same PyYAML files as $R (regenerate both)"
 
 # The script must not need root. Only lines that start with echo are ignored.
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
@@ -171,6 +184,8 @@ a range passed to install_pinned|an install_pinned call passes something other|s
 an unlocked cargo-binstall|bootstrap.sh installs without --locked|s/^install_pinned cargo-component .*/&\ncargo-binstall -y wkg/
 an unpinned cargo install|bootstrap.sh installs without --locked|s/^install_pinned cargo-component .*/&\ncargo  install wkg/
 binstall without --locked|bootstrap.sh installs without --locked|s/cargo binstall -y --locked/cargo binstall -y/
+a pip install that may build from source|bootstrap.sh pip install lines: a pip install line without --only-binary|s/ --only-binary :all://
+a pip install without hashes|bootstrap.sh pip install lines: a pip install line without --require-hashes|s/ --require-hashes//
 MUTANTS
   cp "$B" "$mut/scripts/bootstrap.sh"
   for line in 'cargo install --locked cargo-component' 'cargo binstall cargo-component' \

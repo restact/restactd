@@ -27,7 +27,7 @@ installed it but your shell cannot see it, the script says so and exits non-zero
 The Python gates (`openapi-validate`, `plugins-check`, and the pin guards `check-toolchain-pin`,
 `check-actions-pinned-test`, `check-image-pins-test`, `check-image-pins-resolve-test` and
 `check-image-pins-resolve`, plus `make sync-image-pins`) need Python 3.11 or newer with PyYAML and jsonschema,
-which the script installs with `pip` when they are absent (hashed, from `scripts/ci/requirements.txt`).
+which the script installs with `pip` when they are absent (hashed wheels, from `scripts/ci/requirements.txt`).
 `plugins-check` also compares your commits with `origin/main`, so a fresh clone or fork needs
 `git fetch origin main` first (it exits 2 without it, or takes `PLUGINS_RANGE=<revision range>`).
 
