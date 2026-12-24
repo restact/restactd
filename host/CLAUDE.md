@@ -32,7 +32,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /act` — lists the caller's readable objects,
-  ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
+  ACL-filtered through `Executor::list_page` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
   `object-listing`, `object-listing-prefix`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
   as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
   persistence + env bounds), the `/act/schedules` + `/act/subscriptions` handlers, and the firing
@@ -135,12 +135,13 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
 - **`store.rs`** — `Store` trait (a `DeploymentRecord` carries `component`, set by the host at every code write and never a deploy parameter: an isolation worker indexes such a record without reading its blob and checks the code at invoke, #1816): `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
   reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /act` since the `state/<sha256(path)>.json` filenames don't preserve the
-  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
-  `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /act` (`query_objects` adds
-  the ACL filter), the native `query` capability, and — since ADR-0071 — the UPLOADED-verb
-  `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
-  to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
-  PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
+  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). Listings
+  and queries take sort keys first (`page_keys`; a `PageKey` holds a sort value's first 1,024 bytes and
+  its SHA-256) and records after (`load_rows`, bounded by bytes). `GET /act` (`list_page`), `query_objects`
+  (embedders and the native `query` capability) and the uploaded verb's `object.query`
+  (`ExecCtx::verb_query`, page size clamped to `MAX_VERB_QUERY_LIMIT`, ADR-0071) share that page loop;
+  `query` returns whole rows for the host's own scans. Mem and Fs walk the path index, PostgreSQL uses
+  SQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
   the content-addressed bytes (`object_put_blob`/`object_get_blob_checked`, ADR-0053). The per-key write lock
   is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `store/locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary

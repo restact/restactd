@@ -5,6 +5,7 @@ summary: >-
   queries (page cost O(window), as on PostgreSQL), and FsStore caches the parsed object index under
   an in-memory generation stamp bumped on own writes and on reaping an isolation worker.
   Property-ordered queries on Fs/Mem stay O(collection).
+  A page holds sort keys and a few MiB of records, not its rows.
 ---
 # ADR-0077 — A resuming range cursor for `Store::query` (cross-backend cost parity)
 
@@ -40,7 +41,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
    by `MAX_QUERY_SCAN` and the standing rule "drive pagination off the cursor, never off a short
    page". A cursor that fails the in-scope check falls back to the full-slice scan, correct for any
    cursor value. The first page of a descending query is not specially optimized (it would need
-   the prefix's upper bound) and takes the full-slice scan. `query_objects_capped`'s ACL loop
+   the prefix's upper bound) and takes the full-slice scan. The page loop reads no records for it (amendment of 2026-12-23). `query_objects_capped`'s ACL loop
    needed no interface change (item 4, the ACL loop): it already threads the store's cursor between batches.
 
 2. **`FsStore` caches the parsed `objects.json` under an in-memory generation stamp** (amendment 2,
@@ -60,9 +61,10 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 3. **Property-`order_by` on Fs/Mem stays O(collection) per page** (What is NOT asked for) — neither backend holds an index
    over property values, and building one (real cost, real invalidation surface) is out of scope.
    `Store::query`'s doc comment states the divergence plainly; PostgreSQL gets it from SQL.
-   Amended 2026-11-24: a page costs one pass over the prefix, holding about 10,000 rows in
-   memory (not the whole prefix), and `query_objects_bounded` does not repeat the pass per ACL batch when filtering leaves
-   the page short; `MAX_QUERY_SCAN` and `MAX_QUERY_ANCESTOR_READS` still end a page short with a cursor.
+   Amended 2026-11-24: a page costs one pass over the prefix, holding the keys of about 10,000 rows in
+   memory (not the rows, and not the whole prefix), and `query_objects_bounded` does not repeat the pass per ACL batch when filtering leaves
+   the page short; `MAX_QUERY_SCAN` and `MAX_QUERY_ANCESTOR_READS` still end a page short with a cursor. The rows it examines are read a second time, by path
+   (amendment of 2026-12-23).
 
 ## Alternatives considered
 
@@ -83,7 +85,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 - Paginated collection views are scale-independent on every backend: page cost tracks window size.
 - **Cost divergence that remains, on purpose:** property-ordered queries on Fs/Mem are
   O(collection) per page, PostgreSQL's are not.
-  One page is one pass over the prefix (2026-11-24), not one per ACL batch. Correction
+  One page is one pass over the prefix (2026-11-24), not one per ACL batch plus one read per examined row. Correction
   (2026-11-24): PostgreSQL has no index over property values either (the order key is dynamic, the
   path index only narrows the rows the sort runs over), so its property-ordered call scans and
   sorts the matching prefix in SQL, and a sparse page takes one such call per batch (64 rows, or twice the page size when larger).
@@ -100,6 +102,32 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
   reaped worker's writes; `process_exec.rs` pins that reaping a worker retires the parent's cache;
   `scripts/query-test.sh` and `scripts/native-test.sh` cover it over HTTP on both executor
   backends.
+
+## Amendment (2026-12-23, restactd#2360): a page holds keys, then a few records
+
+Accepted by Christopher Byrd, 2026-12-23.
+
+The page loop above the stores no longer asks for whole rows. It asks for the keys of the next rows, then loads
+records by path until a byte limit ([ADR-0071](0071-verb-object-query.md), amendment of the same date). Rows,
+order and cursors are the same on every store.
+
+- **Path order, Fs and Mem.** Keys come from the sorted path index and no record is read to find them. This
+  holds for the first page of a descending query as well. A page costs one record read per loaded row.
+- **Property order, Fs and Mem.** Decision 3 stands: no index over property values, and one pass over the prefix
+  per page, however many loads the page takes. The pass reads one record at a time and keeps the keys of about
+  10,000 rows, not the rows. The rows the page examines are then read a second time, by path.
+- **Long values.** Rows whose order values are equal in their first 1,024 bytes are read again during the pass,
+  to compare the values in full. Order by a short property where cost matters.
+- **PostgreSQL.** The ordered statement returns keys. Records are read by primary key in short statements,
+  starting at 64 rows and growing while every row is used. Every statement is read to its end.
+
+**Alternatives considered.** One pass per load would need no second read of a row but costs the whole prefix
+each time, the shape this ADR removed. Ending a PostgreSQL result early leaves the rest of it to be read by the
+connection's next user.
+
+**Consequences.** A property-ordered page on Fs and Mem costs the prefix plus the rows it examines. A PostgreSQL
+page costs more round trips and holds less. `Store::query` keeps its contract for its other
+callers.
 
 ## References
 
