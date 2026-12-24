@@ -69,6 +69,8 @@ pub(crate) mod listen_hyper_cap_tests;
 #[cfg(test)]
 pub(crate) mod listen_tests;
 #[cfg(test)]
+pub(crate) mod listing_deadline_tests;
+#[cfg(test)]
 pub(crate) mod live_window_http_tests;
 #[cfg(test)]
 pub(crate) mod live_window_tests;
@@ -82,6 +84,8 @@ pub(crate) mod object_access_read_tests;
 pub(crate) mod object_read_shares_tests;
 #[cfg(test)]
 pub(crate) mod oidc_refresh_tests;
+#[cfg(test)]
+pub(crate) mod page_store_tests;
 #[cfg(test)]
 pub(crate) mod page_token_tests;
 #[cfg(test)]

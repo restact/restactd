@@ -427,6 +427,12 @@ pub(crate) fn problem_naming(
     problem_response(status, &body)
 }
 
+/// The answer of a request that ran out of time, from the timeout layer or from work that stopped itself at
+/// the same deadline.
+pub(crate) fn deadline_problem() -> Response {
+    problem(StatusCode::GATEWAY_TIMEOUT, "timeout", "request exceeded the deadline".into(), "/act")
+}
+
 /// RFC 9457 Problem Details response with a `restact_code`.
 pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
     problem_response(status, &problem_value(status, code, detail, verb))

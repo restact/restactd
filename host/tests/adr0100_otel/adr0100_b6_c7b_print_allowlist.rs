@@ -175,6 +175,8 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/worker.rs", r#""{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} new_process="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#"eprintln!("{P} exec="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{who} confinement probe: fds={}", open_fds())"#, "debug-builds-only descriptor line a compile or probe child prints first, for the inherited-descriptor tests (ADR-0177)"),
     ("src/confine.rs", r#"eprintln!("{l}")"#, "debug-builds-only: the server passes on the boot probe child's descriptor line from the stderr it drains (ADR-0177)"),
