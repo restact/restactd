@@ -5902,7 +5902,7 @@ pub(crate) fn store_fault_answer(op: &str, e: &std::io::Error) -> InvokeError {
     if crate::store::is_object_index_fault(e) {
         // Names the damaged file, never its host path.
         return InvokeError::Unavailable(format!(
-            "the object store could not be {what}: its index (objects.json) is damaged or unreadable"
+            "the object store could not be {what}: its index (objects.log) is damaged or unreadable"
         ));
     }
     InvokeError::Unavailable(format!("the object store could not be {what}"))

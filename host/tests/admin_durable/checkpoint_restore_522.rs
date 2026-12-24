@@ -425,7 +425,7 @@ const ARTIFACTS: &[&str] = &[
     "store/blobs",
     "store/state",
     "store/deployments.json",
-    "store/objects.json",
+    "store/objects.log",
     "store/registrations.json",
     "store/grants.json",
     "store/format.json",
@@ -454,7 +454,7 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     let in_snapshot = names(&s);
     assert!(in_snapshot.iter().any(|n| n == "CHECKPOINT.json"), "snapshot holds CHECKPOINT.json: {in_snapshot:?}");
     let in_store = names(&s.join("store"));
-    for a in ["blobs", "state", "deployments.json", "objects.json", "format.json"] {
+    for a in ["blobs", "state", "deployments.json", "objects.log", "format.json"] {
         assert!(in_store.iter().any(|n| n == a), "snapshot holds store/{a}: {in_store:?}");
     }
     for stray in ["locks", "page-token.key", "keep-me.txt", "snapshots"] {
@@ -917,7 +917,7 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     copy_tree(&s, &staging);
     let _ = std::fs::remove_file(staging.join("CHECKPOINT.json"));
     std::fs::create_dir(previous.join("store")).unwrap();
-    for n in ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"]
+    for n in ["deployments.json", "objects.log", "registrations.json", "grants.json", "format.json", "page-token.key"]
         .map(|n| format!("store/{n}"))
     {
         if dp.join(&n).exists() {
@@ -1047,7 +1047,7 @@ const A_ORDER: [&str; 8] = [
     "store/blobs",
     "store/state",
     "store/deployments.json",
-    "store/objects.json",
+    "store/objects.log",
     "store/registrations.json",
     "store/grants.json",
     "store/format.json",
@@ -1059,7 +1059,7 @@ const B_ORDER: [&str; 7] = [
     "store/blobs",
     "store/state",
     "store/deployments.json",
-    "store/objects.json",
+    "store/objects.log",
     "store/registrations.json",
     "store/grants.json",
 ];
@@ -1083,7 +1083,8 @@ fn base_store() -> &'static Path {
         h.stop();
         let _ = std::fs::remove_dir_all(p.join("locks"));
         let _ = std::fs::remove_dir_all(p.join("store/locks"));
-        for n in ["deployments.json", "objects.json", "registrations.json", "grants.json"] {
+        assert!(p.join("store/objects.log").is_file(), "the writes above made the object index");
+        for n in ["deployments.json", "registrations.json", "grants.json"] {
             if !p.join("store").join(n).exists() {
                 std::fs::write(p.join("store").join(n), "[]").unwrap();
             }

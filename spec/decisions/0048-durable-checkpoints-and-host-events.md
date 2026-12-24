@@ -7,6 +7,7 @@ summary: >-
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): a live Fs checkpoint holds blob reclaim while it copies.
 Amended 2026-11-17 (#1512): the filesystem store's root is `<data-dir>/store/`, its stamp is `restact-fsstore/2`, and a snapshot mirrors the data directory ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D3).
+Amended by [ADR-0218](0218-object-index-append-only-log.md) (2026-12-22): the copied index is `objects.log`, not `objects.json`, and the stamp is `restact-fsstore/3`; a root or snapshot of an older format is refused.
 
 ## Context
 

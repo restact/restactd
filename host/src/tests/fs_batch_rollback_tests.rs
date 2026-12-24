@@ -417,6 +417,7 @@ fn fsb_control_unfaulted_batches_land_whole() {
     fx.arm("fsb/not-in-the-batch");
     fx.s.put_attrs_batch(&batch(&[(A, row("again")), (B, row("again"))])).unwrap();
     assert_eq!(fx.s.get_attrs(A).unwrap(), row("again"));
+    assert_eq!(fx.s.owner_object_count("bob").unwrap(), 1, "the two rows that dropped $owner are no longer his");
     // Armed on a written key, the batch is refused: the seam fires.
     fx.arm(B);
     assert!(

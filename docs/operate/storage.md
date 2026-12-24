@@ -36,9 +36,25 @@ The text in that file only names the holder; the lock decides. Process-isolation
 
 #### Multi-key commits
 
-A verb that writes several objects at `atomic-invocation`, or any HTTP verb, commits them as one batch. The filesystem store hard-links each row it is about to replace into `store/state/`, writes the rows, and writes the object index once. If a write fails, it puts the old rows back and answers `503`; nothing of the batch is stored. The data directory must support hard links, as it must for the page-token key.
+A verb that writes several objects at `atomic-invocation`, or any HTTP verb, commits them as one batch. The filesystem store hard-links each row it is about to replace into `store/state/`, writes the rows, and appends one record to [the object index](#the-object-index). If a write fails, it puts the old rows back and answers `503`; nothing of the batch is stored. The data directory must support hard links, as it must for the page-token key.
 
 If the rows cannot be put back, the log carries an error that lists each leftover shadow file in `store/state/`. The call's outcome is then unknown. Recover the old row from the shadow before you restart the host, because boot removes temp files from `store/state/`. A host that crashes in the middle of a batch can leave some of its rows written; the filesystem store has no journal. A worker killed mid-batch leaves its shadow files until the next boot removes them.
+
+#### The object index
+
+The store keeps the list of object paths in `store/objects.log`. A create or a delete appends one line to it. The server rewrites the file with only the live paths when deleted entries make up most of it, or when what creates have appended outgrows the part last rewritten. That happens inside the request that triggers it (under process isolation, the call whose worker exits with the file past the threshold pays for it) and takes about 30 ms at 100,000 objects and 250 ms at 1,000,000. Offline commands and isolation workers never rewrite it.
+
+A `DELETE` removes the object's values at once (a binary value's bytes as soon as nothing else holds them, see below), but its path stays readable in `objects.log` until the next rewrite, and in any snapshot copied before that. A log that stays under the threshold, about 1 MiB of appended lines on a small store, is not rewritten, so do not put into an object path what must not be kept.
+
+A damaged index is never read as an empty one. The host refuses to start on one and names the file, and a running host answers a request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.log` is an empty index.
+
+The limits of that check:
+
+- A last line that is unfinished or fails its checksum is what an interrupted write leaves, so it is dropped with a warning. A zeroed tail that covers several lines is dropped the same way. Damage anywhere else refuses.
+- A running server does not notice damage in lines it has already read. Creates it acknowledges after that are in a file that the next start refuses.
+- A file cut short at the end of a line can go unnoticed, if the cut is past the part the last rewrite wrote. Two failed writes that are undone within one read can also leave a stale entry in memory until the file is next read whole.
+- If a write to the index fails and the disk also refuses to undo it, a stored object can be missing from listings until its next write, and deleting the object whose policy governs it would miss it. For a batch that deletes objects, the log carries an error that names them, and the batch's outcome is unknown.
+- An object can also stay unlisted if one process deletes it and creates it again and that create's index write fails.
 
 #### Binary values and reclamation
 
@@ -266,8 +282,6 @@ A snapshot has the same shape as the data directory: the store's files under `st
 With the host stopped, copying the data directory (or the store files in it: `store/` and `webhook-replay.log`) gives you a valid snapshot. A copy of the whole data directory also holds `identity.key` and `store/page-token.key`, and a copy of `store/` holds `store/page-token.key`; a checkpoint never carries either key and a restore never installs them. Keep such a copy as secret as the keys, or leave those two files out. Keep `store/identity.key-id`: it is what makes a restore beside a different key refuse to start. Keep `store/identity.mode` too: without it the next boot adopts whatever `RESTACT_IDENTITY_DISCLOSE_REAL` says. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
 A copy that misses a verb's code leaves the verb deployed but unrunnable: the host warns at startup, and invoking the verb answers `503`. See [`503` naming the verb's stored code](troubleshooting.md#503-naming-the-verbs-stored-code).
-
-A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged, not only a write of a new object. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`, as that mode does for any store failure at commit. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
 
 ### Filesystem store: restore
 
