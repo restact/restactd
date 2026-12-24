@@ -826,7 +826,10 @@ impl Store for FaultStore {
             self.trip();
             return Err(io::Error::other("injected load_rows failure"));
         }
-        self.inner.load_rows(paths, max_bytes, deadline)
+        // Each record is read through `get_attrs`, so its log, faults and holds see every row a load takes.
+        crate::store::load_by_path(paths, max_bytes, deadline, |p| {
+            Ok(Some(self.get_attrs(p)?).filter(|a| !a.is_empty()))
+        })
     }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
         self.inner.put_registration(r)
