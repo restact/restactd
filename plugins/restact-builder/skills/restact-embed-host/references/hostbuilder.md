@@ -63,6 +63,25 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
 
+## Site checks
+
+Rules on what leaves an address. Full text and an example: `docs/building-applications.md`, section Site checks.
+
+```rust
+  .register_site_check(scope: site_checks::Scope, revision, hook: impl Into<Hook>) -> Self
+  .register_site_prepare(route, revision, prepare: Fn(&mut PrepareCall) -> impl IntoPreparation) -> Self
+```
+
+- `Scope::route("club/rules:pick")` / `Scope::under("club")` / `Scope::under("/")`: concrete, written without `/act`, matched
+  on the called address (deeper addresses included, whose text the caller chooses).
+- A check judges function results and raised errors (`fn(&SiteResult) -> bool` or `Result<bool, E>`). Every other kind the scope
+  can reach must be named in `Hook::skip` (`Actions`, `Responses`, `Objects`, `Listings`, `Events`) and is then unchecked.
+- `prepare` takes an uploaded, caller-running function that is not an HTTP verb and answers `application/json`; it may `read` one member once, replace the
+  input and set `max_bytes`; `None` refuses.
+- Refusal = `422` `result-refused`; hook failure = `500`; late = `504`; oversize prepared input = `413`.
+- Hooks block the call's thread, cannot be interrupted, must not call the server, are charged to no quota.
+- Refuses to start under `RESTACT_ISOLATION=process`.
+
 ## Native verbs
 
 ```rust
@@ -131,7 +150,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
-`&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
+`&Principal`** — so the route chooses the identity it acts as. A `query_objects` page can be shorter than asked and still carry a cursor, and it has no deadline of its own. `Principal::anonymous` is the
 public default. A `$policy` given to `object_put` is JSON text judged by the data plane's rules: an invalid one is
 `invalid-input` and nothing is stored, a valid one is stored canonical. The fallible methods (`object_get`, `object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`); the two reads answer `Ok(None)` for an absent or unreadable object and `unavailable` when the store cannot be read, and `query_objects` returns `PageTokenError` (a prefix that is not empty and does not end in `/`, or that no object path can begin with, is `PrefixRefused` with the listing's text, before any read; a route that forwards a client prefix maps it, usually to `400`). A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 

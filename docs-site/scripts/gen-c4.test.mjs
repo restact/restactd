@@ -217,6 +217,25 @@ test('edges: an arrow is a non-test use, labelled plain uses; test code, test fi
   assert.doesNotMatch(gen(FULL, 1), /restactd\.host\.(invoke_tests|tests|bin|it|tool|mem)\b/);
 });
 
+test('edges: a test file below a module adds no arrow, whatever its depth', () => {
+  const d = variant((r) => {
+    const put = (rel, use) => {
+      const f = path.join(r, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, `//! Test code.\n${use}\n`);
+    };
+    put('host/src/store/mem_tests.rs', 'use crate::discovery::Doc;');
+    put('host/src/pg/events/replay_tests.rs', 'use crate::discovery::Doc;');
+    put('host/src/telemetry/tests/deep.rs', 'use crate::caps::Gate;');
+    put('host/src/telemetry/span_tests/deep.rs', 'use crate::store::Store;');
+    put('cli/src/route/nested_tests.rs', 'use crate::host::Host;');
+    put('cli/src/mcp/client/nested_tests.rs', 'use crate::mcp::tools::Tool;');
+  });
+  assert.deepEqual(edges(gen(d)), edges(gen(FULL)));
+  assert.deepEqual(coreEdges(gen(d)), coreEdges(gen(FULL)));
+  assert.deepEqual(bridgeEdges(gen(d)), bridgeEdges(gen(FULL)));
+});
+
 test('edges: a qualified-only pair is an arrow iff its weight reaches W (34 references below the default 35, 35 at it)', () => {
   const at = (w) => edges(gen(FULL, w)).filter((e) => e.startsWith('telemetry->'));
   assert.deepEqual(edges(gen(FULL)).filter((e) => e.startsWith('telemetry->')), ['telemetry->discovery:uses'], 'default W is 35');

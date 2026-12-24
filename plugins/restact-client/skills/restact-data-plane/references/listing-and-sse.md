@@ -14,6 +14,8 @@ curl -gsS "$BASE/act?filter=kind=note&readMask=title,kind"
 - `nextPageToken` is opaque and issued by the server, bound to the filter and the
   caller. Pass it back unchanged; never build one. A token the server did not issue
   for that listing answers `400 invalid-input`. An empty `pageToken` is the first page.
+- A page may be shorter than `pageSize`, even empty, and still carry `nextPageToken`.
+  Go on until there is none. A listing past the request's deadline is `504` `timeout`.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
   only objects **with stored data** that the caller may read (listing ⊆
   readable), ordered by path in byte (code-point) order.
