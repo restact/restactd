@@ -17283,6 +17283,25 @@ async fn create_only_unauthorized_caller_cases() {
         deploy_demo_as(&st, "verb=co:authz&kind=action", &alice, &comp).await;
         let (s, _, b) = upload_hdr_as(&st, "verb=co:authz&kind=action", &bob, &[("if-none-match", "*")], &comp).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        for (k, v) in [("if-match", "*"), ("if-match", "\"abc\""), ("if-none-match", "\"abc\"")] {
+            let (s, _, b) = upload_hdr_as(&st, "verb=co:authz&kind=action", &bob, &[(k, v)], &comp).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{k}: {v}: authority comes before the unsupported precondition: {b}");
+        }
+    }
+    /// D11: a create-only upload of an existing verb is 412 before the server checks the
+    /// call graph the upload declares, which the same upload without the header fails.
+    async fn create_only_refusal_precedes_the_declared_call_graph() {
+        let comp = component_with_no_imports();
+        let st = auth_state();
+        let (alice, _) = alice_bob();
+        deploy_demo_as(&st, "verb=co:act&kind=action", &alice, &comp).await;
+        deploy_demo_as(&st, "verb=co:fun&kind=function", &alice, &comp).await;
+        let q = "verb=co:fun&kind=function&calls=co:act";
+        let (s, _, b) = upload_hdr_as(&st, q, &alice, &[], &comp).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.contains("invalid-call-graph"), "{b}");
+        let (s, _, b) = upload_hdr_as(&st, q, &alice, &[("if-none-match", "*")], &comp).await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
     }
     /// D10 — atomic: of N concurrent create-only requests for one key, exactly one
     /// is 201 and the rest are 412.
@@ -17354,6 +17373,7 @@ async fn create_only_unauthorized_caller_cases() {
     }
     crate::tests::test_support::run_async_cases!(
         create_only_unauthorized_caller_gets_403_not_412,
+        create_only_refusal_precedes_the_declared_call_graph,
         create_only_is_atomic_among_concurrent_creators,
         other_preconditions_on_post_modules_are_400,
         discovery_advertises_verb_conditional_requests,
