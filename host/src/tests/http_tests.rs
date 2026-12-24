@@ -9097,19 +9097,38 @@ async fn put_code_preconditions_cases() {
         // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
         // the untrusted-upload surface does not track upstream defaults.
         let st = fresh_state();
-        let probes: [(&str, &str); 18] = [
-            ("gc", "(core module (func (result anyref) unreachable))"),
+        // (proposal, the engine's own reason for refusing it, the fixture)
+        let probes: [(&str, &str, &str); 18] = [
+            // With GC support off, the check on GC types refuses `anyref` before the gc proposal's own check.
+            (
+                "gc",
+                "gc types are disallowed but found type which requires gc",
+                "(core module (func (result anyref) unreachable))",
+            ),
             // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
             // leaves on unless the pin turns them off, and it brings a GC heap into reach.
-            ("gc-types-externref", "(core module (table 1 externref))"),
+            (
+                "gc-types-externref",
+                "gc types are disallowed but found type which requires gc",
+                "(core module (table 1 externref))",
+            ),
             // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
             // unless the engine's GC support is off too, and no component toolchain emits them.
-            ("gc-reference-types", "(core module (func (result externref) unreachable))"),
-            ("function-references", "(core module (type $t (func)) (func (result (ref null $t)) unreachable))"),
-            ("exception-handling", "(core module (tag (param i32)))"),
+            (
+                "gc-reference-types",
+                "gc types are disallowed but found type which requires gc",
+                "(core module (func (result externref) unreachable))",
+            ),
+            (
+                "function-references",
+                "function references required for index reference types",
+                "(core module (type $t (func)) (func (result (ref null $t)) unreachable))",
+            ),
+            ("exception-handling", "exceptions proposal not enabled", "(core module (tag (param i32)))"),
             // Wide arithmetic is on in wasmtime's defaults; the pin keeps it off.
             (
                 "wide-arithmetic",
+                "wide arithmetic support is not enabled",
                 "(core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128))",
             ),
             // Four more proposals and encodings that wasmparser can parse. None may enter by
@@ -9118,25 +9137,51 @@ async fn put_code_preconditions_cases() {
             // the feature pin and not a malformed fixture.
             //
             // Compact import section: one module name shared by a group of items.
-            ("compact-imports", r#"(core module (import "m" (item "a" (func)) (item "b" (func))))"#),
-            // Component-model canonical names: a `(version-suffix ...)` on an import name.
-            ("cm-canon-names", r#"(import "foo:bar/baz@1" (version-suffix ".2.3") (instance))"#),
+            (
+                "compact-imports",
+                "compact imports proposal disabled",
+                r#"(core module (import "m" (item "a" (func)) (item "b" (func))))"#,
+            ),
+            // Component-model canonical names: a `(version-suffix ...)` on an import name. The binary
+            // reader refuses its encoding first, and names `cm-implements` for it.
+            (
+                "cm-canon-names",
+                "the `cm-implements` feature is not active",
+                r#"(import "foo:bar/baz@1" (version-suffix ".2.3") (instance))"#,
+            ),
             // Component-model accessors: a `[get]` annotation on a function name.
-            ("cm-accessors", r#"(import "[get]x" (func (result u32)))"#),
+            (
+                "cm-accessors",
+                "names require the component model accessors feature",
+                r#"(import "[get]x" (func (result u32)))"#,
+            ),
             // Component-model `implements`: an arbitrary import label naming the interface it
             // implements ("named imports").
-            ("cm-implements", r#"(import "lbl" (implements "foo:bar/baz@1.0.0") (instance))"#),
+            (
+                "cm-implements",
+                "the `cm-implements` feature is not active",
+                r#"(import "lbl" (implements "foo:bar/baz@1.0.0") (instance))"#,
+            ),
             // Named imports carrying an `external-id`, gated on the same feature.
-            ("cm-implements-external-id", r#"(import "lbl" (external-id "x") (instance))"#),
+            (
+                "cm-implements-external-id",
+                "the `cm-implements` feature is not active",
+                r#"(import "lbl" (external-id "x") (instance))"#,
+            ),
             // The rows below are off only because wasmtime's defaults leave them off, not because
-            // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
-            // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
+            // lifecycle.rs pins them (ADR-0082), except cm-async and cm-map, which probe their pins, and
+            // cm-async-stackful, which the cm-async pin shadows; see their notes. A shared global is the
             // shared-everything-threads surface; it must not be accepted by a future default flip or
             // dependency bump.
-            ("shared-everything-threads", "(core module (global (shared i32) (i32.const 0)))"),
+            (
+                "shared-everything-threads",
+                "shared globals require the shared-everything-threads proposal",
+                "(core module (global (shared i32) (i32.const 0)))",
+            ),
             // Component-model threading: a canonical thread builtin.
             (
                 "cm-threading",
+                "`thread.new-indirect` requires the component model threading feature",
                 r#"(core type $ft (func (param i32)))
                    (core module $t (table (export "t") 1 funcref))
                    (core instance $ti (instantiate $t))
@@ -9144,11 +9189,16 @@ async fn put_code_preconditions_cases() {
                    (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
             ),
             // Component-model threading, a builtin with no prerequisites.
-            ("cm-threading-index", "(core func (canon thread.index))"),
+            (
+                "cm-threading-index",
+                "`thread.index` requires the component model threading feature",
+                "(core func (canon thread.index))",
+            ),
             // The component-model-async pin: an async lift with a callback, which only that
             // feature gates.
             (
                 "cm-async",
+                "async component functions require the component model async feature",
                 r#"(core module $s (func (export "f") (result i32) i32.const 0)
                                   (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
                    (core instance $si (instantiate $s))
@@ -9160,15 +9210,20 @@ async fn put_code_preconditions_cases() {
             // can reach the stackful gate without it. It guards the case where both flip.
             (
                 "cm-async-stackful",
+                "async component functions require the component model async feature",
                 r#"(core module $s (func (export "f")))
                    (core instance $si (instantiate $s))
                    (type $at (func async))
                    (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
             ),
             // The component model's `map<K, V>` type.
-            ("cm-map", "(type (map string u32))"),
+            ("cm-map", "Maps require the component model map feature", "(type (map string u32))"),
             // Stack switching: a continuation type.
-            ("stack-switching", "(core module (type $ft (func)) (type $ct (cont $ft)))"),
+            (
+                "stack-switching",
+                "cannot define continuation types when stack switching is disabled",
+                "(core module (type $ft (func)) (type $ct (cont $ft)))",
+            ),
         ];
         // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
         // Without that, each would be refused 400 `invalid-component` for lacking the verb world's
@@ -9200,7 +9255,7 @@ async fn put_code_preconditions_cases() {
         )
         .await;
         assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
-        for (proposal, extra) in probes {
+        for (proposal, reason, extra) in probes {
             let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
             let (s, body) = upload(&st, "verb=pinprobe:y", Some("application/wasm"), &bytes).await;
             assert_eq!(
@@ -9217,12 +9272,7 @@ async fn put_code_preconditions_cases() {
                 body.contains("failed to parse") || body.contains("failed to compile"),
                 "{proposal} refusal should be a parse/compile failure: {body}"
             );
-            if proposal == "gc-reference-types" {
-                assert!(
-                    body.contains("gc types are disallowed"),
-                    "{proposal} refusal should name the engine's gc-types check: {body}"
-                );
-            }
+            assert!(body.contains(reason), "{proposal} was refused for another reason than `{reason}`: {body}");
         }
     }
     /// restact#1067: a refusal for a rejected wasm feature names the feature, on every route that can
