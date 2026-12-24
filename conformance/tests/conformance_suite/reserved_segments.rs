@@ -15,6 +15,10 @@ enum Server {
     LiteralOnly,
     /// Looks at the first segment only.
     FirstOnly,
+    /// Looks at the last segment only.
+    LastOnly,
+    /// Accepts a `PUT` to exactly this path.
+    StoresOnly(&'static str),
     ServesVerb,
     StoresData,
     Bare400,
@@ -54,10 +58,15 @@ fn server(kind: Server, data_plane: bool) -> (stub::Stub, Seen) {
         let reserved = match kind {
             Server::LiteralOnly => segments.any(|s| s.starts_with('@')),
             Server::FirstOnly => segments.next().is_some_and(|s| percent_decode(s).starts_with('@')),
+            Server::LastOnly => segments.next_back().is_some_and(|s| percent_decode(s).starts_with('@')),
             _ => segments.any(|s| percent_decode(s).starts_with('@')),
         };
-        let careless =
-            matches!((kind, req.method.as_str()), (Server::ServesVerb, "GET") | (Server::StoresData, "PUT" | "DELETE"));
+        let careless = match kind {
+            Server::ServesVerb => req.method == "GET",
+            Server::StoresData => matches!(req.method.as_str(), "PUT" | "DELETE"),
+            Server::StoresOnly(path) => req.method != "GET" && req.path() == path,
+            _ => false,
+        };
         if reserved && !careless {
             return match kind {
                 Server::Refuses404 => problem(404, "not-found"),
@@ -92,6 +101,7 @@ fn reserved_segment_matrix() {
         (Server::Refuses400, false, "PASS", ""),
         (Server::LiteralOnly, true, "FAIL", "GET /act/conf/%40x:wc"),
         (Server::FirstOnly, true, "FAIL", "GET /act/conf/@x:wc"),
+        (Server::LastOnly, false, "FAIL", "GET /act/conf/@deep/x:wc"),
         (Server::ServesVerb, true, "FAIL", "GET /act/conf/@x:wc"),
         (Server::ServesVerb, false, "FAIL", "GET /act/conf/@x:wc"),
         (Server::StoresData, true, "FAIL", "PUT /act/"),
@@ -103,6 +113,35 @@ fn reserved_segment_matrix() {
     ];
     for (kind, data_plane, want, needle) in cases {
         let (rep, _) = run(*kind, *data_plane);
+        let cell = format!("{kind:?}, data plane {data_plane}");
+        assert_eq!(rep.tag(ID), *want, "{cell}: {}", rep.dump());
+        assert!(rep.detail(ID).contains(needle), "{cell}: detail lacks {needle:?}: {}", rep.dump());
+    }
+}
+
+#[test]
+fn every_later_put_probe_counts() {
+    for path in ["/act/confaddr/@x", "/act/confaddr/%40x", "/act/confaddr/@x/child"] {
+        let (rep, seen) = run(Server::StoresOnly(path), true);
+        assert_eq!(rep.tag(ID), "FAIL", "{path}: {}", rep.dump());
+        let needle = format!("PUT {path} names");
+        assert!(rep.detail(ID).contains(&needle), "{path}: detail lacks {needle:?}: {}", rep.dump());
+        assert!(seen.iter().any(|(m, p)| m == "DELETE" && p == path), "{path} stays stored: {seen:?}");
+    }
+}
+
+/// Without the wasm fixtures the verb leg cannot run; the data-plane leg needs no verb.
+#[test]
+fn a_run_without_fixtures_still_probes_the_data_plane() {
+    let cases: &[(Server, bool, &str, &str)] = &[
+        (Server::StoresData, true, "FAIL", "PUT /act/@confaddr"),
+        (Server::Refuses400, true, "PASS", "verb leg not run"),
+        (Server::Refuses400, false, "SKIP", "control"),
+    ];
+    for (kind, data_plane, want, needle) in cases {
+        let (srv, _) = server(*kind, *data_plane);
+        // Without `NO_SETUP` the runner itself finds the fixtures missing.
+        let rep = run_conformance(&srv.base, &[("RESTACT_CONFORMANCE_ONLY", ID)]);
         let cell = format!("{kind:?}, data plane {data_plane}");
         assert_eq!(rep.tag(ID), *want, "{cell}: {}", rep.dump());
         assert!(rep.detail(ID).contains(needle), "{cell}: detail lacks {needle:?}: {}", rep.dump());

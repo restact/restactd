@@ -6,10 +6,14 @@ use crate::stub::{self, run_conformance, serve, Reply, Req};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-/// Discovery advertising `features` but `without`.
+/// Discovery advertising `features` but `without`; `javascript` leaves a server with the Python tier only.
 fn discovery(features: &[&str], without: &str) -> Value {
     let features: Vec<&str> = features.iter().copied().filter(|f| *f != without).collect();
-    let languages: &[&str] = if without == "source-languages" { &[] } else { &["text/javascript"] };
+    let languages: &[&str] = match without {
+        "source-languages" => &[],
+        "javascript" => &["text/x-python"],
+        _ => &["text/javascript"],
+    };
     json!({
         "service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {},
                     "features": features, "acceptedSourceLanguages": languages},
@@ -43,7 +47,9 @@ enum Sub {
     AcceptsArray,
     CreatesWhenRefusing,
     UpdatesItem,
+    PatchUpdates,
     AllowNamesPut,
+    NoAllow,
     DeleteRefused,
 }
 
@@ -112,6 +118,8 @@ fn subscription_server(fault: Sub, without: &'static str) -> (stub::Stub, Held, 
             }
             ("PUT" | "PATCH", _) if item.is_some() => match fault {
                 Sub::UpdatesItem => Reply::json(200, json!({})),
+                Sub::PatchUpdates if req.method == "PATCH" => Reply::json(200, json!({})),
+                Sub::NoAllow => problem(405, "method-not-allowed"),
                 Sub::AllowNamesPut => problem(405, "method-not-allowed").with_header("allow", "GET, PUT, DELETE"),
                 _ => problem(405, "method-not-allowed").with_header("allow", "GET, HEAD, DELETE, OPTIONS"),
             },
@@ -144,7 +152,9 @@ fn subscription_strictness_matrix() {
         (Sub::AcceptsArray, "FAIL", "not an object"),
         (Sub::CreatesWhenRefusing, "FAIL", "still created"),
         (Sub::UpdatesItem, "FAIL", "PUT on a subscription item"),
+        (Sub::PatchUpdates, "FAIL", "PATCH on a subscription item"),
         (Sub::AllowNamesPut, "FAIL", "Allow naming GET and DELETE"),
+        (Sub::NoAllow, "FAIL", "Allow naming GET and DELETE"),
         (Sub::DeleteRefused, "FAIL", "wanted 204"),
     ];
     for (fault, want, needle) in cases {
@@ -162,7 +172,7 @@ fn subscription_strictness_matrix() {
 #[test]
 fn subscription_strictness_skips_without_what_it_needs() {
     const ID: &str = "REG/SUBSCRIPTION-STRICT";
-    for without in ["verb-subscriptions", "data-plane", "source-languages"] {
+    for without in ["verb-subscriptions", "data-plane", "source-languages", "javascript"] {
         let (srv, _, posts) = subscription_server(Sub::Conforming, without);
         let r = run(&srv, ID);
         assert_eq!(r.tag(ID), "SKIP", "without {without}: {}", r.dump());
@@ -177,43 +187,68 @@ enum Due {
     Conforming,
     FloorOfTen,
     FloorAboveTen,
+    /// The second firing commits first, the first while the check still waits for it.
+    FirstStoresLate,
+    FirstFails,
+    /// No firing serves the first due time and none failed.
+    FirstDueLate,
+    /// The same, on a server that records no outcomes.
+    FirstMissingUnrecorded,
     DueAfterFired,
-    DueNotOneInterval,
+    DueBeforeFirst,
     DueAsText,
     FiredAsFraction,
+    OtherEvent,
     OtherSchedule,
     OtherTarget,
 }
 
 #[derive(Default)]
-struct Firing {
+struct Schedule {
     live: bool,
     created: u32,
     reads: u32,
-    input: String,
+    /// Stored inputs, each visible from the given read of the object.
+    stored: Vec<(u32, String, Value)>,
+    removed: Vec<String>,
 }
 
-fn firing_input(fault: Due, target: &str, interval: u64) -> Value {
-    let due = 1000 + interval;
-    let mut input = json!({"event": "schedule", "schedule": "sched1", "target": target,
-                           "firedAt": due + 2, "dueAt": due});
+/// The inputs the target stored, for a schedule created at 1000.
+fn firings(fault: Due, target: &str, interval: u64) -> Vec<(u32, String, Value)> {
+    let first = 1000 + interval;
+    let input = |due: u64, fired: u64| {
+        let mut v = json!({"event": "schedule", "schedule": "sched1", "target": target});
+        v["firedAt"] = json!(fired);
+        v["dueAt"] = json!(due);
+        v
+    };
+    // The first firing is taken at `first + 2`, so the second is due one interval after that.
+    let mut one = input(first, first + 2);
+    let second = input(first + 2 + interval, first + 2 + interval);
     match fault {
-        Due::DueAfterFired => input["firedAt"] = json!(due - 1),
-        Due::DueNotOneInterval => input["dueAt"] = json!(due + 1),
-        Due::DueAsText => input["dueAt"] = json!(due.to_string()),
-        Due::FiredAsFraction => input["firedAt"] = json!((due + 2) as f64),
-        Due::OtherSchedule => input["schedule"] = json!("sched2"),
-        Due::OtherTarget => input["target"] = json!("other:verb"),
+        Due::DueAfterFired => one["firedAt"] = json!(first - 1),
+        Due::DueBeforeFirst => one["dueAt"] = json!(first - 1),
+        Due::DueAsText => one["dueAt"] = json!(first.to_string()),
+        Due::FiredAsFraction => one["firedAt"] = json!((first + 2) as f64),
+        Due::OtherEvent => one["event"] = json!("tick"),
+        Due::OtherSchedule => one["schedule"] = json!("sched2"),
+        Due::OtherTarget => one["target"] = json!("other:verb"),
         _ => {}
     }
-    input
+    let entries = match fault {
+        Due::FirstStoresLate => vec![(2, second), (20, one)],
+        Due::FirstFails | Due::FirstDueLate | Due::FirstMissingUnrecorded => vec![(2, second)],
+        _ => vec![(2, one)],
+    };
+    entries.into_iter().enumerate().map(|(n, (from, v))| (from, format!("firing-{n}"), v)).collect()
 }
 
-/// The schedule "fires" on creation; the object shows the input from its second read on.
-fn schedule_server(fault: Due, without: &'static str) -> (stub::Stub, Arc<Mutex<Firing>>) {
-    let firing: Arc<Mutex<Firing>> = Arc::default();
-    let state = firing.clone();
-    let doc = discovery(&["source-languages", "data-plane", "object-data-access", "schedules"], without);
+/// The schedule fires on creation; the object shows the stored inputs from later reads on.
+fn schedule_server(fault: Due, without: &'static str) -> (stub::Stub, Arc<Mutex<Schedule>>) {
+    let schedule: Arc<Mutex<Schedule>> = Arc::default();
+    let state = schedule.clone();
+    let features = ["source-languages", "data-plane", "object-data-access", "schedules", "registration-outcomes"];
+    let doc = discovery(&features, without);
     let srv = serve(move |req: &Req| {
         let mut st = state.lock().unwrap();
         match (req.method.as_str(), req.path()) {
@@ -231,7 +266,7 @@ fn schedule_server(fault: Due, without: &'static str) -> (stub::Stub, Arc<Mutex<
                     return problem(400, "invalid-input");
                 }
                 let target = body["target"].as_str().unwrap_or_default();
-                st.input = firing_input(fault, target, interval).to_string();
+                st.stored = firings(fault, target, interval);
                 st.live = true;
                 st.created += 1;
                 Reply::json(
@@ -240,23 +275,36 @@ fn schedule_server(fault: Due, without: &'static str) -> (stub::Stub, Arc<Mutex<
                                         "intervalSeconds": interval}),
                 )
             }
+            ("GET", "/act/schedules/sched1") if st.live => {
+                let mut item = json!({"id": "sched1"});
+                if fault == Due::FirstFails {
+                    item["lastError"] = json!({"code": "application-error", "at": 1003});
+                }
+                Reply::json(200, item)
+            }
             ("DELETE", "/act/schedules/sched1") => {
                 st.live = false;
                 Reply::empty(204)
             }
+            ("DELETE", p) if p.starts_with("/act/confdue") => {
+                st.removed.push(p.to_string());
+                Reply::empty(204)
+            }
             ("GET", p) if p.starts_with("/act/confdue") => {
                 st.reads += 1;
-                if st.created > 0 && st.reads > 1 {
-                    Reply::json(200, json!({"first": st.input}))
-                } else {
-                    Reply::json(200, json!({}))
+                let mut object = serde_json::Map::new();
+                for (from, key, input) in &st.stored {
+                    if st.reads >= *from {
+                        object.insert(key.clone(), json!(input.to_string()));
+                    }
                 }
+                Reply::json(200, Value::Object(object))
             }
             ("PUT", _) => Reply::empty(201),
             _ => problem(404, "not-found"),
         }
     });
-    (srv, firing)
+    (srv, schedule)
 }
 
 #[test]
@@ -266,29 +314,38 @@ fn schedule_due_at_matrix() {
         (Due::Conforming, "PASS", ""),
         (Due::FloorOfTen, "PASS", ""),
         (Due::FloorAboveTen, "SKIP", "floor is above 10 s"),
+        (Due::FirstStoresLate, "PASS", ""),
+        (Due::FirstFails, "SKIP", "failed or was skipped"),
+        (Due::FirstDueLate, "FAIL", "no firing served"),
+        (Due::FirstMissingUnrecorded, "SKIP", "cannot be told"),
         (Due::DueAfterFired, "FAIL", "later than firedAt"),
-        (Due::DueNotOneInterval, "FAIL", "createdAt + intervalSeconds"),
+        (Due::DueBeforeFirst, "FAIL", "is before createdAt + intervalSeconds"),
         (Due::DueAsText, "FAIL", "dueAt must be an integer"),
         (Due::FiredAsFraction, "FAIL", "firedAt must be an integer"),
+        (Due::OtherEvent, "FAIL", "must be the string schedule"),
         (Due::OtherSchedule, "FAIL", "is not the schedule's id"),
         (Due::OtherTarget, "FAIL", "is not the schedule's target"),
     ];
     for (fault, want, needle) in cases {
-        let (srv, firing) = schedule_server(*fault, "");
+        let without = if *fault == Due::FirstMissingUnrecorded { "registration-outcomes" } else { "" };
+        let (srv, schedule) = schedule_server(*fault, without);
         let r = run(&srv, ID);
         assert_eq!(r.tag(ID), *want, "{fault:?}: {}", r.dump());
         assert!(r.detail(ID).contains(needle), "{fault:?}: detail lacks {needle:?}: {}", r.dump());
-        assert!(!firing.lock().unwrap().live, "{fault:?}: the check left its schedule registered");
+        let st = schedule.lock().unwrap();
+        assert!(!st.live, "{fault:?}: the check left its schedule registered");
+        let verbs = st.removed.iter().filter(|p| p.ends_with(":record/code")).count();
+        assert_eq!((st.removed.len(), verbs), (2, 1), "{fault:?}: verb and object must go: {:?}", st.removed);
     }
 }
 
 #[test]
 fn schedule_due_at_skips_without_what_it_needs() {
     const ID: &str = "REG/SCHEDULE-DUE-AT";
-    for without in ["schedules", "data-plane", "object-data-access", "source-languages"] {
-        let (srv, firing) = schedule_server(Due::Conforming, without);
+    for without in ["schedules", "data-plane", "object-data-access", "source-languages", "javascript"] {
+        let (srv, schedule) = schedule_server(Due::Conforming, without);
         let r = run(&srv, ID);
         assert_eq!(r.tag(ID), "SKIP", "without {without}: {}", r.dump());
-        assert_eq!(firing.lock().unwrap().created, 0, "without {without}");
+        assert_eq!(schedule.lock().unwrap().created, 0, "without {without}");
     }
 }

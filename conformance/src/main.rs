@@ -2167,14 +2167,19 @@ fn reserved_segments(c: &Client, data_plane: bool) -> Result<Option<Note>, Strin
     let mut ran = false;
     let mut not_run = Vec::new();
     // `conf:wc` resolves up the ancestry, so it answers below a reserved segment on a careless server.
-    let control = c.send("GET", &qin("/act/conf/deep/x:wc", "a b"), &[], None)?;
-    if control.status == 200 {
-        ran = true;
-        for path in ["/act/conf/@x:wc", "/act/conf/%40x:wc", "/act/conf/@deep/x:wc"] {
-            reserved_refused("GET", path, &c.send("GET", &qin(path, "a b"), &[], None)?)?;
+    match c.send("GET", &qin("/act/conf/deep/x:wc", "a b"), &[], None) {
+        Ok(control) if control.status == 200 => {
+            ran = true;
+            for path in ["/act/conf/@x:wc", "/act/conf/%40x:wc", "/act/conf/@deep/x:wc"] {
+                reserved_refused("GET", path, &c.send("GET", &qin(path, "a b"), &[], None)?)?;
+            }
         }
-    } else {
-        not_run.push(format!("verb leg not run: the control GET answered {}", control.status));
+        Ok(control) => not_run.push(format!("verb leg not run: the control GET answered {}", control.status)),
+        // No fixtures: the data-plane leg below needs no verb.
+        Err(e) if e.starts_with(UNAVAILABLE) => {
+            not_run.push(format!("verb leg not run: {}", e.trim_start_matches(UNAVAILABLE)));
+        }
+        Err(e) => return Err(e),
     }
     if data_plane {
         const PLAIN: &str = "/act/confaddr/plain";
@@ -2301,61 +2306,135 @@ fn subscription_strict(c: &Client) -> Result<(), String> {
     status(&deleted, 204)
 }
 
-/// `REG/SCHEDULE-DUE-AT` (events draft §Schedules): a firing's input names the schedule and target, with
-/// `dueAt` one interval after creation and no later than `firedAt`. The first firing stores its own
-/// input, so no client clock enters.
-fn schedule_due_at(c: &Client) -> Result<(), String> {
+/// `REG/SCHEDULE-DUE-AT` (events draft §Schedules): each firing's input names the schedule and target, with
+/// the due time it serves. The target stores its own input, so no client clock enters.
+fn schedule_due_at(c: &Client, outcomes: bool) -> Result<(), String> {
     let uid = run_uid();
     let target = format!("confdue{uid}:record");
     let object = format!("/act/confdue{uid}");
     stored(&c.send("PUT", &object, &[("content-type", "application/json")], Some(b"{}"))?)?;
     deploy_replaced(&c.send(
         "POST",
-        &format!("/act/modules?verb={target}&kind=action&lang=text/javascript&wall_ms=30000"),
+        &format!("/act/modules?verb={target}&kind=action&lang=text/javascript&wall_ms=10000"),
         &[("content-type", "text/javascript")],
-        Some(br#"function invoke(i){ if (!obj.get("first")) obj.set("first", String(i)); return "ok"; }"#),
+        // One property per firing, so a later firing replaces none.
+        Some(
+            br#"function invoke(i){ var f = JSON.parse(i);
+            obj.set("firing-" + f.dueAt + "-" + f.firedAt, String(i)); return "ok"; }"#,
+        ),
     )?)?;
-    let (interval, reg) = shortest_schedule(c, &target)?;
-    let reg = json_of(&reg);
-    let id = reg["id"].as_str().ok_or("registration must return an id")?;
     let checked = (|| -> Result<(), String> {
-        let due = reg["createdAt"].as_u64().ok_or("the 201 must carry an integer createdAt")? + interval;
-        let mut first = serde_json::Value::Null;
+        let (interval, reg) = shortest_schedule(c, &target)?;
+        let reg = json_of(&reg);
+        let id = reg["id"].as_str().ok_or("registration must return an id")?;
+        let item = format!("/act/schedules/{id}");
+        let watched = (|| -> Result<(), String> {
+            let created = reg["createdAt"].as_u64().ok_or("the 201 must carry an integer createdAt")?;
+            let schedule = Watched { id, target: &target, object: &object, item: &item, created, interval };
+            schedule.first_due_at(c, outcomes)
+        })();
+        remove_fixtures(c, &[], &[&item]);
+        watched
+    })();
+    remove_fixtures(c, &[], &[&format!("/act/{target}/code"), &object]);
+    checked
+}
+
+/// A registered schedule whose target stores each firing's input on `object`.
+struct Watched<'a> {
+    id: &'a str,
+    target: &'a str,
+    object: &'a str,
+    item: &'a str,
+    created: u64,
+    interval: u64,
+}
+
+impl Watched<'_> {
+    /// Waits for the firing that served the first due time, checking every stored input meanwhile. A firing
+    /// that failed stored nothing, so its absence fails only where the server would have recorded the failure.
+    fn first_due_at(&self, c: &Client, outcomes: bool) -> Result<(), String> {
+        let first = self.created.saturating_add(self.interval);
+        let mut others = 0;
         for _ in 0..600 {
-            let r = c.send("GET", &object, &[], None)?;
-            if r.status == 200 {
-                first = json_of(&r).get("first").cloned().unwrap_or_default();
-                if !first.is_null() {
-                    break;
-                }
+            let firings = self.firings(c)?;
+            self.check_due_times(&firings)?;
+            if firings.iter().any(|&(_, due_at)| due_at == first) {
+                return Ok(());
+            }
+            // The first firing may still be running beside a later one, for at most its wall limit of 10 s.
+            others += u32::from(!firings.is_empty());
+            if others > 120 {
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let input: serde_json::Value = match first {
-            serde_json::Value::Null => return Err("no firing recorded its input within 60s".into()),
-            serde_json::Value::String(s) => {
-                serde_json::from_str(&s).map_err(|e| format!("the firing input is not JSON: {e}"))?
+        let item = json_of(&c.send("GET", self.item, &[], None)?);
+        if let Some(code) = item["lastError"]["code"].as_str() {
+            return Err(format!(
+                "{UNAVAILABLE}the first firing's dueAt cannot be observed: a firing failed or was skipped ({code})"
+            ));
+        }
+        if others == 0 {
+            return Err("no firing recorded its input within 60s".into());
+        }
+        if !outcomes {
+            return Err(format!(
+                "{UNAVAILABLE}no firing stored dueAt {first}, and without registration-outcomes a failed first \
+                 firing cannot be told from a wrong dueAt"
+            ));
+        }
+        Err(format!(
+            "no firing served the first due time, createdAt + intervalSeconds ({first}), and none is recorded as \
+             failed or skipped"
+        ))
+    }
+
+    /// The `(firedAt, dueAt)` of each firing stored so far, in firing order, once its input's members hold.
+    fn firings(&self, c: &Client) -> Result<Vec<(u64, u64)>, String> {
+        let r = c.send("GET", self.object, &[], None)?;
+        let data = if r.status == 200 { json_of(&r) } else { serde_json::Value::Null };
+        let mut firings = Vec::new();
+        for (key, value) in data.as_object().into_iter().flatten() {
+            if !key.starts_with("firing-") {
+                continue;
             }
-            value => value,
-        };
-        let due_at = input["dueAt"].as_u64().ok_or_else(|| format!("dueAt must be an integer: {input}"))?;
-        let fired_at = input["firedAt"].as_u64().ok_or_else(|| format!("firedAt must be an integer: {input}"))?;
-        if due_at > fired_at {
-            return Err(format!("dueAt {due_at} is later than firedAt {fired_at}"));
+            let input: serde_json::Value = match value {
+                serde_json::Value::String(s) => {
+                    serde_json::from_str(s).map_err(|e| format!("the firing input is not JSON: {e}"))?
+                }
+                value => value.clone(),
+            };
+            let due_at = input["dueAt"].as_u64().ok_or_else(|| format!("dueAt must be an integer: {input}"))?;
+            let fired_at = input["firedAt"].as_u64().ok_or_else(|| format!("firedAt must be an integer: {input}"))?;
+            if input["event"] != "schedule" {
+                return Err(format!("the input's event {} must be the string schedule", input["event"]));
+            }
+            if input["schedule"] != self.id {
+                return Err(format!("the input's schedule {} is not the schedule's id", input["schedule"]));
+            }
+            if input["target"] != self.target {
+                return Err(format!("the input's target {} is not the schedule's target", input["target"]));
+            }
+            firings.push((fired_at, due_at));
         }
-        if due_at != due {
-            return Err(format!("the first dueAt must be createdAt + intervalSeconds ({due}), got {due_at}"));
-        }
-        if input["schedule"] != id {
-            return Err(format!("the input's schedule {} is not the schedule's id", input["schedule"]));
-        }
-        if input["target"] != target.as_str() {
-            return Err(format!("the input's target {} is not the schedule's target", input["target"]));
+        firings.sort_unstable();
+        Ok(firings)
+    }
+
+    /// No firing is taken before its due time, and none is due before the first due time.
+    fn check_due_times(&self, firings: &[(u64, u64)]) -> Result<(), String> {
+        let first = self.created.saturating_add(self.interval);
+        for &(fired_at, due_at) in firings {
+            if due_at > fired_at {
+                return Err(format!("dueAt {due_at} is later than firedAt {fired_at}"));
+            }
+            if due_at < first {
+                return Err(format!("dueAt {due_at} is before createdAt + intervalSeconds ({first})"));
+            }
         }
         Ok(())
-    })();
-    remove_fixtures(c, &[], &[&format!("/act/schedules/{id}")]);
-    checked
+    }
 }
 
 // ---- the checks -----------------------------------------------------------
@@ -6325,7 +6404,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // tier cannot be probed at all. An unbuildable fixture says nothing about the
     // server's registration conformance, so it is a SKIP, not a failure (the same
     // idiom as COMPOSE/PATTERN-RAO and CONS/ATOMIC-DISCARD).
-    let has_js_for_regs = r.features.contains("source-languages");
+    // `source-languages` is advertised for either script tier; the targets here are JavaScript.
+    let has_js_for_regs = r.features.contains("source-languages") && disc.body.contains("text/javascript");
     if has_js_for_regs {
         r.run("REG/SCHEDULE-CRUD", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
@@ -6533,7 +6613,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.skip("REG/SUBSCRIPTION-STRICT", "needs a JS source tier for the target and a data plane for the topic");
     }
     if has_js_for_regs && has_data_plane && has_object_access {
-        r.run("REG/SCHEDULE-DUE-AT", Level::Optional("schedules"), schedule_due_at);
+        let outcomes = r.features.contains("registration-outcomes");
+        r.run("REG/SCHEDULE-DUE-AT", Level::Optional("schedules"), move |c| schedule_due_at(c, outcomes));
     } else {
         let why = "needs a JS source tier, a data plane and object-data-access for the target to record its input";
         r.skip("REG/SCHEDULE-DUE-AT", why);
