@@ -110,6 +110,22 @@ run_matrix() {  # run_matrix <label> [extra env...]
   head -c 2000000 /dev/zero > "$TMP/big.bin"
   code "[$label] PUT over the blob cap → 413" 413 \
        -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/big.bin" "$B/act/users/alice/big"
+  # The per-object caps count the stored properties and the binary reference together.
+  awk 'BEGIN { printf "{"; for (i = 0; i < 1023; i++) printf "%s\"p%d\":1", (i ? "," : ""), i; printf "}" }' > "$TMP/full.json"
+  code "[$label] a JSON object just under the property cap" 201 \
+       -X PUT -H 'Content-Type: application/json' --data-binary @"$TMP/full.json" "$B/act/capped/full"
+  body "[$label] a binary PUT that would pass it is object-too-large" 'object-too-large' \
+       -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/act/capped/full"
+  body "[$label] ... and the object is as it was" '"p1022":1' "$B/act/capped/full"
+  if [ -n "$OP" ]; then
+    code "[$label] deploy capped/tools:probe (action)" 201 \
+         -X POST --data-binary @"$OP" "$B/act/modules?verb=capped/tools:probe&kind=action&$WALL"
+    body "[$label] a verb's set-bytes-at that would pass it is object-too-large" 'object-too-large' \
+         -X POST --data-binary 'setbytesat capped/full image/png x' "$B/act/capped/tools:probe"
+    body "[$label] ... and the object is still as it was" '"p1022":1' "$B/act/capped/full"
+    body "[$label] control: the same call on another object" 'ok' \
+         -X POST --data-binary 'setbytesat capped/other image/png x' "$B/act/capped/tools:probe"
+  fi
   # A JSON PUT to a different object still works (the binary branch is Content-Type-gated).
   code "[$label] JSON PUT still works" 201 \
        -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/act/users/alice"

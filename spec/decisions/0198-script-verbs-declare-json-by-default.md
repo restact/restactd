@@ -12,6 +12,10 @@ summary: >-
 **Relates to:** ADR-0024, ADR-0025, ADR-0102, ADR-0153, ADR-0161, ADR-0193. Only the description text of `produces` in
 the x-restact schema changes; no `wit/`, registry or draft change.
 
+**Amended 2026-12-24 (restactd#2409), approved by Chris Byrd:** the record stores only a declared `produces`, and a
+default follows the language of the current code, so a component that replaces a script with no declared
+type no longer answers JSON.
+
 ## Context
 
 A verb deployed without `produces` answered `application/octet-stream`. The JavaScript and Python runners serialise a
@@ -21,13 +25,14 @@ infers a type from the bytes a verb returns, and the runners return a string as 
 
 ## Decision
 
-- `POST /v1/modules` with `lang=text/javascript` or `lang=text/x-python` and no `produces` stores
-  `produces = application/json`. Discovery, `meta`, `/openapi.json`, the `/mcp` facet and the response's
+- A verb whose current code is JavaScript or Python and whose author declared no `produces` has
+  `produces = application/json`; the record stores only a declared `produces`, and the default is worked out from the
+  current code when the verb is read. Discovery, `meta`, `/openapi.json`, the `/mcp` facet and the response's
   `Content-Type` all show it. Startup seeding (ADR-0193) applies the same rule.
 - A wasm component with no `produces` keeps today's fallback, `application/octet-stream`.
 - An explicit `produces` always wins.
 - A redeploy without `produces` declares the default again, as for every deploy option (ADR-0102). A code replacement
-  (`PUT :verb/code`) keeps the declared type.
+  (`PUT :verb/code`) or a rollback keeps a declared type, and a default follows the new code.
 - A verb that returns text declares `produces=text/plain`, and one that returns bytes declares their type. The docs
   and examples say so; the host does not check, because it does not parse script sources.
 

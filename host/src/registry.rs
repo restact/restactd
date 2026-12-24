@@ -216,8 +216,8 @@ pub struct DeployedVerb {
     /// (ADR-0024); `sha256` is then the shared runner component. `None` for a
     /// wasm verb. Its presence is what marks a verb as interpreted.
     pub source_sha256: Option<String>,
-    /// Output media type the invocation response carries (e.g. `text/html`).
-    /// `None` → the default `application/octet-stream` (ADR-0023).
+    /// The output media type the author declared (e.g. `text/html`); `None` when none was. A response reads
+    /// [`Self::effective_produces`].
     pub produces: Option<String>,
     /// Deployer-authored description (ADR-0102), declared at deploy
     /// (`?description=`). `None` for a verb with none declared, and always
@@ -264,6 +264,13 @@ pub struct DeployedVerb {
     /// ordinary wasm/source verb. Native verbs are registered at startup (never
     /// uploaded); an upload never takes their key, and shadows one at a more specific route only if it opted in.
     pub native: Option<crate::wasm_exec::NativeHandler>,
+}
+
+impl DeployedVerb {
+    /// The output media type a response carries when the verb sets none.
+    pub(crate) fn effective_produces(&self) -> Option<String> {
+        crate::write_rules::effective_produces(self.produces.as_deref(), &self.source_media_type)
+    }
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition
@@ -322,8 +329,8 @@ pub struct VerbInfo {
     /// it until discovery lists HTTP verbs.
     #[allow(dead_code)]
     pub http: Option<crate::http_verb::HttpDecl>,
-    /// Output media type the invocation response carries (ADR-0023); `None` →
-    /// the default `application/octet-stream`.
+    /// Output media type the invocation response carries, a script's default included (ADR-0198); `None` →
+    /// `application/octet-stream`.
     pub produces: Option<String>,
     /// Deployer-authored description (ADR-0102), surfaced in discovery as
     /// `description`. `None` for a verb with none declared — the key is then
@@ -1348,7 +1355,7 @@ fn verb_info_of(e: &Entry) -> VerbInfo {
         granted_event: e.dv.granted_event,
         granted_llm: e.dv.granted_llm,
         http: e.dv.http.clone(),
-        produces: e.dv.produces.clone(),
+        produces: e.dv.effective_produces(),
         description: e.dv.description.clone(),
         requires: e.dv.requires.clone(),
         schemas: e.dv.schemas.clone(),
