@@ -4803,10 +4803,10 @@ impl ExecCtx {
 
     /// Replace a worker's `pending` mark on `object_path`, and on its tombstone, with a real one once the run
     /// is over (ADR-0158 D4, D11). Each swap is a compare-and-set under the object's lock: a value that is no
-    /// longer `pending` (a newer authorization change recorded its own mark) is left alone.
-    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) {
+    /// longer `pending` (a newer authorization change recorded its own mark) is left alone. False when a fault left it.
+    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) -> bool {
         if !is_addressable_object_path(object_path) {
-            return;
+            return true;
         }
         let r = self.coordinator.with_locks(&[object_path], &mut || {
             let pending = |a: &crate::store::Attrs| {
@@ -4836,7 +4836,9 @@ impl ExecCtx {
                 "warning: could not replace a pending replay-floor mark on '{}': {e}",
                 crate::egress::escape_field(object_path)
             );
+            return false;
         }
+        true
     }
 
     /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
@@ -4851,7 +4853,8 @@ impl ExecCtx {
         }
         let mut t = crate::store::Attrs::new();
         // A worker's bus cannot read the counter, so its tombstone is `pending` and the parent dates it
-        // after the run (ADR-0158 D11); one the worker never reports stays `pending`, which withholds all.
+        // after the run (ADR-0158 D11); one the worker neither reports nor names in a `mark` frame stays
+        // `pending`, which withholds all.
         self.stamp_prop_replay_floor(object_path, &mut t)?;
         if t.is_empty() {
             return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));

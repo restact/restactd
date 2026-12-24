@@ -220,7 +220,7 @@ ADR-0199 D6 anticipated this: "A verb-side delete must call the same body."
   - Replay stays safe through the pending tombstone and ADR-0143's `onCreate` bound, but a live subscriber can miss
     the `onDelete`.
   - Worker-made property writes already carry the same class of loss.
-  - Tracked in restactd#2293 (https://github.com/restact/restactd/issues/2293), with the other isolation residuals: an unreported `pending` tombstone withholds a subtree until the next authorization change (or a restart on the default bus).
+  - Accepted as a limit: a synchronous frame, or one carrying the deletion's read set, costs more than the lost live notice.
 - **A worker's reply has one size limit.** It has room for `RESTACT_EVENT_TOTAL_MAX_BYTES` of lifecycle events beside
   the run's other output. Where the whole reply would still pass the limit, the worker keeps every `onDelete` boundary
   first and fills in read sets and bodies in capture order. A boundary that lost its read set signals a gap that reaches
