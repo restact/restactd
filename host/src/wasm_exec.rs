@@ -9971,6 +9971,9 @@ mod write_scope_tests;
 mod write_scope_site_tests;
 
 #[cfg(test)]
+mod below_slot_site_tests;
+
+#[cfg(test)]
 mod component_charge_tests;
 
 #[cfg(test)]
