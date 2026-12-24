@@ -699,7 +699,8 @@ fn probe_child() {
         let cmdline = std::fs::read(format!("/proc/{ppid}/cmdline")).is_ok();
         let status = std::fs::read(format!("/proc/{ppid}/status")).is_ok();
         let self_status = std::fs::read("/proc/self/status").is_ok();
-        // A path exec: the child `Command` forks stays in this domain, and a refused `execve` reports back as an error.
+        // Under the full plan the filter refuses the new process first; `landlock_alone_still_refuses_a_program_file`
+        // covers the execute right on its own.
         let exec = match ["/bin/true", "/usr/bin/true"].iter().find(|p| Path::new(p).exists()) {
             None => "missing",
             Some(p) => match std::process::Command::new(p).status() {
@@ -858,10 +859,7 @@ fn confined_probe(store: &str) {
         eprintln!("note: no /bin/true on this host, so the exec cell is skipped");
     } else {
         assert_eq!(r["before:exec"], "allowed", "baseline: the child can run a program before the domain");
-        assert_eq!(
-            r["after:exec"], "denied",
-            "no rule carries execute, so executing a program file by path is refused"
-        );
+        assert_eq!(r["after:exec"], "denied", "a confined child can start no program");
     }
     assert_eq!(r["after:canary"], "denied", "a 0600 file outside the grants is unreadable");
     if abi >= 6 {
@@ -1267,6 +1265,171 @@ mod socket_filter {
             a_pg_worker_keeps_tcp_udp_and_unix_sockets,
             a_pg_worker_is_refused_every_other_protocol_and_family,
             a_pg_worker_still_resolves_localhost,
+        );
+    }
+
+    // ---- processes: the same filter refuses exec, new processes and ptrace ----
+    //
+    // Without `unsafe` a test can reach `execve` (`CommandExt::exec`) and process creation (`Command`), and no more:
+    // `execveat`, `fork`, `clone3` and `ptrace` are left to the rule-table tests in `confine/socket_filter.rs`.
+
+    const PROC_ENV: &str = "RESTACT_CONFINE_PROC_PROBE";
+    /// The exit code of the program the memfd cell runs, so its run is not mistaken for the probe's own exit.
+    const RAN: i32 = 42;
+
+    /// A static program that only exits with [`RAN`]. It names no loader, whose own exec Landlock would refuse, so
+    /// what stops it is the filter.
+    fn exit_program() -> Vec<u8> {
+        #[cfg(target_arch = "x86_64")]
+        let (machine, code): (u16, &[u8]) = (62, &[0xbf, RAN as u8, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
+        // mov x0, #42; mov x8, #93; svc #0
+        #[cfg(target_arch = "aarch64")]
+        let (machine, code): (u16, &[u8]) =
+            (183, &[0x40, 0x05, 0x80, 0xd2, 0xa8, 0x0b, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4]);
+        let (base, headers) = (0x40_0000u64, 64 + 56u64);
+        let len = headers + code.len() as u64;
+        let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+        for half in [2, machine] {
+            elf.extend(half.to_le_bytes());
+        }
+        elf.extend(1u32.to_le_bytes());
+        for word in [base + headers, 64, 0] {
+            elf.extend(word.to_le_bytes());
+        }
+        elf.extend(0u32.to_le_bytes());
+        for half in [64u16, 56, 1, 0, 0, 0] {
+            elf.extend(half.to_le_bytes());
+        }
+        // One segment: the whole file, readable and executable.
+        for word in [1u32, 5] {
+            elf.extend(word.to_le_bytes());
+        }
+        for word in [0, base, base, len, len, 0x1_0000] {
+            elf.extend(word.to_le_bytes());
+        }
+        elf.extend(code);
+        elf
+    }
+
+    fn io_class(e: &std::io::Error) -> String {
+        match e.raw_os_error() {
+            Some(EACCES) => "denied".into(),
+            Some(n) => format!("errno{n}"),
+            None => format!("{:?}", e.kind()),
+        }
+    }
+
+    /// Child half: `<plan>|<cell>`, where the plan is `full` or `landlock` (the same plan without the filter).
+    #[test]
+    fn process_probe_child() {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let Ok(spec) = std::env::var(PROC_ENV) else { return };
+        let (which, cell) = spec.split_once('|').unwrap();
+        // Asked for by name, so `vm.memfd_noexec=1` does not make it non-executable; a kernel before 6.3 has no such flag.
+        let memfd = [rustix::fs::MemfdFlags::EXEC, rustix::fs::MemfdFlags::empty()]
+            .into_iter()
+            .find_map(|flags| rustix::fs::memfd_create("restact-probe", flags).ok());
+        if let Some(memfd) = &memfd {
+            rustix::io::write(memfd, &exit_program()).expect("write the program");
+        }
+        let plan = ConfinePlan::for_worker(&PlanInputs {
+            abi: kernel_abi().expect("the parent only spawns a probe when Landlock is present"),
+            store: StoreInputs::Mem,
+            compile_cache_root: None,
+            withheld: vec![],
+        })
+        .expect("plan");
+        let plan = if which == "full" { plan } else { plan.without_socket_filter() };
+        plan.apply().expect("apply the plan");
+        let got = match cell {
+            // Returns only when the kernel refused it; otherwise this process becomes the program.
+            "exec_memfd" => match &memfd {
+                None => "no-memfd".into(),
+                Some(m) => io_class(&std::process::Command::new(format!("/proc/self/fd/{}", m.as_raw_fd())).exec()),
+            },
+            "exec_path" => io_class(&std::process::Command::new("/bin/true").exec()),
+            // The new process fails at its working directory, before its exec: ENOENT shows that it was made, and the
+            // refusal of its exec cannot stand in for a refusal to make it.
+            "new_process" => match std::process::Command::new("/bin/true").current_dir("/nonexistent").status() {
+                Ok(_) => "ran".into(),
+                Err(e) => io_class(&e),
+            },
+            "threads" => {
+                let plain = std::thread::spawn(|| 1).join().unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+                let pooled = rt.block_on(async { tokio::task::spawn_blocking(|| 2).await.unwrap() });
+                format!("{}", plain + pooled)
+            }
+            other => panic!("no cell {other}"),
+        };
+        println!("PROC-PROBE:{got}:");
+    }
+
+    /// What the cell printed, or `exit<code>` when the probe became another program; `None` skips.
+    fn process_cell(plan: &str, cell: &str) -> Option<String> {
+        if kernel_abi().is_none() {
+            eprintln!("SKIP: Landlock is not available on this kernel");
+            return None;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::confine_tests::socket_filter::process_probe_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROC_ENV, format!("{plan}|{cell}"))
+            .output()
+            .expect("run the process probe");
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(match text.split_once("PROC-PROBE:").and_then(|(_, r)| r.split_once(':')) {
+            Some((got, _)) => got.to_string(),
+            None => format!("exit{:?} {}", out.status.code(), String::from_utf8_lossy(&out.stderr)),
+        })
+    }
+
+    fn a_confined_worker_cannot_run_a_program_from_a_memfd() {
+        let Some(landlock_only) = process_cell("landlock", "exec_memfd") else { return };
+        // With vm.memfd_noexec=2 the host refuses it for everyone, so a refusal under the filter would prove nothing.
+        if landlock_only == "denied" || landlock_only == "no-memfd" {
+            eprintln!("SKIP: this host runs no memfd even without the filter ({landlock_only})");
+            return;
+        }
+        assert!(
+            landlock_only.starts_with(&format!("exit{:?}", Some(RAN))),
+            "baseline: Landlock alone lets the memfd program run: {landlock_only}"
+        );
+        assert_eq!(process_cell("full", "exec_memfd").unwrap(), "denied");
+    }
+
+    fn landlock_alone_still_refuses_a_program_file() {
+        let Some(got) = process_cell("landlock", "exec_path") else { return };
+        if got == "errno2" {
+            eprintln!("SKIP: no /bin/true on this host");
+            return;
+        }
+        assert_eq!(got, "denied", "the plan carries no execute right, whatever the filter does");
+        assert_eq!(process_cell("full", "exec_path").unwrap(), "denied");
+    }
+
+    fn a_confined_worker_cannot_start_a_process() {
+        let Some(landlock_only) = process_cell("landlock", "new_process") else { return };
+        assert_eq!(landlock_only, "errno2", "baseline: without the filter the process is made and finds no directory");
+        assert_eq!(process_cell("full", "new_process").unwrap(), "denied");
+    }
+
+    fn a_confined_worker_still_starts_threads() {
+        let Some(got) = process_cell("full", "threads") else { return };
+        assert_eq!(got, "3", "a plain thread and tokio's worker and blocking threads all start");
+    }
+
+    #[test]
+    fn a_confined_worker_runs_no_other_program_cases() {
+        crate::tests::test_support::run_cases!(
+            a_confined_worker_cannot_run_a_program_from_a_memfd,
+            landlock_alone_still_refuses_a_program_file,
+            a_confined_worker_cannot_start_a_process,
+            a_confined_worker_still_starts_threads,
         );
     }
 }

@@ -28,6 +28,14 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec.rs", "", "insert(\"$owner\".to_string(), self.principal.label().into())", 3, "$owner stamp on create"),
     ("wasm_exec.rs", "", "entry.map_or_else(|| CostAccount::principal(principal.label())", 1, "quota/cost account key"),
     ("wasm_exec.rs", "", "CostAccount::principal(invoker.label())", 1, "quota/cost account key"),
+    ("wasm_exec.rs", "", "filter(|(owner, _)| owner == principal.label())", 1, "ownership comparison"),
+    (
+        "wasm_exec.rs",
+        "",
+        "above.push((principal.label().to_string(), paths))",
+        1,
+        "the owner a pending creation counts for",
+    ),
     (
         "wasm_exec.rs",
         "",
@@ -108,15 +116,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         "ownership comparison and ACL owner input; its refusal text is fixed",
     ),
     ("wasm_exec/data.rs", "", "crate::secrets::audit(\"delete\"", 2, "operator audit line"),
-    ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") == Some(principal.label())", 1, "ownership comparison"),
-    (
-        "wasm_exec/data.rs",
-        "",
-        "row.attrs.str_of(\"$owner\") != Some(principal.label())",
-        1,
-        "ownership comparison: an owner's own hidden row stays in the query",
-    ),
-    ("wasm_exec/data.rs", "", ".map(|o| o == principal.label())", 1, "ownership comparison"),
+    ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") == Some(principal.label())", 3, "ownership comparison"),
     (
         "wasm_exec/data.rs",
         "",

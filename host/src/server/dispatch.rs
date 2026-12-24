@@ -32,17 +32,20 @@ pub(crate) async fn list_objects_handler(
     state: State<Arc<AppState>>,
     params: Query<HashMap<String, String>>,
     raw_query: axum::extract::RawQuery,
+    deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     headers: HeaderMap,
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
-    list_objects_handler_inner(state, params, raw_query, headers).instrument(auth_span).await
+    let deadline = deadline.map(|axum::Extension(d)| d.0);
+    list_objects_handler_inner(state, params, raw_query, deadline, headers).instrument(auth_span).await
 }
 
 async fn list_objects_handler_inner(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    deadline: Option<std::time::Instant>,
     headers: HeaderMap,
 ) -> Response {
     // ADR-0109 D5: the listing is a read, allowed to a read-only grant.
@@ -101,6 +104,7 @@ async fn list_objects_handler_inner(
             filter.as_deref(),
             read_mask.as_deref(),
             prefix.as_deref(),
+            deadline,
         )
     })
     .await
