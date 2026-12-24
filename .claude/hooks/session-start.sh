@@ -30,8 +30,9 @@ valid() { if command -v iconv >/dev/null; then iconv -c -f UTF-8 -t UTF-8 2>/dev
 # count -l|-m: wc of stdin without the padding BSD wc adds.
 count() { wc "$1" | tr -d ' '; }
 
-# budget MAX: copy whole lines from stdin while the running character count stays within MAX.
-budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; }
+# budget MAX: copy whole lines from stdin while the running count stays within MAX; status 1 when it left some out.
+# macOS awk counts bytes, not characters, so only budget itself knows whether it stopped early.
+budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit 1; print }'; }
 
 # print_own FILE REL: the capped own-handoff body.
 print_own() {
@@ -57,8 +58,7 @@ print_own() {
     start=$anchor
     [ "$start" -gt "$hend" ] || start=$((hend + 1))
     [ "$start" -le $((hend + 1)) ] || echo "[... handoff trimmed: lines $((hend + 1))-$((start - 1)) of $total omitted; the whole file is $r ...]"
-    tail -n +"$start" "$tmp" | budget "$TAIL_MAX"
-    [ "$(tail -n +"$start" "$tmp" | count -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
+    tail -n +"$start" "$tmp" | budget "$TAIL_MAX" || echo "[... handoff trimmed: the rest is in $r ...]"
   else
     echo "[... handoff trimmed: no Next section found; last lines shown, the whole file is $r ...]"
     reverse "$tmp" | budget "$TAIL_MAX" | reverse

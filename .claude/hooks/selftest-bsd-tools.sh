@@ -4,16 +4,19 @@
 # below and pass everything else to the real tool.
 set -eu
 DIR=$1
-real() { command -v "$1" || { echo "selftest-bsd-tools: no $1" >&2; exit 1; }; }
+real() { command -v "$1" || { echo "selftest-bsd-tools: no $1" >&2; return 1; }; }
 # tool NAME < BODY: BODY runs with REAL set to the tool's own path.
 tool() {
-  { printf '#!/bin/bash\nREAL=%q\n' "$(real "$1")"; cat; } >"$DIR/$1"
+  local path
+  path=$(real "$1") # on its own line, so that a missing tool stops the script
+  { printf '#!/bin/bash\nREAL=%q\n' "$path"; cat; } >"$DIR/$1"
   chmod +x "$DIR/$1"
 }
 # There is no tac: tail -r reverses.
 tool tac <<<'echo "tac: command not found" >&2; exit 127'
+TAC=$(real tac)
 tool tail <<EOF
-if [ "\${1:-}" = -r ]; then shift; exec $(printf %q "$(real tac)") "\$@"; fi
+if [ "\${1:-}" = -r ]; then shift; exec $(printf %q "$TAC") "\$@"; fi
 exec "\$REAL" "\$@"
 EOF
 refuse() { # NAME OPTION-GLOB
@@ -51,6 +54,7 @@ fi
 if [ \"\${LC_ALL:-C}\" = C.UTF-8 ] && ! iconv -f UTF-8 -t UTF-8 \"\$in\" >/dev/null 2>&1; then
   echo \"\${0##*/}: illegal byte sequence\" >&2; exit 1
 fi"
+tool awk <<<'LC_ALL=C exec "$REAL" "$@"' # length() counts bytes
 tool wc <<EOF
 $LOCALE
 printf '%8s\n' "\$("\$REAL" "\$@")"

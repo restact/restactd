@@ -119,6 +119,13 @@ done
 HANDOFF_KEEP_TRANSCRIPTS=2 run pre-compact.sh "$P" "$(pc $SID "$T")"
 check "retention keeps the newest snapshots" \
   "$(cd "$P/.claude/handoffs" && echo transcript-old*) $(cd "$P/.claude/handoffs" && set -- transcript-* && echo $#)" "transcript-old1.jsonl 2"
+for i in 1 2 3; do
+  echo "$i" >"$P/.claude/handoffs/HANDOFF-old$i.md"
+  touch_ago $((i * 86400)) "$P/.claude/handoffs/HANDOFF-old$i.md"
+done
+HANDOFF_KEEP_HANDOFFS=2 run pre-compact.sh "$P" "$(pc $SID "$T")"
+check "retention keeps the newest handoff copies" \
+  "$(cd "$P/.claude/handoffs" && set -- HANDOFF-* && echo $#) $(find "$P/.claude/handoffs" -name 'HANDOFF-old[23]*' | wc -l | tr -d ' ')" "2 0"
 
 echo "# session-start.sh"
 P=$(mkproj)
@@ -333,6 +340,34 @@ printf '# HANDOFF prog\nSession %s.\nbad \377 byte\nNext: AFTER-BAD-BYTE\n' "${S
 run session-start.sh "$P" "$SS"
 has "invalid byte: the handoff is printed" "$OUT" "AFTER-BAD-BYTE"
 printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "invalid byte: output is valid UTF-8" || bad "invalid byte: output is not valid UTF-8"
+
+# The same in the shared index and in a commit subject.
+P=$(mkproj)
+printf '# HANDOFF pointer index\nbad \377 byte INDEX-AFTER-BAD\n' >"$P/.claude/HANDOFF.md"
+git -C "$P" init -q
+# git commit would repair the byte, so the commit object is written raw.
+commit=$(printf 'tree %s\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nbad \377 byte SUBJECT-AFTER-BAD\n' "$(git -C "$P" write-tree)" |
+  git -C "$P" hash-object -t commit -w --stdin)
+git -C "$P" update-ref HEAD "$commit"
+run session-start.sh "$P" "$SS"
+has "invalid byte: the index line is printed" "$OUT" "INDEX-AFTER-BAD"
+has "invalid byte: the commit subject is printed" "$OUT" "SUBJECT-AFTER-BAD"
+printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "invalid byte: index and commits are valid UTF-8" || bad "invalid byte: index or commits are not valid UTF-8"
+
+# A Next section of multibyte text is printed to its end, or says that it is not.
+P=$(mkproj)
+{
+  printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"
+  for i in $(seq 1 40); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf '## Next\n'
+  for i in $(seq 1 40); do printf 'step %d ' "$i"; printf '—%.0s' $(seq 1 90); echo; done
+  printf 'MULTIBYTE-END\n'
+} >"$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+case "$OUT" in
+  *MULTIBYTE-END* | *"the rest is in"*) ok "multibyte Next: complete, or marked as trimmed" ;;
+  *) bad "multibyte Next: its end is missing with no notice" ;;
+esac
 
 # A failing sed still leaves a bounded handoff.
 P=$(mkproj)
