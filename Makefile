@@ -417,7 +417,81 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-dco-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-pull-image-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest fmt-check check-fmt-skips-pair check-fmt-skips-pair-selftest
+# One gate per line, in LC_ALL=C order, so two pull requests that each add a gate rarely conflict.
+# Delete a gate's line, never comment it out: the comment would swallow every line after it.
+STATIC_GATES := \
+  bootstrap-test \
+  check-actions-pinned-test \
+  check-bare-wait \
+  check-bare-wait-selftest \
+  check-bin-name \
+  check-bindings \
+  check-c4 \
+  check-calibration-inputs \
+  check-calibration-inputs-selftest \
+  check-cargo-manifests \
+  check-ci-jobs \
+  check-cli-buildinfo \
+  check-confinement-default \
+  check-confinement-default-selftest \
+  check-dco-selftest \
+  check-deny-legs \
+  check-env-namespaces \
+  check-env-namespaces-selftest \
+  check-fmt-skips-pair \
+  check-fmt-skips-pair-selftest \
+  check-host-wit \
+  check-host-wit-selftest \
+  check-image-pins-resolve-test \
+  check-image-pins-test \
+  check-internal-refs \
+  check-internal-refs-selftest \
+  check-lanes \
+  check-loopback-publish \
+  check-loopback-publish-selftest \
+  check-make-help \
+  check-mktemp \
+  check-mktemp-selftest \
+  check-no-apt-test \
+  check-notices \
+  check-old-name \
+  check-old-name-selftest \
+  check-pins-current-test \
+  check-playground-bundle \
+  check-playground-bundle-selftest \
+  check-playwright-image-test \
+  check-pull-image-test \
+  check-quickjs-vendor \
+  check-release-gate \
+  check-runner-routing \
+  check-sdk-wit \
+  check-seeded-docs \
+  check-seeded-docs-selftest \
+  check-static-gates \
+  check-suite-run-dirs \
+  check-suite-run-dirs-selftest \
+  check-tmp-leaks \
+  check-toolchain-pin \
+  check-toolchain-pin-selftest \
+  check-verb-types \
+  check-version \
+  check-wallclock-elapsed \
+  check-wallclock-elapsed-selftest \
+  check-wit-contract \
+  ci-classify-test \
+  ci-result-test \
+  cpu-probe-test \
+  fmt-check \
+  image-check-test \
+  js-test \
+  openapi-validate \
+  otel-tests-test \
+  quickjs-differential-selftest \
+  quickjs-watch-selftest \
+  release-static \
+  run-dir-selftest \
+  update-pins-issue-test \
+  workflow-lint
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
@@ -429,12 +503,10 @@ ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's 
 check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
-STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs check-notices quickjs-differential-selftest
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -543,10 +615,6 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 check-quickjs-vendor: ## Guard: the vendored rquickjs-sys is the sha256-pinned crate + patches/ + crate-patches/ (self-test, then the real tree; ADR-0182)
 	bash scripts/quickjs-vendor-selftest.sh
 	bash scripts/quickjs-vendor.sh --check
-
-# A static gate added apart from the STATIC_GATES list, so this line and a pull request that
-# extends the list do not conflict.
-STATIC_GATES += check-c4
 
 # Compiles restactd, so it is a lint-test gate, not a static one.
 ci: host-doc
