@@ -282,6 +282,8 @@ pub(crate) struct AppState {
     pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
     /// The HTTP-verb switches, present exactly when `RESTACT_VERB_HTTP_HANDLERS` is on (ADR-0161 D1).
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
+    /// The engine's frozen site checks (ADR-0221); `None` when the embedder registered none.
+    pub(crate) site_checks: Option<Arc<crate::site_checks::registry::SiteRegistry>>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
     /// so ADR-0094's splice, the deploy-time verify check and the webhook key cache — `resolve()`'s callers — can reach it

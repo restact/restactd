@@ -16,8 +16,8 @@ SID=$(echo "$INPUT" | jq -r '.session_id // empty')
 TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty')
 [ -n "$SID" ] && [ -f "$TRANSCRIPT" ] || exit 0
 
-# Context size = the last main-thread assistant turn's input side (tac reads from the end).
-TOKENS=$(tac "$TRANSCRIPT" | grep -m 20 '"type":"assistant"' \
+# Context size = the last main-thread assistant turn's input side (read from the end).
+TOKENS=$(reverse "$TRANSCRIPT" 2>/dev/null | grep -m 20 '"type":"assistant"' \
   | jq -r 'select((.isSidechain // false) | not) | .message.usage // empty
            | (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)' \
     2>/dev/null | head -1)

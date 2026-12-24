@@ -282,6 +282,8 @@ pub(crate) async fn invoke_op(
     deadline: Option<std::time::Instant>,
     // The request's decoded query: admitted against the verb after the execute, kind and quota checks.
     query: Arc<crate::query_params::ParsedQuery>,
+    // A `GET` of the bare object path, answered by this accessor.
+    bare_read: bool,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -291,7 +293,9 @@ pub(crate) async fn invoke_op(
     // also collects the ADR-0083 read-set (§"half 1"), which `produced_response`
     // reads back after the invocation to emit `Restact-Read-Set`(`-Coarse`).
     let method = if required == VerbKind::Function { "GET" } else { "POST" };
-    let reqctx = std::sync::Arc::new(crate::request::RequestContext::new(method, headers));
+    let mut reqctx = crate::request::RequestContext::new(method, headers);
+    reqctx.bare_read = bare_read;
+    let reqctx = std::sync::Arc::new(reqctx);
     let reqctx2 = reqctx.clone();
     // ADR-0083's disclosure filter runs against the REQUESTING principal — clone
     // before `principal` moves into the blocking closure below (a `runs_as=owner`
@@ -781,6 +785,7 @@ pub(crate) async fn invoke_action(
             write_scope,
             deadline,
             query,
+            false,
         )
         .await;
     };
@@ -2049,7 +2054,7 @@ fn response_media_type(reqctx: &crate::request::RequestContext) -> Option<String
 }
 
 /// The `Content-Type` a verb's output is served with: the chosen one when it is a header value.
-fn served_media_type(chosen: Option<&str>) -> &str {
+pub(crate) fn served_media_type(chosen: Option<&str>) -> &str {
     chosen.filter(|c| HeaderValue::from_str(c).is_ok()).unwrap_or("application/octet-stream")
 }
 
@@ -2147,7 +2152,8 @@ fn produced_response_with_read_set(
     crate::http_util::harden_verb_output_headers(h, &chosen);
     // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
     if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
-        if let Some((reqctx, principal)) = read_set {
+        // Neither field nor the "capped" warning after a prepared input (ADR-0221 D9).
+        if let Some((reqctx, principal)) = read_set.filter(|(r, _)| !r.took_prepared_input()) {
             let (raw_paths, capped) = reqctx.read_paths();
             match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {
                 ReadSetHeader::Exact(v) => {
