@@ -3831,6 +3831,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: d.pending_create,
+                    counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
                     pending,
                     sized: Some(SizedRow {
                         base: &d.instance_attrs,
@@ -4208,6 +4209,7 @@ impl HostState {
         let mut write = Creation {
             held: true,
             creates: d.pending_create,
+            counted: leaves_set(&d.wrote_instance, &d.instance_attrs),
             pending: staged,
             sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
             blob: Some(BlobCharge { current: &d.stored_instance, len, inflight: &inflight }),
@@ -4299,6 +4301,7 @@ impl HostState {
             let mut write = Creation {
                 held: true,
                 creates: buf.pending_create,
+                counted: leaves_set(&buf.wrote, &buf.attrs),
                 pending: pending_creates,
                 sized: Some(SizedRow { base: &candidate, extra: None, stamps_owner: false }),
                 blob: Some(BlobCharge { current: &buf.stored, len, inflight: &inflight }),
@@ -4470,6 +4473,7 @@ impl HostState {
                 let mut write = Creation {
                     held: true,
                     creates: buf.pending_create,
+                    counted: leaves_set(&buf.wrote, &buf.attrs),
                     pending: pending_creates,
                     sized: Some(SizedRow {
                         base: &buf.attrs,

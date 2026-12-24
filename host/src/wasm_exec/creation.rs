@@ -89,6 +89,8 @@ pub(super) struct Creation<'a, 'h> {
     /// The answer for an object the caller may not read: nothing is admitted, so no exemption is logged.
     pub(super) hidden: bool,
     pub(super) sized: Option<SizedRow<'a>>,
+    /// The frame's buffer already leaves something set here, so its creation is counted.
+    pub(super) counted: bool,
     /// The other creations staged and not yet stored.
     pub(super) pending: u64,
     pub(super) blob: Option<BlobCharge<'a>>,
@@ -114,6 +116,7 @@ impl<'a> Creation<'a, '_> {
             creates: false,
             hidden: false,
             sized: None,
+            counted: false,
             pending: 0,
             blob: None,
             no_subject: false,
@@ -207,7 +210,7 @@ impl ExecCtx {
                     }
                 }
                 CreationRule::Count => {
-                    if c.creates {
+                    if c.creates && !c.counted {
                         self.check_object_count(c.path, c.principal, c.pending)?;
                     }
                 }
@@ -272,7 +275,7 @@ impl ExecCtx {
     /// The admission rules alone over an empty path, for a write whose authority is already decided. Never a
     /// success.
     pub(super) fn hidden_admission(&self, c: Creation<'_, '_>) -> InvokeError {
-        let mut c = Creation { creates: true, hidden: true, hold: None, ..c };
+        let mut c = Creation { creates: true, hidden: true, counted: false, hold: None, ..c };
         match self.admit(ADMISSION, &mut c) {
             Ok(_) => InvokeError::NotFound,
             Err(e) => e,
