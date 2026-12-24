@@ -87,7 +87,7 @@ behavior are byte-identical; no spec, WIT, discovery or js-runner change; `MAX_V
 - Paginated collection views are scale-independent on every backend: page cost tracks window size.
 - **Cost divergence that remains, on purpose:** property-ordered queries on Fs/Mem are
   O(collection) per page, PostgreSQL's are not.
-  One page is one pass over the prefix (2026-11-24), not one per ACL batch plus one read per examined row. Correction
+  One page is one pass over the prefix (2026-11-24), not one per ACL batch, plus one read per examined row. Correction
   (2026-11-24): PostgreSQL has no index over property values either (the order key is dynamic, the
   path index only narrows the rows the sort runs over), so its property-ordered call scans and
   sorts the matching prefix in SQL, and a sparse page takes one such call per batch (64 rows, or twice the page size when larger).
