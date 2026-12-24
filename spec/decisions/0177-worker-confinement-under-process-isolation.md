@@ -3,7 +3,7 @@ status: accepted
 amends: [164]
 summary: >-
   Under RESTACT_ISOLATION=process each worker confines itself before it reads its request: a Landlock domain limited to the
-  store, the compile cache and the system libraries, plus a seccomp filter (sockets, exec, new processes). RESTACT_WORKER_CONFINEMENT defaults to
+  store and the system libraries, plus a seccomp filter (sockets, exec, new processes). RESTACT_WORKER_CONFINEMENT defaults to
   required, so a host without Landlock refuses to start. Workers get an allowlisted environment; the compile child gets its own domain.
 ---
 # ADR-0177 — Workers confine themselves under process isolation
