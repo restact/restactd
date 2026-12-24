@@ -1896,7 +1896,7 @@ impl ExecCtx {
     /// and is no page: an empty one cannot be told apart from an empty listing.
     fn listing_call<T>(
         &self,
-        plane: &str,
+        plane: &'static str,
         deadline: Option<std::time::Instant>,
         call: impl FnOnce() -> std::io::Result<T>,
     ) -> Result<T, PageTokenError> {
@@ -1947,7 +1947,7 @@ impl ExecCtx {
     #[allow(clippy::type_complexity)]
     fn load_keys<'k>(
         &self,
-        plane: &str,
+        plane: &'static str,
         keys: &'k [crate::store::PageKey],
         ask: &mut usize,
         most: usize,
@@ -5896,7 +5896,7 @@ type RowPlace = (u8, String, String);
 
 /// Why a page ended short of the data is logged, so a low-yield query that keeps hitting a bound is observable
 /// rather than a silent latency floor. Worker stdout is sacred, so a `tracing` event.
-fn log_short_page(plane: &str, reason: &str, scanned: usize, returned: usize) {
+fn log_short_page(plane: &'static str, reason: &'static str, scanned: usize, returned: usize) {
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
         "{} scan_cap_hit plane={plane} reason={reason} scanned={scanned} returned={returned}",
