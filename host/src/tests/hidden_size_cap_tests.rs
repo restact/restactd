@@ -788,7 +788,7 @@ async fn the_frames_own_creations_count_at_a_bound_set() {
                     }
                     for other in others {
                         // A caught refusal lets the staged creations commit; an uncaught one drops them.
-                        assert!(!t.r.stored(&other).is_empty() || (atomic && !catch), "{cell}: {other}");
+                        assert_eq!(t.r.stored(&other).is_empty(), atomic && !catch, "{cell}: {other}");
                     }
                 }
                 let free = &answers[0];
@@ -895,7 +895,8 @@ async fn a_failed_object_count_is_answered_alike() {
                 t.r.fault.fail_object_count();
                 let free = t.write(channel, &absent, false).await;
                 assert!(t.r.fault.object_count_reads() > 0, "{cell}: the fault did not fire");
-                assert!(!free.ok() && t.r.stored(&absent).is_empty(), "{cell}: absent {}", free.brief());
+                let unavailable = free.status == 503 && free.body.contains("unavailable");
+                assert!(unavailable && t.r.stored(&absent).is_empty(), "{cell}: absent {}", free.brief());
                 let got = t.write(channel, &owned, false).await;
                 differ(&cell, "owned", &free, &got, &mut failures);
                 untouched(&t.r, &cell, &owned, &row, &mut failures);

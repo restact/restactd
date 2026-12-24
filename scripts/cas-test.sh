@@ -234,7 +234,7 @@ hidden_cap_matrix() {
 # At the object limit a bound write answers a caller who may not read the object as at an absent path, and
 # a write over a size cap is that refusal first. A seeder holds one object, the limit being per owner.
 count_cap_matrix() {
-  local p="cc-$1" d="$RUN_DIR/cc.$$" how n=0 long sub BH SH free got seed
+  local p="cc-$1" d="$RUN_DIR/cc.$$" how n=0 long sub BH CH SH free got seed base
   shift
   start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_OBJECTS=3 "$@" || return 1
   say "[$p] bound writes at the object limit"
@@ -243,19 +243,20 @@ count_cap_matrix() {
   BH="Authorization: Bearer $(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$sub" --scope identity:disclose)"
   code "[$p] deploy the probe" 201 -X POST -H "Authorization: Bearer $(mint alice)" -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=$p/%7Bid%7D:run&kind=action&exec=public&object=allow&$WALL"
   code "[$p] declare sec, written by the owner" 204 -X PUT -H "Authorization: Bearer $(mint alice)" -H "$JA" -d '{"dataProperties":[{"name":"sec","acl":{"read":["owner"],"write":["owner"]}}]}' "$B/act/$p/%7Bid%7D:run/props"
-  # count_cap_cell WANT HOW WHAT OPEN: the write $d.HOW at an absent and a hidden object.
+  base="$p"; CH="$BH"
+  # count_cap_cell WANT HOW WHAT OPEN: the write $d.HOW, called by $CH, at an absent and a hidden object below $base.
   count_cap_cell() {
     local want="$1" how="$2" what="$3" write="$4" kept="${5:-k}" a h
-    n=$((n+1)); a="$p/a-$n"; h="$p/h-$n"
+    n=$((n+1)); a="$base/a-$n"; h="$base/h-$n"
     SH="Authorization: Bearer $(mint "seed$n")"
     seed="{\"a\":\"1\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"$write\"],\"delete\":[\"owner\"]}}"
     code "[$p] seed a hidden object ($what)" 201 -X PUT -H "$SH" -H "$JA" -d "$seed" "$B/act/$h"
     code "[$p] control: bob cannot read it ($what)" 404 -H "$BH" "$B/act/$h"
     sed "s|@P@|$a|g" "$d.$how" >"$d.a"; sed "s|@P@|$h|g" "$d.$how" >"$d.h"
-    free="$(cap_answer "act/$a:run" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "@$d.a" | sed "s|$a|{p}|g")"
+    free="$(cap_answer "act/$a:run" -X POST -H "$CH" -H 'Content-Type: text/plain' --data-binary "@$d.a" | sed "s|$a|{p}|g")"
     case "$kept" in k) want_sub "[$p] the absent path is $want ($what)" "\"restact_code\":\"$want\"" "$free" ;;
       *) want_sub "[$p] the absent path is $want ($what)" "ERR:$want:" "$free" ;; esac
-    got="$(cap_answer "act/$h:run" -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary "@$d.h" | sed "s|$h|{p}|g")"
+    got="$(cap_answer "act/$h:run" -X POST -H "$CH" -H 'Content-Type: text/plain' --data-binary "@$d.h" | sed "s|$h|{p}|g")"
     same_val "[$p] the hidden object answers as the absent path ($what)" "$free" "$got"
     nbody "[$p] the refused write leaves no $kept at the hidden object ($what)" "\"$kept\":" -H "$SH" "$B/act/$h"
     if [ "$kept" = k ]; then code "[$p] nothing is stored at the absent path ($what)" 404 -H "$BH" "$B/act/$a"
@@ -284,6 +285,10 @@ PY
   count_cap_cell quota set "set at the limit" owner
   count_cap_cell quota setat "set-at on the bound object at the limit" owner
   count_cap_cell quota setsubject "set-subject at the limit" owner
+  # The verb runs as bob, its owner, for a caller who holds nothing: bob's limit answers.
+  base="$p-own"; CH="Authorization: Bearer $(mint carol)"
+  code "[$p] bob deploys a runs_as=owner probe" 201 -X POST -H "$BH" -H 'Content-Type: application/wasm' --data-binary @"$OBJ_PROBE" "$B/act/modules?verb=$base/%7Bid%7D:run&kind=action&exec=public&object=allow&runs_as=owner&$WALL"
+  count_cap_cell quota set "a runs_as=owner set at the owner's limit" owner
   rm -f "$d".*
 }
 
@@ -1783,6 +1788,7 @@ group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object
   fi
   count_cap_matrix "inproc"
   count_cap_matrix "isolation" RESTACT_ISOLATION=process
+  count_cap_matrix "isolation-atomic" RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
 }
 
 group_4() { # HS256 atomic-invocation host: inherited holder gate + object-parity

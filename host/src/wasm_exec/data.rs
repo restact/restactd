@@ -3968,8 +3968,7 @@ impl ExecCtx {
     ///
     /// A refusal for authority on an EXISTING object the caller may not read is answered as
     /// the same `set` is at that path with nothing stored (the free path): the creation
-    /// rules' refusal, then `object-too-large` where the frame's own writes are over a
-    /// per-object cap, else `not-found`.
+    /// rules' refusal, else `not-found`. A `set` is asked the caps too ([`Self::buffered_set_check`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
         &self,

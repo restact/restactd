@@ -1991,8 +1991,8 @@ if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
   rsw_has "... which is stored" "swn$RTAG" sw/n '"q":"s"'
 
   # A bound write over a cap answers a caller who may not read the object as at an absent path. The verb
-  # returns the code it caught, so the refusal is the call's own.
-  RLIM='function invoke(i){ try {
+  # returns the code it caught, so the refusal is the call's own; raw-set leaves the refusal uncaught.
+  RLIM='function invoke(i){ if (i === "raw-set") { obj.set("k","v"); return "stored"; } try {
     if (i === "set") obj.set("k","v");
     else if (i === "set-at") obj.setAt(obj.path(),"k","v");
     else if (i === "set-subject") obj.setSubject("k");
@@ -2000,18 +2000,18 @@ if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
     else if (i === "big-set-at") obj.setAt(obj.path(),"k","x".repeat(1048576));
     else { obj.set("k","x".repeat(Number(i.split(":")[1]))); obj.setSubject("sec"); }
     return "stored"; } catch(e){ return String(e && e.message).split("\x01")[2] || String(e); } }'
-  rlim_cell() { # rlim_cell <label> <bearer> <seeder> <open-to> <input> <want-code>
-    local want="$6" free p what="$1: ${5%%:*}"
+  rlim_cell() { # rlim_cell <label> <bearer> <seeder> <open-to> <input> <want-text> [status]
+    local want="$6" st="${7:-200}" free got p what="$1: ${5%%:*}"
     RLN=$((RLN+1)); p="$RTAG/lim$RLM"
     hreq -X PUT -H "Authorization: Bearer $(mint "$3")" -H "$RJ" "$A/act/$p/h$RLN" \
       -d "{\"a\":\"1\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"$4\"],\"delete\":[\"owner\"]}}"
     setup_ok "R: $what: seed the hidden object" || return
     hreq -H "Authorization: Bearer $2" "$A/act/$p/h$RLN"
     [ "$HCODE" = 404 ] && ok "R: $what: the caller cannot read it" || bad "R: $what: a read of the hidden object: HTTP $HCODE"
-    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/a$RLN:lim"; free="$HCODE $HBODY"
-    [ "$free" = "200 $want" ] && ok "R: $what: the absent path is $want" || bad "R: $what: the absent path: '$free' (want 200 $want)"
-    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/h$RLN:lim"
-    [ "$HCODE $HBODY" = "$free" ] && ok "R: $what: the hidden object answers alike" || bad "R: $what: the hidden object: 'HTTP $HCODE $HBODY', absent '$free'"
+    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/a$RLN:lim"; free="$HCODE ${HBODY//a$RLN:/@:}"
+    case "$free" in "$st "*"$want"*) ok "R: $what: the absent path is $want" ;; *) bad "R: $what: the absent path: '$free' (want $st $want)" ;; esac
+    hreq -X POST -H "Authorization: Bearer $2" --data-binary "$5" "$A/act/$p/h$RLN:lim"; got="$HCODE ${HBODY//h$RLN:/@:}"
+    [ "$got" = "$free" ] && ok "R: $what: the hidden object answers alike" || bad "R: $what: the hidden object: '$got', absent '$free'"
   }
   RLN=0
   for mode in "" "RESTACT_ISOLATION=process"; do
@@ -2029,6 +2029,7 @@ if [ -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
     done
     rlt=$(RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$rlu" --scope identity:disclose)
     for op in set set-at set-subject; do rlim_cell "[$lbl] at the object limit" "$rlt" "own$op$RLM$RTAG" owner "$op" quota; done
+    rlim_cell "[$lbl] at the object limit" "$rlt" "ownraw$RLM$RTAG" owner raw-set '"restact_code":"quota"' 429
     for op in big-set big-set-at; do rlim_cell "[$lbl] oversized" "$rlt" "own$op$RLM$RTAG" owner "$op" object-too-large; done
     # The subject is what brings this write over the 1 MiB cap: k alone fits, the 200-byte subject beside it does not.
     rlu="$(printf 'x%.0s' $(seq 1 200))lim$RLM$RTAG"
