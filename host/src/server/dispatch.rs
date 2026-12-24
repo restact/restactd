@@ -796,9 +796,12 @@ async fn handle_act_inner(
     if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
-    // The name is reserved and this is not the mount: nothing about the call is read or recorded (ADR-0087).
+    // The name is reserved and this is not the mount: no input is read and nothing is stored, only the
+    // access log's line is written (ADR-0087).
     if property.is_none() && registry::is_reserved_name(state.secrets_mount.is_some(), verb) {
-        return problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        let resp = problem(StatusCode::NOT_FOUND, "not-found", "not found".into(), &route);
+        log_invocation_access(method.as_str(), &route, principal.label(), resp.status());
+        return resp;
     }
 
     // The 405 sites below (a wrong-method invocation, a method the property does

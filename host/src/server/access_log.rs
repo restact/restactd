@@ -2,9 +2,19 @@
 
 use crate::*;
 
+#[cfg(test)]
+thread_local! {
+    /// Both access-log switches on for this thread: the environment's are read once per process.
+    pub(crate) static LOG_INVOCATIONS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
 /// read once. Off by default to avoid log volume.
 pub(crate) fn access_log_enabled() -> bool {
+    #[cfg(test)]
+    if LOG_INVOCATIONS_HERE.get() {
+        return true;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| env_bool("RESTACT_ACCESS_LOG"))
 }
@@ -89,6 +99,10 @@ pub(crate) fn body_incomplete(method: &str, path: &str, subject: &str, actor: Op
 /// whether [`log_invocation_access`] calls [`access_log`] at all, and
 /// `access_log` itself still gates on `access_log_enabled()` regardless.
 fn access_log_invocations_enabled() -> bool {
+    #[cfg(test)]
+    if LOG_INVOCATIONS_HERE.get() {
+        return true;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| env_bool("RESTACT_ACCESS_LOG_INVOCATIONS"))
 }

@@ -166,7 +166,7 @@ pub(crate) fn uploaded(props: Vec<crate::policy::PropertyDef>) -> DeployedVerb {
     }
 }
 
-fn pdef(name: &str) -> crate::policy::PropertyDef {
+pub(crate) fn pdef(name: &str) -> crate::policy::PropertyDef {
     crate::policy::PropertyDef {
         name: name.to_string(),
         scope: crate::policy::PropScope::Instance,

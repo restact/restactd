@@ -3846,10 +3846,14 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
 }
 
 /// Whether this caller's own `GET` of a property of the verb at `route` would be admitted: only then is
-/// the route named to them (ADR-0220). A delegation never narrows a `GET`.
+/// the route named to them (ADR-0220). A route under a reserved name is named only to who may remove it
+/// (ADR-0087). A delegation never narrows a `GET`.
 fn may_read_verb(state: &AppState, principal: &Principal, policy: &Policy, route: &str) -> bool {
+    let (_, verb) = crate::wasm_exec::split_route(route);
+    let reserved = crate::registry::is_reserved_name(state.secrets_mount.is_some(), verb);
+    let action = if reserved { policy::Action::Manage } else { policy::Action::Read };
     crate::sub_tokens::deny_unscoped(principal, route)
-        .or_else(|| deny(state, policy, policy::Action::Read, principal, route))
+        .or_else(|| deny(state, policy, action, principal, route))
         .is_none()
 }
 

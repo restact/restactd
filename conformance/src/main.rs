@@ -14625,6 +14625,9 @@ fn secrets_seal_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                 let _ = c.send("DELETE", &format!("/act/{off}/o:seal/code"), &[("authorization", ah)], None);
             }
             client_error(&off_dep, "a deployment of `seal` off the mount")?;
+            let control = deploy_kind(c, ah, &format!("{off}/o:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
+            let _ = c.send("DELETE", &format!("/act/{off}/o:rotate/code"), &[("authorization", ah)], None);
+            status(&control, 201).map_err(|e| format!("control: an ordinary verb off the mount: {e}"))?;
             // Control: another verb name deploys at the same path, so the refusal is about the server's route.
             let other = deploy_kind(c, ah, &format!("{at}:rotate"), "action", "&exec=public", PLAIN_SRC_RO)?;
             drop_verb("rotate");

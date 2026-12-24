@@ -10,10 +10,12 @@ use axum::http::StatusCode;
 use serde_json::json;
 use tracing_subscriber::layer::SubscriberExt;
 
+use crate::policy::{ObjectBinding, Subject};
 use crate::shared_state::IdemOutcome;
 use crate::store::Store;
 use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::grants_tests::{backends_own_db, token, Backend};
+use crate::tests::secret_seal_registry_tests::{pdef, uploaded};
 use crate::tests::secret_seal_tests::*;
 use crate::wasm_exec::{NativeVerbSpec, VerbKind};
 
@@ -127,6 +129,8 @@ async fn callers(r: &Rig) -> Vec<(&'static str, Option<&'static str>, Option<Str
 // ---- calls off the mount --------------------------------------------------------------------------
 
 async fn off_mount_leg(be: &Backend) {
+    crate::server::access_log::LOG_INVOCATIONS_HERE.set(true);
+    let mut lines = Vec::new();
     let layer = CaptureLayer::new();
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     tracing::callsite::rebuild_interest_cache();
@@ -168,6 +172,13 @@ async fn off_mount_leg(be: &Backend) {
                     let at = format!("[{name}] stored {what}, {who} {method} {path:?}");
                     assert_eq!(res.status, StatusCode::NOT_FOUND, "{at}: {}", res.text);
                     assert_eq!(Some(&res.text), baseline.get(&(who, method, *path)), "{at}: tells what is stored");
+                    // `OPTIONS` is answered earlier and writes no line; a `HEAD` arrives as a `GET`.
+                    if method == "OPTIONS" {
+                        continue;
+                    }
+                    let logged_as = if method == "HEAD" { "GET" } else { method };
+                    let subject = sub.unwrap_or("anonymous");
+                    lines.push(format!("access method={logged_as} path=/act/{path}:seal subject={subject} status=404"));
                 }
                 if let Some(sub) = sub {
                     let claim = format!("{sub}\0{path}:seal\0\"{key}\"");
@@ -194,8 +205,15 @@ async fn off_mount_leg(be: &Backend) {
             r.store.delete_deployment(&rec.route).expect("clean up");
         }
     }
-    let logged = format!("{:?}", layer.events().iter().map(|e| e.fields.clone()).collect::<Vec<_>>());
+    let events = layer.events();
+    let logged = format!("{:?}", events.iter().map(|e| e.fields.clone()).collect::<Vec<_>>());
     assert!(!logged.contains(VALUE), "[{name}] a log line holds the value");
+    for line in lines {
+        let seen = events
+            .iter()
+            .any(|e| e.target == crate::telemetry::facade::TARGET_ACCESS && e.fields.get("message") == Some(&line));
+        assert!(seen, "[{name}] no access-log line {line:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -557,4 +575,128 @@ fn start_up_warns_once_for_each_stored_seal_and_caps_the_list() {
     let got = boot_warnings(&many);
     assert_eq!(got.len(), 21, "20 lines and the count of the rest: {got:?}");
     assert!(got[20].contains("5 more"), "{}", got[20]);
+}
+
+// ---- where a stored `seal` is named ---------------------------------------------------------------
+
+/// Another verb's overlap report names a reserved route only to a caller who may manage it (ADR-0220).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlap_names_a_reserved_route_to_its_manager_alone() {
+    let r = rig();
+    let up = upload(&r, "zz/{id}:go", "alice", 2100).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.text);
+    let props = format!("/act/{}/props", enc("zz/{id}:go"));
+    let rule = |ty: &str| json!({"dataProperties": [{"name": "r", "type": ty}]}).to_string();
+    let saved = send(&r, Req::new("PUT", &props).by("alice").json(rule("number"))).await;
+    assert_eq!(saved.status, StatusCode::NO_CONTENT, "{}", saved.text);
+    // Readable by everyone, managed by its owner alone.
+    r.exec.registry().insert("zz/{id}", "seal", uploaded(vec![pdef("r")]));
+
+    let history = format!("/act/{}/history", enc("zz/{id}:go"));
+    let res = send(&r, Req::new("GET", &history).by("alice")).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(res.json["propertyOverlaps"][0]["name"], "r", "control: the overlap is reported: {}", res.text);
+    assert!(!res.text.contains(":seal"), "the history names the reserved route: {}", res.text);
+    let res = send(&r, Req::new("PUT", &props).by("alice").json(rule("string"))).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+    assert!(!res.text.contains(":seal"), "the refusal names the reserved route: {}", res.text);
+
+    let up = upload(&r, "zz/{id}:theirs", "mallory", 2101).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.text);
+    let theirs = format!("/act/{}/props", enc("zz/{id}:theirs"));
+    let res = send(&r, Req::new("PUT", &theirs).by("mallory").json(rule("number"))).await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+    assert!(res.detail().contains("zz/{id}:seal"), "its owner learns what to delete: {}", res.text);
+}
+
+fn couple(r: &mut Rig) {
+    Arc::get_mut(&mut r.st).expect("one holder").object_binding = ObjectBinding::Strict;
+}
+
+/// `owner`'s object `zz/o`, then alice's `routes` on it, stored before the pin, under a coupled binding.
+async fn anchored(owner: &str, routes: &[&str]) -> Rig {
+    let mut r = rig_with(Opts { late_pin: true, ..Default::default() }, |_| {});
+    let res = send(&r, Req::new("PUT", "/act/zz/o").by(owner).json("{}")).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text);
+    for (i, route) in routes.iter().enumerate() {
+        let up = upload(&r, route, "alice", 2110 + i).await;
+        assert_eq!(up.status, StatusCode::CREATED, "setup {route}: {}", up.text);
+    }
+    r.exec.pin_secret_seal(MOUNT);
+    couple(&mut r);
+    r
+}
+
+/// The refusal of an object delete leaves a reserved route out for a caller who may not manage it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_delete_refusal_names_no_reserved_route() {
+    for (routes, named) in [(&["zz/o:seal"][..], None), (&["zz/o:seal", "zz/o:zed"], Some("zz/o:zed"))] {
+        let r = anchored("bob", routes).await;
+        let res = send(&r, Req::new("DELETE", "/act/zz/o").by("bob")).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{routes:?}: {}", res.text);
+        assert!(res.detail().contains("you may not manage"), "{routes:?}: {}", res.text);
+        assert!(!res.text.contains(":seal"), "{routes:?}: the refusal names the reserved route: {}", res.text);
+        if let Some(named) = named {
+            assert!(res.detail().contains(named), "control: an ordinary verb is named: {}", res.text);
+        }
+    }
+}
+
+// ---- a stored `seal` is still a stored definition -------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dormant_seal_counts_against_the_verb_cap() {
+    let r = rig_with(Opts { late_pin: true, verb_cap: Some(2), ..Default::default() }, |_| {});
+    let up = upload(&r, "zz/a:seal", "alice", 2120).await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.text);
+    r.exec.pin_secret_seal(MOUNT);
+    let up = upload(&r, "zz/b:go", "alice", 2121).await;
+    assert_eq!(up.status, StatusCode::CREATED, "control: the cap has room for one more: {}", up.text);
+    let up = upload(&r, "zz/c:go", "alice", 2122).await;
+    assert_eq!((up.status, up.code()), (StatusCode::TOO_MANY_REQUESTS, "quota"), "{}", up.text);
+    let del = send(&r, Req::new("DELETE", "/act/zz/a:seal/code").by("alice")).await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text);
+    let up = upload(&r, "zz/c:go", "alice", 2122).await;
+    assert_eq!(up.status, StatusCode::CREATED, "removing it frees the slot: {}", up.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_object_removes_its_dormant_seal() {
+    let r = anchored("alice", &["zz/o:seal"]).await;
+    assert!(r.store.deployment("zz/o:seal").expect("read").is_some(), "setup: it is stored");
+    let res = send(&r, Req::new("DELETE", "/act/zz/o").by("alice")).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.text);
+    assert!(r.store.deployment("zz/o:seal").expect("read").is_none(), "the definition outlives its object");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_property_declared_off_the_mount_keeps_its_read_rule() {
+    let r = rig_with(Opts::default(), |e| {
+        let mut rule = pdef("hidden");
+        rule.acl.read = vec![Subject::Owner];
+        e.registry().insert("zz/{id}", "seal", uploaded(vec![rule]));
+    });
+    let body = json!({"hidden": 1, "shown": 2, "$policy": {"read": ["public"], "write": ["owner"]}});
+    let res = send(&r, Req::new("PUT", "/act/zz/o").by("alice").json(body.to_string())).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text);
+    for (who, sees) in [("alice", true), ("bob", false)] {
+        let res = send(&r, Req::new("GET", "/act/zz/o").by(who)).await;
+        assert_eq!(res.status, StatusCode::OK, "{who}: {}", res.text);
+        assert_eq!(res.json["shown"], 2, "{who}: control: {}", res.text);
+        assert_eq!(res.json.get("hidden").is_some(), sees, "{who}: {}", res.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dormant_seal_can_be_reowned() {
+    let r = host(mem(), true, &["zz:seal"]).await;
+    assert!(matches!(r.exec.reown("zz:seal", "alice", "carol"), Some(Ok(_))), "the record moves");
+    assert_eq!(r.store.deployment("zz:seal").expect("read").expect("stored").policy().owner, "carol");
+    let call = send(&r, Req::new("POST", "/act/zz:seal").by("carol").json("{}")).await;
+    assert_eq!(call.status, StatusCode::NOT_FOUND, "it stays unserved: {}", call.text);
+    let del = send(&r, Req::new("DELETE", "/act/zz:seal/code").by("alice")).await;
+    assert_eq!(del.status, StatusCode::FORBIDDEN, "{}", del.text);
+    let del = send(&r, Req::new("DELETE", "/act/zz:seal/code").by("carol")).await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text);
+    assert!(r.store.deployments().expect("deployments").is_empty());
 }

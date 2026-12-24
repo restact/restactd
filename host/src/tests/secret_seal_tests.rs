@@ -96,6 +96,7 @@ pub(crate) struct Opts {
     pub(crate) no_mount: bool,
     /// Leave the pin to the test, so it can store verbs first.
     pub(crate) late_pin: bool,
+    pub(crate) verb_cap: Option<u64>,
 }
 
 pub(crate) struct Rig {
@@ -119,6 +120,7 @@ pub(crate) fn rig_with(opts: Opts, setup: impl FnOnce(&WasmtimeExecutor)) -> Rig
         exec.set_quotas(Some(fuel), None);
     }
     exec.set_atomic_invocation(opts.atomic);
+    exec.set_verb_cap(opts.verb_cap);
     setup(&exec);
     if !opts.no_mount && !opts.late_pin {
         exec.pin_secret_seal(MOUNT);
