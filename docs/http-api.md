@@ -1267,8 +1267,8 @@ not write it gets `403`, never a `412` that shows whether its state matched, and
 header. A caller who may not read an existing object
 is answered as the same request is at an absent path, where a write that would create is still refused the same way: the precondition's outcome (`412` for an `If-Match`
 that nothing can satisfy, `400` for a malformed header) is part of that
-answer, and so is `413` `object-too-large` where the write alone is over a per-object cap (the stored object's
-size does not count); `404` comes only after them. `If-None-Match: *` makes the write create-only: it creates
+answer, and so are `413` `object-too-large` where the write alone is over a per-object cap (the stored object's
+size does not count) and `429` `quota` where the caller already holds `RESTACT_QUOTA_OBJECTS` objects; `404` comes only after them. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none

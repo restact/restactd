@@ -202,8 +202,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   value, which replaces an earlier `set` or `remove` of that name by this call.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
-  object exists but the caller may not read it (the answer `set` gets for an absent object).
-  A creation the host refuses fails here, at the call. Writes to the bound object
+  object exists but the caller may not read it. A creation the host refuses fails here, at the call,
+  and so does the same write to an object the caller may not read, with the same error. Writes to the bound object
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.

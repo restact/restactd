@@ -67,7 +67,7 @@ A caller who may read an object but not write or delete it gets `403`, never `41
 who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, then
-`413` `object-too-large` where the write alone is over a per-object cap, else `404` with nothing written). A `PUT` to a path with nothing stored creates
+`413` `object-too-large` where the write alone is over a per-object cap, `429` `quota` where you are at the object limit, else `404` with nothing written). A `PUT` to a path with nothing stored creates
 the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. On a secrets mount a `PUT` of a
 reference's members takes these preconditions as usual, but `DELETE` accepts only `If-None-Match: *` (`412` when the
 reference exists; `If-Match` is `400`).
