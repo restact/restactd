@@ -6988,7 +6988,13 @@ mod tests {
             attrs.extend(value.map(|v| ("pathPrefixes".to_string(), v.into())));
             objects.push((path, attrs));
         }
-        let (state, exec) = state_over(store, &objects);
+        for (path, attrs) in &objects {
+            store.put_attrs(path, attrs).expect("seed object");
+        }
+        let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_policy_inheritance(true);
+        let exec = Arc::new(exec);
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         crate::tests::test_support::declare_inherited(&exec, CONN_VERB, &["pathPrefixes"], p.read.clone(), p.default);
         (state, exec)
     }

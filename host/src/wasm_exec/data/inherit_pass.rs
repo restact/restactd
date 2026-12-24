@@ -77,7 +77,7 @@ pub(super) enum Pass {
     /// The object's gate refused; `unresolvable` when no governing policy could be established.
     Denied { unresolvable: bool },
     /// In the order the properties were asked for; one nothing supplies is absent. `hidden` names each property
-    /// with a value nearer than the one it took, or than its default, that `principal` may not read.
+    /// whose nearest value `principal` may not read, or with no holder whose default they may not.
     Admitted { members: Vec<Member>, hidden: Vec<Withheld> },
 }
 
