@@ -298,7 +298,9 @@ async fn a_component_over_a_script_still_names_produces_and_a_script_does_not() 
     let w = Work::new("component");
     let desc = json!({"route": "e2e:v", "verb": {"name": "v", "kind": "function", "binding": "none",
         "sourceMediaType": "text/javascript", "callGraph": [], "produces": "application/json"}});
-    let h = host(Some(Reply::Json(desc))).await;
+    let mut disco = discovery();
+    disco["service"]["acceptedSourceLanguages"] = json!(["application/wasm", "text/javascript", "text/x-python"]);
+    let h = host_with(Some(Reply::Json(desc)), disco).await;
     let new_code = [("v.wasm", true), ("v.js", false), ("v.py", false)];
     for (name, warned) in new_code {
         let src = w.file(name, b"\0asm\x0d\0\x01\0");
