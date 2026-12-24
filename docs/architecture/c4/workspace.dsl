@@ -484,6 +484,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
         r_wasm_exec_failure = restactd.host.wasm_exec -> restactd.host.failure "uses" "" "Minor"
         r_wasm_exec_frames = restactd.host.wasm_exec -> restactd.host.frames "uses" "" "Minor"
+        r_wasm_exec_http_util = restactd.host.wasm_exec -> restactd.host.http_util "uses" "" "Minor"
         r_wasm_exec_http_verb = restactd.host.wasm_exec -> restactd.host.http_verb "uses"
         r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
@@ -496,6 +497,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses"
+        r_wasm_exec_site_checks = restactd.host.wasm_exec -> restactd.host.site_checks "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
@@ -693,6 +695,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_invoke
             exclude r_server_edge_auth
             exclude r_wasm_exec_app_state
+            exclude r_wasm_exec_http_util
             exclude r_wasm_exec_registrations
             autoLayout tb
         }
@@ -977,6 +980,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_store_sync
             exclude r_store_wasm_exec
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_site_checks
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits
             autoLayout tb

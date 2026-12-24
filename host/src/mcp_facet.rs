@@ -1120,6 +1120,7 @@ impl RestactMcpServer {
                 write_scope,
                 deadline,
                 Arc::default(),
+                false,
             )
             .await
         } else {

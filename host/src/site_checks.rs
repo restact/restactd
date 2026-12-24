@@ -7,7 +7,13 @@ use std::time::Instant;
 
 use crate::Principal;
 
+pub(crate) mod judge;
 pub(crate) mod registry;
+
+/// Attested by the server alone while a registration exists (ADR-0220 D8).
+pub(crate) const RESULT_REFUSED_CODE: &str = "result-refused";
+pub(crate) const REFUSED_DETAIL: &str = "the site's rules refused this result";
+pub(crate) const CHECK_FAILED_DETAIL: &str = "the server could not check this result";
 
 type CheckFn = Arc<dyn Fn(&SiteResult<'_>) -> Result<bool, String> + Send + Sync>;
 type PrepareFn = Arc<dyn Fn(&mut PrepareCall<'_>) -> Result<Option<Preparation>, String> + Send + Sync>;
@@ -67,7 +73,6 @@ impl Scope {
 /// A check and the kinds of result it leaves out. A plain function converts into one.
 #[derive(Clone)]
 pub struct Hook {
-    #[expect(dead_code)]
     check: CheckFn,
     skips: Vec<Skip>,
 }
@@ -169,6 +174,8 @@ impl<'a> SiteResult<'a> {
 
     /// The text a reader would see: decoded JSON strings and member names, an error's code and message, or a text body as
     /// written. `None` when the body is not UTF-8 or declares another charset: decide what to do with such a result.
+    ///
+    /// JSON text is listed depth first, each name before its value, with members in name order.
     pub fn strings(&self) -> Option<&[&str]> {
         self.strings
     }

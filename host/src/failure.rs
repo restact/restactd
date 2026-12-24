@@ -281,6 +281,8 @@ pub struct Failure {
     owner: String,
     /// The raw text, for the operator's log only.
     log_text: String,
+    /// The code and detail callers see instead of the kind's, once a site check refused the error (ADR-0220 D7).
+    outward: Option<(&'static str, &'static str)>,
 }
 
 impl Failure {
@@ -309,6 +311,7 @@ impl Failure {
             lent: false,
             owner: String::new(),
             log_text: bounded(text, TEXT_MAX_BYTES),
+            outward: None,
         }
     }
 
@@ -327,7 +330,7 @@ impl Failure {
     /// The failure as a worker puts it in its reply.
     pub(crate) fn to_wire(&self) -> WireFailure {
         WireFailure {
-            kind: self.code().to_string(),
+            kind: self.kind.code().to_string(),
             message: self.message.clone(),
             position: self.position,
             frames: self.frames.iter().map(|f| (f.name.clone(), f.line, f.column)).collect(),
@@ -367,6 +370,7 @@ impl Failure {
             lent: wire.lent,
             owner: whole(wire.owner, OWNER_MAX_BYTES),
             log_text: bounded(&wire.log_text, TEXT_MAX_BYTES),
+            outward: None,
         })
     }
 
@@ -375,7 +379,7 @@ impl Failure {
     pub(crate) fn to_record(&self) -> Option<serde_json::Value> {
         let mut wire = self.to_wire();
         wire.log_text = String::new();
-        let kept = Self::from_wire(wire, self.code())?.to_wire();
+        let kept = Self::from_wire(wire, self.kind.code())?.to_wire();
         serde_json::to_value(kept).ok()
     }
 
@@ -388,11 +392,16 @@ impl Failure {
     }
 
     pub(crate) fn code(&self) -> &'static str {
-        self.kind.code()
+        self.outward.map_or_else(|| self.kind.code(), |(code, _)| code)
     }
 
     pub(crate) fn detail(&self) -> &'static str {
-        self.kind.detail()
+        self.outward.map_or_else(|| self.kind.detail(), |(_, detail)| detail)
+    }
+
+    /// Answer callers with `code` and `detail`; the failure and its `restact_failure` member stay.
+    pub(crate) fn answer_as(&mut self, code: &'static str, detail: &'static str) {
+        self.outward = Some((code, detail));
     }
 
     /// The runtime's own words, for the operator's log only.
@@ -477,14 +486,10 @@ impl ChildFailures {
 
     /// The child's failure, when `code` and `message` are exactly what the host gave this frame for it.
     pub(crate) fn passed_on(&mut self, code: &str, message: &str) -> Option<Box<Failure>> {
-        let kind = FailureKind::of_code(code)?;
-        if message != kind.detail() {
-            return None;
-        }
-        match kind {
-            FailureKind::Trap => self.trap.take(),
-            FailureKind::ScriptError => self.script.take(),
-        }
+        [&mut self.trap, &mut self.script]
+            .into_iter()
+            .find(|kept| kept.as_ref().is_some_and(|f| f.code() == code && f.detail() == message))?
+            .take()
     }
 }
 

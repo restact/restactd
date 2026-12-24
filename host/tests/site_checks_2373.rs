@@ -6,7 +6,8 @@
 //! Run with `cargo test -p restactd --test site_checks_2373`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::TcpListener;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -52,10 +53,12 @@ enum Cell {
         isolated: bool,
         worker_registers: bool,
     },
+    Judged,
 }
 
 /// Each cell's name, the list its host registers, and what it asserts.
-const CELLS: [(&str, &str, Cell); 17] = [
+const CELLS: [(&str, &str, Cell); 18] = [
+    ("the_server_hands_its_checks_to_the_engine", "refusing", Cell::Judged),
     ("a_valid_registration_boots", "valid", Cell::Boots { env: &[] }),
     ("events_off_needs_no_events_skip", "no_events_skip", Cell::Boots { env: EVENTS_OFF }),
     ("http_verbs_off_needs_no_responses_skip", "no_responses_skip", Cell::Boots { env: HTTP_OFF }),
@@ -103,6 +106,10 @@ fn accept(_: &SiteResult<'_>) -> bool {
     true
 }
 
+fn reject(_: &SiteResult<'_>) -> bool {
+    false
+}
+
 fn refuse(_: &mut PrepareCall<'_>) -> Option<Preparation> {
     None
 }
@@ -118,6 +125,11 @@ fn register(b: HostBuilder, case: &str) -> HostBuilder {
         "none" => b,
         "valid" => check(check(b, Scope::under("/"), "v1", None), Scope::route("club:pick"), "v2", None)
             .register_site_prepare("club:pick", "v3", refuse),
+        "refusing" => b.register_site_check(
+            Scope::route("sc:read"),
+            "v1",
+            Hook::new(reject).skip([Skip::Objects, Skip::Listings, Skip::Responses, Skip::Actions, Skip::Events]),
+        ),
         "valid_check" => check(b, Scope::route("zq-entry:pick"), "v1", None),
         "valid_prepare" => b.register_site_prepare("zq-entry:pick", "v1", refuse),
         "pattern" => check(b, Scope::under("zq-entry/{id}"), "v1", None),
@@ -152,6 +164,11 @@ fn builder() -> HostBuilder {
             Ok(worker_note().into_bytes())
         }),
     );
+    let b = b.register_native_verb(
+        "sc:read",
+        NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+        Arc::new(|_ctx: &mut NativeCtx| Ok(b"read".to_vec())),
+    );
     if std::env::var_os("RESTACT_WORKER").is_none() {
         return register(b, std::env::var(CASE).as_deref().unwrap_or("none"));
     }
@@ -163,6 +180,18 @@ fn builder() -> HostBuilder {
         }
         _ => b,
     }
+}
+
+/// Status and body of one GET: a function is what a check judges here.
+fn get(port: u16, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    (status, body)
 }
 
 fn main() -> std::process::ExitCode {
@@ -253,6 +282,22 @@ fn probe(case: &str, cell: &Cell) {
             }
             for word in says.iter() {
                 assert!(fatal[0].to_lowercase().contains(word), "the line says {word:?}: {}", fatal[0]);
+            }
+        }
+        // Only a served call shows that the server's engine holds the registry it built.
+        Cell::Judged => {
+            for (case, want) in [("none", 200), (case, 422)] {
+                // One server per data directory.
+                let dir = dir.join(case);
+                std::fs::create_dir(&dir).unwrap();
+                let (_host, port) = serving(&dir, case, false, &[]);
+                let (status, body) = get(port, "/act/sc:read");
+                assert_eq!(status, want, "{case}: {body}");
+                if want == 422 {
+                    let v: serde_json::Value = serde_json::from_str(&body).expect("a problem body");
+                    assert_eq!(v["restact_code"], "result-refused", "{body}");
+                    assert_eq!(v["detail"], "the site's rules refused this result", "{body}");
+                }
             }
         }
         Cell::Call { isolated, worker_registers } => {

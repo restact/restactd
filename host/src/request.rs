@@ -65,6 +65,8 @@ pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
 pub struct RequestContext {
     /// The request method (`GET`, `POST`, …).
     pub method: String,
+    /// A `GET` of a bare object path, which an accessor answers: checks of `:get` cover it too (ADR-0220 D3).
+    pub(crate) bare_read: bool,
     /// Request headers (names lowercased). A NATIVE verb is trusted host code, so it
     /// may read any of them — e.g. the federation inbox reading `Signature`/`Digest`/
     /// `Date` to verify an HTTP Signature. (An *uploaded* verb's request-context WIT
@@ -113,6 +115,7 @@ impl RequestContext {
     pub fn new(method: impl Into<String>, headers: Vec<(String, String)>) -> Self {
         Self {
             method: method.into(),
+            bare_read: false,
             headers,
             accept_read: AtomicBool::new(false),
             response_content_type: Mutex::new(None),

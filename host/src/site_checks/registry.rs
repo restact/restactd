@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{Registered, Registration, Scope, Skip};
+use super::{CheckFn, Registered, Registration, Scope, SiteKind, Skip};
 use crate::registry::{join_verb_alias, split_segments};
 use crate::wasm_exec::{
     is_addressable_object_path, is_verb_name, split_route, without_leading_slash, MAX_OBJECT_PATH_BYTES,
@@ -38,14 +38,51 @@ pub(crate) struct SiteRegistry {
 
 /// The rules that cover one call, in the order they apply.
 pub(crate) struct Covering<'a> {
-    #[cfg_attr(not(test), expect(dead_code))]
-    rules: Vec<&'a Registration>,
+    /// With their place in the list, for the log.
+    rules: Vec<(usize, &'a Registration)>,
 }
 
 impl<'a> Covering<'a> {
+    /// The checks that see a result of `kind`, in order.
+    pub(super) fn checks<'s>(
+        &'s self,
+        kind: SiteKind,
+    ) -> impl Iterator<Item = (usize, &'a Registration, &'a CheckFn)> + 's {
+        self.rules.iter().filter_map(move |&(i, rule)| match &rule.hook {
+            Registered::Check(hook) if kind != SiteKind::Error || !hook.skips.contains(&Skip::Errors) => {
+                Some((i, rule, &hook.check))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether a preparation covers the call.
+    pub(crate) fn prepares(&self) -> bool {
+        self.rules.iter().any(|(_, r)| matches!(r.hook, Registered::Prepare(_)))
+    }
+
     #[cfg(test)]
     pub(crate) fn revisions(&self) -> Vec<&'a str> {
-        self.rules.iter().map(|r| r.revision.as_str()).collect()
+        self.rules.iter().map(|(_, r)| r.revision.as_str()).collect()
+    }
+}
+
+impl Registration {
+    /// What names this entry in a log line or a startup refusal, on one line whatever it holds.
+    pub(super) fn name(&self, index: usize) -> String {
+        let (hook, at) = self.label();
+        let revision = crate::failure::log_safe(&self.revision);
+        format!("site {hook} {index} ({at}, revision {revision})")
+    }
+
+    fn label(&self) -> (&'static str, String) {
+        let hook = match self.hook {
+            Registered::Check(_) => "check",
+            Registered::Prepare(_) => "preparation",
+        };
+        let scope = if self.scope.subtree { "under" } else { "route" };
+        let at = crate::failure::log_safe(&self.scope.at);
+        (hook, format!("{scope} \"{at}\""))
     }
 }
 
@@ -78,7 +115,6 @@ impl SiteRegistry {
 
     /// The rules covering a call of `route`, `None` when there are none. `bare_read` is a `GET` of the object that an
     /// accessor answers: answered by `:list`, it is covered as a `:get` too.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn covering(&self, route: &str, bare_read: bool) -> Option<Covering<'_>> {
         // Split as the engine splits it. The alias was joined where the request named a route; a hook or a custom route
         // never joins, so a second join here would miss an object named `:x`.
@@ -101,9 +137,23 @@ impl SiteRegistry {
                 .copied()
                 .collect();
             routes.sort_unstable();
-            rules.extend(routes.iter().chain(&node.under).filter_map(|&i| self.rules.get(i)));
+            rules.extend(routes.iter().chain(&node.under).filter_map(|&i| self.rules.get(i).map(|r| (i, r))));
         }
         (!rules.is_empty()).then_some(Covering { rules })
+    }
+
+    /// Whether a shared cache must not keep a response for the object `path`: an `under` scope reaches it, or a
+    /// route on one of `accessors`, the verb names its method would use.
+    pub(crate) fn marks_private(&self, path: &str, accessors: &[&str]) -> bool {
+        let mut node = &self.root;
+        let mut segments = split_segments(path).into_iter();
+        loop {
+            if !node.under.is_empty() || accessors.iter().any(|v| node.routes.contains_key(*v)) {
+                return true;
+            }
+            let Some(next) = segments.next().and_then(|s| node.below.get(s)) else { return false };
+            node = next;
+        }
     }
 }
 
@@ -225,11 +275,6 @@ fn unskipped(rule: &Registration, served: Served) -> String {
 
 /// One line naming the entry, whatever it holds.
 fn refusal(i: usize, rule: &Registration, why: &str) -> String {
-    let hook = match rule.hook {
-        Registered::Check(_) => "check",
-        Registered::Prepare(_) => "preparation",
-    };
-    let scope = if rule.scope.subtree { "under" } else { "route" };
-    let at = crate::failure::log_safe(&rule.scope.at);
-    format!("site {hook} {i} ({scope} \"{at}\"): {why}")
+    let (hook, at) = rule.label();
+    format!("site {hook} {i} ({at}): {why}")
 }
