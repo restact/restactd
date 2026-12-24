@@ -3056,8 +3056,8 @@ impl ExecCtx {
         self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
-    /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
-    /// count has not seen (a verb frame's `set-bytes-at`, #227).
+    /// [`Self::object_put_blob`] for a verb frame's `set-bytes-at`: `pending` is the invocation's other
+    /// creations the owner's count has not seen.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob_pending(
         &self,
@@ -4275,8 +4275,8 @@ impl ExecCtx {
     /// Rejects the reserved `@`/`$` namespaces (a verb may not set another object's
     /// `$policy`/`$owner` or forge `@shared` state); `shared`-scoped declared
     /// properties are rejected inside `write_object_props_held`.
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has
-    /// not seen yet (the bound object's buffered create): the count check adds them.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     #[cfg(test)]
     pub(crate) fn object_set_at(
         &self,
@@ -4369,8 +4369,8 @@ impl ExecCtx {
     /// (cross-object write-policy intersection, reserved-name + `shared`-scope
     /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
     /// against committed state is meaningless if buffered).
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has
-    /// not seen yet: the count check adds them. A swap of the pending object itself passes 0.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the count
+    /// check adds them.
     pub(crate) fn object_set_at_if(
         &self,
         path: &str,
@@ -5166,8 +5166,8 @@ impl ExecCtx {
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
     /// Decided inside the check that refuses, so the body is the free path's.
-    /// `pending` is the creations the calling verb frame has staged that the owner's count has not
-    /// seen yet: the free path's count check adds them.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet: the free
+    /// path's count check adds them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable(
         &self,
@@ -5217,7 +5217,7 @@ impl ExecCtx {
     /// names in `incoming` that the write removes, and `buffered` a write the invocation holds.
     /// `own` is what a held write's frame would leave at the object besides `incoming`: it is
     /// sized with `incoming` and not authorized again.
-    /// `pending` is the creations it has staged and the owner's count has not seen yet.
+    /// `pending` is the invocation's other creations that the owner's count has not seen yet.
     #[allow(clippy::too_many_arguments)]
     fn free_path_answer(
         &self,

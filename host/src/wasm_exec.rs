@@ -4014,7 +4014,7 @@ impl HostState {
         self.ctx
             .object_set_at_mode(&path, &name, value, &self.principal, pending, check_only)
             .map_err(object_write_error_to_ie)?;
-        self.call_stack.creation_stored(&path);
+        self.call_stack.creation_stored(&self.ctx, &self.principal, &path);
         self.forget_inherited();
         Ok(())
     }
@@ -4085,7 +4085,7 @@ impl HostState {
             .ctx
             .object_set_at_if(&path, &name, value.clone(), expected, &self.principal, pending)
             .map_err(object_write_error_to_ie)?;
-        self.call_stack.creation_stored(&path);
+        self.call_stack.creation_stored(&self.ctx, &self.principal, &path);
         // A swap of the bound object is stored now (`value` is already in stored form), so the loaded copy
         // takes it; an earlier buffered write of the name must not be shown or committed over it.
         match self.data.as_mut().filter(|d| d.object_path == path) {
@@ -4175,7 +4175,7 @@ impl HostState {
             )
             .map_err(object_write_error_to_ie)?;
             cs.superseded_by_conditional(&target);
-            cs.creation_stored(&target);
+            cs.creation_stored(&ctx, &self.principal, &target);
         }
         Ok(())
     }
@@ -4836,7 +4836,7 @@ impl HostState {
             let mode = self.ctx.verb_delete_mode();
             self.ctx.object_delete_as(&path, &self.principal, mode, None).map_err(object_write_error_to_ie)?;
             self.call_stack.committed_blob_removed(&path);
-            self.call_stack.creation_deleted(&path);
+            self.call_stack.creation_deleted(&self.ctx, &path);
         }
         if let Some(d) = self.data.as_mut() {
             d.closed_paths.insert(path);
@@ -8705,12 +8705,12 @@ struct InflightBytes {
 }
 
 /// Kept only under an object cap. `above` has one entry for each frame waiting on a composed call: the owner its
-/// creations are charged to and the paths it creates. `stored` is the ones among them that a callee stored
-/// first, which the owner's count already has.
+/// creations are charged to and the paths it creates. `stored` is the objects the tree stored and who owns them:
+/// the owner's count already has them, so a frame that creates the same path takes no second slot.
 #[derive(Default)]
 struct PendingCreations {
     above: Vec<(String, std::collections::BTreeSet<String>)>,
-    stored: HashSet<String>,
+    stored: HashSet<(String, String)>,
 }
 
 /// Takes a calling frame's entry off [`PendingCreations::above`] when its composed call ends, however it ends.
@@ -8758,14 +8758,7 @@ fn settle_blobs(
         }
     }
     call_stack.end_frame(&d.blob_holds, &landed);
-    if committed {
-        for path in &d.closed_paths {
-            call_stack.creation_deleted(path);
-        }
-        for path in d.pending_created() {
-            call_stack.creation_stored(&path);
-        }
-    }
+    call_stack.settle_creations(ctx, d);
 }
 
 impl CallStack {
@@ -8817,7 +8810,12 @@ impl CallStack {
         for (_, held) in l.above.iter().filter(|(owner, _)| owner == principal.label()) {
             paths.extend(held.iter().cloned());
         }
-        paths.iter().filter(|p| p.as_str() != path && !l.stored.contains(*p)).count() as u64
+        let owner = principal.label();
+        for (_, p) in l.stored.iter().filter(|(o, _)| o == owner) {
+            paths.remove(p);
+        }
+        paths.remove(path);
+        paths.len() as u64
     }
 
     /// Count the calling frame's pending creations in the frames below until the guard is dropped.
@@ -8833,17 +8831,37 @@ impl CallStack {
         Some(HeldPending(self.clone()))
     }
 
-    /// The tree stored `path`: a calling frame that also creates it takes no second slot.
-    fn creation_stored(&self, path: &str) {
-        let mut l = self.pending.lock_safe();
-        if l.above.iter().any(|(_, held)| held.contains(path)) {
-            l.stored.insert(path.to_string());
+    /// `principal` wrote `path` at the call: a frame that also creates it takes no second slot.
+    fn creation_stored(&self, ctx: &ExecCtx, principal: &Principal, path: &str) {
+        if ctx.store.object_cap().is_some() {
+            self.pending.lock_safe().stored.insert((principal.label().to_string(), path.to_string()));
         }
     }
 
-    /// The tree deleted `path`: a calling frame's commit creates it again.
-    fn creation_deleted(&self, path: &str) {
-        self.pending.lock_safe().stored.remove(path);
+    /// `path` was deleted at the call: a calling frame's commit creates it again.
+    fn creation_deleted(&self, ctx: &ExecCtx, path: &str) {
+        if ctx.store.object_cap().is_some() {
+            self.pending.lock_safe().stored.retain(|(_, p)| p != path);
+        }
+    }
+
+    /// Record what a composed frame left at the paths it created or deleted, for the frames above it. Read back
+    /// because a commit can drop a write and still return Ok, and one that fails may have deleted first. A root
+    /// frame has nobody above, so it reads nothing.
+    fn settle_creations(&self, ctx: &ExecCtx, d: &ObjData) {
+        if ctx.store.object_cap().is_none() || self.lock_safe().len() < 2 {
+            return;
+        }
+        let mut paths = d.pending_created();
+        paths.extend(d.closed_paths.iter().cloned());
+        for path in paths {
+            let Ok(row) = ctx.store.get_attrs(&path) else { continue };
+            let mut l = self.pending.lock_safe();
+            l.stored.retain(|(_, p)| *p != path);
+            if let Some(owner) = row.str_of("$owner") {
+                l.stored.insert((owner.to_string(), path));
+            }
+        }
     }
 
     /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged

@@ -903,7 +903,8 @@ async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
 }
 
 /// Runs the operations in its input and answers what each one saw: `["set"]`, `["rm"]`, `["at", path]`,
-/// `["swap", path]`, `["del", path]`, or `["call", route, [operations]]`, which answers with the callee's list.
+/// `["swap", path]`, `["del", path]`, or `["call", route, [operations]]`, which answers with the callee's list. `["try", …]` is a call that answers
+/// `failed` when the callee raises, as `["fail"]` does.
 const OPS: &str = r#"function invoke(i){
     return JSON.stringify(JSON.parse(i).map(function(op){
         try {
@@ -913,9 +914,11 @@ const OPS: &str = r#"function invoke(i){
             else if (op[0] === "del") obj.deleteAt(op[1]);
             else if (op[0] === "swap") obj.setAtIf(op[1],"k","v",undefined);
             else if (op[0] === "call") return JSON.parse(compose(op[1], JSON.stringify(op[2])));
+            else if (op[0] === "try") { try { compose(op[1], JSON.stringify(op[2])); } catch(e) { return "failed"; } }
+            else if (op[0] === "fail") throw new Error("asked to fail");
             else return "unknown operation";
             return "ok";
-        } catch(e) { var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }
+        } catch(e) { if (op[0] === "fail") throw e; var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }
     }));
 }"#;
 
@@ -1034,6 +1037,68 @@ async fn h5c_a_composed_creation_counts_the_pending_creations_of_the_frames_abov
                 ]),
                 saw: serde_json::json!(["ok", ["ok"], ["ok"], "quota"]),
                 stored: &[("a", "alice")],
+            },
+            Case {
+                what: "a child that stored its caller's object before the caller wrote it",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["call", "$t/b:run", [["at", "$t/a"]]],
+                    ["set"],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!([["ok"], "ok", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "the same, and the caller creates the second object",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([["call", "$t/b:run", [["at", "$t/a"]]], ["set"], ["at", "$t/x"]]),
+                saw: serde_json::json!([["ok"], "ok", "ok"]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a creation deleted and stored again below one frame",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/b:run", [["at", "$t/a"]]],
+                    ["call", "$t/c:run", [["del", "$t/a"], ["call", "$t/b:run", [["at", "$t/a"]]]]],
+                    ["call", "$t/d:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok"], ["ok", ["ok"]], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a held creation taken back after a frame below stored it",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["call", "$t/c:run", [["at", "$t/a"], ["call", "$t/b:run", [["at", "$t/a"]]], ["del", "$t/a"]]],
+                    ["call", "$t/d:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", ["ok", ["ok"], "ok"], ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
+            },
+            Case {
+                what: "a failed child's creation is not pending",
+                cap: 2,
+                by: "alice",
+                root: "a:run",
+                ops: serde_json::json!([
+                    ["set"],
+                    ["try", "$t/b:run", [["set"], ["fail"]]],
+                    ["call", "$t/c:run", [["at", "$t/x"]]]
+                ]),
+                saw: serde_json::json!(["ok", "failed", ["ok"]]),
+                stored: &[("a", "alice"), ("x", "alice")],
             },
             Case {
                 what: "a creation the caller took back is not pending",
