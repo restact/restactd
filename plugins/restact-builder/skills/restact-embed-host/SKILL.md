@@ -48,11 +48,12 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, and `.reserve_subject_prefix(...)`. All
-   three are chainable and return `Self`.
+   `.register_route(...)`, `.reserve_subject_prefix(...)`, `.register_site_check(...)` and
+   `.register_site_prepare(...)`. All are chainable and return `Self`. A host with site checks refuses
+   to start under `RESTACT_ISOLATION=process`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
+   Every operational knob stays in the host config; embedding only *adds* verbs, routes and site checks.
 
 ```rust
 use std::sync::Arc;

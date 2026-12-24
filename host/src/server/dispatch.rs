@@ -173,13 +173,14 @@ pub(crate) async fn handle_act(
     let write_scope = write_scope.map(|ws| ws.scope);
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
+    let covered = state.site_checks.as_deref().is_some_and(|checks| site_covered(checks, &path, &eff_method));
     // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
     // around the whole dispatch (not just the `authenticate_request` call)
     // so it's the ambient parent for whatever `restact.invoke`/`restact.worker`
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_act_inner(
+    let mut resp = handle_act_inner(
         eff_method,
         is_head,
         state,
@@ -194,6 +195,9 @@ pub(crate) async fn handle_act(
     )
     .instrument(auth_span)
     .await;
+    if covered {
+        keep_from_shared_caches(&mut resp);
+    }
     if is_head {
         use http_body::Body as _;
         let (mut parts, body) = resp.into_parts();
@@ -208,6 +212,26 @@ pub(crate) async fn handle_act(
         Response::from_parts(parts, Body::empty())
     } else {
         resp
+    }
+}
+
+/// Whether a site check covers what `/act/{path}` addresses, whatever the request then gets (ADR-0221 D11).
+fn site_covered(checks: &crate::site_checks::registry::SiteRegistry, path: &str, method: &Method) -> bool {
+    let path = crate::registry::join_verb_alias(path);
+    match act_shape(&path) {
+        ActShape::Invoke => checks.covering(&path, false).is_some(),
+        ActShape::Data => checks.marks_private(&path, accessor_for_method(method).map_or(&[], |(_, names)| names)),
+        ActShape::Property => false,
+    }
+}
+
+/// What a check accepted was accepted for one caller, so a shared cache must not hand it to another.
+fn keep_from_shared_caches(resp: &mut Response) {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    let mut directives =
+        resp.headers().get_all(CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    if !directives.any(|d| matches!(d.trim().to_ascii_lowercase().as_str(), "no-store" | "private")) {
+        resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     }
 }
 
@@ -547,6 +571,7 @@ async fn handle_act_inner(
                                         write_scope.clone(),
                                         deadline.map(|d| d.0),
                                         query.clone(),
+                                        true,
                                     )
                                     .await
                                 }
@@ -939,6 +964,7 @@ async fn handle_act_inner(
                         write_scope.clone(),
                         deadline.map(|d| d.0),
                         query.clone(),
+                        false,
                     )
                     .await
                 };
@@ -1184,5 +1210,38 @@ mod accessor_undeployed_tests {
         let src = include_str!("dispatch.rs");
         // Two occurrences: the call site, and this literal.
         assert_eq!(src.matches("let resp = accessor_undeployed_to_not_found(resp, &route);").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod shared_cache_tests {
+    use axum::http::{header::CACHE_CONTROL, HeaderValue};
+    use axum::response::Response;
+
+    fn after(values: &[&'static str]) -> Vec<String> {
+        let mut resp = Response::new(axum::body::Body::empty());
+        for v in values {
+            resp.headers_mut().append(CACHE_CONTROL, HeaderValue::from_static(v));
+        }
+        super::keep_from_shared_caches(&mut resp);
+        resp.headers().get_all(CACHE_CONTROL).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_shared_cache_may_keep_is_replaced() {
+        for values in
+            [&[][..], &["public"][..], &["public, max-age=60"][..], &["max-age=60"][..], &["public", "max-age=1"][..]]
+        {
+            assert_eq!(after(values), ["private, no-cache"], "{values:?}");
+        }
+    }
+
+    #[test]
+    fn private_and_no_store_are_left_alone() {
+        for values in
+            [&["private"][..], &["no-store"][..], &["Private, max-age=60"][..], &["max-age=0", "no-store"][..]]
+        {
+            assert_eq!(after(values), values, "{values:?}");
+        }
     }
 }

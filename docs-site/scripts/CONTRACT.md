@@ -66,8 +66,8 @@ Layout (tests parse this with regexes, so keep it):
 - Edges: `rust-deps.mjs` scans the crate source (`scanCrate`; its tests pin the lexing and resolution rules) and
   returns, for each ordered pair of modules, a reference count (`weight`) and whether a non-test `use` links
   the pair (`declared`). The count is use-tree leaves, qualified paths and later bare uses of an imported name;
-  method calls are not seen. The host maps the crate root (`lib.rs`) to the component `lib` and drops `*_tests`,
-  `tests` and `bin` paths; `cli/src` is scanned once, `mcp::<x>` landing on bridge component `x` and the rest on
+  method calls are not seen. The host maps the crate root (`lib.rs`) to the component `lib`. Both scans drop
+  `bin` paths and any path with a `*_tests` or `tests` segment, at any depth. `cli/src` is scanned once, `mcp::<x>` landing on bridge component `x` and the rest on
   the client core. An arrow joins two different included modules of the same system iff the pair is `declared` or
   its weight reaches `--min-weight` (default 35). Every label is plain `uses`; the weight only decides which
   host arrows are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id
