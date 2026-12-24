@@ -177,12 +177,7 @@ fn reach(rule: Rule, chan: Chan, atomic: bool) -> Result<(), &'static str> {
             }
         },
         Rule::Size => match chan {
-            Put | BoundSet | SetAt | SetAtIf | SetSubject | SetSubjectAt => Ok(()),
-            BinPut => Err("a default-mode binary write holds a reference of fixed size"),
-            SetBytes | SetBytesAt => Err(
-                "a binary write alone holds a reference of fixed size; the cap is met only together with properties \
-                 of the same frame, which a hidden object refuses at their own call",
-            ),
+            Put | BinPut | BoundSet | SetAt | SetAtIf | SetBytes | SetBytesAt | SetSubject | SetSubjectAt => Ok(()),
             Seal => Err("a sealed reference has a fixed shape"),
         },
         Rule::Storage => match chan {
@@ -469,6 +464,8 @@ impl World {
     /// Sends the channel's write of `path` as the caller, writing `path` as `{p}` in the answer.
     async fn send(&self, chan: Chan, path: &str, wrong: Wrong, catch: bool) -> Answer {
         let value = "v".repeat(if wrong.big { 1_100_000 } else { 1 });
+        // A binary write is sized with its reference, which holds the content type.
+        let media = if wrong.big { format!("{TEXT};a={value}") } else { TEXT.to_string() };
         let first: Vec<String> = if wrong.foreign {
             let n = FRESH.fetch_add(1, Ordering::SeqCst);
             (0..MAX_FOREIGN).map(|i| format!("{}/f{n}-{i}", self.home)).collect()
@@ -511,7 +508,7 @@ impl World {
                 }
                 ("PUT", format!("/act/{path}"), JSON, body.to_string())
             }
-            Chan::BinPut => ("PUT", format!("/act/{path}"), TEXT, BYTES.to_string()),
+            Chan::BinPut => ("PUT", format!("/act/{path}"), media.as_str(), BYTES.to_string()),
             Chan::BoundSet => native("set"),
             Chan::SetAt => native("set-at"),
             Chan::SetSubject => native("set-subject"),
@@ -524,8 +521,8 @@ impl World {
                 };
                 guest(format!("cas {path} k \"{value}\" {expect}"))
             }
-            Chan::SetBytes => guest(format!("setbytes {TEXT} {BYTES}")),
-            Chan::SetBytesAt => guest(format!("setbytesat {path} {TEXT} {BYTES}")),
+            Chan::SetBytes => guest(format!("setbytes {media} {BYTES}")),
+            Chan::SetBytesAt => guest(format!("setbytesat {path} {media} {BYTES}")),
             Chan::Seal => {
                 let mut body = json!({ "value": "s" });
                 if wrong.stale {

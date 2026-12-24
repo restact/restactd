@@ -64,6 +64,13 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
         1,
         "$owner stamp counted in a creation's size; the refusal gives totals, never the name",
     ),
+    (
+        "wasm_exec/data/inherit_pass.rs",
+        "",
+        "let creator = buffered.is_some_and(|b| b.pending_create).then(|| principal.label());",
+        1,
+        "ownership comparison: the owner of an ancestor this call creates, never returned",
+    ),
     ("wasm_exec/lifecycle.rs", "", "self.store.label()", 1, "the store's label in a boot log line, not a principal"),
     (
         "wasm_exec/data.rs",

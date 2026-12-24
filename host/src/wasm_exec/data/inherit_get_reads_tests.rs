@@ -762,10 +762,10 @@ fn only_the_records_up_to_the_governing_anchor_are_live() {
 }
 
 #[test]
-fn a_one_property_scope_under_an_outer_one_drops_nothing() {
+fn a_governance_scope_under_an_outer_one_drops_nothing() {
     let (r, leaf) = mixed_chain();
     let _outer = AncestorMemoScope::open();
-    let _inner = AncestorMemoScope::open_for("p");
+    let _inner = AncestorMemoScope::open_governance();
     assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None);
     for i in 1..=5 {
         assert!(memoised_record(&r.at(i)).is_some(), "{i}");
@@ -792,10 +792,10 @@ fn mixed_chain() -> (Rig, String) {
 #[test]
 fn the_governance_walk_visits_absent_and_stored_ancestors() {
     let (r, leaf) = mixed_chain();
-    let _memo = AncestorMemoScope::open_for("p");
+    let _memo = AncestorMemoScope::open_governance();
     assert_eq!(r.get_at(&leaf, &ForeignBufs::new()).expect("no fault"), None, "every holder refuses bob");
-    // Only a holder's or an anchor's record is kept.
-    for (i, kept) in [(1, true), (2, false), (3, false), (4, true), (5, true)] {
+    // Only an anchor's record is kept.
+    for (i, kept) in [(1, true), (2, false), (3, false), (4, false), (5, false)] {
         assert_eq!(memoised_record(&r.at(i)).is_some(), kept, "{i}");
     }
     let mut seen = Vec::new();

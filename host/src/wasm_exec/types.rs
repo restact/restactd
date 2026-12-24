@@ -587,8 +587,8 @@ pub struct DeployOptions {
     /// runs BEFORE this ever matters for a `function` (a `function` that
     /// declares `llm` is refused regardless of this flag).
     pub grant_llm: bool,
-    /// Output media type the verb's invocation response carries (e.g.
-    /// `text/html`). `None` → the default `application/octet-stream`.
+    /// The output media type the author declared (e.g. `text/html`); `None` when none was, so the
+    /// default follows the code's language (ADR-0198).
     pub produces: Option<String>,
     /// Deployer-authored description (ADR-0102): prose for people and models,
     /// documentation only — no effect on invocation, authorization, or any

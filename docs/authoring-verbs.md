@@ -199,7 +199,14 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   own `set` or successful `set-at-if` on the object in the same invocation, the object counts as existing. `get` sees the call's
   own earlier writes: an inherited value reflects a write to the ancestor that holds it, even one
   still held, and after a successful `set-at-if` on the bound object's own path `get` returns the new
-  value, which replaces an earlier `set` or `remove` of that name by this call.
+  value, which replaces an earlier `set` or `remove` of that name by this call. In a verb that runs as
+  its caller, the host loads the inherited values the verb declares before it runs. When those the caller
+  may read take more than 32 MiB once parsed together, it loads none and each `get` resolves its own
+  value; the verb is not refused. Such a verb keeps at most 32 MiB of inherited values for repeated gets:
+  one that does not fit is returned and resolved again by the next `get`, so repeated gets may then see a
+  concurrent write. A `runs_as=owner` verb, a verb it composes, a hook, and a schedule or subscription
+  firing read an inherited value each time they ask, so repeated gets may see a concurrent write. See
+  [Inherited values](guides/object-data.md#inherited-values).
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it. A creation the host refuses fails here, at the call.
@@ -225,7 +232,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   and none is taken from an object the call deleted, but a child of the bound object does not see the bound
   object's own `set` or `remove` while it is still held, and after a held `delete()` a `set-at-if` on a child still
   compares the deleted holder's value, so swap before the delete. A property that is absent or not readable
-  returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
+  returns `None`; an inherited value that alone is over the bound for one read ends the invocation with
+  `507` `memory-limit`; a store fault while reading it ends the invocation with `503`, as it does for
   `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. The host checks the same
@@ -279,7 +287,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
   The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
-  fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
+  fails `invalid-input`, a value over the size cap, or a write that would take the object over a per-object cap, `object-too-large`, a write over the storage quota
   `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
   object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
   `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
@@ -751,7 +759,7 @@ is checked again when the verb returns.
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
 | `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. An empty file name is no name and is never refused, and a non-empty `filename*` wins over `filename`. The host checks every file name the value carries, including one it does not send, and refuses a file name with a slash, backslash, quote or percent sign, a control, format, private-use or unassigned character, a line or paragraph separator, a space other than U+0020, or more than 255 bytes. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
-| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. |
+| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type, which is `application/json` for a script verb deployed without one. That default goes when a component replaces the script, so a component that sets `application/json` needs it declared. |
 
 Whole-response rules:
 

@@ -78,7 +78,7 @@ pub struct RequestContext {
     /// The verb's own text of its `Location`, which the isolation parent resolves again against its own request target.
     location_text: Mutex<Option<String>>,
     /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
-    /// records it, then `Some(declared type or None)`. Exactly one root records per request
+    /// records it, then `Some(effective type or None)`. Exactly one root records per request
     /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
     /// only a guard.
     ran_produces: Mutex<Option<Option<String>>>,
@@ -231,7 +231,7 @@ impl RequestContext {
         self.ran_produces.lock_safe().get_or_insert(produces);
     }
 
-    /// The `produces` of the definition that ran (`None` when the definition declares none, or
+    /// The `produces` of the definition that ran (`None` when the definition has none, or
     /// when no root run recorded one).
     pub fn ran_produces(&self) -> Option<String> {
         self.ran_produces.lock_safe().clone().flatten()

@@ -145,8 +145,8 @@ pub struct DeploymentRecord {
     /// The HTTP-verb declaration (ADR-0161 D4); absent for a verb that is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<crate::http_verb::HttpDecl>,
-    // Output media type the invocation response carries (e.g. `text/html`);
-    // absent → default `application/octet-stream` (ADR-0023).
+    // The output media type the author declared (e.g. `text/html`); absent → the default for the
+    // current code's language, which is never stored (ADR-0198).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produces: Option<String>,
     // Deployer-authored description (ADR-0102): declared at deploy
@@ -395,6 +395,11 @@ pub struct DeploymentHistoryEntry {
 }
 
 impl DeploymentRecord {
+    /// The output media type a response of this version carries when the verb sets none.
+    pub(crate) fn effective_produces(&self) -> Option<String> {
+        crate::write_rules::effective_produces(self.produces.as_deref(), &self.source_media_type)
+    }
+
     /// The record's authorization policy. Lenient load: an unknown token becomes
     /// `Subject::Never` (denies, fail-closed). An *empty* persisted action list stays empty,
     /// deny-all: it can only arise from a corrupt or hand-edited record (the management write
@@ -778,12 +783,11 @@ pub(crate) mod policy_parses {
     }
 }
 
-/// One parse of a stored `$policy` string: `None` when it is not a well-formed
-/// [`ObjectPolicyRecord`], else its `inherit` marker (ADR-0062).
-pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
+/// One parse of a stored `$policy` string: `None` when it is not a well-formed [`ObjectPolicyRecord`].
+pub(crate) fn parse_object_policy(raw: &str) -> Option<ObjectPolicyRecord> {
     #[cfg(test)]
     policy_parses::note();
-    serde_json::from_str::<ObjectPolicyRecord>(raw).ok().map(|r| r.inherit)
+    serde_json::from_str(raw).ok()
 }
 
 /// True when the stored `$policy` string `raw` is a **marked governing anchor**
@@ -791,14 +795,14 @@ pub(crate) fn object_policy_inherit_marker(raw: &str) -> Option<bool> {
 /// malformed/absent marker (or unparseable `$policy`) is not an anchor
 /// (fail-safe to non-governance, i.e. today's per-object behavior).
 pub fn object_policy_marked_inherit(raw: &str) -> bool {
-    object_policy_inherit_marker(raw) == Some(true)
+    parse_object_policy(raw).is_some_and(|r| r.inherit)
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
 /// An unparseable value is "cannot evaluate": the object plane resolves it to
 /// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
-    object_policy_inherit_marker(raw).is_some()
+    parse_object_policy(raw).is_some()
 }
 
 /// The object's effective policy from its attribute map: parse the reserved
@@ -809,11 +813,7 @@ pub fn object_policy_parseable(raw: &str) -> bool {
 /// executor read `$policy` identically.
 pub fn object_policy_from_attrs(attrs: &Attrs) -> ObjectPolicy {
     match attrs.get("$policy") {
-        Some(serde_json::Value::String(raw)) => {
-            #[cfg(test)]
-            policy_parses::note();
-            serde_json::from_str::<ObjectPolicyRecord>(raw).map(|r| r.to_policy()).unwrap_or_default()
-        }
+        Some(serde_json::Value::String(raw)) => parse_object_policy(raw).map(|r| r.to_policy()).unwrap_or_default(),
         // ADR-0136 D6: a stored non-string `$policy` is unparseable, so it denies (never public).
         Some(_) => ObjectPolicy { read: Vec::new(), write: Vec::new(), delete: Vec::new() },
         None => ObjectPolicy::default(),
