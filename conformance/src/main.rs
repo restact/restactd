@@ -1754,7 +1754,8 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
                                                    // Unbound at root. A server may reserve service-root deploys to its operator
                                                    // (403 for this credential); CORE/RES-03 then skips instead of failing.
-    let mut r = c.send("POST", "/act/modules?verb=:rootping&kind=action", &[("content-type", "application/wasm")], Some(&demo));
+    let mut r =
+        c.send("POST", "/act/modules?verb=:rootping&kind=action", &[("content-type", "application/wasm")], Some(&demo));
     if matches!(&r, Ok(resp) if resp.status == 403) {
         // The reference harness supplies the operator's token; use it for this one deploy.
         if let Some(op) = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()) {
@@ -1800,9 +1801,13 @@ fn setup(c: &Client, composes: bool) -> Option<String> {
     // before the compute budget (429). A server with no compute limit gets it without the fuel.
     deploy("conf:slow&kind=action&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&kind=action&calls=conf:other", &demo); // fans out to exceed the fan-out bound
-                                                // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
+                                                            // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
     for i in 0..9 {
-        let q = if i < 8 { format!("conf:c{i}&kind=action&calls=conf:c{}", i + 1) } else { format!("conf:c{i}&kind=action") };
+        let q = if i < 8 {
+            format!("conf:c{i}&kind=action&calls=conf:c{}", i + 1)
+        } else {
+            format!("conf:c{i}&kind=action")
+        };
         deploy(&q, &demo);
     }
     None
@@ -3203,7 +3208,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     r.run("OPT/CAP-01", Optional("code-management"), |c| {
         let net = fixture("RESTACT_FIX_NET")?;
-        let r = c.send("POST", "/act/modules?verb=conf:evil&kind=action", &[("content-type", "application/wasm")], Some(&net))?;
+        let r = c.send(
+            "POST",
+            "/act/modules?verb=conf:evil&kind=action",
+            &[("content-type", "application/wasm")],
+            Some(&net),
+        )?;
         status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
     });
     // `:verb/code` validators are `verb-conditional-requests` (draft §verb-properties, "Conditional
@@ -5927,7 +5937,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Oversized upload is rejected (413). Draft §Limits / management plane.
     r.run("OPT/LIM-03", Optional("code-management"), |c| {
         let big = vec![0u8; 11 * 1024 * 1024];
-        status(&c.send("POST", "/act/modules?verb=conf:big&kind=action", &[("content-type", "application/wasm")], Some(&big))?, 413)
+        status(
+            &c.send(
+                "POST",
+                "/act/modules?verb=conf:big&kind=action",
+                &[("content-type", "application/wasm")],
+                Some(&big),
+            )?,
+            413,
+        )
     });
 
     // Code DELETE round-trip. Draft §Verb properties.
