@@ -70,7 +70,7 @@ that string themselves (see the JavaScript section's `JSON.parse` idiom below).
 A verb's return value becomes the tool result:
 
 - A **string** return value passes through as the response body verbatim.
-- **Media type.** A JavaScript or Python verb deployed without `produces` declares `application/json`, so it
+- **Media type.** A JavaScript or Python verb deployed without `produces` defaults to `application/json`, so it
   should return JSON (an object, array or JSON text). A verb that returns text sets `produces=text/plain`.
 - An **object, array, number or boolean** return value is JSON-stringified.
 - **`null`/`undefined`** (or no return at all) produces an empty body.
