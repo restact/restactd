@@ -348,7 +348,6 @@ pub(crate) mod json_ceiling_tests;
 pub(crate) mod json_parse_charge_tests;
 /// The owner every spawned test process goes through, shared with the integration tests.
 #[cfg(test)]
-#[path = "../tests/common/kill_on_drop.rs"]
 pub(crate) mod kill_on_drop;
 #[cfg(test)]
 pub(crate) mod large_source_warning_tests;

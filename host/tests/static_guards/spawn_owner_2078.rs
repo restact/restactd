@@ -2,6 +2,7 @@
 //! panic leaves no orphan. `.output()` and `.status()` wait at once and are not spawns here.
 //!
 //! Comments and literals are blanked first, so a spawn inside a fixture string is not a site.
+//! A `Command` imported under another name and spawned by path (`Cmd::spawn(&mut c)`) is not seen.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::kill_on_drop::SpawnOwned;
 use crate::rust_source::blank_source;
 
-/// The trees scanned, relative to the repository root. `host/src` holds unit tests beside production code.
-const TREES: &[&str] = &["host/tests", "host/src", "cli/tests"];
+/// The trees scanned, relative to the repository root. The `src` trees hold unit tests beside production code.
+const TREES: &[&str] = &["host/tests", "host/src", "cli/tests", "cli/src"];
 
 /// (file relative to the repository root, why its one spawn needs no other owner).
 const ALLOWED: &[(&str, &str)] = &[
@@ -81,7 +82,8 @@ fn every_process_spawn_in_a_test_goes_through_the_shared_owner() {
     assert!(
         sites.is_empty(),
         "{} process spawn(s) not owned by host/tests/common/kill_on_drop.rs; a panic would leave the process \
-         running. Use `cmd.spawn_owned()` (`use crate::kill_on_drop::SpawnOwned`):\n{}",
+         running. Use `cmd.spawn_owned()` (`use crate::kill_on_drop::SpawnOwned`, in host/src \
+         `crate::tests::kill_on_drop::SpawnOwned`):\n{}",
         sites.len(),
         sites.join("\n")
     );

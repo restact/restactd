@@ -70,7 +70,7 @@ fn a_killed_holder_frees_its_slot() {
     std::fs::write(&file, b"").unwrap();
     let mut holder = Command::new("flock")
         .arg("-x")
-        .arg("-o")
+        .arg("-F") // no fork, so the owned process is the one that holds the lock
         .arg(&file)
         .args(["sleep", "30"])
         .stdout(Stdio::null())
