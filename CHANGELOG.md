@@ -149,6 +149,7 @@ First public release candidate of restactd, v0.1.0-rc.1: the reference host for 
 ### Fixed
 
 - A mediated call through a connector that stores a member the host needs and the caller may not read is refused `422` `egress-connector-invalid`, and an `llm` call whose budget stores one that the budget's owner may not read is refused `422` `budget-unconfigured` before anything is reserved. The answer does not name the member; the host's log does.
+- The same refusal now covers a value the connector or the budget does not store itself. When the nearest inherited value, or the declared default, is one the reader may not read, the call is refused instead of going on with a farther value, the default or none. An ordinary `GET` is unchanged.
 - When a store read that a `readers:` matcher needs fails and no other matcher admits the caller, the request is answered `503` `unavailable` with `Retry-After`. It used to be answered `401` or `403`, as if the caller had no right. Listings still leave the verb out.
 - Under `RESTACT_ISOLATION=process`, a verb could run without the header fields and query parameters it declares when the host could not check a `readers:` rule for the call. It now answers `503` `unavailable` with `Retry-After`, as without isolation.
 - The `secrets-audit` log line gives `outcome=refused` when the caller's own request was refused: a failed precondition, invalid input, a size or quota limit, or a conflict. A store that refused while a delete removed the verbs below the secret gives `backend-error`. Both used to say `error`.
