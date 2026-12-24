@@ -1633,8 +1633,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
                 }
                 continue;
             }
-            let next_is_inline_mod =
-                lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+            let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
             if *line == "#[cfg(test)]" && next_is_inline_mod {
                 in_test_mod = true;
                 continue;
@@ -1818,8 +1817,7 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
             }
             continue;
         }
-        let next_is_inline_mod =
-            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| super::test_support::opens_inline_mod(n));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
