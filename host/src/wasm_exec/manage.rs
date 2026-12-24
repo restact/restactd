@@ -10,16 +10,21 @@ use crate::executors::{DeclarationOverlap, OverlapKind, PropsWrite, RefusedName}
 use crate::http_verb::webhook::account::CostAccount;
 use crate::policy::Decision;
 use crate::registry::Declaration;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-/// What `props` declares under `name`, with the defaults applied, so two spellings of one rule compare equal.
-fn declared_as(props: &[PropertyDefRecord], name: &str) -> Vec<serde_json::Value> {
-    let declared = props.iter().filter(|p| p.name == name);
-    declared.map(|p| serde_json::json!(PropertyDefRecord::from_def(&p.to_def()))).collect()
+/// The entries of `props` under each name, in their order.
+fn by_name(props: &[PropertyDefRecord]) -> HashMap<&str, Vec<&PropertyDefRecord>> {
+    let mut found: HashMap<_, Vec<_>> = HashMap::new();
+    for p in props {
+        found.entry(p.name.as_str()).or_default().push(p);
+    }
+    found
 }
 
-fn declares_shared(props: &[PropertyDefRecord], name: &str) -> bool {
-    props.iter().any(|p| p.name == name && PropScope::from_str(&p.scope) == PropScope::Shared)
+/// What `entries` declare, with the defaults applied, so two spellings of one rule compare equal.
+fn declared_as(entries: Option<&Vec<&PropertyDefRecord>>) -> Vec<serde_json::Value> {
+    let entries = entries.into_iter().flatten();
+    entries.map(|p| serde_json::json!(PropertyDefRecord::from_def(&p.to_def()))).collect()
 }
 
 /// The names `props` declares `shared`.
@@ -950,7 +955,7 @@ impl WasmtimeExecutor {
                 )));
             }
         };
-        match self.refused_declarations(&rec, &names, &props, &others) {
+        match self.refused_declarations(&rec, &props, &others) {
             Ok(refused) if refused.is_empty() => {}
             Ok(refused) => return Some(Ok(PropsWrite::Refused(refused))),
             Err(e) => return Some(Err(e)),
@@ -1009,25 +1014,27 @@ impl WasmtimeExecutor {
 
     /// The names whose new or changed declaration another verb's already covers (ADR-0220): the same
     /// pattern, a `shared` declaration, or an owner above `rec`'s. An unchanged one is not judged again.
+    /// `others` is ordered by name.
     fn refused_declarations(
         &self,
         rec: &DeploymentRecord,
-        names: &[String],
         props: &[PropertyDefRecord],
         others: &[Declaration],
     ) -> std::result::Result<Vec<RefusedName>, DeployError> {
         let own = split_route(&rec.route).0;
         // Each object's owner is read at most once in a save.
-        let mut owners = std::collections::HashMap::new();
+        let mut owners = HashMap::new();
         let own_shared = shared_names(props);
+        let (new, stored) = (by_name(props), by_name(&rec.data_properties));
         let mut refused = Vec::new();
-        for name in names {
-            if declared_as(props, name) == declared_as(&rec.data_properties, name) {
+        for group in others.chunk_by(|a, b| a.name == b.name) {
+            let Some(name) = group.first().map(|d| d.name.as_str()) else { continue };
+            if declared_as(new.get(name)) == declared_as(stored.get(name)) {
                 continue;
             }
-            let shared = declares_shared(props, name);
+            let shared = own_shared.contains(name);
             let mut covered_by = Vec::new();
-            for other in others.iter().filter(|d| &d.name == name) {
+            for other in group {
                 let covered = shared
                     || split_route(&other.route).0 == own
                     || (other.policy.owner != rec.owner && !self.outranks(rec, other, &mut owners)?);
@@ -1036,7 +1043,7 @@ impl WasmtimeExecutor {
                 }
             }
             if !covered_by.is_empty() {
-                refused.push(RefusedName { name: name.clone(), shared, covered_by });
+                refused.push(RefusedName { name: name.to_string(), shared, covered_by });
             }
         }
         Ok(refused)
@@ -1048,7 +1055,7 @@ impl WasmtimeExecutor {
         &self,
         rec: &DeploymentRecord,
         other: &Declaration,
-        owners: &mut std::collections::HashMap<String, Option<String>>,
+        owners: &mut HashMap<String, Option<String>>,
     ) -> std::result::Result<bool, DeployError> {
         for path in crate::registry::shared_object_paths(&rec.route, &other.route) {
             if !owners.contains_key(&path) {

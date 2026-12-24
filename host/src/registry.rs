@@ -1623,7 +1623,7 @@ pub(crate) fn visit_overlapping_declarations(
         let policy = Arc::new(rec.policy);
         let native = native_names.get(&other);
         let mut seen = HashSet::new();
-        for p in rec.data_properties.iter().filter(|p| names.contains(p.name.as_str())) {
+        for p in rec.declared.iter().filter(|p| names.contains(p.name.as_str())) {
             if !native.is_some_and(|n| n.contains(&p.name)) && seen.insert(p.name.as_str()) {
                 let shared = PropScope::from_str(&p.scope) == PropScope::Shared;
                 let (name, route, policy) = (p.name.clone(), other.clone(), policy.clone());

@@ -395,17 +395,32 @@ pub struct DeploymentHistoryEntry {
     pub delegation: VersionProvenance,
 }
 
+/// A declaration's name and scope.
+pub struct DeclaredName {
+    pub name: String,
+    pub scope: String,
+}
+
 /// What a stored record declares, and the policy a read of it is checked against.
 pub struct StoredDeclarations {
     pub route: String,
+    /// The owner and the `read` list; the other actions are empty, so they admit nobody.
     pub policy: crate::policy::Policy,
-    pub data_properties: Vec<PropertyDefRecord>,
+    pub declared: Vec<DeclaredName>,
+}
+
+impl StoredDeclarations {
+    pub(crate) fn new(route: String, owner: String, read: &[String], declared: Vec<DeclaredName>) -> Self {
+        let read = crate::policy::parse_verb_subjects(read);
+        let policy = crate::policy::Policy { owner, read, execute: Vec::new(), write: Vec::new() };
+        Self { route, policy, declared }
+    }
 }
 
 impl From<DeploymentRecord> for StoredDeclarations {
     fn from(rec: DeploymentRecord) -> Self {
-        let policy = rec.policy();
-        Self { policy, route: rec.route, data_properties: rec.data_properties }
+        let declared = rec.data_properties.into_iter().map(|p| DeclaredName { name: p.name, scope: p.scope });
+        Self::new(rec.route, rec.owner, &rec.read, declared.collect())
     }
 }
 
@@ -885,7 +900,7 @@ fn default_write_acl() -> Vec<String> {
 /// (the current form, e.g. `["role:editor","role:admin"]`). A bare string loads
 /// as a one-element list, so old deployment manifests upgrade with no migration
 /// step.
-fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+pub(crate) fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -2116,34 +2131,29 @@ pub trait Store: Send + Sync {
 
     /// Visits what each stored record declares, for the records whose route begins with one of
     /// `prefixes` (any route when there are none) and satisfies `keep`, in no particular order.
-    /// Records are read one at a time, or in small batches, never all at once. A record that cannot
-    /// be read or parsed is an error.
+    /// A record that cannot be read or parsed is an error. This default reads one record at a time, and
+    /// with no prefix lists the routes through [`Store::deployments_where`]; PostgreSQL overrides it to
+    /// list them from the route index and read them in small batches.
     fn visit_declarations(
         &self,
         prefixes: &[String],
         keep: &dyn Fn(&str) -> bool,
         visit: &mut dyn FnMut(StoredDeclarations),
     ) -> io::Result<()> {
-        for route in self.routes_to_visit(prefixes, keep)? {
+        let mut routes = Vec::new();
+        if prefixes.is_empty() {
+            routes.extend(self.deployments_where(keep)?.into_iter().map(|r| r.route));
+        }
+        for prefix in prefixes {
+            routes.extend(self.deployment_routes(prefix, None)?);
+        }
+        routes.retain(|r| keep(r));
+        for route in routes {
             if let Some(rec) = self.deployment(&route)? {
                 visit(rec.into());
             }
         }
         Ok(())
-    }
-
-    /// The routes [`Store::visit_declarations`] reads. The in-memory, filesystem and PostgreSQL stores
-    /// list them without reading a record.
-    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
-        if prefixes.is_empty() {
-            return Ok(self.deployments_where(keep)?.into_iter().map(|r| r.route).collect());
-        }
-        let mut routes = Vec::new();
-        for prefix in prefixes {
-            routes.extend(self.deployment_routes(prefix, None)?);
-        }
-        routes.retain(|r| keep(r));
-        Ok(routes)
     }
 
     /// Remove a deployment record by route (the content-addressed blob is left
@@ -2933,16 +2943,6 @@ impl GrantRecord {
     }
 }
 
-/// [`Store::routes_to_visit`] over the routes of a map held in memory.
-fn listed_routes<'a>(
-    routes: impl Iterator<Item = &'a String>,
-    prefixes: &[String],
-    keep: &dyn Fn(&str) -> bool,
-) -> Vec<String> {
-    let listed = |r: &str| prefixes.is_empty() || prefixes.iter().any(|p| r.starts_with(p.as_str()));
-    routes.filter(|r| listed(r) && keep(r)).cloned().collect()
-}
-
 /// In-memory, ephemeral store (default). Nothing survives a restart.
 #[derive(Default)]
 pub struct MemStore {
@@ -3245,9 +3245,6 @@ impl Store for MemStore {
     }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         Ok(self.deployments.lock_safe().get(route).cloned())
-    }
-    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
-        Ok(listed_routes(self.deployments.lock_safe().keys(), prefixes, keep))
     }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =
@@ -5462,9 +5459,6 @@ impl Store for FsStore {
     }
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         Ok(self.manifest.lock_safe().get(route).cloned())
-    }
-    fn routes_to_visit(&self, prefixes: &[String], keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
-        Ok(listed_routes(self.manifest.lock_safe().keys(), prefixes, keep))
     }
     fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
         let mut v: Vec<DeploymentRecord> =

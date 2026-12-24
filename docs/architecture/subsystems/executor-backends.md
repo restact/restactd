@@ -184,6 +184,9 @@ Inside a management section the PostgreSQL executor re-reads its held key with `
 `Executor::refresh_definitions` (internal traits, not part of the embedding API). The
 definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
 method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
+On a multi-node host a property save and the `propertyOverlaps` list read other verbs' uploaded declarations,
+with each verb's owner and read policy, through `Store::visit_declarations`: one record at a time by default, and
+on PostgreSQL in batches by route that select only those members (ADR-0220). A single-node host reads its registry.
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,

@@ -501,12 +501,12 @@ async fn pg_vcr_declarations_are_read_for_the_matching_routes_only() {
             }));
             store.put_deployment(&rec.expect("record")).expect("store");
         };
-        // Spoils one row's record, leaving its route listed.
-        let spoil = |route: &str| {
+        // Rewrites one row's record to `to`, a SQL expression over it, leaving its route listed.
+        let spoil = |route: &str, to: &str| {
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let mut c = crate::pg::test_support::raw_connect(&url).await.expect("scratch connection");
-                    sqlx::query("UPDATE deployments SET record = jsonb_build_object('route', route) WHERE route = $1")
+                    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE deployments SET record = {to} WHERE route = $1")))
                         .bind(route)
                         .execute(&mut c)
                         .await
@@ -514,11 +514,12 @@ async fn pg_vcr_declarations_are_read_for_the_matching_routes_only() {
                 });
             });
         };
+        let bare = "jsonb_build_object('route', route)";
         let read = |prefixes: &[&str], keep: &dyn Fn(&str) -> bool| -> std::io::Result<Vec<String>> {
             let prefixes: Vec<String> = prefixes.iter().map(|p| (*p).to_string()).collect();
             let mut routes = Vec::new();
             store.visit_declarations(&prefixes, keep, &mut |d| {
-                assert_eq!((d.policy.owner.as_str(), d.data_properties.len()), ("alice", 1), "{}", d.route);
+                assert_eq!((d.policy.owner.as_str(), d.declared.len()), ("alice", 1), "{}", d.route);
                 routes.push(d.route);
             })?;
             routes.sort();
@@ -537,13 +538,49 @@ async fn pg_vcr_declarations_are_read_for_the_matching_routes_only() {
         let ends = |r: &str| r.ends_with(":w") || r.ends_with(":short");
         assert_eq!(read(&[], &ends).expect("read with no prefix"), ["t:short", "{id}/{id}:w"]);
 
-        spoil("u/x:n");
-        spoil("t/y:skip");
+        // What is read of a record is what the other stores give of it.
+        let rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+            "route": "v/x:a", "kind": "action", "sha256": sha, "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+            "owner": "alice", "read": ["owner", "sub:bob", "unknown"],
+            "data_properties": [{"name": "b", "scope": "shared", "default": [1]}, {"name": "a"}],
+        }))
+        .expect("record");
+        store.put_deployment(&rec).expect("store");
+        let summary = |d: &crate::store::StoredDeclarations| {
+            let declared: Vec<_> = d.declared.iter().map(|p| (p.name.clone(), p.scope.clone())).collect();
+            (d.route.clone(), format!("{:?}", d.policy), declared)
+        };
+        let mut got = Vec::new();
+        store.visit_declarations(&["v/".to_string()], &|_| true, &mut |d| got.push(summary(&d))).expect("read");
+        assert_eq!(got, [summary(&rec.into())]);
+
+        spoil("u/x:n", bare);
+        spoil("t/y:skip", bare);
         assert_eq!(read(&["t/", "{id}/"], &keep).expect("a record not asked for is not read"), want);
-        spoil("t/{id}:m140");
-        for prefixes in [&["t/", "{id}/"][..], &[]] {
-            let e = read(prefixes, &|r| r.starts_with("t/{id}")).expect_err("an unparsable record");
-            assert_eq!(e.to_string(), "invalid deployments record (schema mismatch)");
+        // Each row lacks, or misshapes, one thing the read needs.
+        let unreadable = [
+            bare,
+            "'[]'::jsonb",
+            "'null'::jsonb",
+            "'\"text\"'::jsonb",
+            "record - 'owner'",
+            "record - 'read'",
+            "record - 'data_properties'",
+            "jsonb_set(record, '{read}', '1')",
+            "jsonb_set(record, '{data_properties}', '{}')",
+            "jsonb_set(record, '{data_properties}', '[\"count\"]')",
+            "jsonb_set(record, '{data_properties}', '[[\"count\", \"instance\"]]')",
+            "jsonb_set(record, '{data_properties,0,name}', '1')",
+            "record #- '{data_properties,0,name}'",
+            "record #- '{data_properties,0,scope}'",
+        ];
+        for (i, to) in unreadable.into_iter().enumerate() {
+            let route = format!("t/{{id}}:m{:03}", 100 + i);
+            spoil(&route, to);
+            for prefixes in [&["t/", "{id}/"][..], &[]] {
+                let e = read(prefixes, &|r| r == route).expect_err(to);
+                assert_eq!(e.to_string(), "invalid deployments record (schema mismatch)", "{to}");
+            }
         }
     })
     .await;
