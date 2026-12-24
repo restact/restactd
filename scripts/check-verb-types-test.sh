@@ -307,6 +307,26 @@ mkfix pyr-no-match; edit "$t/examples/py-runner/src/lib.rs" 'match function_name
 rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || { echo "selftest: a dispatch without its match must exit 2 (got $rc)" >&2; exit 1; }
 
+# an arm the indent rule would miss
+mkfix pyr-second-match; edit "$t/examples/py-runner/src/lib.rs" '    match function_name {' '    let early = match function_name {
+        "fetch" if bare => X,
+        _ => Y,
+    };
+    match function_name {'
+bad "a second match on the function name" "dispatch matches function_name 2 times"
+mkfix pyr-rebind; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' 'other if bare => match other {
+            "fetch" => X,
+            _ => Y,
+        },'
+bad "a catch-all arm that matches the name again" "dispatch matches other, the function name, inside an arm"
+mkfix pyr-indent; edit "$t/examples/py-runner/src/lib.rs" '        _ => Y,' '            "fetch" if bare => X,
+        _ => Y,'
+bad "an arm away from the arm indent" "dispatch arm is not at the arm indent"
+mkfix pyr-dotted; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE)' '"obj.get" if bare'
+bad "a dotted literal posing as a method" "dispatch arm obj.get is not a plain name"
+mkfix pyr-let; edit "$t/examples/py-runner/src/lib.rs" '    match function_name {' '    let result = match function_name {'
+ok "a match bound by a let"
+
 # lines inside an arm's body are not arms
 mkfix pyr-body-str; edit "$t/examples/py-runner/src/lib.rs" '"get" if on(OBJ_INSTANCE) => X,' '"get" if on(OBJ_INSTANCE) => with_strs(
             "a string on its own line",

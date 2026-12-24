@@ -331,21 +331,32 @@ def js_installed(src):
 def py_arms(src):
     """(names, problems) of the `dispatch` match, or None without one. A name is as in sdk/bindings.json:
     `log` for an arm guarded by `bare`, `obj.get` for one guarded by `on(OBJ_INSTANCE)`."""
-    d = re.search(r"\bfn\s+dispatch\s*\(.*?^( *)match\s+function_name\s*\{\n(.*?)^\1\}", src, flags=re.M | re.S)
+    f = re.search(r"\bfn\s+dispatch\s*\((.*?)^\}", src, flags=re.M | re.S)
+    body = f.group(1) if f else ""
+    d = re.search(r"^( *)(?:\S.*)?\bmatch\s+function_name\s*\{\n(.*?)^\1\}", body, flags=re.M | re.S)
     if not d:
         return None
-    # rustfmt puts every arm one level inside the match, so a deeper line belongs to an arm's body
+    # one level inside the match is an arm; a deeper line is an arm's body
     arm = d.group(1) + "    "
     names, problems = set(), []
+    count = len(re.findall(r"\bmatch\s+function_name\b", body))
+    if count > 1:
+        problems.append(f"dispatch matches function_name {count} times; the gate reads one match")
+    for name in sorted(set(re.findall(rf"^{arm}([a-z]\w*)\b[^\n]*=>", d.group(2), flags=re.M))):
+        if re.search(rf"\bmatch\s+{name}\b", d.group(2)):
+            problems.append(f"dispatch matches {name}, the function name, inside an arm; give each name its own arm")
     for line in d.group(2).splitlines():
-        if not line.startswith((arm + '"', arm + "|")):
-            continue
         l = line.strip()
+        if not line.startswith((arm + '"', arm + "|")):
+            if re.match(r"[\"|].*\bif\s+(?:bare\b|on\()", l):
+                problems.append(f"dispatch arm is not at the arm indent: {l}")
+            continue
         if "=>" not in l:
             problems.append(f"dispatch arm pattern is split across lines, keep it on one line: {l}")
             continue
         pat, _, guard = l.split("=>", 1)[0].strip().partition(" if ")
         fns = re.findall(r"\"([^\"]*)\"", pat)
+        problems += [f"dispatch arm {n} is not a plain name" for n in fns if not re.fullmatch(r"\w+", n)]
         on = re.fullmatch(r"on\((\w+)_INSTANCE\)", guard)
         if guard == "bare":
             names.update(fns)

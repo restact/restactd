@@ -1899,9 +1899,12 @@ mod tests {
         let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
         let body = body.split("\n}\n").next().expect("dispatch body");
         // Every string-literal pattern of every arm: `"a" if ..`, `"a" | "b" if ..` and unguarded
-        // `"a" => ..` alike. An arm starts with a quote at the arm indent (rustfmt's; a deeper line is
-        // an arm's body) and its pattern ends at `=>`. A pattern that rustfmt splits across lines would
-        // hide its first names, so every line that starts like a pattern must also end its pattern.
+        // `"a" => ..` alike, each on one line at the arm indent; a deeper line is an arm's body.
+        assert_eq!(body.matches("match function_name").count(), 1, "dispatch matches the name once");
+        assert!(!body.contains("match other"), "give each name its own arm, not a match inside the catch-all");
+        for l in body.lines().filter(|l| l.contains("\" if bare") || l.contains("\" if on(")) {
+            assert!(l.starts_with("        \"") || l.starts_with("        |"), "arm away from the arm indent: {l}");
+        }
         let arms: Vec<&str> = body
             .lines()
             .filter_map(|l| l.strip_prefix("        "))
