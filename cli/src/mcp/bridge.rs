@@ -368,7 +368,13 @@ impl BridgeServer {
             Err(timed_out) => return Ok(Some(timed_out)),
         };
         let tokens = admin_tools::if_match_tokens(tool).unwrap_or(&[restact::host::CONDITIONAL_REQUESTS]);
-        Ok(options.check_advertised(&doc.service.features, tokens).err().map(|message| tools::option_refusal(&message)))
+        let create_only = if tool == tools::PUT_OBJECT_TOOL_NAME {
+            restact::host::CONDITIONAL_REQUESTS
+        } else {
+            restact::host::VERB_CONDITIONAL_REQUESTS
+        };
+        let checked = options.check_advertised_for(&doc.service.features, tokens, create_only);
+        Ok(checked.err().map(|message| tools::option_refusal(&message)))
     }
 
     /// Every `restact-mcp:spec/openapi[/name]` resource this server currently has a doc
@@ -1210,6 +1216,14 @@ impl BridgeServer {
         let host_idx = self.resolve_host(requested_host)?;
         let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
+        // The two preconditions contradict each other, so neither is guessed at.
+        if options.if_match.is_some() && options.if_none_match.is_some() {
+            return Ok(tools::option_refusal_titled(
+                "write refused",
+                "'if_none_match' (create-only) and 'if_match' (conditional replacement) cannot be \
+                 combined. Nothing was sent.",
+            ));
+        }
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
@@ -7817,7 +7831,7 @@ mod verb_conditional_tests {
         assert!(writes(&host).is_empty());
     }
 
-    /// `if_none_match` means create-only on `deploy_verb` and nothing elsewhere.
+    /// `if_none_match` means create-only on `deploy_verb` and `put_object`; the verb tools here refuse it.
     async fn if_none_match_is_refused_on_every_other_tool() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);

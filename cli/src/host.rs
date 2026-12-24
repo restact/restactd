@@ -965,7 +965,7 @@ impl HostClient {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
-    /// `If-None-Match: *` (create-only), only ever on `POST /act/modules` (ADR-0108 D10).
+    /// `If-None-Match: *` (create-only), on `POST /act/modules` (ADR-0108 D10) or an object `PUT`.
     pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
@@ -996,11 +996,21 @@ impl RequestOptions {
     /// `Err(message)` naming the unadvertised feature when an option needs one the host's
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
     /// of which ANY one makes `If-Match` honoured on the route being written (the
-    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
-    /// on `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
-    /// no feature token: the host's discovery advertises none for it, and a host that ignores
-    /// the header simply does not dedupe.
+    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` here is the one on
+    /// `POST /act/modules` and needs `verb-conditional-requests`. `Idempotency-Key` is not
+    /// gated: a host that ignores the header simply does not dedupe.
     pub fn check_advertised(&self, features: &[String], if_match_tokens: &[&str]) -> Result<(), String> {
+        self.check_advertised_for(features, if_match_tokens, VERB_CONDITIONAL_REQUESTS)
+    }
+
+    /// `check_advertised` for a write whose `If-None-Match` another token covers: an object
+    /// `PUT` needs `conditional-requests`.
+    pub fn check_advertised_for(
+        &self,
+        features: &[String],
+        if_match_tokens: &[&str],
+        create_only_token: &str,
+    ) -> Result<(), String> {
         let has = |token: &str| features.iter().any(|f| f == token);
         if self.if_match.is_some() && !if_match_tokens.iter().any(|t| has(t)) {
             let needs = if_match_tokens.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" or ");
@@ -1009,11 +1019,11 @@ impl RequestOptions {
                  advertise; the write was not sent"
             ));
         }
-        if self.if_none_match.is_some() && !has(VERB_CONDITIONAL_REQUESTS) {
+        if self.if_none_match.is_some() && !has(create_only_token) {
             return Err(format!(
-                "'if_none_match' needs the host's `{VERB_CONDITIONAL_REQUESTS}` feature, which \
+                "'if_none_match' needs the host's `{create_only_token}` feature, which \
                  this host does not advertise; the write was not sent (without it the host \
-                 ignores the header and would replace an existing verb)"
+                 ignores the header and would replace what is there)"
             ));
         }
         Ok(())

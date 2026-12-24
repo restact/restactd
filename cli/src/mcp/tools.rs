@@ -249,6 +249,24 @@ fn if_match_property(what: &str) -> Value {
     })
 }
 
+/// What to do with a `409` for an `Idempotency-Key`, shared by every tool that takes one.
+const KEY_CONFLICT_ADVICE: &str = "A 409 request-in-flight means the first call is still \
+    running: wait at least a second, then repeat it with the same key. Do not simply \
+    repeat a 409 conflict for a key: find out what happened first.";
+
+/// The `idempotency_key` property of an object write; `accessor` is the one such a write runs.
+fn write_idempotency_property(accessor: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!(
+            "Sent as Idempotency-Key. The host honours it only when the write runs an accessor \
+             action (`{accessor}`) and the caller is authenticated: a repeated call then replays \
+             the first result instead of running the verb again. A plain object write ignores it. \
+             {KEY_CONFLICT_ADVICE}"
+        )
+    })
+}
+
 /// The `if_match` property of a verb-management write, offered ONLY when a host advertises
 /// `verb-conditional-requests` (ADR-0108 D12). `facet` says which validator the write is
 /// compared against (D8/D9), so a model sends the right one.
@@ -898,7 +916,8 @@ pub(crate) fn built_in_tools(
     tools.push(list_objects_tool(multi_host, host_names));
     tools.push(get_object_tool(multi_host, host_names));
     if gates.allow_data_writes {
-        tools.push(put_object_tool(multi_host, host_names));
+        let create_only = has_feature(restact::host::CONDITIONAL_REQUESTS);
+        tools.push(put_object_tool(multi_host, host_names, create_only));
         tools.push(delete_object_tool(multi_host, host_names, gates.allow_deploy));
     }
 
@@ -1485,10 +1504,10 @@ fn call_verb_tool(kind: VerbKind, multi_host: bool, host_names: &[&str], verb_ht
             "idempotency_key".to_string(),
             serde_json::json!({
                 "type": "string",
-                "description": "Sent as Idempotency-Key, so a retried call is applied once on a \
-                    host that honors it. A 409 request-in-flight means the first call is still \
-                    running: wait at least a second, then repeat it with the same key. Do not simply \
-                    repeat a 409 conflict for a key: find out what happened first."
+                "description": format!(
+                    "Sent as Idempotency-Key, so a retried call is applied once on a host that \
+                     honors it. {KEY_CONFLICT_ADVICE}"
+                )
             }),
         );
     }
@@ -1641,7 +1660,7 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 
 /// `put_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
 /// rationale.
-fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn put_object_tool(multi_host: bool, host_names: &[&str], create_only: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "path".to_string(),
@@ -1658,6 +1677,17 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
+    if create_only {
+        properties.insert(
+            "if_none_match".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["*"],
+                "description": "Set to \"*\" to create the object only if it is absent (If-None-Match: *): the write is refused with 412 and changes nothing if the object exists. Cannot be combined with if_match. Where an accessor verb serves the write, the host refuses it with 400 invalid-input. Needs the host's `conditional-requests` feature; a host without it gets a tool error, never a silently unconditional write."
+            }),
+        );
+    }
+    properties.insert("idempotency_key".to_string(), write_idempotency_property(":update"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1705,6 +1735,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str], allow_deploy: bool)
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
+    properties.insert("idempotency_key".to_string(), write_idempotency_property(":delete"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
