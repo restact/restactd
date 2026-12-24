@@ -688,6 +688,9 @@ fn replay_unwrapped(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: b
     if stored == [ENVELOPE_UNKNOWN] {
         return unknown_outcome_problem(route);
     }
+    if let Some((status, code, detail)) = decode_refusal_replay(&stored) {
+        return problem(status, code, detail.to_string(), route);
+    }
     if let Some((location, body)) = decode_async_replay(&stored) {
         let mut resp = Response::new(Body::from(body));
         *resp.status_mut() = StatusCode::ACCEPTED;
@@ -726,6 +729,32 @@ const ENVELOPE_UNKNOWN: u8 = 3;
 /// (a sync record opens with 0, HTTP v2 with 2, the unknown marker 3, an async start 0xff), and a record stored before
 /// the feature opens with one of those, so it reads as unscoped.
 const ENVELOPE_SCOPED: u8 = 4;
+/// A stored refusal of a declared property (ADR-0020): this byte, the status as 2 bytes, the length-prefixed
+/// code, then the detail. The verb never runs again under the key.
+const ENVELOPE_REFUSAL: u8 = 5;
+
+/// `None` for an error that is no property refusal, in process or as a worker reported it.
+fn encode_refusal_replay(e: &InvokeError) -> Option<Vec<u8>> {
+    let (status, code, detail) = match e {
+        InvokeError::Forbidden(m) => (403, "forbidden", m.as_str()),
+        InvokeError::PropertyFinal(m) => (409, "property-final", m.as_str()),
+        InvokeError::Remote { status, code, detail, .. } => (*status, code.as_str(), detail.as_str()),
+        _ => return None,
+    };
+    let mut out = vec![ENVELOPE_REFUSAL];
+    out.extend_from_slice(&u16::to_be_bytes(status));
+    put_len_prefixed(&mut out, code.as_bytes());
+    out.extend_from_slice(detail.as_bytes());
+    Some(out)
+}
+
+fn decode_refusal_replay(stored: &[u8]) -> Option<(StatusCode, &str, &str)> {
+    let rest = stored.strip_prefix(&[ENVELOPE_REFUSAL])?;
+    let status = StatusCode::from_u16(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?)).ok()?;
+    let n = u32::from_be_bytes(rest.get(2..6)?.try_into().ok()?) as usize;
+    let code = rest.get(6..6usize.checked_add(n)?)?;
+    Some((status, std::str::from_utf8(code).ok()?, std::str::from_utf8(&rest[6 + n..]).ok()?))
+}
 
 /// `inner`, wrapped with the scope the original ran under; unchanged when it ran unscoped.
 fn wrap_scoped(scope: Option<&crate::write_scope::WriteScope>, inner: Vec<u8>) -> Vec<u8> {
@@ -816,7 +845,12 @@ pub(crate) async fn invoke_action(
                 })
             })
         });
-        // A failed run records no result, so the key is released and a retry can run.
+        // A failed run records no result, so the key is released and a retry can run. A declared property's refusal
+        // is stored (ADR-0020): a write to another object may have committed before it, so a second run could repeat it.
+        let refusal = match &res {
+            Err(e) if reqctx2.property_refused() => encode_refusal_replay(e),
+            _ => None,
+        };
         match &res {
             Ok(bytes) => {
                 claim.state.shared.idem_commit(
@@ -833,7 +867,13 @@ pub(crate) async fn invoke_action(
                 claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), vec![ENVELOPE_UNKNOWN]));
                 claim.disarm();
             }
-            Err(_) => claim.release_inline(),
+            Err(_) => match refusal {
+                Some(stored) => {
+                    claim.state.shared.idem_commit(&claim.ck, wrap_scoped(stored_scope.as_deref(), stored));
+                    claim.disarm();
+                }
+                None => claim.release_inline(),
+            },
         }
         (res, slot)
     })

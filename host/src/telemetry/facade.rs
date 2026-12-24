@@ -238,9 +238,10 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::ScriptLimit { limit: ScriptLimit::Cpu, .. })
         | Err(InvokeError::BudgetExhausted)
         | Err(InvokeError::Quota(_)) => InvokeOutcome::FuelExhausted,
-        Err(InvokeError::Unauthorized) | Err(InvokeError::Forbidden(_)) | Err(InvokeError::FunctionSideEffect(_)) => {
-            InvokeOutcome::PolicyDenied
-        }
+        Err(InvokeError::Unauthorized)
+        | Err(InvokeError::Forbidden(_))
+        | Err(InvokeError::PropertyForbidden(_))
+        | Err(InvokeError::FunctionSideEffect(_)) => InvokeOutcome::PolicyDenied,
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
